@@ -5,7 +5,7 @@ Date: 2026-12-24. Status: steps 0 to 6 of section 10 are built. Decisions are in
 ## 1. Short version
 
 - **What it is:** accounts and sign-in for Blood apps, in the spirit of Better Auth.
-- **MVP:** e-mail and password, sessions, GitHub sign-in, an adapter for Blood's own HTTP server, SQLite and PostgreSQL, a small browser client. Passkeys come straight after.
+- **MVP:** e-mail and password, sessions, GitHub sign-in, an adapter for Blood's own HTTP server, SQLite and PostgreSQL, a small browser client.
 - **Not for real users.** Blood calls itself pre-alpha and says its cryptography and TLS are unaudited. The MVP is for demos and development.
 - **The main question:** artery, another Blood project, already has a good login package. Blood-oath only makes sense if it does what artery.login doesn't: work without artery's framework, ship a browser client, and grow towards passkeys, API keys, device login and organizations.
 - **Size:** about 5 to 6.5 agent hours, plus your review (section 11).
@@ -141,20 +141,19 @@ Date: 2026-12-24. Status: steps 0 to 6 of section 10 are built. Decisions are in
 - A small typed browser client.
 - One example app.
 
-### After the MVP, in this order
+### After the MVP
 
-1. Passkeys, using blood-passkey if its code passes our review.
-2. Two-factor (TOTP and recovery codes).
-3. Bearer tokens and API keys.
-4. Device login for command-line tools.
-5. Organizations with roles and invitations.
-6. Google and other OpenID providers, which need RS256 and key-set fetching.
+The list is kept as [issues](https://github.com/baronunread/blood-oath/issues), in three groups:
 
-This is a useful target list, not planned work.
+1. [First](https://github.com/baronunread/blood-oath/issues?q=is%3Aopen+label%3Afirst): installing, real e-mail, a guide.
+2. [Next](https://github.com/baronunread/blood-oath/issues?q=is%3Aopen+label%3Anext): e-mail change and account deletion, hooks, OpenID, tokens and a Blood client.
+3. [Later](https://github.com/baronunread/blood-oath/issues?q=is%3Aopen+label%3Alater): passkeys, two-factor, organizations and the rest.
+
+[What stops it from being used in production](https://github.com/baronunread/blood-oath/issues/15) has an issue of its own.
 
 ### Left out
 
-- Real users, publishing, an artery adapter, SAML, enterprise SSO, SMS, magic links, user names, anonymous users, account deletion, e-mail change, an admin screen, UI components, importing Better Auth data.
+- Real users, publishing, an artery adapter, SAML, enterprise SSO, SMS, user names, anonymous users, an admin screen, UI components, importing Better Auth data.
 
 ## 6. Public API
 
@@ -357,7 +356,7 @@ The owner accepted every recommendation on 2026-12-24.
 | # | Decision | Answer |
 |---|---|---|
 | 1 | Our own code, artery.login, or stop | Our own small core. Reuse artery's design, and small pieces of its code with credit |
-| 2 | GitHub and passkeys in the first MVP | GitHub in, as the last feature. Passkeys next |
+| 2 | GitHub and passkeys in the first MVP | GitHub in, as the last feature. Passkeys later |
 | 3 | One package or several | One repo and one setup block, with small packages inside so each gets only the access it needs |
 | 4 | Databases | SQLite and PostgreSQL |
 | 5 | Link accounts with the same e-mail automatically | Never |

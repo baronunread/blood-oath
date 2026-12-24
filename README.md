@@ -2,7 +2,7 @@
 
 Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth.
 
-**Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development.
+**Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
 
 ## What works
 
@@ -82,7 +82,7 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 - **A user has at most 100 sessions.** A new one ends the one unused for longest.
 - **SQLite can forget the last moment.** After a power cut, a session ended just before may be back.
 - **GitHub sign-in was tried with one real account.** Adding GitHub to an account that has a password, and removing it, ran only against a stand-in.
-- One origin per server, no e-mail change and no account deletion yet.
+- One origin per server, no e-mail change and no account deletion yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
 - [client/CONTRACT.md](client/CONTRACT.md) has every route, cookie and error.
 
 ## Tests
