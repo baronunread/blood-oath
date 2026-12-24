@@ -1,0 +1,4 @@
+.blood/
+*.wasm
+._*
+node_modules/

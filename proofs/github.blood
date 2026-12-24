@@ -1,0 +1,72 @@
+namespace proofs
+
+/// A thief starts a GitHub sign-in, then sends you the address GitHub returned them to.
+///
+/// The rule: the state in that address must match a cookie in the browser that opens it. Broken,
+/// any browser can finish any sign-in, and you end up working inside the thief's account.
+@derive(Copy)
+struct Github { match_cookie: bool }
+
+@derive(Copy, Eq, Hash)
+enum Flow { None, Started, Approved, Used }
+
+/// Index 0 is you and 1 is the thief, for both the browser and the sign-in it started.
+@derive(Copy, Eq, Hash)
+struct GithubState { flows: [Flow; 2], signed_in_as: [Option<u64>; 2] }
+
+@derive(Copy, Eq, Hash)
+enum GithubStep { Start { by: u64 }, Approve { by: u64 }, Open { browser: u64, flow: u64 } }
+
+impl verify.Model<GithubState, GithubStep> for Github {
+    fn init(_m: Self, mut out: Vec<GithubState>) {
+        out.push(GithubState { flows: [.None, .None], signed_in_as: [.None, .None] })
+    }
+
+    fn actions(_m: Self, s: GithubState, mut out: Vec<GithubStep>) {
+        for flow in [1u64, 0u64] {
+            match s.flows[flow] {
+                Flow.None => out.push(.Start { by: flow }),
+                Flow.Started => out.push(.Approve { by: flow }),
+                Flow.Approved => {
+                    out.push(.Open { browser: 0, flow })
+                    out.push(.Open { browser: 1, flow })
+                },
+                Flow.Used => {},
+            }
+        }
+    }
+
+    fn step(m: Self, s: GithubState, a: GithubStep) -> Option<GithubState> {
+        let next = s
+        match a {
+            .Start { by } => { next.flows[by] = .Started },
+            .Approve { by } => { next.flows[by] = .Approved },
+            .Open { browser, flow } => {
+                if m.match_cookie && browser != flow { return .Some(s) }
+                next.flows[flow] = .Used
+                next.signed_in_as[browser] = .Some(flow)
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: GithubState, mut broken: Vec<verify.FailureId>) {
+        if s.signed_in_as[0] == .Some(1) { broken.push(rule("you are signed in to the thief's account")) }
+        if s.signed_in_as[1] == .Some(0) { broken.push(rule("the thief is signed in to your account")) }
+    }
+}
+
+impl verify.Named<GithubStep> for Github {
+    fn action_name(_m: Self, a: GithubStep) -> str {
+        match a {
+            .Start { by } => if by == 0 { "You start a GitHub sign-in" } else { "The thief starts a GitHub sign-in" },
+            .Approve { by } => if by == 0 { "GitHub approves you" } else { "GitHub approves the thief, who copies the return address" },
+            .Open { browser, flow } => match (browser, flow) {
+                (0, 0) => "You return from GitHub",
+                (0, _) => "You open the address the thief sent",
+                (_, 0) => "The thief opens your return address",
+                _ => "The thief returns from GitHub",
+            },
+        }
+    }
+}

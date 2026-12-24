@@ -1,0 +1,62 @@
+namespace proofs
+
+/// Three requests race to use one reset link.
+///
+/// The rule: a request goes ahead only if its own delete removed the link
+/// (`DELETE ... RETURNING`). Broken, it trusts the look-up it did earlier.
+@derive(Copy)
+struct Link { trust_the_delete: bool }
+
+@derive(Copy, Eq, Hash)
+enum Request { Waiting, FoundLink, ChangedPassword, Refused }
+
+@derive(Copy, Eq, Hash)
+struct LinkState { stored: bool, requests: [Request; 3] }
+
+@derive(Copy, Eq, Hash)
+enum LinkStep { LookUp { by: u64 }, Use { by: u64 } }
+
+impl verify.Model<LinkState, LinkStep> for Link {
+    fn init(_m: Self, mut out: Vec<LinkState>) {
+        out.push(LinkState { stored: true, requests: [.Waiting, .Waiting, .Waiting] })
+    }
+
+    fn actions(_m: Self, s: LinkState, mut out: Vec<LinkStep>) {
+        for by in 0..3 {
+            if s.requests[by] == Request.Waiting { out.push(.LookUp { by }) }
+            if s.requests[by] == Request.FoundLink { out.push(.Use { by }) }
+        }
+    }
+
+    fn step(m: Self, s: LinkState, a: LinkStep) -> Option<LinkState> {
+        let next = s
+        match a {
+            .LookUp { by } => {
+                next.requests[by] = if s.stored { .FoundLink } else { .Refused }
+            },
+            .Use { by } => {
+                let removed = s.stored
+                next.stored = false
+                next.requests[by] = if removed || !m.trust_the_delete { .ChangedPassword } else { .Refused }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: LinkState, mut broken: Vec<verify.FailureId>) {
+        let used: u64 = 0
+        for by in 0..3 {
+            if s.requests[by] == Request.ChangedPassword { used += 1 }
+        }
+        if used > 1 { broken.push(rule("one link changed the password twice")) }
+    }
+}
+
+impl verify.Named<LinkStep> for Link {
+    fn action_name(_m: Self, a: LinkStep) -> str {
+        match a {
+            .LookUp { by } => "Tab ${by + 1} looks up the link",
+            .Use { by } => "Tab ${by + 1} uses the link to change the password",
+        }
+    }
+}

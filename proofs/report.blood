@@ -1,0 +1,50 @@
+namespace proofs
+
+fn rule(text: str) -> verify.FailureId {
+    verify.FailureId.invariant("rule", verify.FailureKind.Custom(text.clone()))
+}
+
+fn check_all<M: verify.Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(move m: M) -> verify.Proof<A> {
+    verify.spec<M, S, A>(m).try_explore(.{ name: "blood-oath" }).verdict
+}
+
+/// One line per fact, for people and for the website:
+/// `proved`, states, edges, depth; or `broken`, what broke, then the shortest way there.
+fn report<M: verify.Model<S, A> + verify.Named<A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(move m: M) -> str {
+    let model = verify.spec<M, S, A>(m)
+    match model.try_explore(.{ name: "blood-oath" }).verdict {
+        .Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => "proved\n$states\n$edges\n$depth",
+        .Violated { id, witness: verify.Witness.Trace { steps, .. }, .. } => {
+            let text = "broken\n"
+            if id.kind is verify.FailureKind.Custom(what) { text.push(what) }
+            for i in 0..steps.len() {
+                text.push("\n")
+                text.push(model.model.action_name(steps[i]))
+            }
+            text
+        },
+        _ => "undecided",
+    }
+}
+
+/// `which`: 0 link, 1 password, 2 unlink, 3 confirm, 4 github. `kept` is false to break the rule.
+fn run(which: u32, kept: bool) -> str {
+    match which {
+        0 => report<Link, LinkState, LinkStep>(Link { trust_the_delete: kept }),
+        1 => report<Password, PasswordState, PasswordStep>(Password { stamp_with_hash: kept }),
+        2 => report<Unlink, UnlinkState, UnlinkStep>(Unlink { lock_first: kept }),
+        3 => report<Confirm, ConfirmState, ConfirmStep>(Confirm { ask_password: kept }),
+        4 => report<Github, GithubState, GithubStep>(Github { match_cookie: kept }),
+        _ => "unknown",
+    }
+}
+
+/// The website runs the checker itself, in the reader's browser. Returns the bytes written.
+@export("oath_check")
+pub fn check_in_browser(mut out: [u8], which: u32, kept: u32) -> u32 {
+    let text = run(which, kept != 0)
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > out.len() { return 0 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}

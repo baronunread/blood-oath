@@ -1,0 +1,25 @@
+# proofs
+
+Our sign-in rules as small models, checked by Blood's own checker (`pkg/verify`). It tries every order in which the steps can happen and looks for one that breaks the rule.
+
+| File | Rule | What happens without it |
+|---|---|---|
+| `link.blood` | A request goes ahead only if its own delete removed the link | One reset link changes the password twice |
+| `password.blood` | A session carries the version read together with the password hash | An old password still opens the account after a change |
+| `unlink.blood` | Lock the user's row before counting sign-in methods | Two tabs remove both, and nobody can sign in |
+| `confirm.blood` | The confirmation link works only with the password chosen at sign-up | A thief gets into an account with your address |
+| `github.blood` | The returned state must match a cookie in the same browser | You end up inside the thief's account |
+
+Each model has a switch that removes its rule. The tests need both answers: proved with the rule, and broken without it.
+
+```sh
+blood test
+```
+
+**What this does not prove.** These are models of the design, not the finished code. They cover only the steps written in them, with two or three requests at a time. Once the code exists, `verify.refine` can run it against the same models.
+
+[blood-oath.dev](https://blood-oath.dev) runs this checker in the reader's browser:
+
+```sh
+blood build proofs --cdylib --target wasm32-unknown-unknown -o oath.wasm   # needs wasm-ld
+```

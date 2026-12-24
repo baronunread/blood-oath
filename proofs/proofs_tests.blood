@@ -1,0 +1,27 @@
+namespace proofs
+
+test "every rule holds in every order of events" {
+    check_all<Link, LinkState, LinkStep>(Link { trust_the_delete: true }).assert_proved()
+    check_all<Password, PasswordState, PasswordStep>(Password { stamp_with_hash: true }).assert_proved()
+    check_all<Unlink, UnlinkState, UnlinkStep>(Unlink { lock_first: true }).assert_proved()
+    check_all<Confirm, ConfirmState, ConfirmStep>(Confirm { ask_password: true }).assert_proved()
+    check_all<Github, GithubState, GithubStep>(Github { match_cookie: true }).assert_proved()
+}
+
+test "the checker catches each rule being broken" {
+    verify.assert_all_break([
+        verify.breaks("link", check_all<Link, LinkState, LinkStep>(Link { trust_the_delete: false }), op: .Some("rule")),
+        verify.breaks("password", check_all<Password, PasswordState, PasswordStep>(Password { stamp_with_hash: false }), op: .Some("rule")),
+        verify.breaks("unlink", check_all<Unlink, UnlinkState, UnlinkStep>(Unlink { lock_first: false }), op: .Some("rule")),
+        verify.breaks("confirm", check_all<Confirm, ConfirmState, ConfirmStep>(Confirm { ask_password: false }), op: .Some("rule")),
+        verify.breaks("github", check_all<Github, GithubState, GithubStep>(Github { match_cookie: false }), op: .Some("rule")),
+    ])
+}
+
+test "the report the website shows" {
+    for which in 0..5 {
+        assert run(which.to_u32(), true).starts_with("proved\n")
+        assert run(which.to_u32(), false).starts_with("broken\n")
+    }
+    assert run(9, true) == "unknown"
+}

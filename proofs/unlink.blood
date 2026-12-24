@@ -1,0 +1,58 @@
+namespace proofs
+
+/// One tab removes the password, another removes GitHub, at the same moment.
+///
+/// The rule: lock the user's row before counting. Broken, each tab counts and deletes in its own
+/// plain transaction, which PostgreSQL allows to overlap.
+@derive(Copy)
+struct Unlink { lock_first: bool }
+
+@derive(Copy, Eq, Hash)
+enum Tab { Waiting, CountedTwo, Removed, Refused }
+
+@derive(Copy, Eq, Hash)
+struct UnlinkState { methods: [bool; 2], tabs: [Tab; 2] }
+
+@derive(Copy, Eq, Hash)
+enum UnlinkStep { Count { tab: u64 }, Remove { tab: u64 } }
+
+impl verify.Model<UnlinkState, UnlinkStep> for Unlink {
+    fn init(_m: Self, mut out: Vec<UnlinkState>) {
+        out.push(UnlinkState { methods: [true, true], tabs: [.Waiting, .Waiting] })
+    }
+
+    fn actions(m: Self, s: UnlinkState, mut out: Vec<UnlinkStep>) {
+        let locked = m.lock_first && (s.tabs[0] == Tab.CountedTwo || s.tabs[1] == Tab.CountedTwo)
+        for tab in 0..2 {
+            if s.tabs[tab] == Tab.Waiting && !locked { out.push(.Count { tab }) }
+            if s.tabs[tab] == Tab.CountedTwo { out.push(.Remove { tab }) }
+        }
+    }
+
+    fn step(_m: Self, s: UnlinkState, a: UnlinkStep) -> Option<UnlinkState> {
+        let next = s
+        match a {
+            .Count { tab } => {
+                next.tabs[tab] = if s.methods[0] && s.methods[1] { .CountedTwo } else { .Refused }
+            },
+            .Remove { tab } => {
+                next.methods[tab] = false
+                next.tabs[tab] = .Removed
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: UnlinkState, mut broken: Vec<verify.FailureId>) {
+        if !s.methods[0] && !s.methods[1] { broken.push(rule("no way left to sign in")) }
+    }
+}
+
+impl verify.Named<UnlinkStep> for Unlink {
+    fn action_name(_m: Self, a: UnlinkStep) -> str {
+        match a {
+            .Count { tab } => "Tab ${tab + 1} counts the ways to sign in",
+            .Remove { tab } => if tab == 0 { "Tab 1 removes the password" } else { "Tab 2 removes GitHub" },
+        }
+    }
+}

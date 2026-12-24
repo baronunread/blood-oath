@@ -1,0 +1,2 @@
+/// Models of blood-oath's sign-in rules, checked in every order of events by Blood's own checker.
+Package { name: "proofs", version: "0.0.1", deps: [Dep { name: "verify", source: .Blood }], ffi: Ffi { symbols: ["oath_*"] } }

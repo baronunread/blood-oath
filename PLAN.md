@@ -288,6 +288,10 @@ Times are milliseconds and are passed in as values. Ids are UUID v7 text.
 
 - **No user exists before the address is confirmed.** Sign-up only writes a challenge. An unconfirmed sign-up can't reserve someone's address, and every user has a confirmed one.
 - **Challenges are taken with `DELETE ... RETURNING`.** When two requests race, one gets the row.
+- **Unlinking locks the user's row before it counts.** In PostgreSQL a plain transaction would let two unlinks leave no sign-in method.
+- **A session is stamped with the `credential_version` read together with the password hash**, never with the one current when the row is written.
+
+These rules, the confirmation link and the GitHub cookie are modelled in `proofs/` and checked in every order of events.
 
 ## 8. Security points that need review
 

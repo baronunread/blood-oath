@@ -162,6 +162,7 @@ Success: `200` plus `Set-Cookie` session cookie
 
 - Unknown email and wrong password give the same `401 InvalidCredentials` body and status, with a dummy password hash computed for unknown addresses so timing is similar.
 - Every success creates a new session row and token. No tokens are reused.
+- The session is stamped with the `credential_version` read together with the password hash, not the one current when the row is written. Otherwise a password change between the two leaves the old password signed in. See `proofs/password.blood`.
 
 Errors: `400 InvalidRequest`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
 
@@ -358,7 +359,7 @@ Auth: valid session and fresh sign-in.
 Success: `204`
 
 - Removes the named account row from the signed-in user. If the user has no such account: `404 AccountNotFound`.
-- If removing it would leave the user with no sign-in method: `409 LastSignInMethod`. The count and delete are one atomic transaction so two concurrent unlinks cannot leave zero methods.
+- If removing it would leave the user with no sign-in method: `409 LastSignInMethod`. The transaction locks the user's row before it counts (`SELECT ... FOR UPDATE` in PostgreSQL, `BEGIN IMMEDIATE` in SQLite). A plain transaction is not enough: in PostgreSQL's default mode two of them can both count two methods and both delete one. See `proofs/unlink.blood`.
 - Unlinking `github` does not affect sessions. Unlinking `password` does not affect sessions.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `404 AccountNotFound`, `409 LastSignInMethod`, `500 ServerError`.

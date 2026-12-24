@@ -1,0 +1,63 @@
+namespace proofs
+
+/// A thief signs up with your address, so the confirmation link lands in your inbox.
+///
+/// The rule: the link works only with the password chosen at sign-up. Broken, one click confirms
+/// the account, with the thief's password on it.
+@derive(Copy)
+struct Confirm { ask_password: bool }
+
+@derive(Copy, Eq, Hash)
+enum Who { You, Thief }
+
+@derive(Copy, Eq, Hash)
+struct ConfirmState { your_link: bool, thiefs_link: bool, password: Option<Who>, you_in: bool, thief_in: bool }
+
+@derive(Copy, Eq, Hash)
+enum ConfirmStep { SignUp { who: Who }, Open { link_of: Who }, SignIn { who: Who } }
+
+impl verify.Model<ConfirmState, ConfirmStep> for Confirm {
+    fn init(_m: Self, mut out: Vec<ConfirmState>) {
+        out.push(ConfirmState { your_link: false, thiefs_link: false, password: .None, you_in: false, thief_in: false })
+    }
+
+    fn actions(_m: Self, s: ConfirmState, mut out: Vec<ConfirmStep>) {
+        for who in [Who.You, Who.Thief] {
+            let sent = if who == Who.You { s.your_link } else { s.thiefs_link }
+            if !sent && s.password is .None { out.push(.SignUp { who }) }
+            if sent && s.password is .None { out.push(.Open { link_of: who }) }
+            if s.password == .Some(who) { out.push(.SignIn { who }) }
+        }
+    }
+
+    fn step(m: Self, s: ConfirmState, a: ConfirmStep) -> Option<ConfirmState> {
+        let next = s
+        match a {
+            .SignUp { who } => {
+                if who == Who.You { next.your_link = true } else { next.thiefs_link = true }
+            },
+            // Only you read your mail, and you know only your own password.
+            .Open { link_of } => {
+                if link_of == Who.You || !m.ask_password { next.password = .Some(link_of) }
+            },
+            .SignIn { who } => {
+                if who == Who.You { next.you_in = true } else { next.thief_in = true }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: ConfirmState, mut broken: Vec<verify.FailureId>) {
+        if s.thief_in { broken.push(rule("a thief is inside an account with your address")) }
+    }
+}
+
+impl verify.Named<ConfirmStep> for Confirm {
+    fn action_name(_m: Self, a: ConfirmStep) -> str {
+        match a {
+            .SignUp { who } => if who == Who.You { "You sign up" } else { "The thief signs up with your address" },
+            .Open { link_of } => if link_of == Who.You { "You open your own link" } else { "You open the link in your inbox" },
+            .SignIn { who } => if who == Who.You { "You sign in" } else { "The thief signs in with their password" },
+        }
+    }
+}
