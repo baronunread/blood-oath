@@ -10,7 +10,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - Forgot, reset and change password.
 - See where you are signed in. End one session, or all the others.
 - GitHub sign-in, and adding or removing it. It never joins accounts by e-mail address.
-- Growing waiting times after wrong passwords. A stranger can't use them to keep someone out: a browser that has signed in before, or that used a mailed reset link, has a count of its own.
+- Growing waiting times after wrong passwords. A stranger can't use them to keep someone out: a browser that has signed in since the last password change, or that used a mailed reset link, has a count of its own.
 - A letter to the owner when their password or a way to sign in changes.
 - SQLite and PostgreSQL, next to your own tables.
 - An [Effect client](client/README.md) for the browser.
@@ -76,6 +76,9 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 - **Put it behind a proxy.** Blood's HTTP server doesn't tell a handler who is calling. With `client_header` each address gets 60 auth requests at once and one a second after that. Without it one computer can use up every thread, try one password on many addresses, send many letters or fill the disk. The proxy must replace the header, and nobody may reach the server around the proxy. Blood's server also stops accepting anyone at about 11,000 open connections, which only a proxy can prevent.
 - **A stolen cookie is powerful for 15 minutes after sign-in.** Its thief can add their own GitHub account, which a password reset does not remove. The owner gets a letter.
 - **Avoid failed transactions on a big SQLite file.** After a rollback, Blood 0.0.21's SQLite reads the whole database before its next write: 3 seconds with 370 MB. We avoid it where people can cause it. Your own code may not.
+- **A stranger can stop someone from signing up.** The limit on letters to one mailbox is shared by everyone who asks. They would have to keep asking, and GitHub sign-up still works.
+- **Two people in one browser:** it remembers only the one who signed in last. The other has to wait like a stranger when somebody is guessing their password.
+- **A user has at most 100 sessions.** A new one ends the one unused for longest.
 - **SQLite can forget the last moment.** After a power cut, a session ended just before may be back.
 - **Not tried with a real GitHub account yet**, only against a stand-in.
 - One origin per server, no e-mail change and no account deletion yet.

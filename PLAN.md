@@ -252,8 +252,10 @@ Times are milliseconds and are passed in as values. Ids are UUID v7 text.
 
 - Passwords: 5 free attempts, then a wait of 1 second that doubles up to 5 minutes. Letters: 3 free, then 1 minute up to 1 hour.
 - A stranger can keep an address waiting for as long as they like. So a browser that signed in before, or used a mailed reset link, counts for itself.
+- A right password counts like a wrong one. Otherwise the waiting times would say when the owner signs in.
+- Sign-up letters are counted by mailbox (`ada+1@` is `ada@`). Reset letters are counted by address, or asking for `ada+1@` would keep `ada@` from getting hers.
 
-**`oath_browsers`**: `token_hash`, `user_id`, `expires_at`. The cookie behind that rule. It opens nothing.
+**`oath_browsers`**: `token_hash`, `user_id`, `expires_at`. The cookie behind that rule. It opens nothing, and a new password makes it worthless. At most 100 for each user, like sessions.
 
 - **No user exists before the address is confirmed.** Sign-up only writes a challenge. An unconfirmed sign-up can't reserve someone's address, and every user has a confirmed one.
 - **Challenges are taken with `DELETE ... RETURNING`.** When two requests race, one gets the row.
@@ -384,3 +386,20 @@ A separate agent that had not written the code reviewed it on 2026-12-24 and tri
 | Smaller ones: long redirect targets, a zero character in a name, a public cross-site check, exact versions in the publishing job | Fixed |
 
 Looking into the second one we found a bug in Blood 0.0.21's SQLite: after a rollback, the next write reads the whole database. Our refusals no longer roll back.
+
+### Second round
+
+Another new agent then attacked the fixes. It found no way into someone else's account either, but four of the fixes had holes:
+
+| Finding | What we did |
+|---|---|
+| Asking for `ada+1@` used up the reset letters of `ada@`, so a stranger could still lock her out | Reset letters are counted by address |
+| Signing out during a password change still rolled back. With a 413 MB file one person froze the server for 28 of 40 seconds | Both are checked before the first write. The same attack on a 380 MB file now leaves pages at 9 ms or less |
+| `GET /sessions` had no limit. 10,000 sessions made pages wait for seconds | 100 sessions for each user |
+| Behind some proxies all IPv4 addresses counted as one (`::ffff:1.2.3.4`) | Read as IPv4 |
+| Someone who knew the old password could save up guesses at the new one | A new password makes every remembered browser worthless |
+| Waiting times said when the owner had signed in | A right password counts too |
+| Smaller ones: a zero in a session id, a clock set back, a flood of "password changed" letters | Fixed |
+| A stranger can keep an address from signing up; two people sharing a browser | Known limits, in the README |
+
+The first two were checked by running the attack again. For the others up to the waiting times, and for the zero, breaking the fix on purpose makes a test fail.
