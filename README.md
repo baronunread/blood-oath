@@ -94,4 +94,4 @@ PG_URL="postgres://user:password@127.0.0.1:5432/scratch?sslmode=disable" blood t
 
 `PG_URL` must point to a scratch database. **The tests drop its `oath_` tables.** [CI](.github/workflows/ci.yml) runs all of this on every push, and the example app in three browsers.
 
-[Plan](PLAN.md) · [blood-oath.dev](https://blood-oath.dev) · MIT
+[Plan](PLAN.md) · [Security](SECURITY.md) · [blood-oath.dev](https://blood-oath.dev) · MIT
