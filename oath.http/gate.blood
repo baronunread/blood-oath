@@ -1,0 +1,46 @@
+/// A limit for each client address, kept in memory. It stands in front of everything slow.
+namespace oath.http
+
+/// Requests an address may send at once. After that, one a second.
+priv const BURST_MS: i64 = 60_000
+priv const COST_MS: i64 = 1_000
+priv const MOST_ADDRESSES: u64 = 100_000
+
+/// For each address, the time at which it has nothing left to pay for. The map's order depends on a
+/// secret, so nobody can choose addresses that make it slow.
+priv struct Gate {
+    paid: std.SecureMap<str, i64>
+    key: std.crypto.SipKey
+    most: u64
+}
+
+fn Gate.new(key: std.crypto.SipKey, most: u64 = MOST_ADDRESSES) -> Gate { Gate { paid: std.SecureMap.with_key<str, i64>(key), key, most } }
+
+/// Counts a request and answers 0, or refuses it and answers how many milliseconds to wait.
+priv fn charge(mut g: Gate, address: str, now: i64) -> i64 {
+    let from = std.num.max(g.paid.get_cloned_str(address) ?? 0, now)
+    let until = from + COST_MS
+    if until - now > BURST_MS { return until - now - BURST_MS }
+    if g.paid.len() >= g.most && !g.paid.contains_str(address) { forget(mut g, now) }
+    let _ = g.paid.insert(address.clone(), until)
+    0
+}
+
+/// Drops the addresses that owe nothing, or all of them if every one still does.
+priv fn forget(mut g: Gate, now: i64) {
+    let kept = std.SecureMap.with_key<str, i64>(g.key)
+    for k in g.paid.keys_view() {
+        let until = g.paid.get_cloned_str(k) ?? 0
+        if until > now { let _ = kept.insert(k.clone(), until) }
+    }
+    g.paid = if kept.len() < g.most { kept } else { std.SecureMap.with_key<str, i64>(g.key) }
+}
+
+/// One home or server usually has a whole IPv6 network of 2^64 addresses, so those count as one.
+priv fn neighbourhood(address: str) -> str {
+    match (try std.sys.IpAddr.parse(address.trim())) {
+        .Ok(.V4(ip)) => ip.text()
+        .Ok(.V6(ip)) => std.sys.Ipv6Addr { hi: ip.hi, lo: 0 }.text()
+        .Err(_) => "unknown"
+    }
+}

@@ -12,6 +12,7 @@ pub shareable service Outbox {
     /// The text of the latest letter.
     fn last() -> str
     fn last_to() -> str
+    fn last_subject() -> str
 }
 
 pub layer Memory: oath.Mailer, Outbox {
@@ -22,6 +23,7 @@ pub layer Memory: oath.Mailer, Outbox {
     }
     fn count() -> u64 { std.sync.Shared.with_mutex(sent, { all => all.len() }) }
     fn last() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].text.clone() } }) }
+    fn last_subject() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].subject.clone() } }) }
     fn last_to() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].to.clone() } }) }
 }
 
@@ -36,7 +38,7 @@ pub fn mailed_token() -> str needs { Outbox } {
 
 /// Starts every check from empty tables.
 pub fn fresh_tables() -> () needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("DROP TABLE IF EXISTS oath_limits; DROP TABLE IF EXISTS oath_challenges; DROP TABLE IF EXISTS oath_sessions; DROP TABLE IF EXISTS oath_accounts; DROP TABLE IF EXISTS oath_users; DROP TABLE IF EXISTS schema_migrations")?
+    sql.exec_script("DROP TABLE IF EXISTS oath_limits; DROP TABLE IF EXISTS oath_challenges; DROP TABLE IF EXISTS oath_sessions; DROP TABLE IF EXISTS oath_browsers; DROP TABLE IF EXISTS oath_accounts; DROP TABLE IF EXISTS oath_users; DROP TABLE IF EXISTS schema_migrations")?
     let _ = sql.migrate(oath.migrations(1))?
 }
 
@@ -49,6 +51,8 @@ pub enum Try {
     SignUp { email: str, password: str },
     Confirm { token: str, password: str },
     SignIn { email: str, password: str },
+    /// From a browser that has signed in before.
+    SignInFrom { browser: str, email: str, password: str },
     Forgot { email: str },
     Reset { token: str, password: str },
     Change { token: str, old: str, new: str },
@@ -68,9 +72,10 @@ priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
     match t {
         .SignUp { email, password } => oath.Auth.sign_up(email, password, .None)?,
         .Confirm { token, password } => { let _ = oath.Auth.confirm(token, password, .None)? },
-        .SignIn { email, password } => { let _ = oath.Auth.sign_in(email, password, .None)? },
-        .Forgot { email } => oath.Auth.forgot_password(email)?,
-        .Reset { token, password } => oath.Auth.reset_password(token, password)?,
+        .SignIn { email, password } => { let _ = oath.Auth.sign_in(email, password, "", .None)? },
+        .SignInFrom { browser, email, password } => { let _ = oath.Auth.sign_in(email, password, browser, .None)? },
+        .Forgot { email } => oath.Auth.forgot_password(email, "")?,
+        .Reset { token, password } => { let _ = oath.Auth.reset_password(token, password)? },
         .Change { token, old, new } => { let _ = oath.Auth.change_password(token, old, new)? },
         .Sessions { token } => { let _ = oath.Auth.sessions(token)? },
         .EndSession { token, id } => { let _ = oath.Auth.end_session(token, id)? },

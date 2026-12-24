@@ -62,9 +62,9 @@ try {
   check("the app's own page knows the user", true)
 
   const cookies = await context.cookies()
-  check("one cookie, hidden from scripts", cookies.length === 1 && cookies[0]!.httpOnly && cookies[0]!.sameSite === "Lax")
-  check("scripts can't find the token anywhere", await page.evaluate((token) =>
-    ![document.cookie, JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage }), document.documentElement.outerHTML].join().includes(token), cookies[0]!.value))
+  check("two cookies, hidden from scripts", cookies.length === 2 && cookies.every((cookie) => cookie.httpOnly && cookie.sameSite === "Lax"))
+  check("scripts can't find the token anywhere", await page.evaluate((tokens) =>
+    !tokens.some((token) => [document.cookie, JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage }), document.documentElement.outerHTML].join().includes(token)), cookies.map((cookie) => cookie.value)))
 
   // A second browser, and a second tab in the first.
   const other = await (await browser.newContext({ userAgent: "Other" })).newPage()

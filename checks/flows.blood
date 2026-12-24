@@ -36,6 +36,10 @@ pub fn flows() -> ()
     assert first.current.user.email == "ada@example.com" && first.current.session.user_agent == .Some("Firefox")
     assert attempt(.Confirm { token: link.clone(), password: PASSWORD }) == "InvalidToken"
 
+    // Control characters in a name are dropped. PostgreSQL would refuse the first.
+    oath.Auth.sign_up("odd@example.com", PASSWORD, .Some("O\u{0}d\u{1b}d\n"))?
+    assert oath.Auth.confirm(mailed_token(), PASSWORD, .None)?.current.user.name == .Some("Odd")
+
     // Tokens are stored as hashes only.
     let raw = key(first)
     assert sql"SELECT count(*) FROM oath_sessions WHERE token_hash = $raw".scalar<i64>()? == 0
@@ -43,8 +47,8 @@ pub fn flows() -> ()
     assert "${first.token}" == "<REDACTED>"
 
     // Sessions: list, end one, end the others, sign out.
-    let second = oath.Auth.sign_in("ADA@example.com", PASSWORD, .None)?
-    let third = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    let second = oath.Auth.sign_in("ADA@example.com", PASSWORD, "", .None)?
+    let third = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
     assert oath.Auth.sessions(raw)?.len() == 3
     assert !oath.Auth.end_session(raw, second.current.session.id)?
     assert !opens(key(second))? && opens(key(third))?
@@ -53,7 +57,7 @@ pub fn flows() -> ()
     assert !opens(key(third))? && opens(raw)?
     assert oath.Auth.end_session(raw, first.current.session.id)?
     assert !opens(raw)?
-    let again = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    let again = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
     oath.Auth.sign_out(key(again))?
     assert !opens(key(again))?
     oath.Auth.sign_out("not a token")?
@@ -67,46 +71,51 @@ pub fn flows() -> ()
 
     // One person can't end another's session.
     let bob = account("bob@example.com")?
-    let ada = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    let ada = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
     assert attempt(.EndSession { token: key(ada), id: bob.current.session.id.clone() }) == "SessionNotFound"
     assert opens(key(bob))?
 
     // Changing the password keeps this session, ends the others and spends open reset links.
-    let other = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
-    oath.Auth.forgot_password("ada@example.com")?
+    let other = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    oath.Auth.forgot_password("ada@example.com", "")?
     let stale = mailed_token()
     let me = key(ada)
     assert attempt(.Change { token: me.clone(), old: "wrong password", new: "a new password" }) == "InvalidCredentials"
     assert attempt(.Change { token: me.clone(), old: PASSWORD, new: "short" }) == "WeakPassword"
-    assert attempt(.Change { token: me.clone(), old: PASSWORD, new: "a new password" }) == "ok"
-    assert opens(me)? && !opens(key(other))? && opens(key(bob))?
+    let changed = oath.Auth.change_password(me, PASSWORD, "a new password")?
+    assert Outbox.last_subject() == "Your password was changed" && Outbox.last_to() == "ada@example.com"
+    // A copy of the old cookie is worth nothing, though it is still the same session.
+    assert !opens(me)? && opens(key(changed))? && changed.current.session.id == ada.current.session.id
+    assert !opens(key(other))? && opens(key(bob))?
     assert attempt(.Reset { token: stale.clone(), password: "stolen password" }) == "InvalidToken"
     assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "InvalidCredentials"
     assert attempt(.SignIn { email: "ada@example.com", password: "a new password" }) == "ok"
 
     // A session from before the latest password change is dead, however it came to be there.
-    let old = oath.Auth.sign_in("ada@example.com", "a new password", .None)?
+    let old = oath.Auth.sign_in("ada@example.com", "a new password", "", .None)?
     let _ = sql"UPDATE oath_sessions SET credential_version = credential_version - 1 WHERE id = ${old.current.session.id}".exec()?
     assert !opens(key(old))?
 
     // Resetting it ends every session, and the link works once.
-    oath.Auth.forgot_password("ada@example.com")?
+    oath.Auth.forgot_password("ada@example.com", "")?
     let reset = mailed_token()
     assert attempt(.Reset { token: reset.clone(), password: "short" }) == "WeakPassword"
     assert attempt(.Confirm { token: reset.clone(), password: PASSWORD }) == "InvalidToken"
     assert attempt(.Reset { token: reset.clone(), password: "one more password" }) == "ok"
     assert attempt(.Reset { token: reset.clone(), password: "one more password" }) == "InvalidToken"
-    assert !opens(me)?
+    assert Outbox.last_subject() == "Your password was changed"
+    assert !opens(key(changed))?
     assert attempt(.SignIn { email: "ada@example.com", password: "one more password" }) == "ok"
 
     // The only way in can't be removed. A second one can.
-    let owner = oath.Auth.sign_in("ada@example.com", "one more password", .None)?
+    let owner = oath.Auth.sign_in("ada@example.com", "one more password", "", .None)?
     let token = key(owner)
     assert attempt(.Unlink { token: token.clone(), provider: .Github }) == "AccountNotFound"
     assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "LastSignInMethod"
     let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES('g1', ${owner.current.user.id}, 'github', '42', 0, 0)".exec()?
     assert oath.Auth.accounts(token)?.len() == 2
     assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "ok"
+    assert Outbox.last_subject() == "A way to sign in was removed" && Outbox.last().contains("sign in with a password")
     assert attempt(.Unlink { token: token.clone(), provider: .Github }) == "LastSignInMethod"
     // Without a password there is nothing to guess.
     assert attempt(.SignIn { email: "ada@example.com", password: "one more password" }) == "InvalidCredentials"
@@ -150,7 +159,7 @@ pub fn refusals() -> ()
     let late = mailed_token()
     forward(31)
     assert attempt(.Confirm { token: late.clone(), password: PASSWORD }) == "InvalidToken"
-    oath.Auth.forgot_password("ada@example.com")?
+    oath.Auth.forgot_password("ada@example.com", "")?
     let slow = mailed_token()
     forward(31)
     assert attempt(.Reset { token: slow.clone(), password: "a new password" }) == "InvalidToken"
@@ -169,7 +178,7 @@ pub fn refusals() -> ()
     assert opens(me)?
     forward(7 * 1_440 + 1)
     assert !opens(me)?
-    let busy = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    let busy = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
     for _ in 0..29 {
         forward(1_440)
         assert opens(key(busy))?
@@ -184,6 +193,7 @@ pub fn refusals() -> ()
     assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
 
     // Five wrong passwords, then each try has to wait. The right one waits too, then works.
+    forward(61)
     for _ in 0..6 { assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials" }
     assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "RateLimited"
     assert attempt(.SignIn { email: "eve@example.com", password: PASSWORD }) == "ok"
@@ -200,15 +210,78 @@ pub fn refusals() -> ()
     }
     // However many wrong tries, five quiet minutes are enough.
     assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
+    // Getting in doesn't clear the shared count, or a stranger could tell that somebody did.
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "RateLimited"
 
     // No more than a few letters to one address, known or not.
     for who in ["ada@example.com", "ghost@example.com"] {
         for _ in 0..4 { assert attempt(.Forgot { email: who.clone() }) == "ok" }
         assert attempt(.Forgot { email: who.clone() }) == "RateLimited"
     }
+    // One mailbox has one count, however many addresses lead to it.
+    for i in 0..4 { assert attempt(.SignUp { email: "mail+$i@example.com", password: PASSWORD }) == "ok" }
+    assert attempt(.SignUp { email: "mail+x@example.com", password: PASSWORD }) == "RateLimited"
 
     forward(40 * 1_440)
-    oath.Auth.clean_up()?
+    while oath.Auth.clean_up()? {}
     assert rows("oath_challenges")? == 0 && rows("oath_limits")? == 0 && rows("oath_sessions")? == 0
-    assert rows("oath_users")? == 2
+    assert rows("oath_users")? == 2 && rows("oath_browsers")? > 0
+    forward(200 * 1_440)
+    while oath.Auth.clean_up()? {}
+    assert rows("oath_browsers")? == 0
+}
+
+/// A stranger who never stops, against somebody who only wants to sign in.
+pub fn siege() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    let browser = match ada.browser { .Some(b) => b.expose().to_owned(), .None => "" }
+    for _ in 0..200 {
+        let _ = attempt(.SignIn { email: "ada@example.com", password: "wrong password" })
+        let _ = attempt(.Forgot { email: "ada@example.com" })
+        forward(1)
+        let _ = attempt(.SignIn { email: "ada@example.com", password: "wrong password" })
+    }
+    // A new browser has to wait. The one she used before doesn't, and neither does her reset.
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "RateLimited"
+    assert attempt(.Forgot { email: "ada@example.com" }) == "RateLimited"
+    assert attempt(.SignInFrom { browser: browser.clone(), email: "ada@example.com", password: PASSWORD }) == "ok"
+    let letters = Outbox.count()
+    oath.Auth.forgot_password("ada@example.com", browser)?
+    assert Outbox.count() == letters + 1
+
+    // On a new browser, the mailed link lets her in.
+    let new_browser = oath.Auth.reset_password(mailed_token(), "a new password")?.expose().to_owned()
+    assert new_browser != browser
+    for b in [browser.clone(), new_browser.clone()] {
+        let back = oath.Auth.sign_in("ada@example.com", "a new password", b, .None)?
+        assert match back.browser { .Some(same) => same.expose() == b, .None => false }
+    }
+
+    // It opens nothing, helps with nobody else's address, and has a limit of its own.
+    assert !opens(browser)?
+    let _ = account("bob@example.com")?
+    for _ in 0..6 { let _ = attempt(.SignIn { email: "bob@example.com", password: "wrong password" }) }
+    assert attempt(.SignInFrom { browser: browser.clone(), email: "bob@example.com", password: PASSWORD }) == "RateLimited"
+    for _ in 0..6 { assert attempt(.SignInFrom { browser: browser.clone(), email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials" }
+    assert attempt(.SignInFrom { browser: browser.clone(), email: "ada@example.com", password: "a new password" }) == "RateLimited"
+    assert attempt(.SignInFrom { browser: new_browser.clone(), email: "ada@example.com", password: "a new password" }) == "ok"
+    assert sql"SELECT count(*) FROM oath_browsers WHERE token_hash = $browser".scalar<i64>()? == 0
+}
+
+/// Raising the cost of a hash reaches old accounts the next time their owners sign in.
+pub fn new_cost() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.Error, oath.ConfigError, sql.Error } {
+    provide { Memory, FakeGithub, oath.Auth.With(config()) } { let _ = account("ada@example.com")? }
+    let costly = config()
+    costly.hash = oath.phc.Params { memory_kib: 128, iterations: 2, parallelism: 1 }
+    provide { Memory, FakeGithub, oath.Auth.With(costly) } {
+        assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
+        assert sql"SELECT count(*) FROM oath_accounts WHERE password_hash LIKE '%m=64,t=1%'".scalar<i64>()? == 1
+        assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
+        assert sql"SELECT count(*) FROM oath_accounts WHERE password_hash LIKE '%m=128,t=2%'".scalar<i64>()? == 1
+        assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
+    }
 }

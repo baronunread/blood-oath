@@ -7,9 +7,12 @@
 /// encoded schemes such as `/%68ttps%3a//host` are refused. Malformed escapes are refused.
 namespace oath.redirect
 
+/// Longest target accepted. It is kept in the database while someone is at GitHub.
+pub const MAX_BYTES: u64 = 1_000
+
 /// Returns the original target when it is a safe local path, otherwise `None`.
 pub fn local(target: str) -> Option<str> {
-    if target.len() == 0 { return .None }
+    if target.len() == 0 || target.len() > MAX_BYTES { return .None }
     let current: str = target.clone()
     for _round in 0..4u64 {
         if !safe_once(current) { return .None }

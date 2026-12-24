@@ -14,6 +14,15 @@ test "SQLite: every refusal" {
     }
 }
 
+test "SQLite: a stranger can't keep someone out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Auth.With(config()) } { siege()? }
+        fresh_tables()?
+        new_cost()?
+    }
+}
+
 test "SQLite: GitHub" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
@@ -46,6 +55,10 @@ test "PostgreSQL: every flow, every refusal, twelve threads at once" {
             provide { Memory, FakeGithub, oath.Auth.With(config()) } { refusals()? }
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Auth.With(config()) } { github()? }
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Auth.With(config()) } { siege()? }
+            fresh_tables()?
+            new_cost()?
         }
         provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
             fresh_tables()?

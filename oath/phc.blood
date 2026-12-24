@@ -160,6 +160,11 @@ pub fn parse(text: str) -> Parsed fails { Error } {
     Parsed { params, salt, hash }
 }
 
+/// Whether a stored hash was made with other settings than `params`.
+pub fn outdated(encoded: str, params: Params) -> bool {
+    match (try parse(encoded)) { .Ok(p) => p.params != params, .Err(_) => false }
+}
+
 /// Hashes `password` with `salt` and `params`, returning the PHC string.
 /// Rejects passwords outside 8..=128 characters before calling Argon2.
 pub fn hash(password: str, salt: [u8], params: Params) -> str fails { Error } {

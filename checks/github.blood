@@ -70,7 +70,10 @@ pub fn github() -> ()
     assert rows("oath_users")? == 2 && rows("oath_accounts")? == 2
     // Signed in, the person can add it. Doing it twice changes nothing.
     assert attempt(.LinkGithub { token: ada.clone(), who: "9~other@example.com" }) == "ok"
+    assert Outbox.last_subject() == "A new way to sign in was added" && Outbox.last_to() == "ada@example.com"
+    let letters = Outbox.count()
     assert attempt(.LinkGithub { token: ada.clone(), who: "9~" }) == "ok"
+    assert Outbox.count() == letters
     let through = oath.Auth.current(enter_with_github("9~")?)?
     assert through is .Some(now) && now.user.email == "ada@example.com"
     // One GitHub account per user, one user per GitHub account.
@@ -105,20 +108,20 @@ pub fn github() -> ()
     oath.Auth.sign_out(bob)?
     assert attempt(.Return { handle: again.handle.expose().to_owned(), state: field(again.url, "state"), code: "${field(again.url, "challenge")}~11~", token: bob.clone() }) == "Unauthorized"
     assert attempt(.LinkGithub { token: "", who: "11~" }) == "Unauthorized"
-    let gone = key(oath.Auth.sign_in("bob@example.com", PASSWORD, .None)?)
+    let gone = key(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)
     assert attempt(.LinkGithub { token: gone, who: "11~meanwhile" }) == "Unauthorized"
     assert rows("oath_accounts")? == 3
-    let old = oath.Auth.sign_in("bob@example.com", PASSWORD, .None)?
+    let old = oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?
     forward(16)
     assert attempt(.LinkGithub { token: key(old), who: "11~" }) == "FreshSignInRequired"
 
     // Afterwards people go only to pages of the app.
-    for bad in ["https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "settings"] {
+    for bad in ["https://evil.example", "//evil.example", "/\\evil.example", "/${std.text.repeat("a", 1_000)}", "javascript:alert(1)", "settings"] {
         assert attempt(.Leave { redirect_to: bad.clone() }) == "InvalidRequest"
     }
 
     // Someone who only has GitHub can get a password through a reset link.
-    oath.Auth.forgot_password("octo@example.com")?
+    oath.Auth.forgot_password("octo@example.com", "")?
     assert attempt(.Reset { token: mailed_token(), password: "a new password" }) == "ok"
     assert attempt(.SignIn { email: "octo@example.com", password: "a new password" }) == "ok"
 }

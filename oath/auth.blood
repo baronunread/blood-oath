@@ -8,6 +8,8 @@ priv const SESSION_MS: i64 = 2_592_000_000
 priv const FRESH_MS: i64 = 900_000
 /// A session's last use is written at most this often, not on every request.
 priv const TOUCH_MS: i64 = 60_000
+/// Rows deleted at a time by [[clean_up]].
+priv const STEP: i64 = 200
 priv const NAME_CHARS: u64 = 100
 priv const USER_AGENT_CHARS: u64 = 200
 /// How long a request waits for its turn to hash before it is told to come back.
@@ -104,13 +106,18 @@ priv fn password_matches(turns: view std.sync.Semaphore, password: str, stored: 
     try { oath.phc.verify(password, stored)? } catch { _ => fail .Internal }
 }
 
+/// At most `most` characters, without control characters.
 priv fn cut(text: Option<str>, most: u64) -> Option<str> {
     let .Some(all) = text else { return .None }
     let out = ""
     let n: u64 = 0
     for c in all.chars() {
         if n == most { break }
-        out.push_char(c)
+        let one = ""
+        one.push_char(c)
+        // PostgreSQL refuses a zero, and nobody's name has the others.
+        if one.byte(0) < 32 || one.byte(0) == 127 { continue }
+        out.push(one)
         n += 1
     }
     if out.is_empty() { .None } else { .Some(out) }
@@ -135,6 +142,7 @@ priv fn start_session(user: UserRow, user_agent: Option<str>, now: i64) -> NewSe
     let _ = sql"INSERT INTO oath_sessions(id, user_id, token_hash, credential_version, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at) VALUES(${session.id}, ${session.user_id}, ${oath.token.hash_hex(token)}, ${user.credential_version}, ${session.user_agent}, $now, $now, $now, ${session.idle_expires_at}, ${session.expires_at})".exec()?
     NewSession {
         token: std.Redacted.new(token)
+        browser: .None
         current: Current {
             user: User { id: user.id.clone(), email: user.email.clone(), name: user.name.clone(), image: user.image.clone(), created_at: user.created_at, updated_at: user.updated_at }
             session
@@ -178,6 +186,32 @@ priv fn send(move mail: Mail) -> () needs { Mailer } fails { Error } {
     try { Mailer.send(mail)? } catch { _ => fail .Internal }
 }
 
+/// Tells the owner. A failure changes nothing: the app's mailer reports its own.
+priv fn tell(email: str, move letter: Letter) needs { Mailer } {
+    try { Mailer.send(Mail { to: email.clone(), letter })? } catch { MailError.Refused => () }
+}
+
+/// Holds the user's row until the transaction ends, so changes to how one person signs in come one
+/// after another. tx_write already holds SQLite's only write lock. See proofs/unlink.blood.
+priv fn lock_user(mut tx: sql.Tx, user_id: str, postgres: bool) -> () needs { sql.Db } fails { sql.Error } {
+    if postgres { let _ = tx.query_opt<IdRow>(sql"SELECT id FROM oath_users WHERE id = $user_id FOR UPDATE")? }
+}
+
+/// Passes on why a transaction changed nothing.
+///
+/// Refusals that people can cause again and again leave a transaction this way, without a rollback.
+/// After a rollback Blood 0.0.21's SQLite reads the whole database before its next write: three
+/// seconds with 370 MB.
+priv fn refuse(why: Option<Error>) -> () fails { Error } {
+    if why is .Some(e) { fail e }
+}
+
+/// Whether the session is still there. It may have ended while this request was on its way to the lock.
+priv fn still_open(mut tx: sql.Tx, session_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let open = tx.scalar<i64>(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = $session_id")?
+    open == 1
+}
+
 pub layer Auth.With(config: Config): Auth
     needs { sql.Db, std.sys.Clock, std.sys.Random, Mailer, Github }
     fails { ConfigError, Error }
@@ -192,7 +226,7 @@ pub layer Auth.With(config: Config): Auth
         let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }
         if !oath.phc.password_ok(password) { fail Error.WeakPassword }
         let now = now_ms()
-        count_attempt(MAIL_LIMIT, limit_key("sign_up", email), now)?
+        count_attempt(MAIL_LIMIT, limit_key("sign_up", oath.email.mailbox(email)), now)?
         // The same work for a known address: hash, write, mail.
         let hash = hash_password(turns, config.hash, password)?
         let token = new_token()?
@@ -217,32 +251,42 @@ pub layer Auth.With(config: Config): Auth
             created_at: now, updated_at: now, password_hash: .Some(waiting.password_hash)
         }
         let account = new_id()?
-        let made = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             // Only the request whose delete removed the link goes on. See proofs/link.blood.
             let taken = tx.exec(sql"DELETE FROM oath_challenges WHERE token_hash = $hashed")?
-            if taken == 0 { fail Error.InvalidToken }
+            if taken == 0 { return .Some(Error.InvalidToken) }
             let added = tx.exec(sql"INSERT INTO oath_users(id, email, name, credential_version, created_at, updated_at) VALUES(${user.id}, ${user.email}, ${user.name}, 1, $now, $now) ON CONFLICT(email) DO NOTHING")?
-            if added == 1 {
-                let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account, ${user.id}, 'password', ${user.id}, ${user.password_hash}, $now, $now)")?
-            }
-            added == 1
-        })?
-        if !made { fail Error.EmailTaken }
-        start_session(user, user_agent, now)?
+            if added == 0 { return .Some(Error.EmailTaken) }
+            let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account, ${user.id}, 'password', ${user.id}, ${user.password_hash}, $now, $now)")?
+            .None
+        })?)?
+        let session = start_session(user, user_agent, now)?
+        session.browser = .Some(remember_browser(user.id, .None, now)?)
+        session
     }
 
-    fn sign_in(email: str, password: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error } {
+    fn sign_in(email: str, password: str, browser: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error } {
         let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }
         let now = now_ms()
-        let limit = limit_key("password", email)
+        let (limit, known) = limited_by("password", email, browser, now)?
         count_attempt(PASSWORD_LIMIT, limit, now)?
         let user = user_with_password(email)?
         let stored = match user { .Some(u) => u.password_hash.clone() ?? decoy.clone(), .None => decoy.clone() }
         let right = password_matches(turns, password, stored)?
         let .Some(user) = user else { fail Error.InvalidCredentials }
         if !right || user.password_hash is .None { fail Error.InvalidCredentials }
-        forget_attempts(limit)?
-        start_session(user, user_agent, now)?
+        // Starting the shared count over would tell a stranger that the address is in use.
+        if known { forget_attempts(limit)? } else { take_back_attempt(limit)? }
+        if oath.phc.outdated(stored, config.hash) {
+            // Skipped when hashing is busy. The next sign-in tries again.
+            match (try hash_password(turns, config.hash, password)) {
+                .Ok(hash) => { let _ = sql"UPDATE oath_accounts SET password_hash = $hash WHERE user_id = ${user.id} AND provider = 'password' AND password_hash = $stored".exec()? },
+                .Err(_) => (),
+            }
+        }
+        let session = start_session(user, user_agent, now)?
+        session.browser = .Some(remember_browser(user.id, if known { Option.Some(browser.clone()) } else { .None }, now)?)
+        session
     }
 
     fn sign_out(token: str) -> () fails { sql.Error } {
@@ -261,10 +305,11 @@ pub layer Auth.With(config: Config): Auth
         .Some(found.current())
     }
 
-    fn forgot_password(email: str) -> () fails { Error, sql.Error } {
+    fn forgot_password(email: str, browser: str) -> () fails { Error, sql.Error } {
         let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }
         let now = now_ms()
-        count_attempt(MAIL_LIMIT, limit_key("forgot", email), now)?
+        let (limit, known) = limited_by("forgot", email, browser, now)?
+        count_attempt(MAIL_LIMIT, if known { limit } else { limit_key("forgot", oath.email.mailbox(email)) }, now)?
         let token = new_token()?
         let user = user_with_password(email)?
         let (kind, id, version): (str, Option<str>, Option<i64>) = match user {
@@ -278,7 +323,7 @@ pub layer Auth.With(config: Config): Auth
         try { Mailer.send(Mail { to: email, letter: .ResetPassword { link } })? } catch { MailError.Refused => () }
     }
 
-    fn reset_password(token: str, password: str) -> () fails { Error, sql.Error } {
+    fn reset_password(token: str, password: str) -> std.Redacted<str> fails { Error, sql.Error } {
         if !oath.phc.password_ok(password) { fail Error.WeakPassword }
         if oath.token.parse(token) is .None { fail Error.InvalidToken }
         let now = now_ms()
@@ -299,32 +344,36 @@ pub layer Auth.With(config: Config): Auth
             let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = ${waiting.user_id}")?
             email
         })?
-        forget_attempts(limit_key("password", email))?
+        tell(email, .PasswordChanged)
+        remember_browser(waiting.user_id, .None, now)?
     }
 
-    fn change_password(token: str, old: str, new: str) -> Current fails { Error, sql.Error } {
+    fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error } {
         let now = now_ms()
         let me = signed_in_recently(token, now)?
         if !oath.phc.password_ok(new) { fail Error.WeakPassword }
-        // The same count as sign-in, so a stolen session gives no extra guesses.
-        let limit = limit_key("password", me.email)
+        // One count for all of the user's sessions. Only someone signed in can add to it.
+        let limit = limit_key("change", me.user_id)
         count_attempt(PASSWORD_LIMIT, limit, now)?
         let .Some(user) = user_with_password(me.email)? else { fail Error.Unauthorized }
         let right = password_matches(turns, old, user.password_hash.clone() ?? decoy.clone())?
         if !right || user.password_hash is .None { fail Error.InvalidCredentials }
         let hash = hash_password(turns, config.hash, new)?
-        sql.tx_write(|mut tx: sql.Tx| -> () {
+        let fresh = new_token()?
+        refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             let changed = tx.exec(sql"UPDATE oath_users SET credential_version = credential_version + 1, updated_at = $now WHERE id = ${user.id} AND credential_version = ${user.credential_version}")?
-            if changed == 0 { fail Error.InvalidCredentials }
+            if changed == 0 { return .Some(Error.InvalidCredentials) }
             let _ = tx.exec(sql"UPDATE oath_accounts SET password_hash = $hash, updated_at = $now WHERE user_id = ${user.id} AND provider = 'password'")?
             let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = ${user.id} AND id <> ${me.id}")?
-            let kept = tx.exec(sql"UPDATE oath_sessions SET credential_version = ${user.credential_version + 1} WHERE id = ${me.id}")?
+            let kept = tx.exec(sql"UPDATE oath_sessions SET credential_version = ${user.credential_version + 1}, token_hash = ${oath.token.hash_hex(fresh)} WHERE id = ${me.id}")?
             if kept == 0 { fail Error.Unauthorized }
             let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = ${user.id}")?
-        })?
+            .None
+        })?)?
         forget_attempts(limit)?
+        tell(user.email, .PasswordChanged)
         me.user_updated_at = now
-        me.current()
+        NewSession { token: std.Redacted.new(fresh), browser: .None, current: me.current() }
     }
 
     fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error } {
@@ -366,16 +415,18 @@ pub layer Auth.With(config: Config): Auth
     fn unlink(token: str, provider: Provider) -> () fails { Error, sql.Error } {
         let me = signed_in_recently(token, now_ms())?
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-        sql.tx_write(|mut tx: sql.Tx| -> () {
-            // tx_write already holds SQLite's only write lock. PostgreSQL needs the row lock, or
-            // two of these could each count two methods. See proofs/unlink.blood.
-            if postgres { let _ = tx.query_opt<IdRow>(sql"SELECT id FROM oath_users WHERE id = ${me.user_id} FOR UPDATE")? }
+        refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+            // Without the lock two of these could each count two methods.
+            lock_user(mut tx, me.user_id, postgres)?
+            if !still_open(mut tx, me.id)? { return .Some(Error.Unauthorized) }
             let had = tx.scalar<i64>(sql"SELECT count(*) FROM oath_accounts WHERE user_id = ${me.user_id} AND provider = ${provider.text()}")?
-            if had == 0 { fail Error.AccountNotFound }
+            if had == 0 { return .Some(Error.AccountNotFound) }
             let all = tx.scalar<i64>(sql"SELECT count(*) FROM oath_accounts WHERE user_id = ${me.user_id}")?
-            if all < 2 { fail Error.LastSignInMethod }
+            if all < 2 { return .Some(Error.LastSignInMethod) }
             let _ = tx.exec(sql"DELETE FROM oath_accounts WHERE user_id = ${me.user_id} AND provider = ${provider.text()}")?
-        })?
+            .None
+        })?)?
+        tell(me.email, .SignInRemoved { provider })
     }
 
     fn github_sign_in(redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error } {
@@ -391,10 +442,19 @@ pub layer Auth.With(config: Config): Auth
         return_from_github(handle, state, code, callback, token, user_agent)?
     }
 
-    fn clean_up() -> () fails { sql.Error } {
+    fn clean_up() -> bool fails { sql.Error } {
         let now = now_ms()
-        let _ = sql"DELETE FROM oath_challenges WHERE expires_at <= $now".exec()?
-        let _ = sql"DELETE FROM oath_limits WHERE expires_at <= $now".exec()?
-        let _ = sql"DELETE FROM oath_sessions WHERE idle_expires_at <= $now OR expires_at <= $now".exec()?
+        // Up to the time of the last row in the step, because Blood's SQLite reads the whole table for
+        // `DELETE ... WHERE key IN (SELECT ... LIMIT ...)`.
+        let challenges = sql"SELECT expires_at FROM oath_challenges WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
+        let _ = sql"DELETE FROM oath_challenges WHERE expires_at <= ${challenges ?? now}".exec()?
+        let limits = sql"SELECT expires_at FROM oath_limits WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
+        let _ = sql"DELETE FROM oath_limits WHERE expires_at <= ${limits ?? now}".exec()?
+        // The idle time never ends after the session itself.
+        let sessions = sql"SELECT idle_expires_at FROM oath_sessions WHERE idle_expires_at <= $now ORDER BY idle_expires_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
+        let _ = sql"DELETE FROM oath_sessions WHERE idle_expires_at <= ${sessions ?? now}".exec()?
+        let browsers = sql"SELECT expires_at FROM oath_browsers WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
+        let _ = sql"DELETE FROM oath_browsers WHERE expires_at <= ${browsers ?? now}".exec()?
+        challenges.is_some() || limits.is_some() || sessions.is_some() || browsers.is_some()
     }
 }

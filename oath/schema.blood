@@ -1,4 +1,4 @@
-/// Five tables, the same on SQLite and PostgreSQL. Times are Unix milliseconds.
+/// Six tables, the same on SQLite and PostgreSQL. Times are Unix milliseconds.
 namespace oath
 
 /// Merge these with the app's own migrations, in ascending order. `first` is the version of ours.
@@ -40,6 +40,14 @@ CREATE TABLE oath_sessions(
     expires_at BIGINT NOT NULL
 );
 CREATE INDEX oath_sessions_user ON oath_sessions(user_id);
+CREATE INDEX oath_sessions_expiry ON oath_sessions(idle_expires_at);
+CREATE TABLE oath_browsers(
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_browsers_user ON oath_browsers(user_id);
+CREATE INDEX oath_browsers_expiry ON oath_browsers(expires_at);
 CREATE TABLE oath_challenges(
     token_hash TEXT PRIMARY KEY,
     kind TEXT NOT NULL,

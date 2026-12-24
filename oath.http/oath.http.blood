@@ -25,8 +25,10 @@ priv const GITHUB_RETURN: u32 = 0x4F41_0010
 priv const MAX_BODY: u64 = 16_384
 priv const SESSION_SECONDS: u64 = 2_592_000
 priv const GITHUB_SECONDS: u64 = 600
+priv const BROWSER_SECONDS: u64 = 15_552_000
 priv const SESSION_COOKIE: str = "blood_oath_session"
 priv const GITHUB_COOKIE: str = "blood_oath_oauth"
+priv const BROWSER_COOKIE: str = "blood_oath_browser"
 
 priv fn is_ours(id: u32) -> bool { id >= FIRST_ROUTE_ID && id <= GITHUB_RETURN }
 
@@ -35,7 +37,9 @@ pub layer Mount.At(path: str): http.Exchange needs { http.Exchange, oath.Auth, s
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.push_prefix(path)?
-        let get = http.BodyPlan.Worker { max_bytes: .Some(0) }
+        // One quick read each, so they stay on the server's own thread, as the app's own calls to
+        // [[session]] do. A crowd of people signing in doesn't hold them up.
+        let get = http.BodyPlan.Buffer { max_bytes: .Some(0) }
         let post = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) }
         b.add_with_plan(.Post, "/sign-up/email", SIGN_UP, post)?
         b.add_with_plan(.Post, "/sign-up/confirm", CONFIRM, post)?
@@ -52,11 +56,11 @@ pub layer Mount.At(path: str): http.Exchange needs { http.Exchange, oath.Auth, s
         b.add_with_plan(.Post, "/accounts/unlink", UNLINK, post)?
         b.add_with_plan(.Post, "/sign-in/github", GITHUB_SIGN_IN, post)?
         b.add_with_plan(.Post, "/accounts/link/github", GITHUB_LINK, post)?
-        b.add_with_plan(.Get, "/callback/github", GITHUB_RETURN, get)?
+        b.add_with_plan(.Get, "/callback/github", GITHUB_RETURN, http.BodyPlan.Worker { max_bytes: .Some(0) })?
         let _ = b.pop_prefix()
     }
 
-    /// Our routes get here only without [[serve]]'s threads, as in tests.
+    /// Of our own routes only the GETs get here, or all of them without [[serve]]'s threads, as in tests.
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if is_ours(meta.route_id) { return .Reply(answer(meta.route_id, req, path)) }
         http.Exchange.handle(meta, mut req, body)
@@ -99,6 +103,8 @@ priv fn bake(name: str, value: str, seconds: u64) -> str needs { oath.Auth } {
 
 priv fn without_session(move r: http.Response) -> http.Response needs { oath.Auth } { r.with_header("Set-Cookie", bake(SESSION_COOKIE, "", 0)) }
 
+priv fn browser_cookie(browser: std.Redacted<str>) -> str needs { oath.Auth } { bake(BROWSER_COOKIE, browser.expose().to_owned(), BROWSER_SECONDS) }
+
 @derive(std.Json)
 priv struct Nothing {}
 @derive(std.Json)
@@ -122,8 +128,12 @@ priv struct SendTo { url: str }
 @derive(std.Json)
 priv struct Revoked { revoked: u64 }
 
-/// Another site can make a browser send a request with our cookie, but it can't fake these headers.
-priv fn from_our_pages(req: http.Request) -> bool needs { oath.Auth } {
+/// Whether a request that changes something comes from the app's own pages: JSON, with the right
+/// `Origin`. Another site can make a browser send a request with our cookie, but it can't fake these.
+///
+/// Our routes check it themselves. Call it in every handler of yours that changes something for the
+/// user in [[session]].
+pub fn from_our_pages(req: http.Request) -> bool needs { oath.Auth } {
     let kind = req.header("content-type") ?? ""
     let end = kind.find(";") ?? kind.len()
     if !kind[..end].trim().eq_ignore_ascii_case("application/json") { return false }
@@ -142,7 +152,7 @@ priv struct Refusal { status: u16, tag: str, message: str, retry_after: Option<u
 priv fn answer(id: u32, req: http.Request, path: str) -> http.Response needs { oath.Auth, std.Log } {
     match attempt(id, req, path) {
         .Ok(response) => response.with_header("Cache-Control", "no-store")
-        .Err(why) => if id == GITHUB_RETURN { back_with_error(why.tag) } else { why.response() }
+        .Err(why) => if id == GITHUB_RETURN { back_with_error(why.tag) } else { refuse(why) }
     }
 }
 
@@ -167,11 +177,13 @@ priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, 
         oath.Error.GithubEmailUnverified => .Err(Refusal { status: 409, tag: "GithubEmailUnverified", message: "GitHub has no verified primary address for this account" })
         oath.Error.GithubError => .Err(Refusal { status: 502, tag: "GithubError", message: "GitHub did not answer as expected" })
         oath.Error.GithubNotConfigured => .Err(Refusal { status: 503, tag: "GithubNotConfigured", message: "GitHub sign-in is not set up" })
-        oath.Error.RateLimited { retry_after_seconds } => .Err(Refusal { status: 429, tag: "RateLimited", message: "Too many attempts", retry_after: .Some(retry_after_seconds) })
+        oath.Error.RateLimited { retry_after_seconds } => .Err(too_many(retry_after_seconds))
         oath.Error.Internal => .Err(broken("internal"))
         e => .Err(broken("$e"))
     }
 }
+
+priv fn too_many(seconds: u64) -> Refusal { Refusal { status: 429, tag: "RateLimited", message: "Too many attempts", retry_after: .Some(seconds) } }
 
 /// The details go to the app's log. They hold no user data.
 priv fn broken(what: str) -> Refusal needs { std.Log } {
@@ -188,7 +200,7 @@ priv struct RefusalBody {
     retry_after: Option<u64>
 }
 
-priv fn Refusal.response(move r: Refusal) -> http.Response {
+priv fn refuse(move r: Refusal) -> http.Response {
     let wait = r.retry_after
     let out = http.Response.json(r.status, RefusalBody { tag: r.tag, message: r.message, retry_after: wait }).with_header("Cache-Control", "no-store")
     match wait { .Some(seconds) => out.with_header("Retry-After", "$seconds"), .None => out }
@@ -209,7 +221,7 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
         }
         SIGN_IN => {
             let b = body<Credentials>(req)?
-            signed_in(oath.Auth.sign_in(b.email, b.password, agent)?)
+            signed_in(oath.Auth.sign_in(b.email, b.password, cookie(req, BROWSER_COOKIE), agent)?)
         }
         SIGN_OUT => {
             let _ = body<Nothing>(req)?
@@ -221,17 +233,17 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
             http.Response.json(200, now)
         }
         FORGOT => {
-            oath.Auth.forgot_password(body<Address>(req)?.email)?
+            oath.Auth.forgot_password(body<Address>(req)?.email, cookie(req, BROWSER_COOKIE))?
             http.Response.no_content()
         }
         RESET => {
             let b = body<LinkAndPassword>(req)?
-            oath.Auth.reset_password(b.token, b.password)?
-            without_session(http.Response.no_content())
+            let browser = oath.Auth.reset_password(b.token, b.password)?
+            with_cookies(http.Response.no_content(), [bake(SESSION_COOKIE, "", 0), browser_cookie(browser)])
         }
         CHANGE => {
             let b = body<NewPassword>(req)?
-            http.Response.json(200, oath.Auth.change_password(token(req), b.current_password, b.new_password)?)
+            signed_in(oath.Auth.change_password(token(req), b.current_password, b.new_password)?)
         }
         SESSIONS => http.Response.json(200, oath.Auth.sessions(token(req))?)
         END_SESSION => {
@@ -261,7 +273,15 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
 }
 
 priv fn signed_in(made: oath.NewSession) -> http.Response needs { oath.Auth } {
-    http.Response.json(200, made.current).with_header("Set-Cookie", bake(SESSION_COOKIE, made.token.expose().to_owned(), SESSION_SECONDS))
+    let cookies: Vec<str> = [bake(SESSION_COOKIE, made.token.expose().to_owned(), SESSION_SECONDS)]
+    if made.browser is .Some(b) { cookies.push(browser_cookie(b)) }
+    with_cookies(http.Response.json(200, made.current), cookies)
+}
+
+priv fn with_cookies(move r: http.Response, cookies: Vec<str>) -> http.Response {
+    let headers = http.HeaderBuf.new()
+    for c in cookies { let _ = headers.push("Set-Cookie", c) }
+    r.with_headers(move headers)
 }
 
 /// Leaves for GitHub. The cookie ties the return to this browser.

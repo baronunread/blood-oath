@@ -1,5 +1,8 @@
-/// Limits by address or user. Instead of locking someone out, each further attempt has to wait
-/// longer, up to a ceiling, so a stranger can slow a person down but not shut them out for good.
+/// Limits by address or user. Each further attempt has to wait longer, up to a ceiling.
+///
+/// A stranger can keep an address waiting for as long as they like. So a browser that has signed in
+/// before gets a count of its own, which strangers can't touch. So does one that has used a mailed
+/// reset link: whoever can read the mail always gets in.
 namespace oath
 
 @derive(Copy)
@@ -16,7 +19,7 @@ priv const PASSWORD_LIMIT: Limit = Limit { free: 5, first_wait_ms: 1_000, longes
 priv const MAIL_LIMIT: Limit = Limit { free: 3, first_wait_ms: 60_000, longest_wait_ms: 3_600_000, forget_ms: 86_400_000 }
 
 @derive(sql.Row)
-priv struct LimitRow { count: i64, blocked_until: i64 }
+priv struct LimitRow { count: i64 }
 
 /// Who or what is limited, hashed so the table holds no addresses.
 priv fn limit_key(what: str, who: str) -> str { oath.token.hash_hex("$what:$who") }
@@ -32,19 +35,47 @@ priv fn Limit.wait_ms(l: Limit, count: i64) -> i64 {
 }
 
 /// Counts an attempt before the work it guards, so attempts made at the same time can't slip past.
-/// A refused attempt is not counted.
+/// A refused attempt is not counted. It also doesn't roll back: see [[refuse]].
 priv fn count_attempt(l: Limit, key: str, now: i64) -> () needs { sql.Db } fails { Error, sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        let row = tx.returning_one<LimitRow>(sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($key, 1, 0, ${now + l.forget_ms}) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN oath_limits.expires_at <= $now THEN 1 ELSE oath_limits.count + 1 END, blocked_until = CASE WHEN oath_limits.expires_at <= $now THEN 0 ELSE oath_limits.blocked_until END RETURNING count, blocked_until")?
-        if row.blocked_until > now {
-            fail Error.RateLimited { retry_after_seconds: ((row.blocked_until - now + 999) / 1000).to_u64() }
+    let blocked_until = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let row = tx.returning_opt<LimitRow>(sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($key, 1, 0, ${now + l.forget_ms}) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN oath_limits.expires_at <= $now THEN 1 ELSE oath_limits.count + 1 END WHERE oath_limits.blocked_until <= $now RETURNING count")?
+        if row is .Some(r) {
+            let wait = l.wait_ms(r.count)
+            // Free attempts leave no time behind. A request that read the clock a moment earlier and
+            // got here later would be refused by it.
+            let until = if wait == 0 { 0 } else { now + wait }
+            let _ = tx.exec(sql"UPDATE oath_limits SET blocked_until = $until, expires_at = ${now + wait + l.forget_ms} WHERE key = $key")?
+            0
+        } else {
+            tx.scalar<i64>(sql"SELECT blocked_until FROM oath_limits WHERE key = $key")?
         }
-        let wait = l.wait_ms(row.count)
-        // Free attempts leave no time behind. A request that read the clock a moment earlier and
-        // got here later would be refused by it.
-        let until = if wait == 0 { 0 } else { now + wait }
-        let _ = tx.exec(sql"UPDATE oath_limits SET blocked_until = $until, expires_at = ${now + wait + l.forget_ms} WHERE key = $key")?
     })?
+    if blocked_until > now { fail Error.RateLimited { retry_after_seconds: ((blocked_until - now + 999) / 1000).to_u64() } }
+}
+
+priv const BROWSER_MS: i64 = 15_552_000_000
+
+/// What counts against this request: its own browser if this user signed in with it before,
+/// otherwise the address, which everybody shares.
+priv fn limited_by(what: str, email: str, browser: str, now: i64) -> (str, bool) needs { sql.Db } fails { sql.Error } {
+    if oath.token.parse(browser) is .None { return (limit_key(what, email), false) }
+    let known = sql"SELECT count(*) FROM oath_browsers b JOIN oath_users u ON u.id = b.user_id WHERE b.token_hash = ${oath.token.hash_hex(browser)} AND b.expires_at > $now AND u.email = $email".scalar<i64>()? == 1
+    if known { (limit_key("$what by browser", browser), true) } else { (limit_key(what, email), false) }
+}
+
+/// Lets this browser count for itself from now on. Answers the value for its cookie.
+priv fn remember_browser(user_id: str, known: Option<str>, now: i64) -> std.Redacted<str>
+    needs { sql.Db, std.sys.Random } fails { Error, sql.Error }
+{
+    let token = match known { .Some(t) => t.clone(), .None => new_token()? }
+    let until = now + BROWSER_MS
+    let _ = sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at) VALUES(${oath.token.hash_hex(token)}, $user_id, $until) ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at".exec()?
+    std.Redacted.new(token)
+}
+
+/// A right password doesn't count. The wrong ones before it still do.
+priv fn take_back_attempt(key: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE oath_limits SET count = count - 1 WHERE key = $key AND count > 0".exec()?
 }
 
 priv fn forget_attempts(key: str) -> () needs { sql.Db } fails { sql.Error } {

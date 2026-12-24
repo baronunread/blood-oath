@@ -26,6 +26,14 @@ priv fn has_byte(text: str, b: u8) -> bool {
     false
 }
 
+/// The mailbox behind an address, for counting letters: `ada+1@x` and `ada+2@x` are one.
+pub fn mailbox(address: str) -> str {
+    let at = address.find("@") ?? return address.clone()
+    let plus = address.find("+") ?? return address.clone()
+    if plus == 0 || plus > at { return address.clone() }
+    "${address[..plus]}${address[at..]}"
+}
+
 /// Trims, lower-cases ASCII letters and validates `input`. Returns `None` when refused.
 pub fn normalize(input: str) -> Option<str> {
     let trimmed: str = input.trim()

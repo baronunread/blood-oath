@@ -1,12 +1,30 @@
-/// Serving. Hashing a password takes long, so the auth routes run beside the server's own thread.
+/// Serving. Hashing a password takes long, so the routes that may do it run beside the server's own
+/// thread.
 ///
 /// Blood's worker handlers can't use a database, because `sql.Db` isn't `shareable`. A forked
-/// thread can, so each auth request is handed to one of these threads and its worker waits.
+/// thread can, so each such request is handed to one of these threads and its worker waits.
 namespace oath.http
 
 /// Requests that may wait for a thread. One more is answered with 503.
 priv const QUEUE: u64 = 16
-priv const TIDY_MS: i64 = 3_600_000
+/// Time between two rounds of deleting what has expired, and between two steps of one round.
+priv const TIDY_NS: u64 = 60_000_000_000
+priv const STEP_NS: u64 = 50_000_000
+
+pub struct Options {
+    /// Where the auth routes are.
+    pub path: str = "/api/auth"
+    /// Auth requests answered at the same time.
+    pub threads: u64 = 4
+    /// The request header in which your proxy writes the client's address, such as
+    /// `CF-Connecting-IP`. Without it nothing stops one computer from using up all the threads, or
+    /// from trying one password on many addresses.
+    ///
+    /// The proxy must replace the header, not add to it, and nobody may reach the server around the
+    /// proxy. Otherwise clients choose their own address. `X-Forwarded-For` is usually added to.
+    pub client_header: Option<str> = .None
+    pub http: http.ServeOptions = http.ServeOptions {}
+}
 
 linear struct Job {
     id: u32
@@ -14,9 +32,17 @@ linear struct Job {
     reply: std.sync.Sink<http.Response>
 }
 
-layer HandOver(jobs: std.sync.Sink<Job>): http.WorkerHandler needs { http.WorkerHandler } {
+layer HandOver(jobs: std.sync.Sink<Job>, client_header: Option<str>, gate: std.sync.Shared<std.sync.Mutex<Gate>>): http.WorkerHandler
+    needs { http.WorkerHandler, std.sys.Clock }
+{
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if !is_ours(meta.route_id) { return http.WorkerHandler.handle(meta, mut req, body) }
+        if client_header is .Some(name) {
+            let address = neighbourhood(req.header(name) ?? "")
+            let now = std.sys.Clock.wall().ns / 1_000_000
+            let wait = std.sync.Shared.with_mutex(gate, { mut g => charge(mut g, address, now) })
+            if wait > 0 { return .Reply(refuse(too_many(((wait + 999) / 1_000).to_u64()))) }
+        }
         let back = std.sync.Channel.new<http.Response>(1)
         defer back.release()
         let mine = std.mem.replace(mut req, http.Request { head: req.head, body_span: req.body_span, rx: std.bytes.Bytes.new() })
@@ -34,16 +60,21 @@ fn Job.drop(move j: Job) {
     reply.release()
 }
 
-fn work(jobs: std.sync.Channel<Job>, path: str, tidied: std.sync.Atomic<i64>) needs { oath.Auth, std.Log, std.sys.Clock } {
+fn work(jobs: std.sync.Channel<Job>, path: str) needs { oath.Auth, std.Log } {
     loop {
         let Job { id, req, reply } = try { jobs.recv()? } catch { _ => break }
         let _ = reply.try_send(answer(id, req, path))
         reply.release()
-        // Now and then, delete what has expired.
-        let now = std.sys.Clock.wall().ns / 1_000_000
-        let last = tidied.load(.Relaxed)
-        if now - last > TIDY_MS && tidied.compare_exchange(last, now, .AcqRel, .Relaxed).1 {
-            try { oath.Auth.clean_up()? } catch { e => { let _ = broken("clean up: $e") } }
+    }
+}
+
+/// Deletes what has expired, a little at a time, until `stop` closes.
+fn tidy(stop: std.sync.Channel<u64>) needs { oath.Auth, std.Log } {
+    loop {
+        let more = try { oath.Auth.clean_up()? } catch { e => { let _ = broken("clean up: $e"); false } }
+        match stop.recv_timeout(if more { STEP_NS } else { TIDY_NS }) {
+            .Err(.Timeout) => (),
+            _ => break,
         }
     }
 }
@@ -64,42 +95,53 @@ fn run_server(port: u16, options: http.ServeOptions) -> ()
     }
 }
 
-/// Serves the app's `http.Exchange` with the auth routes under `path`. `threads` is how many auth
-/// requests are answered at the same time.
-pub fn serve(port: u16, path: str = "/api/auth", threads: u64 = 4, options: http.ServeOptions = http.ServeOptions {}) -> ()
-    needs { oath.Auth, http.Exchange, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll }
+/// Serves the app's `http.Exchange` with the auth routes added. Runs until the program ends; an app
+/// that wants to stop cleanly uses [[serve_with]] and its own `http.Ticker`.
+pub fn serve(port: u16, options: Options = Options {}) -> ()
+    needs { oath.Auth, http.Exchange, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
 {
-    provide { http.WorkerHandler.None, http.Ticker.None, http.SseHub.None, http.PipeLane.None } { serve_with(port, path, threads, options)? }
+    provide { http.WorkerHandler.None, http.Ticker.None, http.SseHub.None, http.PipeLane.None } { serve_with(port, options)? }
 }
 
 /// [[serve]] for an app with its own worker routes, event streams, proxying or a `http.Ticker`,
 /// which can also stop the server.
-pub fn serve_with(port: u16, path: str = "/api/auth", threads: u64 = 4, options: http.ServeOptions = http.ServeOptions {}) -> ()
+pub fn serve_with(port: u16, options: Options = Options {}) -> ()
     needs {
         oath.Auth, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane, std.Log
-        std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll
+        std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random
     }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
 {
+    let path = options.path.clone()
+    let threads = options.threads
+    std.Log.warn("oath: not for real users. Blood is pre-alpha and its cryptography is unaudited", [])
+    if options.client_header is .None { std.Log.warn("oath: no client_header, so nothing limits a single computer", []) }
     provide { Mount.At(path) } { let _ = http.compile_exchange()? }
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail std.sys.IoError { kind: .Other { code: 0 }, path: "random numbers" } }
     let pool = http.WorkerPool.new(http.WorkerConfig { workers: threads, offload: http.OffloadOptions { max_in_flight: threads + QUEUE } })?
     defer pool.release()
     let jobs = std.sync.Channel.new<Job>(threads + QUEUE)
     defer jobs.close_drain(|move j: Job| { j.drop() })
     let sink = jobs.sink()
     defer sink.release()
-    let tidied: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
-    provide { HandOver(sink) } {
+    let stop = std.sync.Channel.new<u64>(1)
+    defer stop.release()
+    let client_header = options.client_header.clone()
+    let gate = std.sync.Shared.new_mutex<Gate>(Gate.new(key))
+    defer gate.release_mutex()
+    provide { HandOver(sink, client_header, gate) } {
         scope {
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..threads { crew.push_linear(fork { work(jobs, path, tidied) }) }
+            for _ in 0..threads { crew.push_linear(fork { work(jobs, path) }) }
+            crew.push_linear(fork { tidy(stop) })
             let workers = fork { pool.run() }
-            let served = provide { Mount.At(path), http.WorkerLane.FromPool(pool) } { try run_server(port, options) }
+            let served = provide { Mount.At(path), http.WorkerLane.FromPool(pool) } { try run_server(port, options.http) }
             // The workers get their last answers before the threads that give them end.
             pool.close()
             workers.join_ok()
             jobs.close()
+            stop.close()
             for t in move crew { t.join_ok() }
             served?
         }

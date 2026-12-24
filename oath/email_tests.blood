@@ -63,3 +63,9 @@ test "normalize refuses spaces, control bytes, empty sides and more than 254 byt
     padded.push("ada@example.com")
     assert normalize(padded) == Option.Some("ada@example.com")
 }
+
+test "the mailbox behind an address" {
+    for (address, box) in [("ada+1@x.y", "ada@x.y"), ("ada+a+b@x.y", "ada@x.y"), ("ada@x.y", "ada@x.y"), ("+a@x.y", "+a@x.y"), ("ada@x+1.y", "ada@x+1.y"), ("none", "none")] {
+        assert mailbox(address) == box
+    }
+}

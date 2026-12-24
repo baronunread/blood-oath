@@ -70,7 +70,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oat
         let _ = sql.migrate(migrations())?
         provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Auth.With(config()), Pages(html, script) } {
             std.sys.Stdio.eprintln("http://localhost:$PORT")
-            oath.http.serve(PORT)?
+            // Behind a proxy, name the header it writes the client's address in.
+            let options = oath.http.Options { client_header: std.sys.Env.var("CLIENT_HEADER") }
+            oath.http.serve(PORT, options)?
         }
     }
 }

@@ -29,7 +29,12 @@ fn crowd(t: Try) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tas
 
 /// Signs in and answers the token, or an empty string.
 fn enter(email: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    try { provide { Memory, FakeGithub, oath.Auth.With(config()) } { key(oath.Auth.sign_in(email, password, .None)?) } } catch { _ => "" }
+    try { provide { Memory, FakeGithub, oath.Auth.With(config()) } { key(oath.Auth.sign_in(email, password, "", .None)?) } } catch { _ => "" }
+}
+
+/// Changes the password and answers the session's new token, or an empty string.
+fn change(token: str, old: str, new: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { provide { Memory, FakeGithub, oath.Auth.With(config()) } { key(oath.Auth.change_password(token, old, new)?) } } catch { _ => "" }
 }
 
 pub fn races() -> ()
@@ -43,34 +48,35 @@ pub fn races() -> ()
         assert crowd(.Confirm { token: mailed_token(), password: PASSWORD }) == Crowd { through: 1, broken: 0 }
         assert rows("oath_users")? == round.to_i64() + 1
 
-        oath.Auth.forgot_password(email)?
+        oath.Auth.forgot_password(email, "")?
         assert crowd(.Reset { token: mailed_token(), password: PASSWORD }) == Crowd { through: 1, broken: 0 }
 
         // Someone who knows the old password signs in while it changes. Every such session is
         // closed by the change or dead on arrival.
-        let owner = key(oath.Auth.sign_in(email, PASSWORD, .None)?)
+        let owner = key(oath.Auth.sign_in(email, PASSWORD, "", .None)?)
         let late: Vec<str> = []
+        let before = owner.clone()
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
             for _ in 0..4 { tasks.push_linear(fork { enter(email, PASSWORD) }) }
-            let changing = fork { alone(.Change { token: owner.clone(), old: PASSWORD, new: "in between" }) }
-            assert changing.join_ok() == "ok"
+            let changing = fork { change(before, PASSWORD, "in between") }
+            owner = changing.join_ok()
             for task in move tasks { late.push(task.join_ok()) }
         }
         for token in late { assert !opens(token)? }
         assert opens(owner)?
-        assert attempt(.Change { token: owner.clone(), old: "in between", new: PASSWORD }) == "ok"
+        assert change(owner, "in between", PASSWORD) != ""
 
         // One session changes the password twelve times at once: one wins and only it stays.
-        let me = oath.Auth.sign_in(email, PASSWORD, .None)?
-        let _ = oath.Auth.sign_in(email, PASSWORD, .None)?
+        let me = oath.Auth.sign_in(email, PASSWORD, "", .None)?
+        let _ = oath.Auth.sign_in(email, PASSWORD, "", .None)?
         assert crowd(.Change { token: key(me), old: PASSWORD, new: "a new password" }) == Crowd { through: 1, broken: 0 }
         let user = me.current.user.id.clone()
         assert sql"SELECT count(*) FROM oath_sessions WHERE user_id = $user".scalar<i64>()? == 1
 
         // Two ways in, twelve requests to remove one or the other: one way stays.
         let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($email, $user, 'github', $email, 0, 0)".exec()?
-        let token = key(me)
+        let token = key(oath.Auth.sign_in(email, "a new password", "", .None)?)
         let total: u64 = 0
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()

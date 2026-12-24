@@ -83,6 +83,10 @@ test "HTTP: sign up, confirm, use the session, sign out" {
                 let token = cookie["__Host-blood_oath_session=".len()..].clone()
                 assert token.len() == oath.token.CHARS
                 assert set_cookie(made) == "$cookie; Path=/; Max-Age=2592000; SameSite=Lax; Secure; HttpOnly"
+                // A second cookie, so a stranger guessing her password can't slow this browser down.
+                let browser = made.headers_all("Set-Cookie")[1].clone()
+                assert browser.starts_with("__Host-blood_oath_browser=") && browser.ends_with("; Path=/; Max-Age=15552000; SameSite=Lax; Secure; HttpOnly")
+                browser = browser[..browser.find(";") ?? 0].clone()
                 // The page's own code never sees the token.
                 assert !text(made).contains(token)
                 for part in ["\"email\":\"ada@example.com\"", "\"name\":\"Ada\"", "\"image\":null", "\"createdAt\":", "\"userAgent\":\"Firefox\"", "\"idleExpiresAt\":"] {
@@ -107,7 +111,9 @@ test "HTTP: sign up, confirm, use the session, sign out" {
                 assert said(http.call_exchange(post("/accounts/unlink", "{\"provider\":\"other\"}", cookie))) == "400 InvalidRequest"
 
                 let changed = http.call_exchange(post("/password/change", "{\"currentPassword\":\"correct horse\",\"newPassword\":\"a new password\"}", cookie))
-                assert changed.status == 200 && !changed.has_header("Set-Cookie")
+                assert changed.status == 200 && changed.headers_all("Set-Cookie").len() == 1 && cookie_of(changed) != cookie
+                assert said(http.call_exchange(get("/api/auth/session", cookie))) == "401 Unauthorized"
+                cookie = cookie_of(changed)
                 forward(16)
                 assert said(http.call_exchange(post("/password/change", "{\"currentPassword\":\"a new password\",\"newPassword\":\"another password\"}", cookie))) == "403 FreshSignInRequired"
 
@@ -117,10 +123,18 @@ test "HTTP: sign up, confirm, use the session, sign out" {
                 assert said(http.call_exchange(get("/api/auth/session", cookie))) == "401 Unauthorized"
                 assert said(http.call_exchange(post("/sign-out", "{}"))) == "204"
 
+                // Strangers wear the address out. Her browser still gets in.
+                for _ in 0..8 { let _ = http.call_exchange(post("/sign-in/email", "{\"email\":\"ada@example.com\",\"password\":\"wrong password\"}")) }
+                let right = "{\"email\":\"ada@example.com\",\"password\":\"a new password\"}"
+                assert said(http.call_exchange(post("/sign-in/email", right))) == "429 RateLimited"
+                assert said(http.call_exchange(post("/sign-in/email", right, browser))) == "200"
+                forward(61)
+
                 // A reset ends the session in this browser too. Ending your own session does the same.
                 assert said(http.call_exchange(post("/password/forgot", "{\"email\":\"ada@example.com\"}"))) == "204"
                 let reset = http.call_exchange(post("/password/reset", "{\"token\":\"${mailed_token()}\",\"password\":\"correct horse\"}"))
                 assert reset.status == 204 && cookie_of(reset) == "__Host-blood_oath_session="
+                assert reset.headers_all("Set-Cookie").len() == 2
                 let back = http.call_exchange(post("/sign-in/email", "{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"))
                 let id = std.json.Cursor.new(back.body).field("session")?.field("id")?.as_str()?
                 let ended = http.call_exchange(post("/sessions/revoke", "{\"sessionId\":\"$id\"}", cookie_of(back)))

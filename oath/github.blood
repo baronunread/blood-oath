@@ -64,39 +64,51 @@ priv fn leave_for_github(user_id: Option<str>, redirect_to: Option<str>, callbac
 }
 
 priv fn return_from_github(handle: str, state: str, code: str, callback: str, token: str, user_agent: Option<str>) -> Arrival
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Github } fails { Error, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Github, Mailer } fails { Error, sql.Error }
 {
     let now = now_ms()
     // The cookie and the address must belong together, and only one request gets the row.
     let flow = sql"DELETE FROM oath_challenges WHERE token_hash = ${oath.token.hash_hex(handle)} AND state_hash = ${oath.token.hash_hex(state)} AND kind = 'github' AND expires_at > $now RETURNING user_id, verifier, redirect_to".returning_opt<FlowRow>()?
     let .Some(flow) = flow else { fail Error.InvalidState }
-    if flow.user_id is .Some(id) { still_signed_in(token, id)? }
+    if flow.user_id is .Some(id) { let _ = same_user(token, id)? }
     let person = try { Github.user(code, std.Redacted.new(flow.verifier), callback)? } catch { _ => fail Error.GithubError }
     if flow.user_id is .Some(id) {
-        // GitHub took a while. A session ended meanwhile, by a password change, adds nothing.
-        still_signed_in(token, id)?
-        add_github(id, person, now)?
+        // GitHub took a while, so look again.
+        add_github(same_user(token, id)?, person, now)?
         return Arrival { redirect_to: flow.redirect_to, made: .None }
     }
     let user = github_user(person, now)?
     Arrival { redirect_to: flow.redirect_to, made: .Some(start_session(user, user_agent, now)?) }
 }
 
-priv fn still_signed_in(token: str, user_id: str) -> () needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
-    if signed_in(token, now_ms())?.user_id != user_id { fail Error.Unauthorized }
+/// The session, if it is still open and belongs to the user who left for GitHub.
+priv fn same_user(token: str, user_id: str) -> SessionUser needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    let me = signed_in(token, now_ms())?
+    if me.user_id != user_id { fail Error.Unauthorized }
+    me
 }
 
-priv fn add_github(user_id: str, person: GithubUser, now: i64) -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
+priv fn add_github(me: SessionUser, person: GithubUser, now: i64) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Mailer } fails { Error, sql.Error }
 {
     let subject = "${person.id}"
     let account = new_id()?
-    // Both unique rules may refuse: this GitHub account has a user, or this user has a GitHub account.
-    let added = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, $user_id, 'github', $subject, $now, $now) ON CONFLICT DO NOTHING".exec()?
-    if added == 1 { return }
+    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+    let added = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+        // A password reset takes the same lock and ends the session. After it, nothing is added.
+        lock_user(mut tx, me.user_id, postgres)?
+        if !still_open(mut tx, me.id)? { return .None }
+        // Both unique rules may refuse: this GitHub account has a user, or this user has a GitHub account.
+        .Some(tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, ${me.user_id}, 'github', $subject, $now, $now) ON CONFLICT DO NOTHING")?)
+    })?
+    let .Some(added) = added else { fail Error.Unauthorized }
+    if added == 1 {
+        tell(me.email, .SignInAdded { provider: .Github })
+        return
+    }
     let owner = sql"SELECT user_id FROM oath_accounts WHERE provider = 'github' AND subject = $subject".query_opt<OwnerRow>()?
     let .Some(owner) = owner else { fail Error.AccountTaken }
-    if owner.user_id != user_id { fail Error.AccountTaken }
+    if owner.user_id != me.user_id { fail Error.AccountTaken }
 }
 
 priv fn github_owner(subject: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {

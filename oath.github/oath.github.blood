@@ -1,6 +1,7 @@
 /// Talks to GitHub for `oath`: one address to send people to, and three requests when they return.
 ///
-/// The app provides the `http.Client`, for example `http.DnsLookup` and `http.ClientFetch`.
+/// The app provides the `http.Client`. Use `http.ClientFetch`, with `http.DnsLookup`: it follows no
+/// redirects. A client that does could carry the app's secret to another host.
 namespace oath.github
 
 /// From the app's page under github.com/settings/developers. Its callback address is the app's
@@ -15,6 +16,10 @@ pub struct Config {
 }
 
 priv const MOST_BYTES: u64 = 262_144
+/// For each of the three requests.
+priv const PATIENCE_MS: u64 = 5_000
+/// People back from GitHub at the same time. When GitHub is slow, other sign-ins keep their threads.
+priv const AT_ONCE: u64 = 2
 
 @derive(std.Json)
 priv struct Grant { access_token: Option<str> }
@@ -24,6 +29,8 @@ priv struct Profile { id: u64, name: Option<str>, avatar_url: Option<str> }
 priv struct Address { email: str, primary: bool, verified: bool }
 
 pub layer Live(config: Config): oath.Github needs { http.Client } {
+    let turns: std.sync.Semaphore = std.sync.Semaphore.new(AT_ONCE)
+
     fn address(state: str, code_challenge: str, callback: str) -> Option<str> {
         if config.client_id.is_empty() { return .None }
         let q = fields([("client_id", config.client_id), ("redirect_uri", callback), ("scope", "user:email"), ("state", state), ("code_challenge", code_challenge), ("code_challenge_method", "S256")])
@@ -31,6 +38,8 @@ pub layer Live(config: Config): oath.Github needs { http.Client } {
     }
 
     fn user(code: str, verifier: std.Redacted<str>, callback: str) -> oath.GithubUser fails { oath.GithubError } {
+        if !turns.acquire_timeout(1, std.time.seconds(1)) { fail .Failed }
+        defer turns.release(1)
         let body = fields([("client_id", config.client_id), ("client_secret", config.client_secret.expose()), ("code", code), ("redirect_uri", callback), ("code_verifier", verifier.expose())])
         try {
             let ask = http.ClientRequest.post("${config.web}/login/oauth/access_token")
@@ -56,7 +65,7 @@ pub layer Live(config: Config): oath.Github needs { http.Client } {
 priv fn send<T: std.Json>(move r: http.ClientRequest) -> T needs { http.Client } fails { oath.GithubError } {
     try {
         let ready = r.with_header("Accept", "application/json")?.with_header("User-Agent", "blood-oath")?
-            .with_timeout(http.ClientTimeout { total_ms: 10_000 })
+            .with_timeout(http.ClientTimeout { total_ms: PATIENCE_MS })
             .with_max_response_bytes(MOST_BYTES)
         let answer = http.Client.execute(ready)?
         if answer.status != 200 { fail oath.GithubError.Failed }
