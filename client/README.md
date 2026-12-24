@@ -1,6 +1,6 @@
 # Blood Oath
 
-The browser client for [Blood Oath](https://blood-oath.dev): accounts and sign-in for apps written in Blood.
+The browser client for [Blood Oath](https://blood-oath.dev): accounts and sign-in for apps written in Blood. [How to use it](https://oath.bloodpkgs.org/guides/pages/).
 
 **Early pre-alpha.** Don't use it for real users. It needs the `oath` server packages for Blood, which live in [the same repository](https://github.com/baronunread/blood-oath).
 

@@ -1,6 +1,6 @@
 # Blood Oath
 
-Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth.
+Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth. **[Read the docs](https://oath.bloodpkgs.org)**
 
 **Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
 
@@ -169,4 +169,4 @@ PG_URL="postgres://user:password@127.0.0.1:5432/scratch?sslmode=disable" blood t
 
 `PG_URL` must point to a scratch database. **The tests drop its `oath_` tables.** [CI](.github/workflows/ci.yml) runs all of this on every push, and the example app in three browsers.
 
-[Plan](PLAN.md) · [Security](SECURITY.md) · [blood-oath.dev](https://blood-oath.dev) · MIT
+[Docs](https://oath.bloodpkgs.org) · [Plan](PLAN.md) · [Security](SECURITY.md) · [blood-oath.dev](https://blood-oath.dev) · MIT
