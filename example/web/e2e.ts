@@ -1,6 +1,7 @@
 // The real client in a real browser against the real server.
 // Start the example with its output in a file, then: LOG=that-file bun e2e.ts
-import { chromium, type Page } from "playwright-core"
+// BROWSER=firefox or webkit uses Playwright's own, after `bunx playwright-core install`.
+import { chromium, firefox, webkit, type Page } from "playwright-core"
 
 const home = "http://localhost:3000"
 const email = `ada${Date.now()}@example.com`
@@ -28,7 +29,9 @@ const fill = async (page: Page, form: string, fields: Record<string, string>) =>
   await page.click(`#${form} button`)
 }
 
-const browser = await chromium.launch({ executablePath: process.env.CHROME ?? "/usr/bin/google-chrome", args: ["--no-sandbox"] })
+const browser = process.env.BROWSER === "firefox" ? await firefox.launch()
+  : process.env.BROWSER === "webkit" ? await webkit.launch()
+  : await chromium.launch({ executablePath: process.env.CHROME ?? "/usr/bin/google-chrome", args: ["--no-sandbox"] })
 try {
   const context = await browser.newContext()
   const page = await context.newPage()
@@ -99,8 +102,8 @@ try {
 
   // Another site can't act for the user, though the browser is signed in.
   const evil = await context.newPage()
-  await evil.route("http://127.0.0.1:9/*", (route) => route.fulfill({ contentType: "text/html", body: "<form method=post enctype=text/plain><input name=x value=y></form>" }))
-  await evil.goto("http://127.0.0.1:9/")
+  await evil.route("http://evil.test/*", (route) => route.fulfill({ contentType: "text/html", body: "<form method=post enctype=text/plain><input name=x value=y></form>" }))
+  await evil.goto("http://evil.test/")
   await evil.evaluate((home) => fetch(`${home}/api/auth/sign-out`, { method: "POST", mode: "no-cors", credentials: "include", body: "{}" }).catch(() => {}), home)
   await evil.evaluate((home) => { const form = document.forms[0]!; form.action = `${home}/api/auth/sign-out`; form.submit() }, home)
   await evil.waitForURL(`${home}/**`)
