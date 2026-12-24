@@ -263,6 +263,8 @@ Times are milliseconds and are passed in as values. Ids are UUID v7 text.
 
 These rules, the confirmation link and the GitHub cookie are modelled in `proofs/` and checked in every order of events.
 
+A seventh table, `oath_migrations`, holds the number of the last step that `oath.migrate` applied. The app's own steps stay in Blood's `schema_migrations`: that list refuses a number below its highest, so sharing it would stop an app from starting once both sides add tables.
+
 ## 8. Security points that need review
 
 A person or a separate agent who didn't write the code should review each of these.
@@ -360,7 +362,7 @@ The owner accepted every recommendation on 2026-12-24.
 | 3 | One package or several | One repo and one setup block, with small packages inside so each gets only the access it needs |
 | 4 | Databases | SQLite and PostgreSQL |
 | 5 | Link accounts with the same e-mail automatically | Never |
-| 6 | Blood version | v0.0.21. Upgrade only between steps |
+| 6 | Blood version | Started on v0.0.21, now v0.0.22. Upgrade only between steps |
 | 7 | Password hashing | Blood's Argon2id for now. An audit or an established native library before any real user |
 | 8 | Where Blood runs | A disposable Linux VM, and GitHub's runners |
 | 9 | Licence | MIT |

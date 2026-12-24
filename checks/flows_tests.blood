@@ -1,5 +1,9 @@
 namespace checks
 
+test "SQLite: our tables next to the app's" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } { tables()? }
+}
+
 test "SQLite: every flow" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
@@ -35,6 +39,7 @@ test "SQLite: twelve threads at once" {
         let dir = std.r#test.TempDir.with_prefix("oath-races")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            first_starts()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Auth.With(config()) } { races()? }
         }
@@ -49,6 +54,7 @@ test "PostgreSQL: every flow, every refusal, twelve threads at once" {
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            tables()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Auth.With(config()) } { flows()? }
             fresh_tables()?
@@ -61,6 +67,7 @@ test "PostgreSQL: every flow, every refusal, twelve threads at once" {
             new_cost()?
         }
         provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+            first_starts()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Auth.With(config()) } { races()? }
         }

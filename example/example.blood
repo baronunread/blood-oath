@@ -56,18 +56,16 @@ fn note(req: http.Request) -> http.Response needs { oath.Auth, sql.Db } {
     } catch { _ => http.Response.status(500) }
 }
 
-/// The app's tables first, then oath's from version 100.
-fn migrations() -> Vec<sql.Migration> {
-    let all = [sql.Migration { version: 1, name: "visits", up: "CREATE TABLE visits(user_id TEXT PRIMARY KEY, count BIGINT NOT NULL)" }]
-    for m in move oath.migrations(100) { all.push(m) }
-    all
+fn tables() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "visits", up: "CREATE TABLE visits(user_id TEXT PRIMARY KEY, count BIGINT NOT NULL)" }]
 }
 
 pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded } {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("example.db", sql.sqlite.OpenOptions {}), http.DnsLookup } {
         let html = std.sys.Fs.read_text("example/web/index.html")?
         let script = std.sys.Fs.read_text("example/web/dist/app.js")?
-        let _ = sql.migrate(migrations())?
+        let _ = oath.migrate()?
+        let _ = sql.migrate(tables())?
         provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Auth.With(config()), Pages(html, script) } {
             std.sys.Stdio.eprintln("http://localhost:$PORT")
             // Behind a proxy, name the header it writes the client's address in.

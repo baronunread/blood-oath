@@ -36,12 +36,6 @@ pub fn mailed_token() -> str needs { Outbox } {
     ""
 }
 
-/// Starts every check from empty tables.
-pub fn fresh_tables() -> () needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("DROP TABLE IF EXISTS oath_limits; DROP TABLE IF EXISTS oath_challenges; DROP TABLE IF EXISTS oath_sessions; DROP TABLE IF EXISTS oath_browsers; DROP TABLE IF EXISTS oath_accounts; DROP TABLE IF EXISTS oath_users; DROP TABLE IF EXISTS schema_migrations")?
-    let _ = sql.migrate(oath.migrations(1))?
-}
-
 /// Forgets all attempts, for checks that sign in more often than a person would.
 pub fn no_limits() -> () needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM oath_limits".exec()? }
 
