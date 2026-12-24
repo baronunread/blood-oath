@@ -175,7 +175,7 @@ See the README and `example/example.blood`. Three things differ from the first s
 
 - `oath.http` is built on `http.Exchange`, not `http.App`, because only that can move a route off the server's own thread.
 - Blood's worker handlers can't use a database, because `sql.Db` isn't `shareable`. A forked thread can. `oath.http.serve` hands each auth request to one of a few such threads and lets 16 more wait; the rest get a 503.
-- `oath.Config` has no path and no proxy setting. The path is an argument of `oath.http.serve`. Nothing reads an IP address yet.
+- The path and the header with the client's address are in `oath.http.Options`, not in `oath.Config`.
 
 ### Services
 
@@ -251,7 +251,9 @@ Times are milliseconds and are passed in as values. Ids are UUID v7 text.
 **`oath_limits`**: `key` (hashed), `count`, `blocked_until`, `expires_at`.
 
 - Passwords: 5 free attempts, then a wait of 1 second that doubles up to 5 minutes. Letters: 3 free, then 1 minute up to 1 hour.
-- A wait is short enough that a stranger can slow someone down but not lock them out.
+- A stranger can keep an address waiting for as long as they like. So a browser that signed in before, or used a mailed reset link, counts for itself.
+
+**`oath_browsers`**: `token_hash`, `user_id`, `expires_at`. The cookie behind that rule. It opens nothing.
 
 - **No user exists before the address is confirmed.** Sign-up only writes a challenge. An unconfirmed sign-up can't reserve someone's address, and every user has a confirmed one.
 - **Challenges are taken with `DELETE ... RETURNING`.** When two requests race, one gets the row.
@@ -365,3 +367,20 @@ The owner accepted every recommendation on 2026-12-24.
 
 - The browser client is Effect native.
 - The website has its own repo, `baronunread/blood-oath-site`.
+
+## 14. Security review
+
+A separate agent that had not written the code reviewed it on 2026-12-24 and tried its findings on a running server. It found no way into someone else's account from outside. It did find:
+
+| Finding | What we did |
+|---|---|
+| A stranger could keep someone locked out for good | Browsers that proved themselves count apart (`oath_browsers`) |
+| Deleting two million expired rows froze the server for 20 seconds | It now happens every minute in steps of 200 rows |
+| One computer could use up all auth threads | A limit per client address, when the proxy names it. `GET /session` no longer waits for a thread |
+| A thief with a fresh cookie could add their GitHub account unnoticed | The owner gets a letter. Asking for the password first is still open |
+| A copied cookie survived a password change | The session gets a new token |
+| Raising the hash cost made old accounts recognizable | Passwords are hashed again at sign-in. Accounts nobody returns to stay recognizable |
+| Slow answers from GitHub could hold every thread | At most two at a time, 5 seconds per request |
+| Smaller ones: long redirect targets, a zero character in a name, a public cross-site check, exact versions in the publishing job | Fixed |
+
+Looking into the second one we found a bug in Blood 0.0.21's SQLite: after a rollback, the next write reads the whole database. Our refusals no longer roll back.

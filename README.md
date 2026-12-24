@@ -10,7 +10,8 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - Forgot, reset and change password.
 - See where you are signed in. End one session, or all the others.
 - GitHub sign-in, and adding or removing it. It never joins accounts by e-mail address.
-- Growing waiting times after wrong passwords, kept in the database.
+- Growing waiting times after wrong passwords. A stranger can't use them to keep someone out: a browser that has signed in before, or that used a mailed reset link, has a count of its own.
+- A letter to the owner when their password or a way to sign in changes.
 - SQLite and PostgreSQL, next to your own tables.
 - An [Effect client](client/README.md) for the browser.
 
@@ -44,7 +45,7 @@ This is the setup block of [example/example.blood](example/example.blood):
 
 ```blood
 provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Auth.With(config()), Pages(html, script) } {
-    oath.http.serve(PORT)?
+    oath.http.serve(PORT, options)?
 }
 ```
 
@@ -54,6 +55,7 @@ provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.Clie
 | `Pages` | Your own pages, an `http.Exchange`. Our routes are added under `/api/auth` |
 | `config()` | `oath.Config`. Only `origin` is required: the address people use, such as `https://app.example.com` |
 | `github()` | `oath.github.Config`. To leave GitHub out, provide `oath.Github.None` and drop the HTTP client |
+| `options` | `oath.http.Options`. **Set `client_header`** to the header in which your proxy writes the client's address, such as `CF-Connecting-IP` |
 | Tables | Add `oath.migrations(100)` after your own and pass both to `sql.migrate` |
 
 In a handler:
@@ -63,6 +65,7 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 // now.user.id, now.user.email
 ```
 
+- In a handler that changes something, check `oath.http.from_our_pages(req)` too. Without it another site could send the request for your user.
 - Your page needs routes for `/confirm`, `/reset`, and errors from GitHub (`/?error=...`). `oath.Config` can change all three.
 - Route ids from `0x4F41_0000` up are ours. Blood refuses to start on a clash.
 - `oath.http.serve` runs the auth routes on threads of their own, so hashing doesn't hold up your pages. `serve_with` is for apps that already use worker routes, event streams or a ticker.
@@ -70,7 +73,9 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 
 ## What to know
 
-- **No limit by IP address.** Blood's HTTP server doesn't tell a handler who is calling. Limits count by e-mail address only, so put a limit in front of `/api/auth` if strangers can reach it.
+- **Put it behind a proxy.** Blood's HTTP server doesn't tell a handler who is calling. With `client_header` each address gets 60 auth requests at once and one a second after that. Without it one computer can use up every thread, try one password on many addresses, send many letters or fill the disk. The proxy must replace the header, and nobody may reach the server around the proxy. Blood's server also stops accepting anyone at about 11,000 open connections, which only a proxy can prevent.
+- **A stolen cookie is powerful for 15 minutes after sign-in.** Its thief can add their own GitHub account, which a password reset does not remove. The owner gets a letter.
+- **Avoid failed transactions on a big SQLite file.** After a rollback, Blood 0.0.21's SQLite reads the whole database before its next write: 3 seconds with 370 MB. We avoid it where people can cause it. Your own code may not.
 - **SQLite can forget the last moment.** After a power cut, a session ended just before may be back.
 - **Not tried with a real GitHub account yet**, only against a stand-in.
 - One origin per server, no e-mail change and no account deletion yet.

@@ -39,7 +39,7 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 | `AccountTaken` | 409 | The GitHub account belongs to a different user, or this user already has another GitHub account |
 | `GithubEmailUnverified` | 409 | GitHub sign-in needs a primary verified email and GitHub did not provide one |
 | `LastSignInMethod` | 409 | Unlink would remove the user's last sign-in method |
-| `RateLimited` | 429 | Too many attempts for this address, or too many passwords being hashed at once (then `retryAfterSeconds` is 1) |
+| `RateLimited` | 429 | Too many attempts for this e-mail address or browser, too many requests from this client address (any POST, and the GitHub callback), or too many passwords being hashed at once |
 | `ServerError` | 500 | Unexpected server fault; details stay in server logs |
 | `GithubError` | 502 | GitHub refused the code, or a request to it failed |
 | `GithubNotConfigured` | 503 | GitHub sign-in is not configured on this server |
@@ -88,8 +88,9 @@ The server never sends `token_hash`, `credential_version`, password hashes, GitH
 
 - **Session cookie name:** `__Host-blood_oath_session` when the configured origin is HTTPS. When the configured origin is `http://localhost` or `http://localhost:<port>`, the name is `blood_oath_session` without the `__Host-` prefix and without `Secure`. Any other plain-HTTP origin is refused by server configuration.
 - **Session cookie attributes:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`. HTTPS cookies use `Secure` and the `__Host-` name. `Max-Age=2592000` (30 days) when issued. The value is the random session token; the database stores only its SHA-256.
-- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, and the sign-in branch of `GET /callback/github`. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
+- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change`, and the sign-in branch of `GET /callback/github`. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
 - **OAuth state cookie:** `__Host-blood_oath_oauth` on HTTPS or `blood_oath_oauth` on localhost, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS, `Max-Age=600`. Its value is an opaque random handle of a `github` challenge in `oath_challenges`; the challenge holds the hash of the GitHub `state`, the PKCE verifier, the user id when GitHub is being added to an account, and the validated `redirectTo`. It is set by `POST /sign-in/github` and `POST /accounts/link/github`, checked and cleared by `GET /callback/github`.
+- **Browser cookie:** `__Host-blood_oath_browser` on HTTPS or `blood_oath_browser` on localhost, same attributes, `Max-Age=15552000` (180 days). Set by `POST /sign-up/confirm`, `POST /sign-in/email` and `POST /password/reset`, and never cleared. It opens nothing. It means this browser proved once that it belongs to the user, so its attempts at that user's password and reset letters are counted apart from everybody else's. The database stores only its SHA-256.
 - The browser client never reads cookies and never writes tokens to JavaScript storage, the URL, or cookies. Session state comes only from JSON responses.
 - E-mail links put the token in the fragment: `#token=<token>`. `readLinkToken()` reads and removes that fragment parameter with `history.replaceState`. The full link never reaches server logs.
 
@@ -220,7 +221,7 @@ Success: `204` plus a cookie-clearing `Set-Cookie`
 
 - Check password length first (`400 WeakPassword`).
 - Atomically take the `reset` challenge by token hash (`400 InvalidToken` for unknown, expired, used or wrong kind; two concurrent uses produce one success and one `InvalidToken`).
-- Update the password hash, or add a password to a user who only had GitHub. Increment the user's `credential_version`, end all sessions of that user, and invalidate other outstanding challenges for that user. Does not sign the user in.
+- Update the password hash, or add a password to a user who only had GitHub. Increment the user's `credential_version`, end all sessions of that user, and invalidate other outstanding challenges for that user. Does not sign the user in. GitHub sign-in stays. The owner gets a letter.
 
 Errors: `400 InvalidRequest`, `400 WeakPassword`, `400 InvalidToken`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
 
@@ -234,14 +235,14 @@ Request body:
 
 Auth: valid session and fresh sign-in.
 
-Success: `200` (existing session cookie stays valid, no new cookie required)
+Success: `200` plus `Set-Cookie` session cookie with a new token. The session keeps its id; the old token stops working
 
 ```json
 { "user": {}, "session": {} }
 ```
 
 - `newPassword` must be 8 to 128 characters (`400 WeakPassword`), checked before hashing. `currentPassword` is verified against the stored password hash (`401 InvalidCredentials` on mismatch).
-- On success: store the new hash, increment `credential_version`, update the current session row to the new `credential_version`, end all other sessions and invalidate outstanding challenges. The returned `session` is the current session after the update; the returned `user` reflects the update.
+- On success: store the new hash, increment `credential_version`, update the current session row to the new `credential_version` and a new token, end all other sessions and invalidate outstanding challenges, then send the owner a letter. The returned `session` is the current session after the update; the returned `user` reflects the update.
 - Two concurrent changes: only one currentPassword check can match the updated hash; the other returns `401 InvalidCredentials`.
 
 Errors: `400 InvalidRequest`, `400 WeakPassword`, `401 Unauthorized`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `429 RateLimited`, `500 ServerError`.
@@ -321,7 +322,7 @@ Success: `200` plus OAuth state cookie `Set-Cookie`
 { "url": "https://github.com/login/oauth/authorize?..." }
 ```
 
-- `redirectTo` must be a local path starting with a single `/` (no `//` prefix, no backslash, no control characters, percent-encoded forms of these are refused too). Anything else, absolute URLs included: `400 InvalidRequest`.
+- `redirectTo` must be a local path starting with a single `/` (at most 1000 bytes, no `//` prefix, no backslash, no control characters, percent-encoded forms of these are refused too). Anything else, absolute URLs included: `400 InvalidRequest`.
 - Creates a `github` challenge (expires in 10 minutes), holding `state`, the PKCE verifier and `redirectTo`, and sets the OAuth state cookie bound to that challenge. `url` is the GitHub authorization URL with the exact callback `<origin><basePath>/callback/github`, the state and the S256 PKCE challenge.
 - When GitHub is not configured: `503 GithubNotConfigured`.
 
@@ -361,7 +362,7 @@ Success: `204`
 
 - Removes the named account row from the signed-in user. If the user has no such account: `404 AccountNotFound`.
 - If removing it would leave the user with no sign-in method: `409 LastSignInMethod`. The transaction locks the user's row before it counts (`SELECT ... FOR UPDATE` in PostgreSQL, `BEGIN IMMEDIATE` in SQLite). A plain transaction is not enough: in PostgreSQL's default mode two of them can both count two methods and both delete one. See `proofs/unlink.blood`.
-- Unlinking `github` does not affect sessions. Unlinking `password` does not affect sessions.
+- Open sessions stay. The owner gets a letter.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `404 AccountNotFound`, `409 LastSignInMethod`, `500 ServerError`.
 
@@ -383,6 +384,6 @@ Behavior:
    - If a `github` account with that numeric id exists, create a session for its user, set the session cookie, and redirect.
    - Otherwise require a primary verified email (`409 GithubEmailUnverified` if absent). If a user with that email already exists, refuse with `409 EmailTaken`; the person must sign in first and link. Never link by email automatically.
    - Otherwise create the user (email, optional name and image), the `github` account and a session in one transaction, set the session cookie, and redirect.
-4. A challenge with a user id, from `/accounts/link/github`: the current session must exist and its user id must equal the challenge's, both before and after asking GitHub (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user, or this user has another GitHub account: `409 AccountTaken`. Otherwise add the `github` account to the current user and redirect. The current session stays valid and no session cookie is required.
+4. A challenge with a user id, from `/accounts/link/github`: the current session must exist and its user id must equal the challenge's, both before and after asking GitHub (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user, or this user has another GitHub account: `409 AccountTaken`. Otherwise add the `github` account to the current user, send the owner a letter and redirect. The current session stays valid and no session cookie is required.
 
 Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 AccountTaken`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.
