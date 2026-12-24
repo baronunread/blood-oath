@@ -80,7 +80,7 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 - **Two people in one browser:** it remembers only the one who signed in last. The other has to wait like a stranger when somebody is guessing their password.
 - **A user has at most 100 sessions.** A new one ends the one unused for longest.
 - **SQLite can forget the last moment.** After a power cut, a session ended just before may be back.
-- **Not tried with a real GitHub account yet**, only against a stand-in.
+- **GitHub sign-in was tried with one real account.** Adding GitHub to an account that has a password, and removing it, ran only against a stand-in.
 - One origin per server, no e-mail change and no account deletion yet.
 - [client/CONTRACT.md](client/CONTRACT.md) has every route, cookie and error.
 

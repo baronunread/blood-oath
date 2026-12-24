@@ -292,7 +292,7 @@ A person or a separate agent who didn't write the code should review each of the
 - **HTTP tests** without sockets for every route: wrong origin, wrong content type, missing cookie, oversized body.
 - **Attack tests:** one for each point in section 8 that can be tested, written before the code it protects.
 - **Timing:** compare known and unknown addresses over many requests. This finds large differences, not small ones.
-- **GitHub:** a fake GitHub in tests, then one manual run with a test OAuth app.
+- **GitHub:** a fake GitHub in tests, then one manual run with a test OAuth app. Done on 24 December 2026: signing in made one account with the right numeric id and stored no token, and signing in again found the same account.
 - **Browser:** the example app in Chromium, Firefox and WebKit: sign up, confirm, sign in, reload, sign out, reset.
 - **CI:** none for now. GitHub-hosted jobs in a private repo need the owner's approval first.
 
