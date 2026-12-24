@@ -111,7 +111,11 @@ test "HTTP: sign up, confirm, use the session, sign out" {
                 assert said(http.call_exchange(post("/accounts/unlink", "{\"provider\":\"other\"}", cookie))) == "400 InvalidRequest"
 
                 let changed = http.call_exchange(post("/password/change", "{\"currentPassword\":\"correct horse\",\"newPassword\":\"a new password\"}", cookie))
-                assert changed.status == 200 && changed.headers_all("Set-Cookie").len() == 1 && cookie_of(changed) != cookie
+                assert changed.status == 200 && changed.headers_all("Set-Cookie").len() == 2 && cookie_of(changed) != cookie
+                // This browser is remembered anew. The old value counts for nothing.
+                assert !changed.headers_all("Set-Cookie")[1].starts_with(browser)
+                browser = changed.headers_all("Set-Cookie")[1].clone()
+                browser = browser[..browser.find(";") ?? 0].clone()
                 assert said(http.call_exchange(get("/api/auth/session", cookie))) == "401 Unauthorized"
                 cookie = cookie_of(changed)
                 forward(16)

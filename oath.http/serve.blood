@@ -39,7 +39,8 @@ layer HandOver(jobs: std.sync.Sink<Job>, client_header: Option<str>, gate: std.s
         if !is_ours(meta.route_id) { return http.WorkerHandler.handle(meta, mut req, body) }
         if client_header is .Some(name) {
             let address = neighbourhood(req.header(name) ?? "")
-            let now = std.sys.Clock.wall().ns / 1_000_000
+            // Not the time of day, which can jump back and leave everyone waiting.
+            let now = (std.sys.Clock.now() / 1_000_000).to_i64()
             let wait = std.sync.Shared.with_mutex(gate, { mut g => charge(mut g, address, now) })
             if wait > 0 { return .Reply(refuse(too_many(((wait + 999) / 1_000).to_u64()))) }
         }

@@ -140,6 +140,8 @@ priv fn start_session(user: UserRow, user_agent: Option<str>, now: i64) -> NewSe
     // Stamped with the version read together with the password hash. If the password has changed
     // since, this session is dead on arrival. See proofs/password.blood.
     let _ = sql"INSERT INTO oath_sessions(id, user_id, token_hash, credential_version, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at) VALUES(${session.id}, ${session.user_id}, ${oath.token.hash_hex(token)}, ${user.credential_version}, ${session.user_agent}, $now, $now, $now, ${session.idle_expires_at}, ${session.expires_at})".exec()?
+    let old = sql"SELECT id FROM oath_sessions WHERE user_id = ${user.id} AND id <> ${session.id} ORDER BY last_seen_at DESC, id LIMIT 100 OFFSET ${MOST_PER_USER - 1}".query_as<IdRow>()?
+    for o in old { let _ = sql"DELETE FROM oath_sessions WHERE id = ${o.id}".exec()? }
     NewSession {
         token: std.Redacted.new(token)
         browser: .None
@@ -275,8 +277,8 @@ pub layer Auth.With(config: Config): Auth
         let right = password_matches(turns, password, stored)?
         let .Some(user) = user else { fail Error.InvalidCredentials }
         if !right || user.password_hash is .None { fail Error.InvalidCredentials }
-        // Starting the shared count over would tell a stranger that the address is in use.
-        if known { forget_attempts(limit)? } else { take_back_attempt(limit)? }
+        // Only this browser sees its own count. The shared one stays as it is. See limits.blood.
+        if known { forget_attempts(limit)? }
         if oath.phc.outdated(stored, config.hash) {
             // Skipped when hashing is busy. The next sign-in tries again.
             match (try hash_password(turns, config.hash, password)) {
@@ -308,8 +310,10 @@ pub layer Auth.With(config: Config): Auth
     fn forgot_password(email: str, browser: str) -> () fails { Error, sql.Error } {
         let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }
         let now = now_ms()
-        let (limit, known) = limited_by("forgot", email, browser, now)?
-        count_attempt(MAIL_LIMIT, if known { limit } else { limit_key("forgot", oath.email.mailbox(email)) }, now)?
+        let (limit, _) = limited_by("forgot", email, browser, now)?
+        // Not by mailbox, as in sign_up: only addresses with an account get this letter, and asking for
+        // ada+1@ could use up the count of ada@.
+        count_attempt(MAIL_LIMIT, limit, now)?
         let token = new_token()?
         let user = user_with_password(email)?
         let (kind, id, version): (str, Option<str>, Option<i64>) = match user {
@@ -333,17 +337,24 @@ pub layer Auth.With(config: Config): Auth
         let .Some(waiting) = waiting else { fail Error.InvalidToken }
         let hash = hash_password(turns, config.hash, password)?
         let account = new_id()?
-        let email = sql.tx_write(|mut tx: sql.Tx| -> str {
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        let email = sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
             // The user's row comes first, here and in change_password, so the two can't deadlock.
-            let email = tx.scalar_opt<str>(sql"UPDATE oath_users SET credential_version = credential_version + 1, updated_at = $now WHERE id = ${waiting.user_id} AND credential_version = ${waiting.credential_version} RETURNING email")?
-            let .Some(email) = email else { fail Error.InvalidToken }
+            lock_user(mut tx, waiting.user_id, postgres)?
             let taken = tx.exec(sql"DELETE FROM oath_challenges WHERE token_hash = $hashed")?
-            if taken == 0 { fail Error.InvalidToken }
+            if taken == 0 { return .None }
+            let email = tx.scalar_opt<str>(sql"UPDATE oath_users SET credential_version = credential_version + 1, updated_at = $now WHERE id = ${waiting.user_id} AND credential_version = ${waiting.credential_version} RETURNING email")?
+            // The password has changed since the link was sent.
+            if email is .None { return .None }
             let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account, ${waiting.user_id}, 'password', ${waiting.user_id}, $hash, $now, $now) ON CONFLICT(provider, subject) DO UPDATE SET password_hash = excluded.password_hash, updated_at = excluded.updated_at")?
             let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = ${waiting.user_id}")?
             let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = ${waiting.user_id}")?
+            // They were remembered for the old password. Someone who knew it could have made many, each
+            // with guesses of its own.
+            let _ = tx.exec(sql"DELETE FROM oath_browsers WHERE user_id = ${waiting.user_id}")?
             email
         })?
+        let .Some(email) = email else { fail Error.InvalidToken }
         tell(email, .PasswordChanged)
         remember_browser(waiting.user_id, .None, now)?
     }
@@ -360,26 +371,33 @@ pub layer Auth.With(config: Config): Auth
         if !right || user.password_hash is .None { fail Error.InvalidCredentials }
         let hash = hash_password(turns, config.hash, new)?
         let fresh = new_token()?
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+            lock_user(mut tx, user.id, postgres)?
+            // The user may have signed out while we were hashing.
+            if !still_open(mut tx, me.id)? { return .Some(Error.Unauthorized) }
             let changed = tx.exec(sql"UPDATE oath_users SET credential_version = credential_version + 1, updated_at = $now WHERE id = ${user.id} AND credential_version = ${user.credential_version}")?
             if changed == 0 { return .Some(Error.InvalidCredentials) }
             let _ = tx.exec(sql"UPDATE oath_accounts SET password_hash = $hash, updated_at = $now WHERE user_id = ${user.id} AND provider = 'password'")?
             let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = ${user.id} AND id <> ${me.id}")?
             let kept = tx.exec(sql"UPDATE oath_sessions SET credential_version = ${user.credential_version + 1}, token_hash = ${oath.token.hash_hex(fresh)} WHERE id = ${me.id}")?
+            // On PostgreSQL it can still end between the look and here. This one has to roll back.
             if kept == 0 { fail Error.Unauthorized }
             let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = ${user.id}")?
+            let _ = tx.exec(sql"DELETE FROM oath_browsers WHERE user_id = ${user.id}")?
             .None
         })?)?
-        forget_attempts(limit)?
+        // The count stays, so nobody can bury a letter that matters under a hundred of these.
         tell(user.email, .PasswordChanged)
         me.user_updated_at = now
-        NewSession { token: std.Redacted.new(fresh), browser: .None, current: me.current() }
+        let browser = remember_browser(user.id, .None, now)?
+        NewSession { token: std.Redacted.new(fresh), browser: .Some(browser), current: me.current() }
     }
 
     fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error } {
         let now = now_ms()
         let me = signed_in(token, now)?
-        let rows = sql"SELECT id, user_id, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at FROM oath_sessions WHERE user_id = ${me.user_id} AND credential_version = ${me.credential_version} AND idle_expires_at > $now AND expires_at > $now ORDER BY last_seen_at DESC, id".query_as<SessionRow>()?
+        let rows = sql"SELECT id, user_id, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at FROM oath_sessions WHERE user_id = ${me.user_id} AND credential_version = ${me.credential_version} AND idle_expires_at > $now AND expires_at > $now ORDER BY last_seen_at DESC, id LIMIT $MOST_PER_USER".query_as<SessionRow>()?
         let out: Vec<Session> = []
         for r in move rows {
             out.push(Session {
@@ -392,6 +410,8 @@ pub layer Auth.With(config: Config): Auth
 
     fn end_session(token: str, id: str) -> bool fails { Error, sql.Error } {
         let me = signed_in(token, now_ms())?
+        // PostgreSQL would call a zero a broken query.
+        if id.contains("\u{0}") { fail Error.SessionNotFound }
         let ended = sql"DELETE FROM oath_sessions WHERE id = $id AND user_id = ${me.user_id}".exec()?
         if ended == 0 { fail Error.SessionNotFound }
         id == me.id

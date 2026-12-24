@@ -90,7 +90,7 @@ The server never sends `token_hash`, `credential_version`, password hashes, GitH
 - **Session cookie attributes:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`. HTTPS cookies use `Secure` and the `__Host-` name. `Max-Age=2592000` (30 days) when issued. The value is the random session token; the database stores only its SHA-256.
 - **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change`, and the sign-in branch of `GET /callback/github`. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
 - **OAuth state cookie:** `__Host-blood_oath_oauth` on HTTPS or `blood_oath_oauth` on localhost, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS, `Max-Age=600`. Its value is an opaque random handle of a `github` challenge in `oath_challenges`; the challenge holds the hash of the GitHub `state`, the PKCE verifier, the user id when GitHub is being added to an account, and the validated `redirectTo`. It is set by `POST /sign-in/github` and `POST /accounts/link/github`, checked and cleared by `GET /callback/github`.
-- **Browser cookie:** `__Host-blood_oath_browser` on HTTPS or `blood_oath_browser` on localhost, same attributes, `Max-Age=15552000` (180 days). Set by `POST /sign-up/confirm`, `POST /sign-in/email` and `POST /password/reset`, and never cleared. It opens nothing. It means this browser proved once that it belongs to the user, so its attempts at that user's password and reset letters are counted apart from everybody else's. The database stores only its SHA-256.
+- **Browser cookie:** `__Host-blood_oath_browser` on HTTPS or `blood_oath_browser` on localhost, same attributes, `Max-Age=15552000` (180 days). Set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change` and `POST /password/reset`, and never cleared. A change or reset makes all earlier values worthless. It opens nothing. It means this browser has proved that it belongs to the user, so its attempts at that user's password and reset letters are counted apart from everybody else's. The database stores only its SHA-256.
 - The browser client never reads cookies and never writes tokens to JavaScript storage, the URL, or cookies. Session state comes only from JSON responses.
 - E-mail links put the token in the fragment: `#token=<token>`. `readLinkToken()` reads and removes that fragment parameter with `history.replaceState`. The full link never reaches server logs.
 
@@ -257,7 +257,7 @@ Success: `200`
 [ { "id": "string", "userId": "string", "userAgent": "string or null", "createdAt": 0, "signedInAt": 0, "lastSeenAt": 0, "idleExpiresAt": 0, "expiresAt": 0 } ]
 ```
 
-- Lists the user's active sessions only. The current session is included; compare ids with `GET /session` to find it. Order is not significant. Never includes tokens or hashes.
+- Lists the user's active sessions only. The current session is included; compare ids with `GET /session` to find it. At most 100: a sign-in beyond that ends the session unused for longest. Order is not significant. Never includes tokens or hashes.
 
 Errors: `401 Unauthorized`, `500 ServerError`.
 

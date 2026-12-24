@@ -166,7 +166,7 @@ pub fn Mail.text(m: Mail) -> str {
     match m.letter {
         .ConfirmSignUp { link } => "Open this link and enter the password you chose:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If you did not sign up, ignore this message.\n",
         .AlreadyRegistered => "Someone tried to sign up with this address, which already has an account. If it was you, sign in or reset your password.\n",
-        .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If you did not ask for it, ignore this message.\n",
+        .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If someone else asked for it, nothing has changed, and you can ignore this message. If you can't sign in because someone keeps guessing your password, this link lets you in.\n",
         .PasswordChanged => "The password of your account was changed. $WARNING",
         .SignInAdded { provider } => "You can now sign in with ${provider.title()}. $WARNING",
         .SignInRemoved { provider } => "You can no longer sign in with ${provider.title()}. $WARNING",
@@ -194,11 +194,12 @@ pub service Auth {
 
     /// The same answer whether or not the address has an account.
     fn forgot_password(email: str, browser: str) -> () fails { Error, sql.Error }
-    /// Ends every session of the user. GitHub sign-in stays. Answers a `browser` for [[NewSession]].
+    /// Ends every session of the user and forgets the browsers. GitHub sign-in stays. Answers a `browser` for [[NewSession]].
     fn reset_password(token: str, password: str) -> std.Redacted<str> fails { Error, sql.Error }
-    /// Ends every other session, and gives this one a new token. Needs a sign-in from the last 15 minutes.
+    /// Ends every other session, forgets the browsers, and gives this session a new token. Needs a sign-in from the last 15 minutes.
     fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error }
 
+    /// The latest hundred. A user can't have more: a new one ends the one unused for longest.
     fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error }
     /// Answers whether it was the session that asked.
     fn end_session(token: str, id: str) -> bool fails { Error, sql.Error }

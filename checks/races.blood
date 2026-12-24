@@ -51,6 +51,7 @@ pub fn races() -> ()
         oath.Auth.forgot_password(email, "")?
         assert crowd(.Reset { token: mailed_token(), password: PASSWORD }) == Crowd { through: 1, broken: 0 }
 
+        no_limits()?
         // Someone who knows the old password signs in while it changes. Every such session is
         // closed by the change or dead on arrival.
         let owner = key(oath.Auth.sign_in(email, PASSWORD, "", .None)?)
@@ -67,6 +68,7 @@ pub fn races() -> ()
         assert opens(owner)?
         assert change(owner, "in between", PASSWORD) != ""
 
+        no_limits()?
         // One session changes the password twelve times at once: one wins and only it stays.
         let me = oath.Auth.sign_in(email, PASSWORD, "", .None)?
         let _ = oath.Auth.sign_in(email, PASSWORD, "", .None)?
@@ -99,6 +101,7 @@ pub fn races() -> ()
 
     // Guesses are counted before they are made, so a crowd gets no more of them than one person.
     let _ = account("guess@example.com")?
+    no_limits()?
     let _ = crowd(.SignIn { email: "guess@example.com", password: "wrong password" })
     let counted = sql"SELECT max(count) FROM oath_limits".scalar<i64>()?
     assert counted <= 7
