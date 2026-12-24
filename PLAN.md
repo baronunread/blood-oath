@@ -385,7 +385,7 @@ A separate agent that had not written the code reviewed it on 2026-12-24 and tri
 | Slow answers from GitHub could hold every thread | At most two at a time, 5 seconds per request |
 | Smaller ones: long redirect targets, a zero character in a name, a public cross-site check, exact versions in the publishing job | Fixed |
 
-Looking into the second one we found a bug in Blood 0.0.21's SQLite: after a rollback, the next write reads the whole database. Our refusals no longer roll back.
+Looking into the second one we found a bug in Blood 0.0.21's SQLite: after a rollback, the next write that finds its row through an index reads the whole table and index again ([#3785](https://github.com/anomalyco/blood/issues/3785)). 0.0.22 still has it. Our refusals no longer roll back.
 
 ### Second round
 
