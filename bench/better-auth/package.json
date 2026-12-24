@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "better-auth": "1.7.32",
+    "better-sqlite3": "13.2.0",
+    "pg": "8.23.1"
+  }
+}

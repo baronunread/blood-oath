@@ -1,0 +1,174 @@
+# 24 December 2026. The lines behind docs/src/content/docs/speed.mdx.
+# argon-sqlite: every server uses blood-oath's password hash.
+sqlite blood r1 plain rps=90821.60 p50=117.00us p99=8.05ms cpu=88%
+sqlite blood r1 me rps=30587.70 p50=717.00us p99=10.97ms cpu=94%
+sqlite blood r1 api rps=34753.73 p50=770.00us p99=6.89ms cpu=97%
+sqlite blood r1 signin rps=90.42 p50=83.60ms p99=173.13ms cpu=226%
+sqlite blood r1 signin1 rps=53.55 p50=16.91ms p99=44.92ms cpu=113%
+sqlite blood r1 startup=54ms rss_start=31MB rss_after=121MB
+sqlite node r1 plain rps=61992.98 p50=414.00us p99=6.86ms cpu=100%
+sqlite node r1 me rps=1389.50 p50=20.90ms p99=66.03ms cpu=119%
+sqlite node r1 api rps=875.82 p50=33.77ms p99=104.38ms cpu=116%
+sqlite node r1 signin rps=36.00 p50=220.09ms p99=345.41ms cpu=300%
+sqlite node r1 signin1 rps=11.96 p50=82.42ms p99=124.20ms cpu=105%
+sqlite node r1 startup=765ms rss_start=106MB rss_after=343MB
+sqlite bun r1 plain rps=32472.32 p50=423.00us p99=12.36ms cpu=92%
+sqlite bun r1 me rps=1342.03 p50=22.06ms p99=60.17ms cpu=134%
+sqlite bun r1 api rps=763.13 p50=39.06ms p99=96.19ms cpu=138%
+sqlite bun r1 signin rps=43.44 p50=168.79ms p99=320.89ms cpu=300%
+sqlite bun r1 signin1 rps=14.94 p50=66.64ms p99=81.64ms cpu=117%
+sqlite bun r1 startup=294ms rss_start=84MB rss_after=232MB
+sqlite node-cache r1 plain rps=44613.91 p50=442.00us p99=12.02ms cpu=97%
+sqlite node-cache r1 me rps=2141.37 p50=13.30ms p99=34.26ms cpu=116%
+sqlite node-cache r1 api rps=1047.41 p50=27.86ms p99=70.58ms cpu=120%
+sqlite node-cache r1 signin rps=34.11 p50=209.85ms p99=375.80ms cpu=298%
+sqlite node-cache r1 signin1 rps=11.84 p50=81.81ms p99=119.51ms cpu=105%
+sqlite node-cache r1 startup=609ms rss_start=106MB rss_after=327MB
+sqlite blood r2 plain rps=54435.68 p50=181.00us p99=9.21ms cpu=83%
+sqlite blood r2 me rps=24353.86 p50=801.00us p99=12.78ms cpu=93%
+sqlite blood r2 api rps=11691.35 p50=2.11ms p99=16.08ms cpu=90%
+sqlite blood r2 signin rps=88.41 p50=87.41ms p99=153.80ms cpu=227%
+sqlite blood r2 signin1 rps=55.45 p50=16.82ms p99=39.81ms cpu=115%
+sqlite blood r2 startup=101ms rss_start=32MB rss_after=121MB
+sqlite node r2 plain rps=53221.83 p50=414.00us p99=11.85ms cpu=98%
+sqlite node r2 me rps=1256.90 p50=23.46ms p99=79.02ms cpu=117%
+sqlite node r2 api rps=733.57 p50=41.30ms p99=194.20ms cpu=120%
+sqlite node r2 signin rps=30.97 p50=248.43ms p99=441.69ms cpu=300%
+sqlite node r2 signin1 rps=11.08 p50=86.90ms p99=182.21ms cpu=106%
+sqlite node r2 startup=623ms rss_start=107MB rss_after=309MB
+sqlite bun r2 plain rps=17413.40 p50=759.00us p99=13.58ms cpu=93%
+sqlite bun r2 me rps=950.77 p50=31.93ms p99=74.90ms cpu=139%
+sqlite bun r2 api rps=640.44 p50=46.62ms p99=116.78ms cpu=135%
+sqlite bun r2 signin rps=35.72 p50=210.97ms p99=431.86ms cpu=300%
+sqlite bun r2 signin1 rps=13.66 p50=70.43ms p99=106.42ms cpu=120%
+sqlite bun r2 startup=437ms rss_start=85MB rss_after=210MB
+sqlite node-cache r2 plain rps=16858.81 p50=0.99ms p99=14.95ms cpu=93%
+sqlite node-cache r2 me rps=1560.28 p50=19.43ms p99=66.09ms cpu=119%
+sqlite node-cache r2 api rps=905.37 p50=33.22ms p99=86.96ms cpu=119%
+sqlite node-cache r2 signin rps=31.75 p50=262.21ms p99=433.49ms cpu=298%
+sqlite node-cache r2 signin1 rps=11.57 p50=84.35ms p99=163.70ms cpu=106%
+sqlite node-cache r2 startup=713ms rss_start=104MB rss_after=328MB
+sqlite blood r3 plain rps=64061.60 p50=145.00us p99=11.78ms cpu=85%
+sqlite blood r3 me rps=25052.80 p50=780.00us p99=12.69ms cpu=94%
+sqlite blood r3 api rps=13459.80 p50=1.74ms p99=16.49ms cpu=91%
+sqlite blood r3 signin rps=88.30 p50=87.40ms p99=157.93ms cpu=229%
+sqlite blood r3 signin1 rps=54.31 p50=16.98ms p99=38.40ms cpu=114%
+sqlite blood r3 startup=101ms rss_start=32MB rss_after=121MB
+sqlite node r3 plain rps=18405.89 p50=810.00us p99=14.74ms cpu=94%
+sqlite node r3 me rps=1079.85 p50=28.18ms p99=91.65ms cpu=118%
+sqlite node r3 api rps=697.61 p50=44.16ms p99=116.85ms cpu=120%
+sqlite node r3 signin rps=32.91 p50=237.33ms p99=396.61ms cpu=299%
+sqlite node r3 signin1 rps=11.96 p50=81.51ms p99=155.86ms cpu=106%
+sqlite node r3 startup=785ms rss_start=106MB rss_after=302MB
+sqlite bun r3 plain rps=62540.16 p50=290.00us p99=10.13ms cpu=95%
+sqlite bun r3 me rps=1659.84 p50=17.52ms p99=47.62ms cpu=129%
+sqlite bun r3 api rps=934.13 p50=31.58ms p99=81.46ms cpu=136%
+sqlite bun r3 signin rps=44.85 p50=170.36ms p99=342.20ms cpu=299%
+sqlite bun r3 signin1 rps=15.19 p50=65.00ms p99=81.04ms cpu=119%
+sqlite bun r3 startup=320ms rss_start=84MB rss_after=221MB
+sqlite node-cache r3 plain rps=32360.74 p50=547.00us p99=10.91ms cpu=95%
+sqlite node-cache r3 me rps=1624.74 p50=18.57ms p99=48.36ms cpu=119%
+sqlite node-cache r3 api rps=909.83 p50=32.19ms p99=104.89ms cpu=122%
+sqlite node-cache r3 signin rps=32.23 p50=257.61ms p99=417.74ms cpu=299%
+sqlite node-cache r3 signin1 rps=11.18 p50=86.47ms p99=144.32ms cpu=106%
+sqlite node-cache r3 startup=839ms rss_start=102MB rss_after=348MB
+pg blood r1 plain rps=35717.81 p50=197.00us p99=12.46ms cpu=85%
+pg blood r1 me rps=2124.53 p50=14.38ms p99=32.64ms cpu=77%
+pg blood r1 api rps=2108.00 p50=14.93ms p99=33.59ms cpu=79%
+pg blood r1 signin rps=84.51 p50=92.29ms p99=148.06ms cpu=216%
+pg blood r1 signin1 rps=43.01 p50=22.24ms p99=42.47ms cpu=89%
+pg blood r1 startup=198ms rss_start=27MB rss_after=105MB
+pg node r1 plain rps=38597.74 p50=452.00us p99=11.46ms cpu=99%
+pg node r1 me rps=630.67 p50=49.64ms p99=92.54ms cpu=105%
+pg node r1 api rps=351.03 p50=90.81ms p99=199.34ms cpu=115%
+pg node r1 signin rps=28.32 p50=273.50ms p99=549.03ms cpu=296%
+pg node r1 signin1 rps=10.47 p50=91.69ms p99=183.58ms cpu=101%
+pg node r1 startup=994ms rss_start=102MB rss_after=289MB
+pg bun r1 plain rps=18832.97 p50=652.00us p99=13.68ms cpu=93%
+pg bun r1 me rps=495.21 p50=64.03ms p99=129.78ms cpu=123%
+pg bun r1 api rps=360.46 p50=91.22ms p99=159.65ms cpu=135%
+pg bun r1 signin rps=34.97 p50=210.39ms p99=435.39ms cpu=296%
+pg bun r1 signin1 rps=12.44 p50=78.60ms p99=118.90ms cpu=118%
+pg bun r1 startup=519ms rss_start=89MB rss_after=172MB
+pg blood r2 plain rps=25737.78 p50=296.00us p99=13.86ms cpu=83%
+pg blood r2 me rps=1906.22 p50=15.66ms p99=35.92ms cpu=72%
+pg blood r2 api rps=1984.54 p50=15.58ms p99=35.51ms cpu=72%
+pg blood r2 signin rps=77.48 p50=101.64ms p99=157.88ms cpu=215%
+pg blood r2 signin1 rps=38.47 p50=24.05ms p99=56.26ms cpu=82%
+pg blood r2 startup=237ms rss_start=27MB rss_after=124MB
+pg node r2 plain rps=30328.40 p50=577.00us p99=14.74ms cpu=97%
+pg node r2 me rps=670.82 p50=45.00ms p99=96.54ms cpu=107%
+pg node r2 api rps=621.74 p50=47.68ms p99=107.17ms cpu=113%
+pg node r2 signin rps=32.58 p50=238.86ms p99=372.65ms cpu=298%
+pg node r2 signin1 rps=11.07 p50=87.44ms p99=132.18ms cpu=100%
+pg node r2 startup=775ms rss_start=103MB rss_after=290MB
+pg bun r2 plain rps=20708.09 p50=639.00us p99=15.07ms cpu=92%
+pg bun r2 me rps=500.91 p50=58.19ms p99=148.06ms cpu=128%
+pg bun r2 api rps=476.82 p50=63.51ms p99=150.41ms cpu=136%
+pg bun r2 signin rps=39.98 p50=188.74ms p99=344.44ms cpu=298%
+pg bun r2 signin1 rps=13.32 p50=72.69ms p99=123.91ms cpu=111%
+pg bun r2 startup=546ms rss_start=89MB rss_after=193MB
+pg blood r3 plain rps=47258.54 p50=182.00us p99=12.75ms cpu=85%
+pg blood r3 me rps=2303.43 p50=13.92ms p99=32.37ms cpu=80%
+pg blood r3 api rps=2329.65 p50=14.09ms p99=32.56ms cpu=79%
+pg blood r3 signin rps=84.82 p50=90.56ms p99=152.42ms cpu=208%
+pg blood r3 signin1 rps=39.92 p50=23.46ms p99=45.93ms cpu=86%
+pg blood r3 startup=227ms rss_start=27MB rss_after=105MB
+pg node r3 plain rps=24817.46 p50=600.00us p99=13.03ms cpu=96%
+pg node r3 me rps=474.77 p50=63.74ms p99=189.39ms cpu=104%
+pg node r3 api rps=374.64 p50=83.24ms p99=169.20ms cpu=116%
+pg node r3 signin rps=32.56 p50=234.74ms p99=418.26ms cpu=298%
+pg node r3 signin1 rps=10.98 p50=87.96ms p99=153.15ms cpu=101%
+pg node r3 startup=737ms rss_start=103MB rss_after=316MB
+pg bun r3 plain rps=27043.24 p50=492.00us p99=11.96ms cpu=92%
+pg bun r3 me rps=485.95 p50=64.71ms p99=125.34ms cpu=129%
+pg bun r3 api rps=357.96 p50=88.05ms p99=143.27ms cpu=138%
+pg bun r3 signin rps=34.36 p50=210.93ms p99=422.62ms cpu=295%
+pg bun r3 signin1 rps=13.05 p50=75.10ms p99=118.19ms cpu=114%
+pg bun r3 startup=656ms rss_start=89MB rss_after=203MB
+argon-sqlite blood r1 signin rps=108.21 p50=71.52ms p99=118.05ms cpu=225%
+argon-sqlite blood r1 signin1 rps=55.64 p50=16.42ms p99=65.07ms cpu=107%
+argon-sqlite blood r1 startup=56ms rss_start=31MB rss_after=123MB
+argon-sqlite node r1 signin rps=77.25 p50=103.45ms p99=156.20ms cpu=297%
+argon-sqlite node r1 signin1 rps=28.61 p50=34.94ms p99=46.60ms cpu=103%
+argon-sqlite node r1 startup=655ms rss_start=102MB rss_after=376MB
+argon-sqlite bun r1 signin rps=65.18 p50=112.86ms p99=271.31ms cpu=295%
+argon-sqlite bun r1 signin1 rps=27.28 p50=35.79ms p99=49.13ms cpu=122%
+argon-sqlite bun r1 startup=290ms rss_start=86MB rss_after=148MB
+argon-sqlite blood r2 signin rps=91.10 p50=84.56ms p99=141.38ms cpu=228%
+argon-sqlite blood r2 signin1 rps=57.56 p50=16.51ms p99=33.46ms cpu=113%
+argon-sqlite blood r2 startup=70ms rss_start=32MB rss_after=121MB
+argon-sqlite node r2 signin rps=56.00 p50=139.03ms p99=255.28ms cpu=297%
+argon-sqlite node r2 signin1 rps=25.49 p50=37.92ms p99=65.56ms cpu=109%
+argon-sqlite node r2 startup=652ms rss_start=105MB rss_after=366MB
+argon-sqlite bun r2 signin rps=69.37 p50=107.07ms p99=214.82ms cpu=294%
+argon-sqlite bun r2 signin1 rps=26.67 p50=35.97ms p99=54.49ms cpu=121%
+argon-sqlite bun r2 startup=380ms rss_start=85MB rss_after=135MB
+argon-sqlite blood r3 signin rps=84.84 p50=90.48ms p99=168.77ms cpu=228%
+argon-sqlite blood r3 signin1 rps=55.79 p50=16.93ms p99=28.71ms cpu=112%
+argon-sqlite blood r3 startup=106ms rss_start=31MB rss_after=120MB
+argon-sqlite node r3 signin rps=73.51 p50=104.84ms p99=179.39ms cpu=298%
+argon-sqlite node r3 signin1 rps=26.43 p50=36.86ms p99=51.53ms cpu=106%
+argon-sqlite node r3 startup=552ms rss_start=105MB rss_after=344MB
+argon-sqlite bun r3 signin rps=71.77 p50=105.21ms p99=259.17ms cpu=293%
+argon-sqlite bun r3 signin1 rps=25.62 p50=37.75ms p99=55.64ms cpu=124%
+argon-sqlite bun r3 startup=268ms rss_start=86MB rss_after=143MB
+# The hashes alone, on one core, microseconds each.
+blood argon2id 19MiB t2 14867 us
+blood scrypt 2^14 r16 p1 68323 us
+blood scrypt 2^15 r8 p3 203662 us
+blood argon2id 19MiB t2 14083 us
+blood scrypt 2^14 r16 p1 65034 us
+blood scrypt 2^15 r8 p3 208619 us
+blood argon2id 19MiB t2 13900 us
+blood scrypt 2^14 r16 p1 66724 us
+blood scrypt 2^15 r8 p3 201038 us
+node argon2id 19MiB t2 30631 us
+node scrypt 2^14 r16 p1 76042 us
+node scrypt 2^15 r8 p3 210217 us
+node argon2id 19MiB t2 27948 us
+node scrypt 2^14 r16 p1 69728 us
+node scrypt 2^15 r8 p3 202461 us
+node argon2id 19MiB t2 29462 us
+node scrypt 2^14 r16 p1 65999 us
+node scrypt 2^15 r8 p3 194515 us

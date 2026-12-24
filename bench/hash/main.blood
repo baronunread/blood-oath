@@ -1,0 +1,24 @@
+namespace h
+
+fn ms(what: str, from: u64, to: u64) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$what ${(to - from) / 30_000} us") }
+
+pub fn main() fails { std.crypto.ScryptError, std.crypto.Argon2Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let password = std.bytes.of_str("correct horse battery")
+        let salt = std.bytes.of_str("0123456789abcdef")
+        for _ in 0..3 {
+            let a = std.sys.Clock.now()
+            for _ in 0..30 { let _ = std.crypto.argon2id(password.view_of(), salt.view_of(), 19_456, 2, 1, 32)? }
+            let b = std.sys.Clock.now()
+            let theirs = std.crypto.ScryptParams.new(14, 16, 1)?
+            for _ in 0..30 { let _ = std.crypto.scrypt(password.view_of(), salt.view_of(), theirs, 64)? }
+            let c = std.sys.Clock.now()
+            let owasp = std.crypto.ScryptParams.owasp()
+            for _ in 0..30 { let _ = std.crypto.scrypt(password.view_of(), salt.view_of(), owasp, 64)? }
+            let d = std.sys.Clock.now()
+            ms("blood argon2id 19MiB t2", a, b)
+            ms("blood scrypt 2^14 r16 p1", b, c)
+            ms("blood scrypt 2^15 r8 p3", c, d)
+        }
+    }
+}

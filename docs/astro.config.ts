@@ -36,7 +36,7 @@ export default defineConfig({
           items: ["guides/protect", "guides/pages", "guides/account", "guides/letters", "guides/github", "guides/postgres", "guides/proxy"],
         },
         { label: "Look something up", items: ["reference/errors", "reference/routes", "reference/options"] },
-        { label: "Behind it", items: ["checked"] },
+        { label: "Behind it", items: ["checked", "speed"] },
       ],
     }),
   ],

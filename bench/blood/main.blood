@@ -1,0 +1,47 @@
+namespace app
+
+layer Letters: oath.Mailer needs { std.sys.Stdio } {
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } { std.sys.Stdio.eprintln("${mail.to} ${mail.text()}") }
+}
+
+layer Pages: http.Exchange needs { oath.Auth } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/plain", 1)?
+        b.add(.Get, "/me", 2)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match meta.route_id {
+            1 => http.Response.text(200, "hello"),
+            2 => me(req),
+            _ => http.unmatched_response(req) ?? http.Response.status(404),
+        })
+    }
+}
+
+fn me(req: http.Request) -> http.Response needs { oath.Auth } {
+    try {
+        let .Some(now) = oath.http.session(req)? else { return http.Response.status(401) }
+        http.Response.text(200, "hello ${now.user.email}")
+    } catch { _ => http.Response.status(500) }
+}
+
+fn run() needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let _ = oath.migrate()?
+    let config = oath.Config { origin: "http://localhost:3000" }
+    provide { std.Log.Null, Letters, oath.Github.None, oath.Auth.With(config), Pages } { oath.http.serve(3000, oath.http.Options {})? }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded, pg.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        if url == "" {
+            provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } { run()? }
+        } else {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { run()? }
+        }
+    }
+}
