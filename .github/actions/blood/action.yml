@@ -1,0 +1,19 @@
+name: Blood
+description: Installs the Blood release this repository is written for, and the packages it needs.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: "0.0.21"
+        SHA256: d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c
+      run: |
+        archive="blood-${VERSION}-linux-x86_64.tar.gz"
+        cd "${RUNNER_TEMP}"
+        curl -fsSL --retry 3 -o "${archive}" "https://github.com/anomalyco/blood/releases/download/v${VERSION}/${archive}"
+        echo "${SHA256}  ${archive}" | sha256sum -c
+        mkdir blood
+        tar xzf "${archive}" -C blood
+        echo "${RUNNER_TEMP}/blood" >> "${GITHUB_PATH}"
+    - shell: bash
+      run: blood pkg fetch

@@ -294,7 +294,7 @@ A person or a separate agent who didn't write the code should review each of the
 - **Timing:** compare known and unknown addresses over many requests. This finds large differences, not small ones.
 - **GitHub:** a fake GitHub in tests, then one manual run with a test OAuth app. Done on 24 December 2026: signing in made one account with the right numeric id and stored no token, and signing in again found the same account.
 - **Browser:** the example app in Chromium, Firefox and WebKit: sign up, confirm, sign in, reload, sign out, reset.
-- **CI:** only for publishing the client. The Blood tests run by hand on a Linux VM.
+- **CI:** every push runs the Blood tests on both databases, the models, the client and the example app in Chrome, Firefox and WebKit.
 
 ## 10. Order of work
 
@@ -363,7 +363,7 @@ The owner accepted every recommendation on 2026-12-24.
 | 5 | Link accounts with the same e-mail automatically | Never |
 | 6 | Blood version | v0.0.21. Upgrade only between steps |
 | 7 | Password hashing | Blood's Argon2id for now. An audit or an established native library before any real user |
-| 8 | Where Blood runs | A disposable Linux VM |
+| 8 | Where Blood runs | A disposable Linux VM, and GitHub's runners |
 | 9 | Licence | MIT |
 | 10 | Going public | With a finished website and a repo in good shape. Remaining blockers are stated openly |
 
