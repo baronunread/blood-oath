@@ -45,7 +45,7 @@ Date: 2026-12-24. Status: accepted, work has started. Decisions are in section 1
 | Atomic take and add | Single-use links and rate limits stay correct when requests race |
 | Session freshness | Sensitive actions need a recent sign-in |
 | Fixed error codes | Clients don't match on text |
-| A list of allowed redirect origins | Stops open redirects |
+| Checking redirect targets | Stops open redirects. The first version allows local paths only |
 | Fetch Metadata checks | Protects sign-in itself against cross-site requests |
 | Password length 8 to 128 | A sensible default; the upper limit also bounds hashing input |
 
@@ -178,7 +178,6 @@ Blood gives each package only the access you grant it. With separate packages, a
 let config = oath.Config {
     origin: "https://app.example.com"   // fixed here, never taken from the request
     base_path: "/api/auth"
-    trusted_origins: []
     proxy: .None                        // or the proxies we may believe
 }
 
@@ -312,7 +311,7 @@ A person or a separate agent who didn't write the code should review each of the
 8. **Races.** Two uses of one link, a sign-in during a password change, two GitHub callbacks, two unlinks that would leave no sign-in method.
 9. **GitHub sign-in.** State and PKCE tied to the browser, exact callback address, no redirects followed, numeric id as the identity, only the primary verified e-mail.
 10. **Same e-mail from GitHub and an existing user.** Refuse, and ask the person to sign in and link. Better Auth can link here in some cases; we don't.
-11. **Redirect targets.** Local paths or listed origins only. Try `//host`, backslashes and encoded forms.
+11. **Redirect targets.** Local paths only. Try `//host`, backslashes and encoded forms.
 12. **Logs and errors.** No tokens, passwords, hashes or full links. Remember that traps skip clean-up.
 13. **Dependencies.** Exact pins, the smallest access per package, and read every update before taking it.
 
