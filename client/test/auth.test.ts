@@ -170,3 +170,11 @@ check("the rest of the calls", (fake, auth) => Effect.gen(function*() {
   yield* auth.password.reset({ token: Redacted.make("good"), password })
   expect(yield* tag(auth)).toBe("SignedOut")
 }))
+
+check("every request that changes something carries JSON, as the server insists", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  yield* Effect.ignore(auth.sessions.revokeOthers)
+  yield* auth.signOut
+  const sent = fake.world.requests.filter((request) => /revoke-others|sign-out/.test(request.path))
+  expect(sent.map(({ body, type }) => [body, type?.split(";")[0]])).toEqual([["{}", "application/json"], ["{}", "application/json"]])
+}))

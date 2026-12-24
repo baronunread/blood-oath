@@ -175,7 +175,7 @@ export class Auth extends Context.Service<Auth, {
         email: (payload) => change(api.signIn.email({ payload }), signedIn),
         github: (payload) => tidy(api.signIn.github({ payload })).pipe(Effect.flatMap(({ url }) => browser.open(url))),
       },
-      signOut: change(api.sessions.signOut({}), signedOut),
+      signOut: change(api.sessions.signOut({ payload: {} }), signedOut),
       password: {
         forgot: (payload) => tidy(api.password.forgot({ payload })),
         reset: (payload) => change(api.password.reset({ payload }), signedOut),
@@ -188,7 +188,7 @@ export class Auth extends Context.Service<Auth, {
             const now = SubscriptionRef.getUnsafe(ref)
             return now._tag === "SignedIn" && now.current.session.id === payload.sessionId ? signedOut() : undefined
           }),
-        revokeOthers: tidy(api.sessions.revokeOthers({})).pipe(Effect.map(({ revoked }) => revoked)),
+        revokeOthers: tidy(api.sessions.revokeOthers({ payload: {} })).pipe(Effect.map(({ revoked }) => revoked)),
       },
       accounts: {
         list: tidy(api.accounts.list({})),

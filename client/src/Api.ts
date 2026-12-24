@@ -40,6 +40,8 @@ export class Current extends Schema.Class<Current>("blood-oath/Current")({
 const Secret = Schema.RedactedFromValue(Schema.String)
 const Done = HttpApiSchema.NoContent
 const SendTo = Schema.Struct({ url: Schema.String })
+/** The server takes only JSON, which a form on another site can't send. So even no input is `{}`. */
+const Nothing = Schema.Struct({})
 const Github = Schema.Struct({ redirectTo: Schema.optionalKey(Schema.String) })
 
 const post = [Errors.InvalidRequest, Errors.OriginNotAllowed, Errors.RateLimited, Errors.ServerError] as const
@@ -99,7 +101,7 @@ export class PasswordApi extends HttpApiGroup.make("password")
 export class SessionsApi extends HttpApiGroup.make("sessions")
   .add(
     HttpApiEndpoint.get("current", "/session", { success: Current, error: [...signedIn] }),
-    HttpApiEndpoint.post("signOut", "/sign-out", { success: Done, error: [...post] }),
+    HttpApiEndpoint.post("signOut", "/sign-out", { payload: Nothing, success: Done, error: [...post] }),
     HttpApiEndpoint.get("list", "/sessions", { success: Schema.Array(Session), error: [...signedIn] }),
     HttpApiEndpoint.post("revoke", "/sessions/revoke", {
       payload: Schema.Struct({ sessionId: Schema.String }),
@@ -107,6 +109,7 @@ export class SessionsApi extends HttpApiGroup.make("sessions")
       error: [...post, Errors.Unauthorized, Errors.SessionNotFound],
     }),
     HttpApiEndpoint.post("revokeOthers", "/sessions/revoke-others", {
+      payload: Nothing,
       success: Schema.Struct({ revoked: Schema.Int }),
       error: [...post, Errors.Unauthorized],
     }),
