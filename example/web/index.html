@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blood-oath example</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif }
+  body { max-width: 30rem; margin: 3rem auto; padding: 0 1rem }
+  form, section > ul { margin: 0 0 1.5rem }
+  label { display: block; margin: 0 0 .75rem }
+  input { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .5rem }
+  button { font: inherit; padding: .5rem 1rem; min-height: 2.75rem }
+  li { margin: 0 0 .5rem }
+  [hidden] { display: none }
+</style>
+<h1>blood-oath example</h1>
+<p id="said" role="status">Loading</p>
+
+<main id="signed-out" hidden>
+  <form id="sign-in">
+    <h2>Sign in</h2>
+    <label>E-mail <input name="email" type="email" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button>Sign in</button>
+  </form>
+  <p><button id="github">Sign in with GitHub</button></p>
+  <form id="sign-up">
+    <h2>Sign up</h2>
+    <label>Name <input name="name" autocomplete="name"></label>
+    <label>E-mail <input name="email" type="email" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
+    <button>Sign up</button>
+  </form>
+  <form id="forgot">
+    <h2>Forgot your password?</h2>
+    <label>E-mail <input name="email" type="email" autocomplete="username" required></label>
+    <button>Send a link</button>
+  </form>
+</main>
+
+<form id="confirm" hidden>
+  <h2>Confirm your address</h2>
+  <label>The password you chose <input name="password" type="password" autocomplete="current-password" required></label>
+  <button>Confirm</button>
+</form>
+
+<form id="reset" hidden>
+  <h2>Choose a new password</h2>
+  <label>New password <input name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
+  <button>Save</button>
+</form>
+
+<main id="signed-in" hidden>
+  <p id="note"></p>
+  <section>
+    <h2>Where you are signed in</h2>
+    <ul id="sessions"></ul>
+    <button id="end-others">End the others</button>
+  </section>
+  <form id="change">
+    <h2>Change your password</h2>
+    <label>Current password <input name="currentPassword" type="password" autocomplete="current-password" required></label>
+    <label>New password <input name="newPassword" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
+    <button>Change</button>
+  </form>
+  <p><button id="add-github">Add GitHub</button></p>
+  <button id="sign-out">Sign out</button>
+</main>
+<script type="module" src="/app.js"></script>
+</html>

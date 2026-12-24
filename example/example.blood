@@ -1,0 +1,76 @@
+/// A whole app: a few pages, one private note per user, and `oath` for everything else.
+namespace example
+
+const PORT: u16 = 3000
+
+fn config() -> oath.Config { oath.Config { origin: "http://localhost:$PORT" } }
+
+/// Without these two, `/sign-in/github` answers that it is not set up.
+fn github() -> oath.github.Config needs { std.sys.Env } {
+    oath.github.Config { client_id: std.sys.Env.var("GITHUB_CLIENT_ID") ?? "", client_secret: std.Redacted.new(std.sys.Env.var("GITHUB_CLIENT_SECRET") ?? "") }
+}
+
+/// Prints letters instead of sending them. A real app puts them in a queue here.
+layer Terminal: oath.Mailer needs { std.sys.Stdio } {
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        std.sys.Stdio.eprintln("--- to ${mail.to}: ${mail.subject()}\n${mail.text()}---")
+    }
+}
+
+/// The pages. `/`, `/confirm` and `/reset` are the same file; its script looks at the address.
+layer Pages(html: str, script: str): http.Exchange needs { oath.Auth, sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/confirm", 2)?
+        b.add(.Get, "/reset", 3)?
+        b.add(.Get, "/app.js", 4)?
+        b.add(.Get, "/note", 5)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match meta.route_id {
+            1 | 2 | 3 => http.Response.text(200, html.clone()).with_content_type("text/html; charset=utf-8")
+            4 => http.Response.text(200, script.clone()).with_content_type("text/javascript; charset=utf-8")
+            5 => note(req)
+            _ => http.unmatched_response(req) ?? http.Response.status(404)
+        })
+    }
+
+    /// The page may load only its own files, and nobody may frame it.
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'") ?? ()
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+        head.headers.set("Referrer-Policy", "no-referrer") ?? ()
+    }
+}
+
+@derive(sql.Row)
+struct Visits { count: i64 }
+
+/// A page only the signed-in user sees.
+fn note(req: http.Request) -> http.Response needs { oath.Auth, sql.Db } {
+    try {
+        let .Some(now) = oath.http.session(req)? else { return http.Response.status(401) }
+        let visits = sql"INSERT INTO visits(user_id, count) VALUES(${now.user.id}, 1) ON CONFLICT(user_id) DO UPDATE SET count = visits.count + 1 RETURNING count".returning_one<Visits>()?.count
+        http.Response.text(200, "Only ${now.user.email} can read this. Read $visits times.").with_header("Cache-Control", "no-store")
+    } catch { _ => http.Response.status(500) }
+}
+
+/// The app's tables first, then oath's from version 100.
+fn migrations() -> Vec<sql.Migration> {
+    let all = [sql.Migration { version: 1, name: "visits", up: "CREATE TABLE visits(user_id TEXT PRIMARY KEY, count BIGINT NOT NULL)" }]
+    for m in move oath.migrations(100) { all.push(m) }
+    all
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("example.db", sql.sqlite.OpenOptions {}), http.DnsLookup } {
+        let html = std.sys.Fs.read_text("example/web/index.html")?
+        let script = std.sys.Fs.read_text("example/web/dist/app.js")?
+        let _ = sql.migrate(migrations())?
+        provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Auth.With(config()), Pages(html, script) } {
+            std.sys.Stdio.eprintln("http://localhost:$PORT")
+            oath.http.serve(PORT)?
+        }
+    }
+}
