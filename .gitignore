@@ -4,3 +4,8 @@
 node_modules/
 dist/
 *.db*
+.astro/
+bench/**/package.lock
+bench/**/package-lock.json
+bench/blood/server
+bench/hash/hash

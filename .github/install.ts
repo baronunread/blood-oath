@@ -1,4 +1,5 @@
-// Follows the README's "Install" in an empty folder, then signs someone up.
+// Follows the README's "Install" in an empty folder, then signs someone up. Also builds the app of the guide
+// in docs/ from its own package file.
 // The only change: the packages come from the commit that is checked out here.
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -14,13 +15,17 @@ const block = (start: string) => {
 }
 const commit = (await $`git -C ${repo} rev-parse HEAD`.text()).trim()
 const here = `url: "file://${repo}", rev: "${commit}"`
-const manifest = block("Package {").replaceAll(`url: "https://github.com/baronunread/blood-oath.git", branch: "main"`, here)
-if (manifest.split(here).length !== 3) throw new Error("the README names its source in another way than this script expects")
-
-const app = await mkdtemp(join(tmpdir(), "app-"))
-await Bun.write(join(app, "package.blood"), manifest)
-await Bun.write(join(app, "main.blood"), block("namespace app"))
-await $`blood pkg lock && blood build app.main -o server`.cwd(app).env({ ...process.env, BLOOD_PKG_ALLOW_LOCAL: "1" })
+const build = async (name: string, manifest: string, main: string) => {
+  const text = manifest.replaceAll(`url: "https://github.com/baronunread/blood-oath.git", branch: "main"`, here)
+  if (!text.includes(here) || text.includes("github.com/baronunread")) throw new Error(`the package file of ${name} names its source in another way than this script expects`)
+  const folder = await mkdtemp(join(tmpdir(), `${name}-`))
+  await Bun.write(join(folder, "package.blood"), text)
+  await Bun.write(join(folder, "main.blood"), main)
+  await $`blood pkg lock && blood build ${name}.main -o server`.cwd(folder).env({ ...process.env, BLOOD_PKG_ALLOW_LOCAL: "1" })
+  return folder
+}
+await build("guide", await Bun.file(join(repo, "docs/src/snippets/package.blood.txt")).text(), await Bun.file(join(repo, "docs/guide/guide.blood")).text())
+const app = await build("app", block("Package {"), block("namespace app"))
 
 const origin = "http://localhost:3000"
 const start = () => Bun.spawn(["./server"], { cwd: app, stderr: Bun.file(join(app, "log")), stdout: "ignore" })

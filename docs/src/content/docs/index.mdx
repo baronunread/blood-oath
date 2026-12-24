@@ -1,0 +1,35 @@
+---
+title: blood-oath
+description: Accounts and sign-in for apps written in Blood. What it does, what it is made of, and whether you should use it.
+---
+
+Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth. You add it to your app, and the accounts are in your own database.
+
+:::danger[Not for real users]
+Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
+:::
+
+New here? [Get started](/start/) goes from an empty folder to a signed-in user.
+
+## What it does
+
+- Sign up with e-mail and password, confirm the address, sign in, sign out.
+- Forgot, reset and change password.
+- Show people where they are signed in, and let them end one session or all the others.
+- Sign in with GitHub, and add or remove GitHub on an account.
+- Make people wait longer after each wrong password, without letting a stranger lock someone out.
+- Write to the owner when their password or a way to sign in changes.
+- Work with SQLite and PostgreSQL, next to your own tables.
+
+There is no e-mail change, account deletion, two-factor sign-in, passkeys or organizations yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
+
+## What it is made of
+
+| Package | What it is | Where |
+|---|---|---|
+| `oath` | The rules and the tables. Knows nothing about HTTP | Your server |
+| `oath.http` | Routes, cookies and cross-site checks for Blood's HTTP server | Your server |
+| `oath.github` | The three requests to GitHub. Leave it out if you don't need it | Your server |
+| `blood-oath` on npm | A client for your pages, written for [Effect](https://effect.website) | The browser |
+
+Blood makes you say what each package may reach. `oath`, which holds the passwords, gets the clock and random numbers, and no network or files.

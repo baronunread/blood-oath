@@ -1,0 +1,48 @@
+---
+title: Add GitHub
+description: Let people sign up and sign in with their GitHub account.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import { blood, ts } from "../../../code.ts"
+
+<Steps>
+
+1. Make an OAuth app at [github.com/settings/developers](https://github.com/settings/developers). Its callback address is your origin and `/api/auth/callback/github`:
+
+   ```text
+   http://localhost:3000/api/auth/callback/github
+   ```
+
+   You need one app for development and another for each real address.
+
+2. Add the package to `deps` in `package.blood`, then run `blood pkg lock`.
+
+   ```blood
+   Dep { name: "oath.github", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.github" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   ```
+
+3. Read the id and the secret from the environment.
+
+   <Code code={blood("github")} lang="blood" />
+
+4. In `main`, add `http.DnsLookup` to the outer `provide`. In the inner one, take these two in place of `oath.Github.None`:
+
+   ```blood
+   http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github())
+   ```
+
+5. Put a button on your page that runs this:
+
+   <Code code={ts("github")} lang="ts" />
+
+</Steps>
+
+Without the id, everything else works and the button gets `GithubNotConfigured`.
+
+## What to know
+
+- **It never joins accounts by e-mail address.** If the address already has an account here, the person gets `EmailTaken`. They sign in as usual, then add GitHub on their [settings page](/guides/account/).
+- It needs a primary, verified address at GitHub.
+- It asks for `user:email` and nothing else, and doesn't keep GitHub's token.
+- `redirectTo` has to be a path in your app. Anything else is refused.
+- Use `http.ClientFetch`, as above. A client that follows redirects could carry your secret to another host.

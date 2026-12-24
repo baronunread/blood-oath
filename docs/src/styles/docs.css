@@ -1,0 +1,33 @@
+:root {
+  --sl-font: "Geist Variable";
+  --sl-font-mono: "Geist Mono Variable";
+  --sl-color-white: #ece4d8;
+  --sl-color-gray-1: #ece4d8;
+  --sl-color-gray-2: #cfc5b9;
+  --sl-color-gray-3: #a89d92;
+  --sl-color-gray-4: #6b5f58;
+  --sl-color-gray-5: #2b1f1f;
+  --sl-color-gray-6: #1b1313;
+  --sl-color-black: #0b0808;
+  --sl-color-accent-low: #3a0a12;
+  --sl-color-accent: #d3132f;
+  --sl-color-accent-high: #ff8a94;
+  --sl-color-text-invert: #0b0808;
+  --sl-color-bg-nav: #0b0808;
+  --sl-color-bg-sidebar: #0b0808;
+  --sl-content-width: 46rem;
+  --sl-text-h1: 2.75rem;
+  --sl-text-h2: 1.625rem;
+  --sl-text-h3: 1.25rem;
+}
+.site-title { font-family: "Pirata One", var(--__sl-font); font-size: 1.75rem; font-weight: 400; color: #ece4d8; }
+.content-panel h1 { font-family: "Pirata One", var(--__sl-font); font-weight: 400; letter-spacing: 0.005em; }
+.sl-markdown-content :is(h2, h3) { font-weight: 550; }
+.sl-markdown-content a:not(:where(.not-content *)) { color: #ece4d8; text-decoration-color: #d3132f; text-underline-offset: 4px; }
+.sl-markdown-content a:not(:where(.not-content *)):hover { color: #ff8a94; }
+::selection { background: #d3132f; color: #fff; }
+.sidebar-content a[aria-current="page"], .sidebar-content a[aria-current="page"]:is(:hover, :focus) { background: #5c0914; color: #ece4d8; }
+.starlight-aside--danger { --sl-color-asides-text-accent: #ff8a94; --sl-color-asides-border: #d3132f; background: #24090e; }
+.social-icons a { color: #a89d92; }
+.social-icons a:hover { color: #ece4d8; }
+.social-icons::after { content: none; }

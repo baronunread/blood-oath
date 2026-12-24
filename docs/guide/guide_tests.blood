@@ -1,0 +1,37 @@
+namespace guide
+
+const HOME: str = "https://app.example.com"
+
+fn ask(move r: http.TestReq, cookie: str, origin: str = HOME) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(r.header("Content-Type", "application/json").header("Origin", origin).header("Cookie", cookie))
+}
+fn text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+test "one note for each user, and letters that wait in a table" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = oath.migrate()?
+        let _ = sql.migrate(tables())?
+        provide { Queue, oath.Github.None, oath.Auth.With(oath.Config { origin: HOME }), std.Log.Null } {
+            provide { Pages } { provide { oath.http.Mount.At("/api/auth") } {
+                assert http.call_exchange(http.TestReq.get("/note")).status == 401
+                assert ask(http.TestReq.post("/note").body_text("{\"text\":\"mine\"}"), "").status == 401
+
+                assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
+                assert sql"SELECT recipient FROM letters".scalar<str>()? == "ada@example.com"
+                let letter = sql"SELECT body FROM letters".scalar<str>()?
+                let at = (letter.find("#token=") ?? 0) + 7
+                let token = letter[at..at + oath.token.CHARS].clone()
+                let made = ask(http.TestReq.post("/api/auth/sign-up/confirm").body_text("{\"token\":\"$token\",\"password\":\"correct horse\"}"), "")
+                assert made.status == 200
+                let set = made.header("Set-Cookie") ?? ""
+                let cookie = set[..set.find(";") ?? 0]
+
+                assert ask(http.TestReq.post("/note").body_text("{\"text\":\"mine\"}"), cookie, "https://elsewhere.example").status == 403
+                assert ask(http.TestReq.post("/note").body_text("mine"), cookie).status == 400
+                assert text(ask(http.TestReq.get("/note"), cookie)) == ""
+                assert ask(http.TestReq.post("/note").body_text("{\"text\":\"mine\"}"), cookie).status == 204
+                assert text(ask(http.TestReq.get("/note"), cookie)) == "mine"
+            } }
+        }
+    }
+}

@@ -1,0 +1,74 @@
+---
+title: Use your own pages
+description: Sign-in, sign-up and reset pages with the browser client.
+---
+import { Code } from "@astrojs/starlight/components"
+import { ts } from "../../../code.ts"
+import html from "../../../snippets/sign-in.html?raw"
+
+blood-oath has no pages of its own. You make them, and the client talks to the server.
+
+```sh
+bun add blood-oath effect
+```
+
+The client is written for [Effect](https://effect.website) 4: every call says how it can fail, and passwords can't end up in a log by accident. Build it once, for the whole page:
+
+<Code code={`import { Auth, Browser } from "blood-oath"
+import { Effect, Layer, ManagedRuntime, Option, Redacted, Stream } from "effect"
+
+${ts("runtime")}`} lang="ts" />
+
+If the routes are not under `/api/auth`, use `Auth.layer({ basePath: "/elsewhere" })`.
+
+## Sign in
+
+<Code code={ts("sign-in")} lang="ts" />
+
+<Code code={html} lang="html" title="sign-in.html" />
+
+<Code code={ts("sign-in-form")} lang="ts" />
+
+The `autocomplete` values are what password managers look for.
+
+## Sign up
+
+Two steps. The first sends a letter:
+
+<Code code={ts("sign-up")} lang="ts" />
+
+The answer is the same when the address already has an account, so say the same thing. Its owner gets a letter about it.
+
+The link in the letter opens your `/confirm` page. There the person types their password again:
+
+<Code code={ts("confirm")} lang="ts" />
+
+**Why again?** Anyone can sign up with your address. If the link alone were enough, one click would open an account whose password a stranger knows.
+
+## Forgot the password
+
+`forgot` sends a letter with a link to your `/reset` page. `reset` sets the new password and ends every session. Then the person signs in.
+
+<Code code={ts("forgot")} lang="ts" />
+
+This is also how somebody who signed up with GitHub gets a password.
+
+## Who is signed in
+
+<Code code={ts("changes")} lang="ts" />
+
+- `Unknown` means the first request failed. It doesn't mean signed out.
+- Tabs keep each other up to date.
+- A page can't read the session cookie, and doesn't need to.
+
+To sign out, run `Auth.use((auth) => auth.signOut)`.
+
+## Pages you need
+
+| Address | For | Change it with |
+|---|---|---|
+| `/confirm` | The link in the sign-up letter | `confirm_path` |
+| `/reset` | The link in the reset letter | `reset_path` |
+| `/` | GitHub sign-in that failed, as `/?error=...` | `error_path` |
+
+[The example](https://github.com/baronunread/blood-oath/tree/main/example) has all of them in one file.

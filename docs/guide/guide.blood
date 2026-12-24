@@ -1,0 +1,96 @@
+/// A small app that keeps one note per user. The pages of the guide quote the parts between the
+/// `#region` lines.
+namespace guide
+
+// #region tables
+fn tables() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(user_id TEXT PRIMARY KEY REFERENCES oath_users(id) ON DELETE CASCADE, text TEXT NOT NULL)" },
+        sql.Migration { version: 2, name: "letters", up: "CREATE TABLE letters(id TEXT PRIMARY KEY, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL)" },
+    ]
+}
+// #endregion
+
+// #region pages
+layer Pages: http.Exchange needs { oath.Auth, sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/note", 1)?
+        b.add(.Post, "/note", 2)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match meta.route_id {
+            1 => read_note(req)
+            2 => save_note(req)
+            _ => http.unmatched_response(req) ?? http.Response.status(404)
+        })
+    }
+}
+// #endregion
+
+// #region read
+@derive(sql.Row)
+struct Note { text: str }
+
+fn read_note(req: http.Request) -> http.Response needs { oath.Auth, sql.Db } {
+    try {
+        let .Some(now) = oath.http.session(req)? else { return http.Response.status(401) }
+        let note = sql"SELECT text FROM notes WHERE user_id = ${now.user.id}".query_opt<Note>()?
+        let text = match note { .Some(n) => n.text, .None => "" }
+        http.Response.text(200, text).with_header("Cache-Control", "no-store")
+    } catch { _ => http.Response.status(500) }
+}
+// #endregion
+
+// #region save
+@derive(std.Json)
+struct NewNote { text: str }
+
+fn save_note(req: http.Request) -> http.Response needs { oath.Auth, sql.Db } {
+    if !oath.http.from_our_pages(req) { return http.Response.status(403) }
+    let new = try { std.json.decode_bytes<NewNote>(req.body_bytes())? } catch { _ => return http.Response.status(400) }
+    try {
+        let .Some(now) = oath.http.session(req)? else { return http.Response.status(401) }
+        let _ = sql"INSERT INTO notes(user_id, text) VALUES(${now.user.id}, ${new.text}) ON CONFLICT(user_id) DO UPDATE SET text = excluded.text".exec()?
+        http.Response.status(204)
+    } catch { _ => http.Response.status(500) }
+}
+// #endregion
+
+// #region queue
+/// Writes the letter down and returns. Something else sends it.
+layer Queue: oath.Mailer needs { sql.Db, std.sys.Random } {
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        try {
+            let id = oath.token.generate()?
+            let _ = sql"INSERT INTO letters(id, recipient, subject, body) VALUES($id, ${mail.to}, ${mail.subject()}, ${mail.text()})".exec()?
+        } catch { _ => fail .Refused }
+    }
+}
+// #endregion
+
+// #region github
+fn github() -> oath.github.Config needs { std.sys.Env } {
+    oath.github.Config {
+        client_id: std.sys.Env.var("GITHUB_CLIENT_ID") ?? ""
+        client_secret: std.Redacted.new(std.sys.Env.var("GITHUB_CLIENT_SECRET") ?? "")
+    }
+}
+// #endregion
+
+// #region main
+pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, pg.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("PG_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = oath.migrate()?
+            let _ = sql.migrate(tables())?
+            let config = oath.Config { origin: "https://app.example.com" }
+            provide { Queue, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Auth.With(config), Pages } {
+                oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+            }
+        }
+    }
+}
+// #endregion

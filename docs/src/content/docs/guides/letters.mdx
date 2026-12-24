@@ -1,0 +1,36 @@
+---
+title: Send real letters
+description: Hand letters to a queue, so that sign-up stays fast and tells strangers nothing.
+---
+import { Code } from "@astrojs/starlight/components"
+import { blood } from "../../../code.ts"
+
+blood-oath writes the letters, and your app sends them. It gives each one to your `oath.Mailer`, which has a single function.
+
+**Write it down and return.** Don't send it there and then. An address with an account would take longer to answer than one without, and anyone could tell them apart.
+
+<Code code={blood("queue")} lang="blood" />
+
+It uses the `letters` table from [Protect a page](/guides/protect/#your-own-tables). Provide it in `main` in place of the one that prints:
+
+```blood
+provide { Queue, oath.Github.None, oath.Auth.With(config), Pages } {
+```
+
+Something else then reads the table, sends each letter and deletes its row: a small program next to your app, or a thread in it. blood-oath has no sender for you yet. [That is planned](https://github.com/baronunread/blood-oath/issues/4).
+
+- **Delete the row** once the letter is sent. It has a link that works for 30 minutes, and the only copy of it: in blood-oath's own tables there is just a hash.
+- **Never log `mail.text()`**, for the same reason.
+- If `send` fails, sign-up answers `ServerError`. The other letters are dropped without telling the person, so log it yourself.
+
+## The letters
+
+| Letter | When |
+|---|---|
+| `ConfirmSignUp` | Somebody signed up. Has a link |
+| `AlreadyRegistered` | Somebody signed up with an address that has an account |
+| `ResetPassword` | Somebody forgot their password. Has a link |
+| `PasswordChanged` | After a change or a reset |
+| `SignInAdded`, `SignInRemoved` | GitHub or a password was added or removed |
+
+`mail.subject()` and `mail.text()` are in plain English. For your own words, match on `mail.letter` instead.

@@ -1,0 +1,68 @@
+---
+title: Routes and cookies
+description: Every route under /api/auth, what it needs and what it answers, for when you don't use the client.
+---
+
+The [client](/guides/pages/) calls these for you. [The contract](https://github.com/baronunread/blood-oath/blob/main/client/CONTRACT.md) has every detail.
+
+## Routes
+
+All are under `/api/auth`. Change that with `oath.http.Options.path`.
+
+| Route | Send | Get |
+|---|---|---|
+| `POST /sign-up/email` | `email`, `password`, `name?` | 204, and a letter |
+| `POST /sign-up/confirm` | `token`, `password` | The user and session. Signs in |
+| `POST /sign-in/email` | `email`, `password` | The user and session |
+| `POST /sign-in/github` | `redirectTo?` | A `url` to send the person to |
+| `POST /sign-out` | | 204, also when nobody was signed in |
+| `GET /session` | | The user and session, or 401 |
+| `POST /password/forgot` | `email` | 204, and a letter |
+| `POST /password/reset` | `token`, `password` | 204. Ends every session |
+| `POST /password/change` (fresh) | `currentPassword`, `newPassword` | The user and session. Ends the others |
+| `GET /sessions` | | A list of sessions |
+| `POST /sessions/revoke` | `sessionId` | 204 |
+| `POST /sessions/revoke-others` | | How many were `revoked` |
+| `GET /accounts` | | A list of ways to sign in |
+| `POST /accounts/link/github` (fresh) | `redirectTo?` | A `url` to send the person to |
+| `POST /accounts/unlink` (fresh) | `provider`: `password` or `github` | 204 |
+| `GET /callback/github` | | For GitHub only |
+
+"Fresh" means a sign-in from the last 15 minutes. Errors are on [their own page](/reference/errors/).
+
+## Rules for every POST
+
+- `Content-Type: application/json`, and at least `{}` as the body.
+- `Origin` has to be exactly `oath.Config.origin`. Browsers add it. With `curl` you do.
+- There are no CORS headers, so only your own pages can call these.
+
+## Shapes
+
+```ts
+type User = { id: string; email: string; name: string | null; image: string | null; createdAt: number; updatedAt: number }
+
+type Session = {
+  id: string // safe to show, it opens nothing
+  userId: string
+  userAgent: string | null
+  createdAt: number
+  signedInAt: number
+  lastSeenAt: number
+  idleExpiresAt: number // 7 days after the last use
+  expiresAt: number // 30 days after sign-in
+}
+
+type Account = { id: string; provider: "password" | "github"; createdAt: number; updatedAt: number }
+```
+
+Times are milliseconds since 1970. The client turns them into Effect's `DateTime`.
+
+## Cookies
+
+| Cookie | For | Lasts |
+|---|---|---|
+| `__Host-blood_oath_session` | The session. A random token, of which the database has only a hash | 30 days |
+| `__Host-blood_oath_browser` | Says that this browser has signed in before. It opens nothing | 180 days |
+| `__Host-blood_oath_oauth` | Ties a GitHub sign-in to this browser | 10 minutes |
+
+All are `HttpOnly`, `Secure` and `SameSite=Lax`. On `http://localhost` they have no `__Host-` and no `Secure`.

@@ -1,0 +1,39 @@
+---
+title: Set up a proxy
+description: Tell blood-oath who is calling, so that one computer can't wear it out.
+---
+
+Blood's HTTP server doesn't tell a handler which address a request came from, and it stops accepting anyone at about 11,000 open connections. Put a proxy in front. It writes the caller's address in a header, and you name that header:
+
+```blood
+oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+```
+
+Each address then gets 60 auth requests at once, and one a second after that. The rest are answered with `RateLimited`.
+
+## Two rules
+
+- **The proxy has to replace the header, not add to it.** Otherwise people choose their own address. `X-Forwarded-For` is usually added to, so don't use it.
+- **Nobody may reach the server around the proxy.** Block its port in the firewall.
+
+## The header for your proxy
+
+| Proxy | Header | Set it with |
+|---|---|---|
+| Cloudflare | `CF-Connecting-IP` | Nothing, it is always there |
+| Caddy | `X-Real-IP` | `header_up X-Real-IP {remote_host}` in `reverse_proxy` |
+| nginx | `X-Real-IP` | `proxy_set_header X-Real-IP $remote_addr;` |
+
+With Caddy or nginx behind Cloudflare, use Cloudflare's header, and let only Cloudflare reach them.
+
+## The address people use
+
+`origin` is the public address, not the one behind the proxy:
+
+```blood
+let config = oath.Config { origin: "https://app.example.com" }
+```
+
+- It has to match what is in the address bar. Requests from any other address get `OriginNotAllowed`.
+- It has to be `https://`, except for `http://localhost`.
+- With `https://`, cookies are `Secure` and work for that host only.

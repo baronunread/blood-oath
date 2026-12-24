@@ -81,7 +81,43 @@ jobs:
             example/web/dist
           retention-days: 1
 
+  # The guide. Its Blood code is compiled and run by `blood test`, its browser code is checked here.
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run typecheck
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: docs/dist
+
+  # https://oath.bloodpkgs.org
+  publish-docs:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [blood, install, docs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
   # The two files from the README's "Install", as an app outside this repository.
+  # And the app of the guide.
   install:
     runs-on: ubuntu-latest
     timeout-minutes: 10

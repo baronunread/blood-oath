@@ -1,0 +1,25 @@
+---
+title: Before you rely on it
+description: The limits of blood-oath and of Blood itself, and what you have to do about them.
+---
+
+**Don't use it for real users yet.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. [The list of what stops production use](https://github.com/baronunread/blood-oath/issues/15).
+
+## What you have to do
+
+- **Put it behind a proxy** and set `client_header`. Without it one computer can use up every thread, try one password on many addresses, or send many letters. [How](/guides/proxy/).
+- **Queue the letters.** Sending them during the request tells strangers which addresses have an account. [How](/guides/letters/).
+- **Check `from_our_pages`** in every handler of yours that changes something. [Why](/guides/protect/#change-something).
+
+## What to expect
+
+- **A stolen cookie is powerful for 15 minutes after sign-in.** Its thief can remove one of two ways to sign in. The owner gets a letter, and a password reset lets them back in and ends the thief's session.
+- **A stranger can stop someone from signing up.** The limit on letters to one mailbox is shared by everyone who asks. They would have to keep asking, and GitHub sign-up still works.
+- **Two people in one browser:** it remembers only the one who signed in last. While somebody is guessing the other's password, the other has to wait like a stranger.
+- **A user has at most 100 sessions.** A new one ends the one unused for longest.
+- **One origin per server.** `https://app.example.com` and `https://www.example.com` can't share one.
+
+## On SQLite
+
+- After a power cut, a session ended just before may be back.
+- Avoid failed transactions on a big file. After a rollback, Blood's SQLite can read a whole table and its index again before the next write to it. With 420 MB that took 0.4 seconds in a small test, and we saw 3 seconds in ours. [Reported to Blood](https://github.com/anomalyco/blood/issues/3785).

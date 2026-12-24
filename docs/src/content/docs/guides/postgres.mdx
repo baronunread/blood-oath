@@ -1,0 +1,27 @@
+---
+title: Use PostgreSQL
+description: Swap SQLite for PostgreSQL. The tables and the rules are the same.
+---
+import { Code } from "@astrojs/starlight/components"
+import { blood } from "../../../code.ts"
+import manifest from "../../../snippets/package.blood.txt?raw"
+
+In `package.blood`, replace the two lines about `sql.sqlite` with these. The first goes in `deps`, the second in `grants`:
+
+```blood
+Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+```
+
+Then open a pool in `main`. This one has GitHub and a proxy too:
+
+<Code code={blood("main")} lang="blood" title="main.blood" mark={["sql.pg.Pool.open_url", "sql.pg.Pooled(pool)", "pool.close()", "pg.Error"]} />
+
+`PG_URL` looks like `postgres://user:password@host:5432/app`.
+
+- `oath.migrate()` is safe when several servers start at once. They take turns.
+- Several servers can share one database. Sessions and waiting times are in it, so they count for all of them. The limit for each client address is not: every server counts its own.
+
+## The whole package file
+
+<Code code={manifest} lang="blood" title="package.blood" />

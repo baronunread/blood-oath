@@ -1,0 +1,34 @@
+---
+title: Make a settings page
+description: Let people see their sessions, change their password, and add or remove GitHub.
+---
+import { Code } from "@astrojs/starlight/components"
+import { ts } from "../../../code.ts"
+
+This uses the client and the runtime from [your own pages](/guides/pages/).
+
+## Where you are signed in
+
+<Code code={ts("sessions")} lang="ts" />
+
+An ended session stops working at once. If it is the one of this page, the client's state turns into `SignedOut`.
+
+## Change the password
+
+<Code code={ts("password")} lang="ts" />
+
+It needs a sign-in from the last 15 minutes. It ends all other sessions, and the owner gets a letter.
+
+## Ways to sign in
+
+<Code code={ts("accounts")} lang="ts" />
+
+- Adding and removing need a sign-in from the last 15 minutes too.
+- The last way to sign in can't be removed.
+- GitHub can be added only when its primary address is the user's own. Otherwise somebody with a stolen session could add a GitHub account of theirs.
+- Open sessions stay when a way to sign in is removed.
+- `addGithub` leaves the page, and comes back to `redirectTo`.
+
+## When the sign-in is too old
+
+These calls then fail with `FreshSignInRequired`. Ask for the password, call `signIn.email`, and try again. For somebody without a password, `signIn.github` does the same.

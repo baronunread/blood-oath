@@ -1,0 +1,38 @@
+---
+title: Options
+description: Everything you can set on the server, with its default.
+---
+
+## `oath.Config`
+
+Goes into `oath.Auth.With(config)`. Only `origin` is required.
+
+| Field | Default | What it is |
+|---|---|---|
+| `origin` | | Where people reach your app, such as `https://app.example.com` |
+| `confirm_path` | `/confirm` | Your page for the link in the sign-up letter |
+| `reset_path` | `/reset` | Your page for the link in the reset letter |
+| `error_path` | `/` | Gets `?error=...` when GitHub sign-in fails |
+| `hash` | 19 MiB, 2 rounds | How hard a password is to guess from a stolen database (Argon2id). After you raise it, each password is hashed again when its owner signs in |
+| `hashes_at_once` | 2 | Each takes the memory in `hash` |
+
+## `oath.http.Options`
+
+Goes into `oath.http.serve(port, options)`.
+
+| Field | Default | What it is |
+|---|---|---|
+| `client_header` | None | The header with the caller's address. **[Set it](/guides/proxy/)** |
+| `path` | `/api/auth` | Where the routes are. Tell the client too, with `basePath` |
+| `threads` | 4 | Auth requests answered at the same time. Your own pages don't wait for them |
+| `http` | Blood's own | `http.ServeOptions`, for the server itself |
+
+`oath.http.serve_with` is for an app that has worker routes, event streams or a ticker of its own.
+
+## `oath.github.Config`
+
+Goes into `oath.github.Live(config)`. It has `client_id` and `client_secret`. An empty id turns GitHub off.
+
+## `oath.Auth`
+
+The routes use this service, and so can your own code. For example, `oath.Auth.current(token)` for something that isn't HTTP. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).

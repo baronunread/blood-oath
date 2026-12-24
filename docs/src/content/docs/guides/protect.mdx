@@ -1,0 +1,51 @@
+---
+title: Protect a page
+description: Find out who is asking, show them only what is theirs, and refuse changes that come from other sites.
+---
+import { Code } from "@astrojs/starlight/components"
+import { blood } from "../../../code.ts"
+
+`oath.http.session(req)` reads the cookie and answers with the user and their session, or with nothing. It asks the database every time, so a session that was ended stops working at once.
+
+## Show something
+
+<Code code={blood("read")} lang="blood" />
+
+- `now.user` has `id`, `email`, `name` and `image`.
+- Use `now.user.id` in your tables. Never take a user's id from the request.
+- `Cache-Control: no-store` keeps private pages out of caches.
+
+## Change something
+
+<Code code={blood("save")} lang="blood" mark={["oath.http.from_our_pages(req)"]} />
+
+`from_our_pages` comes first. Another site can make a browser send you a request with your user's cookie. It can't send JSON with your address as the `Origin`, and that is what `from_our_pages` asks for. The auth routes check it themselves, but yours have to do it too.
+
+So your page has to send JSON:
+
+```ts
+fetch("/note", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ text }),
+})
+```
+
+## Your own tables
+
+<Code code={blood("tables")} lang="blood" />
+
+Call `oath.migrate()` first, then `sql.migrate(tables())`. Then your tables can refer to `oath_users`. blood-oath keeps a list of its own, so number yours as you like.
+
+Your app now uses `sql` itself. In `package.blood`, add the first line to `deps` and take the second out of `grants`:
+
+```blood
+Dep { name: "sql", source: .Blood, caps: [.Clock] }
+Grant { via: ["oath", "sql"], caps: [.Clock] }
+```
+
+## The routes
+
+<Code code={blood("pages")} lang="blood" />
+
+Route ids are yours to choose, up to `0x4F41_0000`. From there up they are ours, and Blood refuses to start on a clash.

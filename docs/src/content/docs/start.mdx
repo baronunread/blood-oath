@@ -1,0 +1,65 @@
+---
+title: Get started
+description: From an empty folder to a signed-in user, with two files and four commands.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import { main, manifest } from "../../code.ts"
+
+You need Blood 0.0.22. On Linux you also need Clang 16 or newer, which Blood uses to link programs. [How to install Blood](https://github.com/anomalyco/blood#get-started).
+
+These two files are a whole app. There is no release yet, so they follow `main`. `package.lock` keeps you on the commit you first got.
+
+<Steps>
+
+1. Make an empty folder with a `package.blood`. It says what the app uses and what each package may reach.
+
+   <Code code={manifest} lang="blood" title="package.blood" />
+
+2. Add the app itself, `main.blood`.
+
+   <Code code={main} lang="blood" title="main.blood" />
+
+3. Start it.
+
+   ```sh
+   blood pkg lock && blood run app.main
+   ```
+
+   http://localhost:3000 now says "Nobody is signed in."
+
+4. Sign up, in a second terminal.
+
+   ```sh
+   curl http://localhost:3000/api/auth/sign-up/email \
+     -H 'origin: http://localhost:3000' -H 'content-type: application/json' \
+     -d '{"email":"ada@example.com","password":"correct horse battery"}'
+   ```
+
+   It answers nothing, whether or not the address has an account. The letter is in the first terminal, with a link that ends in `#token=...`.
+
+5. Confirm, with the token from the letter and the same password. The cookies go into a file.
+
+   ```sh
+   curl http://localhost:3000/api/auth/sign-up/confirm -c cookies \
+     -H 'origin: http://localhost:3000' -H 'content-type: application/json' \
+     -d '{"token":"THE TOKEN","password":"correct horse battery"}'
+   ```
+
+6. Open the page as that user.
+
+   ```sh
+   curl http://localhost:3000 -b cookies
+   ```
+
+   It says "Hello ada@example.com".
+
+</Steps>
+
+## What you just wrote
+
+- `Letters` gets every letter and prints it. [Send real letters](/guides/letters/).
+- `Pages` is your app. `oath.http.session(req)` says who is asking. [Protect a page](/guides/protect/).
+- `oath.migrate()` makes the tables. Call it at every start.
+- `oath.http.serve` adds the routes under `/api/auth` and starts the server.
+
+Real pages use the [browser client](/guides/pages/) instead of `curl`. `blood pkg update` gets a newer blood-oath.
