@@ -1,6 +1,6 @@
 # blood-oath: MVP plan
 
-Date: 2026-12-24. Status: draft. Nothing is built yet, and the decisions in section 12 are open.
+Date: 2026-12-24. Status: accepted, work has started. Decisions are in section 12.
 
 ## 1. Short version
 
@@ -369,17 +369,21 @@ These are estimates, not measurements. They assume one agent working through the
 - Passkeys would add about 1 to 1.5 hours if blood-passkey can be reused.
 - Not included: the owner's review, VM setup, an outside audit, and moving to new Blood releases.
 
-## 12. Open decisions
+## 12. Decisions
 
-| # | Decision | Recommendation |
+The owner accepted every recommendation on 2026-12-24.
+
+| # | Decision | Answer |
 |---|---|---|
-| 1 | Build our own, build on artery.login, or stop | Our own small core. Reuse artery's design, and small pieces of its code with credit |
-| 2 | GitHub and passkeys in the first MVP? | GitHub in, as the last feature. Passkeys next |
+| 1 | Our own code, artery.login, or stop | Our own small core. Reuse artery's design, and small pieces of its code with credit |
+| 2 | GitHub and passkeys in the first MVP | GitHub in, as the last feature. Passkeys next |
 | 3 | One package or several | One repo and one setup block, with small packages inside so each gets only the access it needs |
-| 4 | SQLite only, or PostgreSQL too | Both. `sql.Db` covers them, and testing both early shows mistakes |
-| 5 | Link accounts with the same e-mail automatically? | No, never |
-| 6 | Which Blood version | Pin v0.0.21 in the spike. Upgrade only between steps |
-| 7 | Password hashing | Blood's Argon2id for now. Before any real user, require an audit or an established native library |
-| 8 | Where Blood runs | A disposable Linux VM. No CI until the owner approves it |
-| 9 | Licence | MIT, like Blood and everything we may borrow from |
-| 10 | When anything becomes public | After step 7, and only with the owner's approval. Choose the npm name then |
+| 4 | Databases | SQLite and PostgreSQL |
+| 5 | Link accounts with the same e-mail automatically | Never |
+| 6 | Blood version | v0.0.21. Upgrade only between steps |
+| 7 | Password hashing | Blood's Argon2id for now. An audit or an established native library before any real user |
+| 8 | Where Blood runs | A disposable Linux VM |
+| 9 | Licence | MIT |
+| 10 | Going public | With a finished website and a repo in good shape. Remaining blockers are stated openly |
+
+- The website has its own repo, `baronunread/blood-oath-site`.
