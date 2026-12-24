@@ -1,0 +1,214 @@
+/// Every flow and every refusal, one step after another. Runs on any database.
+namespace checks
+
+const PASSWORD: str = "correct horse"
+
+fn forward(minutes: i64) -> () needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.seconds(minutes * 60))
+}
+
+/// Makes an account and answers its first session.
+fn account(email: str) -> oath.NewSession
+    needs { oath.Auth, Outbox } fails { oath.Error, sql.Error }
+{
+    oath.Auth.sign_up(email, PASSWORD, .Some("Ada"))?
+    oath.Auth.confirm(mailed_token(), PASSWORD, .Some("Firefox"))?
+}
+
+/// The session token itself, which a browser would keep in its cookie.
+fn key(s: oath.NewSession) -> str { s.token.expose().to_owned() }
+
+fn opens(token: str) -> bool needs { oath.Auth } fails { sql.Error } { oath.Auth.current(token)?.is_some() }
+
+pub fn flows() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    // Signing up makes no user until the address is confirmed.
+    assert attempt(.SignUp { email: "  Ada@Example.com ", password: PASSWORD }) == "ok"
+    assert Outbox.last_to() == "ada@example.com"
+    assert rows("oath_users")? == 0
+    let link = mailed_token()
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "InvalidCredentials"
+    assert attempt(.Confirm { token: link.clone(), password: "another password" }) == "InvalidCredentials"
+    let first = oath.Auth.confirm(link, PASSWORD, .Some("Firefox"))?
+    assert first.current.user.email == "ada@example.com" && first.current.session.user_agent == .Some("Firefox")
+    assert attempt(.Confirm { token: link.clone(), password: PASSWORD }) == "InvalidToken"
+
+    // Tokens are stored as hashes only.
+    let raw = key(first)
+    assert sql"SELECT count(*) FROM oath_sessions WHERE token_hash = $raw".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM oath_sessions WHERE token_hash = ${oath.token.hash_hex(raw)}".scalar<i64>()? == 1
+    assert "${first.token}" == "<REDACTED>"
+
+    // Sessions: list, end one, end the others, sign out.
+    let second = oath.Auth.sign_in("ADA@example.com", PASSWORD, .None)?
+    let third = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    assert oath.Auth.sessions(raw)?.len() == 3
+    assert !oath.Auth.end_session(raw, second.current.session.id)?
+    assert !opens(key(second))? && opens(key(third))?
+    assert attempt(.EndSession { token: raw.clone(), id: second.current.session.id }) == "SessionNotFound"
+    assert oath.Auth.end_other_sessions(raw)? == 1
+    assert !opens(key(third))? && opens(raw)?
+    assert oath.Auth.end_session(raw, first.current.session.id)?
+    assert !opens(raw)?
+    let again = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    oath.Auth.sign_out(key(again))?
+    assert !opens(key(again))?
+    oath.Auth.sign_out("not a token")?
+    for bad in ["", "x", raw] {
+        assert attempt(.Sessions { token: bad.clone() }) == "Unauthorized"
+        assert attempt(.Accounts { token: bad.clone() }) == "Unauthorized"
+        assert attempt(.EndOthers { token: bad.clone() }) == "Unauthorized"
+        assert attempt(.Change { token: bad.clone(), old: PASSWORD, new: PASSWORD }) == "Unauthorized"
+        assert attempt(.Unlink { token: bad.clone(), provider: .Password }) == "Unauthorized"
+    }
+
+    // One person can't end another's session.
+    let bob = account("bob@example.com")?
+    let ada = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    assert attempt(.EndSession { token: key(ada), id: bob.current.session.id.clone() }) == "SessionNotFound"
+    assert opens(key(bob))?
+
+    // Changing the password keeps this session, ends the others and spends open reset links.
+    let other = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    oath.Auth.forgot_password("ada@example.com")?
+    let stale = mailed_token()
+    let me = key(ada)
+    assert attempt(.Change { token: me.clone(), old: "wrong password", new: "a new password" }) == "InvalidCredentials"
+    assert attempt(.Change { token: me.clone(), old: PASSWORD, new: "short" }) == "WeakPassword"
+    assert attempt(.Change { token: me.clone(), old: PASSWORD, new: "a new password" }) == "ok"
+    assert opens(me)? && !opens(key(other))? && opens(key(bob))?
+    assert attempt(.Reset { token: stale.clone(), password: "stolen password" }) == "InvalidToken"
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "InvalidCredentials"
+    assert attempt(.SignIn { email: "ada@example.com", password: "a new password" }) == "ok"
+
+    // A session from before the latest password change is dead, however it came to be there.
+    let old = oath.Auth.sign_in("ada@example.com", "a new password", .None)?
+    let _ = sql"UPDATE oath_sessions SET credential_version = credential_version - 1 WHERE id = ${old.current.session.id}".exec()?
+    assert !opens(key(old))?
+
+    // Resetting it ends every session, and the link works once.
+    oath.Auth.forgot_password("ada@example.com")?
+    let reset = mailed_token()
+    assert attempt(.Reset { token: reset.clone(), password: "short" }) == "WeakPassword"
+    assert attempt(.Confirm { token: reset.clone(), password: PASSWORD }) == "InvalidToken"
+    assert attempt(.Reset { token: reset.clone(), password: "one more password" }) == "ok"
+    assert attempt(.Reset { token: reset.clone(), password: "one more password" }) == "InvalidToken"
+    assert !opens(me)?
+    assert attempt(.SignIn { email: "ada@example.com", password: "one more password" }) == "ok"
+
+    // The only way in can't be removed. A second one can.
+    let owner = oath.Auth.sign_in("ada@example.com", "one more password", .None)?
+    let token = key(owner)
+    assert attempt(.Unlink { token: token.clone(), provider: .Github }) == "AccountNotFound"
+    assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "LastSignInMethod"
+    let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES('g1', ${owner.current.user.id}, 'github', '42', 0, 0)".exec()?
+    assert oath.Auth.accounts(token)?.len() == 2
+    assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "ok"
+    assert attempt(.Unlink { token: token.clone(), provider: .Github }) == "LastSignInMethod"
+    // Without a password there is nothing to guess.
+    assert attempt(.SignIn { email: "ada@example.com", password: "one more password" }) == "InvalidCredentials"
+}
+
+pub fn refusals() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    for bad in ["", "ada", "ada@", "@x", "a@b@c", "a b@c", "a@b,c@d", "Ada <a@b>", "a@b\nBcc: c@d"] {
+        assert attempt(.SignUp { email: bad.clone(), password: PASSWORD }) == "InvalidRequest"
+        assert attempt(.SignIn { email: bad.clone(), password: PASSWORD }) == "InvalidRequest"
+        assert attempt(.Forgot { email: bad.clone() }) == "InvalidRequest"
+    }
+    assert attempt(.SignUp { email: "a@b.c", password: "1234567" }) == "WeakPassword"
+    assert rows("oath_challenges")? == 0
+
+    // A known address answers like an unknown one, and its owner is told.
+    let ada = account("ada@example.com")?
+    assert attempt(.SignUp { email: "ada@example.com", password: "thief password" }) == "ok"
+    assert !Outbox.last().contains("#token=") && Outbox.last().contains("already has an account")
+    assert rows("oath_users")? == 1
+    let letters = Outbox.count()
+    assert attempt(.Forgot { email: "nobody@example.com" }) == "ok"
+    assert Outbox.count() == letters
+    assert attempt(.SignIn { email: "nobody@example.com", password: PASSWORD }) == "InvalidCredentials"
+
+    // Two people sign up with one address: the first link confirmed wins.
+    assert attempt(.SignUp { email: "eve@example.com", password: "thief password" }) == "ok"
+    let thiefs = mailed_token()
+    assert attempt(.SignUp { email: "eve@example.com", password: PASSWORD }) == "ok"
+    let hers = mailed_token()
+    assert attempt(.Confirm { token: thiefs.clone(), password: PASSWORD }) == "InvalidCredentials"
+    assert attempt(.Confirm { token: hers.clone(), password: PASSWORD }) == "ok"
+    assert attempt(.Confirm { token: thiefs.clone(), password: "thief password" }) == "EmailTaken"
+    assert attempt(.SignIn { email: "eve@example.com", password: "thief password" }) == "InvalidCredentials"
+
+    // A mailed link lasts 30 minutes and 10 wrong passwords.
+    assert attempt(.SignUp { email: "late@example.com", password: PASSWORD }) == "ok"
+    let late = mailed_token()
+    forward(31)
+    assert attempt(.Confirm { token: late.clone(), password: PASSWORD }) == "InvalidToken"
+    oath.Auth.forgot_password("ada@example.com")?
+    let slow = mailed_token()
+    forward(31)
+    assert attempt(.Reset { token: slow.clone(), password: "a new password" }) == "InvalidToken"
+    assert attempt(.SignUp { email: "worn@example.com", password: PASSWORD }) == "ok"
+    let worn = mailed_token()
+    for _ in 0..10 { assert attempt(.Confirm { token: worn.clone(), password: "wrong password" }) == "InvalidCredentials" }
+    assert attempt(.Confirm { token: worn.clone(), password: PASSWORD }) == "InvalidToken"
+
+    // After 15 minutes a session no longer changes how you sign in. After 7 idle days it ends.
+    let me = key(ada)
+    assert attempt(.Change { token: me.clone(), old: PASSWORD, new: "a new password" }) == "FreshSignInRequired"
+    assert attempt(.Unlink { token: me.clone(), provider: .Password }) == "FreshSignInRequired"
+    forward(6 * 1_440)
+    assert opens(me)?
+    forward(6 * 1_440)
+    assert opens(me)?
+    forward(7 * 1_440 + 1)
+    assert !opens(me)?
+    let busy = oath.Auth.sign_in("ada@example.com", PASSWORD, .None)?
+    for _ in 0..29 {
+        forward(1_440)
+        assert opens(key(busy))?
+    }
+    // Used every day, it still ends after 30.
+    forward(1_441)
+    assert !opens(key(busy))?
+
+    // Free tries leave no waiting time behind, not even a millisecond.
+    assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
+    assert sql"SELECT max(blocked_until) FROM oath_limits WHERE count = 1".scalar<i64>()? == 0
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
+
+    // Five wrong passwords, then each try has to wait. The right one waits too, then works.
+    for _ in 0..6 { assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials" }
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "RateLimited"
+    assert attempt(.SignIn { email: "eve@example.com", password: PASSWORD }) == "ok"
+    // One second, then two.
+    std.sys.Clock.TestControl.advance(std.time.seconds(1))
+    assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
+    std.sys.Clock.TestControl.advance(std.time.seconds(1))
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "RateLimited"
+    std.sys.Clock.TestControl.advance(std.time.seconds(1))
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
+    for _ in 0..30 {
+        let _ = attempt(.SignIn { email: "ada@example.com", password: "wrong password" })
+        forward(5)
+    }
+    // However many wrong tries, five quiet minutes are enough.
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
+
+    // No more than a few letters to one address, known or not.
+    for who in ["ada@example.com", "ghost@example.com"] {
+        for _ in 0..4 { assert attempt(.Forgot { email: who.clone() }) == "ok" }
+        assert attempt(.Forgot { email: who.clone() }) == "RateLimited"
+    }
+
+    forward(40 * 1_440)
+    oath.Auth.clean_up()?
+    assert rows("oath_challenges")? == 0 && rows("oath_limits")? == 0 && rows("oath_sessions")? == 0
+    assert rows("oath_users")? == 2
+}

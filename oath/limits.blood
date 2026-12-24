@@ -1,0 +1,52 @@
+/// Limits by address or user. Instead of locking someone out, each further attempt has to wait
+/// longer, up to a ceiling, so a stranger can slow a person down but not shut them out for good.
+namespace oath
+
+@derive(Copy)
+priv struct Limit {
+    /// Attempts without a wait.
+    free: i64
+    first_wait_ms: i64
+    longest_wait_ms: i64
+    /// Quiet time after which the count starts over.
+    forget_ms: i64
+}
+
+priv const PASSWORD_LIMIT: Limit = Limit { free: 5, first_wait_ms: 1_000, longest_wait_ms: 300_000, forget_ms: 3_600_000 }
+priv const MAIL_LIMIT: Limit = Limit { free: 3, first_wait_ms: 60_000, longest_wait_ms: 3_600_000, forget_ms: 86_400_000 }
+
+@derive(sql.Row)
+priv struct LimitRow { count: i64, blocked_until: i64 }
+
+/// Who or what is limited, hashed so the table holds no addresses.
+priv fn limit_key(what: str, who: str) -> str { oath.token.hash_hex("$what:$who") }
+
+priv fn Limit.wait_ms(l: Limit, count: i64) -> i64 {
+    if count <= l.free { return 0 }
+    let wait = l.first_wait_ms
+    for _ in l.free + 1..count {
+        wait = wait * 2
+        if wait >= l.longest_wait_ms { return l.longest_wait_ms }
+    }
+    wait
+}
+
+/// Counts an attempt before the work it guards, so attempts made at the same time can't slip past.
+/// A refused attempt is not counted.
+priv fn count_attempt(l: Limit, key: str, now: i64) -> () needs { sql.Db } fails { Error, sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let row = tx.returning_one<LimitRow>(sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($key, 1, 0, ${now + l.forget_ms}) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN oath_limits.expires_at <= $now THEN 1 ELSE oath_limits.count + 1 END, blocked_until = CASE WHEN oath_limits.expires_at <= $now THEN 0 ELSE oath_limits.blocked_until END RETURNING count, blocked_until")?
+        if row.blocked_until > now {
+            fail Error.RateLimited { retry_after_seconds: ((row.blocked_until - now + 999) / 1000).to_u64() }
+        }
+        let wait = l.wait_ms(row.count)
+        // Free attempts leave no time behind. A request that read the clock a moment earlier and
+        // got here later would be refused by it.
+        let until = if wait == 0 { 0 } else { now + wait }
+        let _ = tx.exec(sql"UPDATE oath_limits SET blocked_until = $until, expires_at = ${now + wait + l.forget_ms} WHERE key = $key")?
+    })?
+}
+
+priv fn forget_attempts(key: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM oath_limits WHERE key = $key".exec()?
+}

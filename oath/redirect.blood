@@ -1,0 +1,87 @@
+/// Safe local redirect targets for the `Location` header.
+///
+/// `local` accepts only a same-origin path: it must start with a single `/`, contain no ASCII
+/// space or control byte (0x00..0x20, 0x7f), no backslash, and no scheme-like `NAME:` before the
+/// first `/`, `?` or `#` after the leading slash. Percent-escapes are decoded (up to four rounds)
+/// and every decoded form must pass the same checks, so `%2f%2fhost`, `/%5chost`, `%00`, and
+/// encoded schemes such as `/%68ttps%3a//host` are refused. Malformed escapes are refused.
+namespace oath.redirect
+
+/// Returns the original target when it is a safe local path, otherwise `None`.
+pub fn local(target: str) -> Option<str> {
+    if target.len() == 0 { return .None }
+    let current: str = target.clone()
+    for _round in 0..4u64 {
+        if !safe_once(current) { return .None }
+        if !current.contains("%") { return .Some(target.clone()) }
+        let decoded: str = match decode_percent(current) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if !safe_once(decoded) { return .None }
+        if decoded.len() == current.len() && decoded == current { return .None }
+        current = decoded
+    }
+    .None
+}
+
+priv fn safe_once(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || s.byte(0) != 47u8 { return false }
+    if n > 1u64 && (s.byte(1) == 47u8 || s.byte(1) == 92u8) { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 { return false }
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    while j < n {
+        let b: u8 = s.byte(j)
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+        if b == 58u8 { return false }
+        j += 1u64
+    }
+    true
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 65u8 + 10u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 97u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn decode_percent(s: str) -> Option<str> {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let hi: u8 = match hex_value(s.byte(i + 1u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let lo: u8 = match hex_value(s.byte(i + 2u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            out.push_byte(hi * 16u8 + lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    match (try std.bytes.to_str(out.view_of())) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}

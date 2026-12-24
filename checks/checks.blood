@@ -1,0 +1,109 @@
+/// What the checks share: a cheap configuration and a mailer that keeps what it was given.
+namespace checks
+
+pub fn config() -> oath.Config {
+    oath.Config { origin: "https://app.example", hash: oath.phc.Params { memory_kib: 64, iterations: 1, parallelism: 1 }, hashes_at_once: 4 }
+}
+
+pub struct Sent { pub to: str, pub subject: str, pub text: str }
+
+pub shareable service Outbox {
+    fn count() -> u64
+    /// The text of the latest letter.
+    fn last() -> str
+    fn last_to() -> str
+}
+
+pub layer Memory: oath.Mailer, Outbox {
+    let sent: std.sync.Shared<std.sync.Mutex<Vec<Sent>>> = std.sync.Shared.new_mutex<Vec<Sent>>([])
+
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        std.sync.Shared.with_mutex(sent, { mut all => all.push(Sent { to: mail.to.clone(), subject: mail.subject(), text: mail.text() }) })
+    }
+    fn count() -> u64 { std.sync.Shared.with_mutex(sent, { all => all.len() }) }
+    fn last() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].text.clone() } }) }
+    fn last_to() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].to.clone() } }) }
+}
+
+/// The token in the latest letter, or an empty string.
+pub fn mailed_token() -> str needs { Outbox } {
+    let text = Outbox.last()
+    for i in 0..text.len() {
+        if text[i..].starts_with("#token=") { return text[i + 7..i + 7 + oath.token.CHARS].clone() }
+    }
+    ""
+}
+
+/// Starts every check from empty tables.
+pub fn fresh_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS oath_limits; DROP TABLE IF EXISTS oath_challenges; DROP TABLE IF EXISTS oath_sessions; DROP TABLE IF EXISTS oath_accounts; DROP TABLE IF EXISTS oath_users; DROP TABLE IF EXISTS schema_migrations")?
+    let _ = sql.migrate(oath.migrations(1))?
+}
+
+pub fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
+}
+
+/// One operation, so every refusal can be compared in one place.
+pub enum Try {
+    SignUp { email: str, password: str },
+    Confirm { token: str, password: str },
+    SignIn { email: str, password: str },
+    Forgot { email: str },
+    Reset { token: str, password: str },
+    Change { token: str, old: str, new: str },
+    Sessions { token: str },
+    EndSession { token: str, id: str },
+    EndOthers { token: str },
+    Accounts { token: str },
+    Unlink { token: str, provider: oath.Provider },
+    /// To GitHub and back. `who` is `<id>~<address>`.
+    WithGithub { who: str },
+    LinkGithub { token: str, who: str },
+    Leave { redirect_to: str },
+    Return { handle: str, state: str, code: str, token: str },
+}
+
+priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
+    match t {
+        .SignUp { email, password } => oath.Auth.sign_up(email, password, .None)?,
+        .Confirm { token, password } => { let _ = oath.Auth.confirm(token, password, .None)? },
+        .SignIn { email, password } => { let _ = oath.Auth.sign_in(email, password, .None)? },
+        .Forgot { email } => oath.Auth.forgot_password(email)?,
+        .Reset { token, password } => oath.Auth.reset_password(token, password)?,
+        .Change { token, old, new } => { let _ = oath.Auth.change_password(token, old, new)? },
+        .Sessions { token } => { let _ = oath.Auth.sessions(token)? },
+        .EndSession { token, id } => { let _ = oath.Auth.end_session(token, id)? },
+        .EndOthers { token } => { let _ = oath.Auth.end_other_sessions(token)? },
+        .Accounts { token } => { let _ = oath.Auth.accounts(token)? },
+        .Unlink { token, provider } => oath.Auth.unlink(token, provider)?,
+        .WithGithub { who } => { let _ = enter_with_github(who)? },
+        .LinkGithub { token, who } => { link_github(token, who)? },
+        .Leave { redirect_to } => { let _ = oath.Auth.github_sign_in(.Some(redirect_to.clone()), CALLBACK)? },
+        .Return { handle, state, code, token } => { let _ = oath.Auth.github_return(handle, state, code, CALLBACK, token, .None)? },
+    }
+}
+
+/// `ok`, the name of the refusal, or `database`.
+pub fn attempt(t: Try) -> str needs { oath.Auth } {
+    try { run(t)?; "ok" } catch {
+        oath.Error.InvalidRequest => "InvalidRequest"
+        oath.Error.WeakPassword => "WeakPassword"
+        oath.Error.InvalidToken => "InvalidToken"
+        oath.Error.InvalidCredentials => "InvalidCredentials"
+        oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.SessionNotFound => "SessionNotFound"
+        oath.Error.AccountNotFound => "AccountNotFound"
+        oath.Error.EmailTaken => "EmailTaken"
+        oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.RateLimited { .. } => "RateLimited"
+        oath.Error.InvalidState => "InvalidState"
+        oath.Error.AccountTaken => "AccountTaken"
+        oath.Error.GithubEmailUnverified => "GithubEmailUnverified"
+        oath.Error.GithubError => "GithubError"
+        oath.Error.GithubNotConfigured => "GithubNotConfigured"
+        oath.Error.Internal => "Internal"
+        e => "database: $e"
+    }
+}

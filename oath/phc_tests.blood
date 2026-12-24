@@ -1,0 +1,198 @@
+namespace oath.phc
+
+// Known answers from Ubuntu 24.04's `argon2` package (0~20190702+dfsg-4build1):
+//   printf "correct horse" | argon2 0123456789abcdef -id -t 2 -m 12 -p 1 -l 32 -e
+//   printf "correct horse" | argon2 0123456789abcdef -id -t 2 -m 10 -p 1 -l 32 -e
+//   printf "password" | argon2 somesalt -id -t 2 -m 12 -p 1 -l 32 -e
+//   printf "password" | argon2 somesalt -id -t 1 -m 10 -p 1 -l 16 -e
+//   printf "correct horse" | argon2 0123456789abcdef -id -t 3 -m 10 -p 2 -l 32 -e
+//   printf "pässwörd123" | argon2 saltsaltsaltsalt -id -t 1 -m 10 -p 1 -l 32 -e
+//   printf "12345678" | argon2 12345678 -id -t 1 -m 10 -p 1 -l 16 -e
+const V1: str = "$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM"
+const V2: str = "$$argon2id$$v=19$$m=1024,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$tCGweEmNNiMdfjqoFl9ZKRl/bO0NJTtJMmax1Il43Gc"
+const V3: str = "$$argon2id$$v=19$$m=4096,t=2,p=1$$c29tZXNhbHQ$$jacJHQ+PoBstB/ZoVNk8re3s1yzVABZujceGiwVNJnk"
+const V4: str = "$$argon2id$$v=19$$m=1024,t=1,p=1$$c29tZXNhbHQ$$/f4Eo59YEd72evyxby+XBA"
+const V5: str = "$$argon2id$$v=19$$m=1024,t=3,p=2$$MDEyMzQ1Njc4OWFiY2RlZg$$5/+6JIt2g3X6sJ3wFkZ+1S3lbCuHfB/ER6MFcNBLbTI"
+const V6: str = "$$argon2id$$v=19$$m=1024,t=1,p=1$$c2FsdHNhbHRzYWx0c2FsdA$$c9EZteHuXRmvmLf2WS5tn07EM+U4CJy2zrTtZOelMic"
+const V7: str = "$$argon2id$$v=19$$m=1024,t=1,p=1$$MTIzNDU2Nzg$$d9OLJT+TaxhpViN2K8ZnSg"
+const S1: str = "MDEyMzQ1Njc4OWFiY2RlZg"
+const H1: str = "L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM"
+
+const SMALL: Params = Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 1u32, hash_len: 16u64 }
+
+fn repeat(text: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(text)
+    }
+    out
+}
+
+fn build(m: str, t: str, p: str, salt: str, hash: str) -> str {
+    let out: str = "$$argon2id$$v=19$$m="
+    out.push(m)
+    out.push(",t=")
+    out.push(t)
+    out.push(",p=")
+    out.push(p)
+    out.push("$$")
+    out.push(salt)
+    out.push("$$")
+    out.push(hash)
+    out
+}
+
+fn b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.StandardNoPad)
+}
+
+test "known answers verify and re-hash byte for byte" {
+    assert verify("correct horse", V1)?
+    assert !verify("correct horsf", V1)?
+    assert hash("correct horse", "0123456789abcdef", Params { memory_kib: 4096u32, iterations: 2u32, parallelism: 1u32, hash_len: 32u64 })? == V1
+
+    assert verify("correct horse", V2)?
+    assert hash("correct horse", "0123456789abcdef", Params { memory_kib: 1024u32, iterations: 2u32, parallelism: 1u32, hash_len: 32u64 })? == V2
+
+    assert verify("password", V3)?
+    assert !verify("password1", V3)?
+    assert hash("password", "somesalt", Params { memory_kib: 4096u32, iterations: 2u32, parallelism: 1u32, hash_len: 32u64 })? == V3
+
+    assert verify("password", V4)?
+    assert hash("password", "somesalt", Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 1u32, hash_len: 16u64 })? == V4
+
+    assert verify("correct horse", V5)?
+    assert hash("correct horse", "0123456789abcdef", Params { memory_kib: 1024u32, iterations: 3u32, parallelism: 2u32, hash_len: 32u64 })? == V5
+
+    assert verify("pässwörd123", V6)?
+    assert hash("pässwörd123", "saltsaltsaltsalt", Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 1u32, hash_len: 32u64 })? == V6
+
+    assert verify("12345678", V7)?
+    assert hash("12345678", "12345678", SMALL)? == V7
+}
+
+test "parse reads every field and encode round-trips" {
+    let parsed: Parsed = parse(V1)?
+    assert parsed.params.memory_kib == 4096u32
+    assert parsed.params.iterations == 2u32
+    assert parsed.params.parallelism == 1u32
+    assert parsed.params.hash_len == 32u64
+    assert parsed.salt == std.bytes.of_str("0123456789abcdef")
+    assert parsed.hash.len() == 32u64
+    assert encode(parsed.params, parsed.salt.view_of(), parsed.hash.view_of())? == V1
+
+    let short: Parsed = parse(V4)?
+    assert short.params.hash_len == 16u64
+    assert short.hash.len() == 16u64
+    assert encode(short.params, short.salt.view_of(), short.hash.view_of())? == V4
+}
+
+test "parse is strict about the PHC shape" {
+    assert (try parse("")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2i$$v=19$$m=4096,t=2,p=1$$$$S1$$$$H1$$")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2d$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=16$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=019$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert build("4096", "2", "1", S1, H1) == V1
+
+    assert (try parse("$$argon2id$$v=19$$t=2,m=4096,p=1$$$$S1$$$$H1$$")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=04096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=+4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096, t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1,$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM$$")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg==$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM=")) is .Err(.InvalidHash)
+    assert (try parse(" $V1")) is .Err(.InvalidHash)
+    assert (try parse("$V1\n")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eN")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2Rl_g$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse("$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0-pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM")) is .Err(.InvalidHash)
+    assert (try parse(build("1024", "1", "1", b64("1234567"), b64("1234567890123456")))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "1", b64("1234567890123456"), b64("123456789012345")))) is .Err(.OutOfBounds)
+}
+
+test "parse bounds m, t, p, salt and hash before hashing" {
+    let salt8: str = b64("12345678")
+    let salt64: str = b64(repeat("s", 64u64))
+    let hash16: str = b64("1234567890123456")
+    let hash64: str = b64(repeat("h", 64u64))
+
+    assert (try parse(build("1024", "1", "1", salt8, hash16))) is .Ok(_)
+    assert (try parse(build("1024", "1", "1", salt64, hash64))) is .Ok(_)
+    assert (try parse(build("262145", "1", "1", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("0", "1", "1", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("8", "1", "1", salt8, hash16))) is .Ok(_)
+    assert (try parse(build("7", "1", "1", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "17", "1", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "0", "1", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "9", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "0", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("32", "1", "8", salt8, hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "1", b64("1234567"), hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "1", b64(repeat("s", 65u64)), hash16))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "1", salt8, b64("123456789012345")))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "1", salt8, b64(repeat("h", 65u64))))) is .Err(.OutOfBounds)
+    assert (try parse(build("1024", "1", "1", salt8, repeat("A", 500u64)))) is .Err(.InvalidHash)
+    assert (try parse(build("99999999999", "1", "1", salt8, hash16))) is .Err(.InvalidHash)
+}
+
+test "hash and verify enforce 8 to 128 characters before hashing" {
+    let salt: str = "12345678"
+    let seven: str = "abcdefg"
+    let eight: str = "abcdefgh"
+    let long128: str = repeat("a", 128u64)
+    let long129: str = repeat("a", 129u64)
+
+    assert password_chars("pässwörd") == 8u64
+    assert password_ok(eight)
+    assert password_ok(long128)
+    assert !password_ok(seven)
+    assert !password_ok(long129)
+    assert !password_ok("")
+    assert password_ok("ääääääää")
+
+    let made: str = hash(eight, salt, SMALL)?
+    assert verify(eight, made)?
+    assert hash(long128, salt, SMALL)? != made
+    assert verify(long128, hash(long128, salt, SMALL)?)?
+
+    let seven_result: Result<str, Error> = try hash(seven, salt, SMALL)
+    assert seven_result is .Err(.PasswordLength)
+    let seven_wide: Result<str, Error> = try hash("äääääää", salt, SMALL)
+    assert seven_wide is .Err(.PasswordLength)
+    let long_result: Result<str, Error> = try hash(long129, salt, SMALL)
+    assert long_result is .Err(.PasswordLength)
+
+    // verify returns false for out-of-range passwords without hashing them.
+    assert !verify(seven, made)?
+    assert !verify(long129, made)?
+    assert !verify("", made)?
+    assert hash("ääääääää", salt, SMALL)? != made
+    assert verify("ääääääää", hash("ääääääää", salt, SMALL)?)?
+}
+
+test "hash and encode refuse bad parameters and lengths" {
+    let salt: str = "12345678"
+    let eight: str = "abcdefgh"
+    assert (try encode(SMALL, "1234567", "1234567890123456")) is .Err(.SaltLength)
+    assert (try encode(SMALL, repeat("s", 65u64), "1234567890123456")) is .Err(.SaltLength)
+    assert (try encode(SMALL, salt, "123456789012345")) is .Err(.HashLength)
+    assert (try encode(SMALL, salt, repeat("h", 65u64))) is .Err(.HashLength)
+
+    assert (try encode(Params { memory_kib: 8u32, iterations: 1u32, parallelism: 2u32, hash_len: 16u64 }, salt, "1234567890123456")) is .Err(.OutOfBounds)
+    assert (try encode(Params { memory_kib: 262145u32, iterations: 1u32, parallelism: 1u32, hash_len: 16u64 }, salt, "1234567890123456")) is .Err(.OutOfBounds)
+    assert (try encode(Params { memory_kib: 1024u32, iterations: 17u32, parallelism: 1u32, hash_len: 16u64 }, salt, "1234567890123456")) is .Err(.OutOfBounds)
+    assert (try encode(Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 9u32, hash_len: 16u64 }, salt, "1234567890123456")) is .Err(.OutOfBounds)
+    assert (try encode(Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 1u32, hash_len: 15u64 }, salt, "1234567890123456")) is .Err(.OutOfBounds)
+    assert (try encode(Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 1u32, hash_len: 65u64 }, salt, "1234567890123456")) is .Err(.OutOfBounds)
+
+    assert (try hash(eight, "1234567", SMALL)) is .Err(.SaltLength)
+    assert (try hash(eight, repeat("s", 65u64), SMALL)) is .Err(.SaltLength)
+    assert (try hash(eight, salt, Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 1u32, hash_len: 15u64 })) is .Err(.OutOfBounds)
+    let bad_hash: Result<bool, Error> = try verify(eight, "not-a-hash")
+    assert bad_hash is .Err(.InvalidHash)
+}

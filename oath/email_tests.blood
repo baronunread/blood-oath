@@ -1,0 +1,65 @@
+namespace oath.email
+
+fn repeat(text: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(text)
+    }
+    out
+}
+
+fn with_byte(prefix: str, byte: u8, suffix: str) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    b.push_byte(byte)
+    b.push_str(suffix)
+    std.bytes.to_str(b.view_of())?
+}
+
+test "normalize trims and lower-cases ASCII letters" {
+    assert normalize("  Ada@Example.COM  ") == Option.Some("ada@example.com")
+    assert normalize("\tAda@Example.com\n") == Option.Some("ada@example.com")
+    assert normalize("first.last+tag@Sub.Example.CO.UK") == Option.Some("first.last+tag@sub.example.co.uk")
+    assert normalize("ADA@EXAMPLE.COM") == Option.Some("ada@example.com")
+    // Non-ASCII letters are passed through unchanged.
+    assert normalize("Üser@Example.COM") == Option.Some("Üser@example.com")
+}
+
+test "normalize refuses spaces, control bytes, empty sides and more than 254 bytes" {
+    assert normalize("").is_none()
+    assert normalize("   ").is_none()
+    assert normalize("ada@example.com") == Option.Some("ada@example.com")
+    assert normalize("ada example@example.com").is_none()
+    assert normalize("ada@ example.com").is_none()
+    assert normalize("ada@exam ple.com").is_none()
+    assert normalize("ada\t@example.com").is_none()
+
+    for byte in [0u8, 1u8, 9u8, 10u8, 13u8, 27u8, 31u8, 32u8, 127u8] {
+        assert normalize(with_byte("a", byte, "b@example.com")?).is_none()
+    }
+    // Trailing newline is trimmed first, so it is accepted.
+    assert normalize(with_byte("ada@example.com", 10u8, "")?) == Option.Some("ada@example.com")
+    assert normalize(with_byte("ada@example.com", 0u8, "")?).is_none()
+
+    assert normalize("ada.example.com").is_none()
+    assert normalize("a@@example.com").is_none()
+    assert normalize("a@b@c").is_none()
+    assert normalize("@example.com").is_none()
+    assert normalize("ada@").is_none()
+    assert normalize("@").is_none()
+    // No dot in the domain is required.
+    assert normalize("a@b") == Option.Some("a@b")
+
+    let long_local: str = repeat("a", 242u64)
+    let at254: str = long_local.clone()
+    at254.push("@example.com")
+    assert at254.len() == 254u64
+    assert normalize(at254) is .Some(_)
+    let over: str = repeat("a", 243u64)
+    over.push("@example.com")
+    assert over.len() == 255u64
+    assert normalize(over).is_none()
+    let padded: str = repeat(" ", 300u64)
+    padded.push("ada@example.com")
+    assert normalize(padded) == Option.Some("ada@example.com")
+}

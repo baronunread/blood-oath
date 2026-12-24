@@ -1,0 +1,211 @@
+/// Argon2id password hashes in PHC string format:
+/// `$argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<hash>`
+/// with standard base64 (`A-Z a-z 0-9 + /`) and no `=` padding, as the reference `argon2` CLI writes.
+///
+/// Known answers in `phc_tests.blood` were made with Ubuntu 24.04's `argon2` package
+/// (`0~20190702+dfsg-4build1`), for example:
+/// `printf "correct horse" | argon2 0123456789abcdef -id -t 2 -m 12 -p 1 -l 32 -e`
+namespace oath.phc
+
+/// Why a hash string, parameter set or password was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not the exact PHC shape, bad base64, or a malformed number.
+    InvalidHash,
+    /// Well-formed, but a parameter is outside the bounds accepted here.
+    OutOfBounds,
+    /// Password is outside `MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS` characters.
+    PasswordLength,
+    /// Salt is outside `MIN_SALT_BYTES..=MAX_SALT_BYTES` bytes.
+    SaltLength,
+    /// Tag is outside `MIN_HASH_BYTES..=MAX_HASH_BYTES` bytes.
+    HashLength,
+    /// `std.crypto.argon2id` failed.
+    HashFailed,
+}
+
+/// Argon2id cost parameters and tag length.
+@derive(Copy, Eq, Show)
+pub struct Params {
+    pub memory_kib: u32
+    pub iterations: u32
+    pub parallelism: u32
+    pub hash_len: u64 = 32u64
+}
+
+/// Bounds checked by [[parse]], [[validate_params]], [[hash]] and [[verify]].
+pub const MIN_PASSWORD_CHARS: u64 = 8u64
+pub const MAX_PASSWORD_CHARS: u64 = 128u64
+pub const MIN_SALT_BYTES: u64 = 8u64
+pub const MAX_SALT_BYTES: u64 = 64u64
+pub const MIN_HASH_BYTES: u64 = 16u64
+pub const MAX_HASH_BYTES: u64 = 64u64
+pub const MIN_MEMORY_KIB: u32 = 8u32
+pub const MAX_MEMORY_KIB: u32 = 262_144u32
+pub const MAX_ITERATIONS: u32 = 16u32
+pub const MAX_PARALLELISM: u32 = 8u32
+/// Longest hash string accepted.
+pub const MAX_ENCODED_LEN: u64 = 512u64
+
+/// Decoded parts of a PHC string.
+@derive(Eq, Show)
+pub struct Parsed {
+    pub params: Params
+    pub salt: Vec<u8>
+    pub hash: Vec<u8>
+}
+
+priv const PREFIX: str = "$$argon2id$$v=19$$m="
+
+/// Number of Unicode scalar values in `password` (not bytes).
+pub fn password_chars(password: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in password.chars() {
+        n += 1u64
+    }
+    n
+}
+
+/// Whether `password` is 8 to 128 characters. Checked before any hashing.
+pub fn password_ok(password: str) -> bool {
+    let n: u64 = password_chars(password)
+    n >= MIN_PASSWORD_CHARS && n <= MAX_PASSWORD_CHARS
+}
+
+/// Checks `params` against the bounds and the `m >= 8 * p` rule Argon2 requires.
+pub fn validate_params(params: Params) fails { Error } {
+    if params.memory_kib < MIN_MEMORY_KIB || params.memory_kib > MAX_MEMORY_KIB { fail .OutOfBounds }
+    if params.iterations < 1u32 || params.iterations > MAX_ITERATIONS { fail .OutOfBounds }
+    if params.parallelism < 1u32 || params.parallelism > MAX_PARALLELISM { fail .OutOfBounds }
+    if params.memory_kib < params.parallelism * 8u32 { fail .OutOfBounds }
+    if params.hash_len < MIN_HASH_BYTES || params.hash_len > MAX_HASH_BYTES { fail .OutOfBounds }
+}
+
+/// Encodes parameters, salt and tag as a PHC string. Validates lengths first.
+pub fn encode(params: Params, salt: [u8], hash: [u8]) -> str fails { Error } {
+    validate_params(params)?
+    if salt.len() < MIN_SALT_BYTES || salt.len() > MAX_SALT_BYTES { fail .SaltLength }
+    if hash.len() < MIN_HASH_BYTES || hash.len() > MAX_HASH_BYTES { fail .HashLength }
+    let out: str = PREFIX.clone()
+    std.text.push_u64(mut out, params.memory_kib.to_u64())
+    out.push(",t=")
+    std.text.push_u64(mut out, params.iterations.to_u64())
+    out.push(",p=")
+    std.text.push_u64(mut out, params.parallelism.to_u64())
+    out.push("$$")
+    out.push(std.enc.base64_str(salt, std.enc.Base64.StandardNoPad))
+    out.push("$$")
+    out.push(std.enc.base64_str(hash, std.enc.Base64.StandardNoPad))
+    out
+}
+
+/// Parses `text` strictly and bounds every cost and length before anything is hashed.
+/// Requires exactly `$argon2id$v=19$m=<m>,t=<t>,p=<p>$<salt>$<hash>`, unpadded standard base64,
+/// decimal numbers with no signs or leading zeros, and no extra fields or bytes.
+pub fn parse(text: str) -> Parsed fails { Error } {
+    if text.len() == 0u64 || text.len() > MAX_ENCODED_LEN { fail .InvalidHash }
+    if !text.starts_with(PREFIX) { fail .InvalidHash }
+    let at: u64 = PREFIX.len()
+    let m_end: u64 = match find_from(text, 44u8, at) {
+        .Some(v) => v,
+        .None => fail .InvalidHash,
+    }
+    let memory: u32 = parse_u32_bounded(text[at..m_end], MIN_MEMORY_KIB, MAX_MEMORY_KIB)?
+    let t_start: u64 = m_end + 1u64
+    if t_start + 2u64 >= text.len() { fail .InvalidHash }
+    if text.byte(t_start) != 116u8 || text.byte(t_start + 1u64) != 61u8 { fail .InvalidHash }
+    let at_t: u64 = t_start + 2u64
+    let t_end: u64 = match find_from(text, 44u8, at_t) {
+        .Some(v) => v,
+        .None => fail .InvalidHash,
+    }
+    let iterations: u32 = parse_u32_bounded(text[at_t..t_end], 1u32, MAX_ITERATIONS)?
+    let p_start: u64 = t_end + 1u64
+    if p_start + 2u64 >= text.len() { fail .InvalidHash }
+    if text.byte(p_start) != 112u8 || text.byte(p_start + 1u64) != 61u8 { fail .InvalidHash }
+    let at_p: u64 = p_start + 2u64
+    let p_end: u64 = match find_from(text, 36u8, at_p) {
+        .Some(v) => v,
+        .None => fail .InvalidHash,
+    }
+    let parallelism: u32 = parse_u32_bounded(text[at_p..p_end], 1u32, MAX_PARALLELISM)?
+    if memory < parallelism * 8u32 { fail .OutOfBounds }
+    let salt_start: u64 = p_end + 1u64
+    let salt_end: u64 = match find_from(text, 36u8, salt_start) {
+        .Some(v) => v,
+        .None => fail .InvalidHash,
+    }
+    let hash_start: u64 = salt_end + 1u64
+    if hash_start >= text.len() { fail .InvalidHash }
+    if find_from(text, 36u8, hash_start) is .Some(_) { fail .InvalidHash }
+    let salt_text: str = text[salt_start..salt_end]
+    let hash_text: str = text[hash_start..text.len()]
+    if salt_text.len() == 0u64 || hash_text.len() == 0u64 { fail .InvalidHash }
+    let salt: Vec<u8> = match (try std.enc.base64_decode_vec_with(salt_text, std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)) {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidHash,
+    }
+    let hash: Vec<u8> = match (try std.enc.base64_decode_vec_with(hash_text, std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)) {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidHash,
+    }
+    if salt.len() < MIN_SALT_BYTES || salt.len() > MAX_SALT_BYTES { fail .OutOfBounds }
+    if hash.len() < MIN_HASH_BYTES || hash.len() > MAX_HASH_BYTES { fail .OutOfBounds }
+    let params: Params = Params {
+        memory_kib: memory,
+        iterations,
+        parallelism,
+        hash_len: hash.len(),
+    }
+    Parsed { params, salt, hash }
+}
+
+/// Hashes `password` with `salt` and `params`, returning the PHC string.
+/// Rejects passwords outside 8..=128 characters before calling Argon2.
+pub fn hash(password: str, salt: [u8], params: Params) -> str fails { Error } {
+    if !password_ok(password) { fail .PasswordLength }
+    validate_params(params)?
+    if salt.len() < MIN_SALT_BYTES || salt.len() > MAX_SALT_BYTES { fail .SaltLength }
+    let tag: Vec<u8> = match (try std.crypto.argon2id(password, salt, params.memory_kib, params.iterations, params.parallelism, params.hash_len)) {
+        .Ok(v) => v,
+        .Err(_) => fail .HashFailed,
+    }
+    encode(params, salt, tag.view_of())?
+}
+
+/// Parses `encoded`, then checks the password and compares with `std.crypto.ct_eq`.
+/// Returns `false` for a wrong password and for a password outside 8..=128 characters (without
+/// hashing the latter). Fails only when the stored hash string is invalid or Argon2 fails.
+pub fn verify(password: str, encoded: str) -> bool fails { Error } {
+    let parsed: Parsed = parse(encoded)?
+    if !password_ok(password) { return false }
+    let tag: Vec<u8> = match (try std.crypto.argon2id(password, parsed.salt.view_of(), parsed.params.memory_kib, parsed.params.iterations, parsed.params.parallelism, parsed.hash.len())) {
+        .Ok(v) => v,
+        .Err(_) => fail .HashFailed,
+    }
+    std.crypto.ct_eq(tag.view_of(), parsed.hash.view_of())
+}
+
+priv fn find_from(text: str, target: u8, from: u64) -> Option<u64> {
+    let n: u64 = text.len()
+    let i: u64 = from
+    while i < n {
+        if text.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_u32_bounded(text: str, lo: u32, hi: u32) -> u32 fails { Error } {
+    let n: u64 = text.len()
+    if n == 0u64 || n > 10u64 { fail .InvalidHash }
+    if n > 1u64 && text.byte(0) == 48u8 { fail .InvalidHash }
+    let v: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { fail .InvalidHash }
+        v = v * 10u64 + (b - 48u8).to_u64()
+    }
+    if v < lo.to_u64() || v > hi.to_u64() { fail .OutOfBounds }
+    v.to_u32()
+}

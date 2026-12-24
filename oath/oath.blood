@@ -1,0 +1,198 @@
+/// Accounts, sessions and passwords for Blood apps.
+///
+/// Blood is pre-alpha and its cryptography is unaudited. Not for real users.
+namespace oath
+
+pub struct Config {
+    /// Where people reach the app, such as `https://app.example.com`. Never taken from a request.
+    pub origin: str
+    /// Pages of the app that receive `#token=...` from a mailed link.
+    pub confirm_path: str = "/confirm"
+    pub reset_path: str = "/reset"
+    /// Gets `?error=...` when GitHub sign-in fails.
+    pub error_path: str = "/"
+    pub hash: oath.phc.Params = oath.phc.Params { memory_kib: 19_456, iterations: 2, parallelism: 1 }
+    /// Password hashes computed at the same time. Each takes `hash.memory_kib` of memory.
+    pub hashes_at_once: u64 = 2
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    /// Must be `https://host`, or `http://localhost` with an optional port, and nothing after it.
+    Origin,
+    /// Must be a local path such as `/confirm`.
+    Path,
+    Hash,
+}
+
+pub fn Config.check(c: Config) fails { ConfigError } {
+    let host = if c.origin.starts_with("https://") {
+        c.origin[8..].clone()
+    } else if c.origin == "http://localhost" || c.origin.starts_with("http://localhost:") {
+        c.origin[7..].clone()
+    } else {
+        fail .Origin
+    }
+    if host.is_empty() { fail .Origin }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let letter = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if !letter && !digit && b != 45 && b != 46 && b != 58 { fail .Origin }
+    }
+    if oath.redirect.local(c.confirm_path) is .None || oath.redirect.local(c.reset_path) is .None || oath.redirect.local(c.error_path) is .None { fail .Path }
+    if c.hashes_at_once == 0 { fail .Hash }
+    try { oath.phc.validate_params(c.hash)? } catch { _ => fail .Hash }
+}
+
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct User {
+    pub id: str
+    pub email: str
+    pub name: Option<str>
+    pub image: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Times are Unix milliseconds. The id is safe to show; the token never appears here.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Session {
+    pub id: str
+    pub user_id: str
+    pub user_agent: Option<str>
+    pub created_at: i64
+    pub signed_in_at: i64
+    pub last_seen_at: i64
+    pub idle_expires_at: i64
+    pub expires_at: i64
+}
+
+@derive(std.Json)
+pub struct Current {
+    pub user: User
+    pub session: Session
+}
+
+/// The only place a session token exists in the clear, on its way to the browser's cookie.
+pub struct NewSession {
+    pub token: std.Redacted<str>
+    pub current: Current
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum Provider { Password, Github }
+
+pub fn Provider.text(p: Provider) -> str {
+    match p { .Password => "password", .Github => "github" }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Account {
+    pub id: str
+    pub provider: Provider
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Why a request was refused. A database failure is a separate `sql.Error`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidRequest,
+    WeakPassword,
+    InvalidToken,
+    InvalidCredentials,
+    Unauthorized,
+    FreshSignInRequired,
+    SessionNotFound,
+    AccountNotFound,
+    EmailTaken,
+    LastSignInMethod,
+    /// The GitHub return address doesn't belong to this browser, or is used or expired.
+    InvalidState,
+    /// This GitHub account has another user, or this user has another GitHub account.
+    AccountTaken,
+    GithubEmailUnverified,
+    GithubError,
+    GithubNotConfigured,
+    RateLimited { retry_after_seconds: u64 },
+    /// Random numbers, hashing or the mailer failed.
+    Internal,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MailError { Refused }
+
+pub enum Letter {
+    ConfirmSignUp { link: std.Redacted<str> },
+    /// Someone signed up with an address that has an account already.
+    AlreadyRegistered,
+    ResetPassword { link: std.Redacted<str> },
+}
+
+pub struct Mail {
+    pub to: str
+    pub letter: Letter
+}
+
+pub fn Mail.subject(m: Mail) -> str {
+    match m.letter {
+        .ConfirmSignUp { .. } => "Confirm your address",
+        .AlreadyRegistered => "You already have an account",
+        .ResetPassword { .. } => "Reset your password",
+    }
+}
+
+/// Plain text. It contains the link, so never log it.
+pub fn Mail.text(m: Mail) -> str {
+    match m.letter {
+        .ConfirmSignUp { link } => "Open this link and enter the password you chose:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If you did not sign up, ignore this message.\n",
+        .AlreadyRegistered => "Someone tried to sign up with this address, which already has an account. If it was you, sign in or reset your password.\n",
+        .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If you did not ask for it, ignore this message.\n",
+    }
+}
+
+/// The app's own mail. Queue the message and return at once: sending it during the request would
+/// make known and unknown addresses take different times.
+pub service Mailer {
+    fn send(mail: Mail) -> () fails { MailError }
+}
+
+/// `user_agent` is what the browser calls itself, for the list of sessions.
+pub service Auth {
+    fn config() -> Config
+
+    /// The same answer whether or not the address has an account.
+    fn sign_up(email: str, password: str, name: Option<str>) -> () fails { Error, sql.Error }
+    /// Takes the mailed token and the password chosen at sign-up.
+    fn confirm(token: str, password: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error }
+    fn sign_in(email: str, password: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error }
+    fn sign_out(token: str) -> () fails { sql.Error }
+    fn current(token: str) -> Option<Current> fails { sql.Error }
+
+    /// The same answer whether or not the address has an account.
+    fn forgot_password(email: str) -> () fails { Error, sql.Error }
+    /// Ends every session of the user.
+    fn reset_password(token: str, password: str) -> () fails { Error, sql.Error }
+    /// Ends every other session. Needs a sign-in from the last 15 minutes.
+    fn change_password(token: str, old: str, new: str) -> Current fails { Error, sql.Error }
+
+    fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error }
+    /// Answers whether it was the session that asked.
+    fn end_session(token: str, id: str) -> bool fails { Error, sql.Error }
+    fn end_other_sessions(token: str) -> u64 fails { Error, sql.Error }
+
+    fn accounts(token: str) -> Vec<Account> fails { Error, sql.Error }
+    /// Needs a sign-in from the last 15 minutes. The last way to sign in stays.
+    fn unlink(token: str, provider: Provider) -> () fails { Error, sql.Error }
+
+    /// Starts a sign-in with GitHub. `callback` is our own address GitHub returns to.
+    fn github_sign_in(redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error }
+    /// Starts adding GitHub to the account signed in. Needs a sign-in from the last 15 minutes.
+    fn github_link(token: str, redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error }
+    /// Finishes either. `handle` comes from the cookie, `state` and `code` from the address.
+    fn github_return(handle: str, state: str, code: str, callback: str, token: str, user_agent: Option<str>) -> Arrival fails { Error, sql.Error }
+
+    /// Deletes what has expired. Expired rows are never accepted; this only frees the space.
+    fn clean_up() -> () fails { sql.Error }
+}

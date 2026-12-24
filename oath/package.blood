@@ -1,0 +1,9 @@
+/// Accounts and sign-in rules. Knows nothing about HTTP, and can reach only the clock and random numbers.
+Package {
+    name: "oath"
+    version: "0.0.1"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,55 @@
+/// E-mail normalization, deliberately small.
+///
+/// Trims leading and trailing ASCII whitespace (spaces, tabs, CR, LF, and the other ASCII
+/// whitespace bytes), lower-cases ASCII `A-Z`, and refuses the input when the trimmed text is
+/// empty, longer than 254 bytes, contains a space, an ASCII control byte (0x00..0x1f or 0x7f),
+/// one of `, ; : < > ( ) [ ] " \` (which could smuggle a second address into a mail header),
+/// does not contain exactly one `@`, or has an empty local or domain side.
+///
+/// It does NOT check:
+/// - RFC 5322 syntax: quoted strings, comments, display names, folding whitespace, or dot-atom
+///   rules (leading, trailing, or doubled dots in either side are accepted).
+/// - Domain rules: no dot or TLD is required, and label length is not checked.
+/// - Internationalized addresses: non-ASCII bytes are passed through unchanged; no IDNA,
+///   punycode, Unicode normalization, or confusable check runs.
+/// - The 64-byte local-part limit, deliverability, or whether an account exists.
+namespace oath.email
+
+/// Longest normalized address, in bytes (RFC 5321 path limit).
+pub const MAX_BYTES: u64 = 254u64
+
+/// Letters a mail program could read as a second address or a display name.
+priv const REFUSED: str = ",;:<>()[]\"\\"
+
+priv fn has_byte(text: str, b: u8) -> bool {
+    for i in 0..text.len() { if text.byte(i) == b { return true } }
+    false
+}
+
+/// Trims, lower-cases ASCII letters and validates `input`. Returns `None` when refused.
+pub fn normalize(input: str) -> Option<str> {
+    let trimmed: str = input.trim()
+    let n: u64 = trimmed.len()
+    if n == 0 || n > MAX_BYTES { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let ats: u64 = 0u64
+    let at_pos: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 || has_byte(REFUSED, b) { return .None }
+        if b == 64u8 {
+            ats += 1u64
+            at_pos = i
+        }
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if ats != 1u64 || at_pos == 0u64 || at_pos + 1u64 >= n { return .None }
+    match (try std.bytes.to_str(out.view_of())) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}

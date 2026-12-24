@@ -1,0 +1,124 @@
+/// GitHub sign-in against a pretend GitHub.
+namespace checks
+
+/// The code says who comes back: `<code challenge>~<id>~<address>`. Like GitHub, it gives nothing
+/// to someone without the verifier that belongs to the challenge. For the address `meanwhile` every
+/// session ends while GitHub is answering.
+pub layer FakeGithub: oath.Github needs { sql.Db } {
+    fn address(state: str, code_challenge: str, callback: str) -> Option<str> {
+        .Some("https://github.test/?state=$state&challenge=$code_challenge&callback=$callback")
+    }
+    fn user(code: str, verifier: std.Redacted<str>, callback: str) -> oath.GithubUser fails { oath.GithubError } {
+        let parts: Vec<str> = []
+        for p in code.split("~") { parts.push(p.clone()) }
+        let shown: str = verifier.expose().to_owned()
+        let digest = std.crypto.sha256(shown)
+        if parts.len() != 3 || parts[0] != std.enc.base64_str(digest, std.enc.Base64.UrlNoPad) { fail .Failed }
+        if !callback.ends_with("/api/auth/callback/github") { fail .Failed }
+        if parts[2] == "meanwhile" { let _ = try { sql"DELETE FROM oath_sessions".exec()? } catch { _ => fail .Failed } }
+        let id = std.num.parse_u64(parts[1]) ?? 0
+        oath.GithubUser { id, email: if parts[2] == "" { .None } else { .Some(parts[2].clone()) }, name: .Some("Octo"), image: .None }
+    }
+}
+
+const CALLBACK: str = "https://app.example/api/auth/callback/github"
+
+/// The value of one field of the address people are sent to.
+pub fn field(url: str, name: str) -> str {
+    let at = url.find("$name=") ?? return ""
+    let rest = url[at + name.len() + 1..].clone()
+    rest[..rest.find("&") ?? rest.len()].clone()
+}
+
+/// The way to GitHub and back as one step, for [[attempt]].
+fn there_and_back(d: oath.Departure, who: str, token: str) -> oath.Arrival needs { oath.Auth } fails { oath.Error, sql.Error } {
+    oath.Auth.github_return(d.handle.expose().to_owned(), field(d.url, "state"), "${field(d.url, "challenge")}~$who", CALLBACK, token, .None)?
+}
+
+fn enter_with_github(who: str) -> str needs { oath.Auth } fails { oath.Error, sql.Error } {
+    let back = there_and_back(oath.Auth.github_sign_in(.None, CALLBACK)?, who, "")?
+    match back.made { .Some(m) => key(m), .None => "" }
+}
+
+fn link_github(token: str, who: str) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
+    let back = there_and_back(oath.Auth.github_link(token, .Some("/settings"), CALLBACK)?, who, token)?
+    if back.made is .Some(_) || back.redirect_to != "/settings" { fail oath.Error.Internal }
+}
+
+pub fn github() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    // The first time makes a user, the next time finds it, also after the address changed.
+    let first = enter_with_github("7~Octo@Example.com")?
+    let user = oath.Auth.current(first)?
+    assert user is .Some(now) && now.user.email == "octo@example.com" && now.user.name == .Some("Octo")
+    let _ = enter_with_github("7~moved@example.com")?
+    let _ = enter_with_github("7~")?
+    assert rows("oath_users")? == 1 && rows("oath_accounts")? == 1 && rows("oath_sessions")? == 3
+    assert attempt(.Unlink { token: first.clone(), provider: .Github }) == "LastSignInMethod"
+
+    // No verified address, no account.
+    assert attempt(.WithGithub { who: "8~" }) == "GithubEmailUnverified"
+    assert attempt(.WithGithub { who: "8~not an address" }) == "GithubEmailUnverified"
+    assert attempt(.WithGithub { who: "what" }) == "GithubError"
+
+    // The same address never joins two accounts by itself.
+    let ada = key(account("ada@example.com")?)
+    assert attempt(.WithGithub { who: "9~ada@example.com" }) == "EmailTaken"
+    assert rows("oath_users")? == 2 && rows("oath_accounts")? == 2
+    // Signed in, the person can add it. Doing it twice changes nothing.
+    assert attempt(.LinkGithub { token: ada.clone(), who: "9~other@example.com" }) == "ok"
+    assert attempt(.LinkGithub { token: ada.clone(), who: "9~" }) == "ok"
+    let through = oath.Auth.current(enter_with_github("9~")?)?
+    assert through is .Some(now) && now.user.email == "ada@example.com"
+    // One GitHub account per user, one user per GitHub account.
+    assert attempt(.LinkGithub { token: ada.clone(), who: "10~" }) == "AccountTaken"
+    assert attempt(.LinkGithub { token: ada.clone(), who: "7~" }) == "AccountTaken"
+    assert attempt(.Unlink { token: ada.clone(), provider: .Password }) == "ok"
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "InvalidCredentials"
+
+    // A return works once, in the browser that left, within ten minutes.
+    let mine = oath.Auth.github_sign_in(.Some("/x"), CALLBACK)?
+    let thief = oath.Auth.github_sign_in(.None, CALLBACK)?
+    let state = field(mine.url, "state")
+    let code = "${field(mine.url, "challenge")}~7~"
+    let handle = mine.handle.expose().to_owned()
+    assert attempt(.Return { handle: thief.handle.expose().to_owned(), state: state.clone(), code: code.clone(), token: "" }) == "InvalidState"
+    assert attempt(.Return { handle: "", state: state.clone(), code: code.clone(), token: "" }) == "InvalidState"
+    assert attempt(.Return { handle: handle.clone(), state: field(thief.url, "state"), code: code.clone(), token: "" }) == "InvalidState"
+    assert attempt(.Return { handle: handle.clone(), state: state.clone(), code: code.clone(), token: "" }) == "ok"
+    assert attempt(.Return { handle: handle.clone(), state: state.clone(), code: code.clone(), token: "" }) == "InvalidState"
+    let late = oath.Auth.github_sign_in(.None, CALLBACK)?
+    forward(10)
+    assert attempt(.Return { handle: late.handle.expose().to_owned(), state: field(late.url, "state"), code: "${field(late.url, "challenge")}~7~", token: "" }) == "InvalidState"
+    // Someone else's code is worth nothing without the verifier.
+    let own = oath.Auth.github_sign_in(.None, CALLBACK)?
+    assert attempt(.Return { handle: own.handle.expose().to_owned(), state: field(own.url, "state"), code: code.clone(), token: "" }) == "GithubError"
+
+    // Adding GitHub ends with the session that started it, and needs a recent sign-in.
+    let bob = key(account("bob@example.com")?)
+    let leaving = oath.Auth.github_link(bob, .None, CALLBACK)?
+    assert attempt(.Return { handle: leaving.handle.expose().to_owned(), state: field(leaving.url, "state"), code: "${field(leaving.url, "challenge")}~11~", token: first.clone() }) == "Unauthorized"
+    let again = oath.Auth.github_link(bob, .None, CALLBACK)?
+    oath.Auth.sign_out(bob)?
+    assert attempt(.Return { handle: again.handle.expose().to_owned(), state: field(again.url, "state"), code: "${field(again.url, "challenge")}~11~", token: bob.clone() }) == "Unauthorized"
+    assert attempt(.LinkGithub { token: "", who: "11~" }) == "Unauthorized"
+    let gone = key(oath.Auth.sign_in("bob@example.com", PASSWORD, .None)?)
+    assert attempt(.LinkGithub { token: gone, who: "11~meanwhile" }) == "Unauthorized"
+    assert rows("oath_accounts")? == 3
+    let old = oath.Auth.sign_in("bob@example.com", PASSWORD, .None)?
+    forward(16)
+    assert attempt(.LinkGithub { token: key(old), who: "11~" }) == "FreshSignInRequired"
+
+    // Afterwards people go only to pages of the app.
+    for bad in ["https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", "settings"] {
+        assert attempt(.Leave { redirect_to: bad.clone() }) == "InvalidRequest"
+    }
+
+    // Someone who only has GitHub can get a password through a reset link.
+    oath.Auth.forgot_password("octo@example.com")?
+    assert attempt(.Reset { token: mailed_token(), password: "a new password" }) == "ok"
+    assert attempt(.SignIn { email: "octo@example.com", password: "a new password" }) == "ok"
+}

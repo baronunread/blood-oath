@@ -1,0 +1,80 @@
+namespace oath.token
+
+fn repeat(text: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(text)
+    }
+    out
+}
+
+fn with_char(base: str, at: u64, c: str) -> str {
+    let out: str = ""
+    for i in 0..base.len() {
+        if i == at {
+            out.push(c)
+        } else {
+            out.push(base[i..i + 1u64])
+        }
+    }
+    out
+}
+
+test "generate uses Random and produces 32 bytes as 43 base64url characters" {
+    provide { std.sys.Random.Fixed } {
+        let tok: str = generate()?
+        let expected_raw: Vec<u8> = std.rand.stream_bytes(0u64, 32u64)
+        let expected: str = std.enc.base64_str(expected_raw.view_of(), std.enc.Base64.UrlNoPad)
+        assert tok == expected
+        assert tok.len() == 43u64
+        let parsed: Option<Vec<u8>> = parse(tok)
+        assert parsed.is_some()
+        let raw: Vec<u8> = parsed ?? []
+        assert raw == expected_raw
+        assert raw.len() == 32u64
+    }
+}
+
+test "parse takes canonical 32-byte tokens and refuses wrong length or alphabet" {
+    let all_a: str = repeat("A", 43u64)
+    let zeros: Vec<u8> = parse(all_a) ?? []
+    assert zeros.len() == 32u64
+    for b in zeros {
+        assert b == 0u8
+    }
+    let ending_q: str = with_char(all_a, 42u64, "Q")
+    assert parse(ending_q).is_some()
+    assert parse(with_char(all_a, 42u64, "E")).is_some()
+
+    assert parse("").is_none()
+    assert parse(all_a[0..42u64]).is_none()
+    let too_long: str = all_a.clone()
+    too_long.push("A")
+    assert parse(too_long).is_none()
+
+    assert parse(with_char(all_a, 0u64, "+")).is_none()
+    assert parse(with_char(all_a, 0u64, "/")).is_none()
+    assert parse(with_char(all_a, 0u64, "=")).is_none()
+    assert parse(with_char(all_a, 0u64, " ")).is_none()
+    assert parse(with_char(all_a, 0u64, ".")).is_none()
+    assert parse(with_char(all_a, 5u64, "+")).is_none()
+    assert parse(with_char(all_a, 5u64, "/")).is_none()
+    assert parse(with_char(all_a, 42u64, "=")).is_none()
+    assert parse(with_char(all_a, 42u64, "\n")).is_none()
+    assert parse(with_char(all_a, 20u64, "é")).is_none()
+
+    // Same alphabet, but the last character carries non-zero trailing bits.
+    for ending in ["B", "C", "D", "R", "Z", "b"] {
+        assert parse(with_char(all_a, 42u64, ending)).is_none()
+    }
+}
+
+test "hash is SHA-256 and hash_hex is lowercase hex" {
+    assert hash_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hash_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let all_a: str = repeat("A", 43u64)
+    let digest: [u8; 32] = hash(all_a)
+    assert std.enc.hex_32(digest) == hash_hex(all_a)
+    assert hash_hex(all_a).len() == 64u64
+    assert hash_hex(all_a) != all_a
+}

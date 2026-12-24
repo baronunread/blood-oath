@@ -1,0 +1,45 @@
+/// Opaque session tokens: 32 random bytes as unpadded base64url, hashed with SHA-256 for storage.
+namespace oath.token
+
+/// Random bytes in a token.
+pub const BYTES: u64 = 32u64
+
+/// Characters in an encoded token: 43 for 32 bytes, unpadded base64url.
+pub const CHARS: u64 = 43u64
+
+/// A new token from `std.sys.Random`.
+pub fn generate() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(BYTES)?
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// Decodes a token strictly. Returns `None` for the wrong length, any byte outside
+/// `A-Z a-z 0-9 - _`, or non-canonical trailing bits.
+pub fn parse(text: str) -> Option<Vec<u8>> {
+    if text.len() != CHARS { return .None }
+    for i in 0..CHARS {
+        let b: u8 = text.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok { return .None }
+    }
+    let decoded: Vec<u8> = match (try std.enc.base64_decode_vec_with(text, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if decoded.len() != BYTES { return .None }
+    .Some(decoded)
+}
+
+/// SHA-256 of the token string, the only form stored in the database.
+pub fn hash(token: str) -> [u8; 32] {
+    std.crypto.sha256(token)
+}
+
+/// SHA-256 as 64 lowercase hex characters.
+pub fn hash_hex(token: str) -> str {
+    std.enc.hex_32(hash(token))
+}

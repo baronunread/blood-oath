@@ -2,3 +2,5 @@
 *.wasm
 ._*
 node_modules/
+dist/
+*.db*

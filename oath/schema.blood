@@ -1,0 +1,67 @@
+/// Five tables, the same on SQLite and PostgreSQL. Times are Unix milliseconds.
+namespace oath
+
+/// Merge these with the app's own migrations, in ascending order. `first` is the version of ours.
+pub fn migrations(first: i64) -> Vec<sql.Migration> {
+    [sql.Migration { version: first, name: "oath_tables", up: TABLES.clone() }]
+}
+
+priv const TABLES: str = r#"
+CREATE TABLE oath_users(
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT,
+    image TEXT,
+    credential_version BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE oath_accounts(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    password_hash TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE(provider, subject),
+    UNIQUE(user_id, provider)
+);
+CREATE TABLE oath_sessions(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    credential_version BIGINT NOT NULL,
+    user_agent TEXT,
+    created_at BIGINT NOT NULL,
+    signed_in_at BIGINT NOT NULL,
+    last_seen_at BIGINT NOT NULL,
+    idle_expires_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_sessions_user ON oath_sessions(user_id);
+CREATE TABLE oath_challenges(
+    token_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    user_id TEXT REFERENCES oath_users(id) ON DELETE CASCADE,
+    credential_version BIGINT,
+    email TEXT,
+    name TEXT,
+    password_hash TEXT,
+    state_hash TEXT,
+    verifier TEXT,
+    redirect_to TEXT,
+    attempts BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_challenges_user ON oath_challenges(user_id);
+CREATE INDEX oath_challenges_expiry ON oath_challenges(expires_at);
+CREATE TABLE oath_limits(
+    key TEXT PRIMARY KEY,
+    count BIGINT NOT NULL,
+    blocked_until BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_limits_expiry ON oath_limits(expires_at);
+"#

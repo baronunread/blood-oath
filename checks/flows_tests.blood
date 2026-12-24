@@ -1,0 +1,55 @@
+namespace checks
+
+test "SQLite: every flow" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Auth.With(config()) } { flows()? }
+    }
+}
+
+test "SQLite: every refusal" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Auth.With(config()) } { refusals()? }
+    }
+}
+
+test "SQLite: GitHub" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Auth.With(config()) } { github()? }
+    }
+}
+
+test "SQLite: twelve threads at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-races")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Auth.With(config()) } { races()? }
+        }
+    }
+}
+
+/// One test, because tests run side by side and there is one database.
+test "PostgreSQL: every flow, every refusal, twelve threads at once" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Auth.With(config()) } { flows()? }
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Auth.With(config()) } { refusals()? }
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Auth.With(config()) } { github()? }
+        }
+        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Auth.With(config()) } { races()? }
+        }
+    }
+}

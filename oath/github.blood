@@ -1,0 +1,131 @@
+/// GitHub sign-in, except for talking to GitHub, which `oath.github` does. See proofs/github.blood.
+namespace oath
+
+priv const GITHUB_MS: i64 = 600_000
+
+/// What GitHub says about the person who came back.
+pub struct GithubUser {
+    /// GitHub's number for the account. Names and addresses can change hands, this can't.
+    pub id: u64
+    /// The primary address, only when GitHub has verified it.
+    pub email: Option<str>
+    pub name: Option<str>
+    pub image: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum GithubError { Failed }
+
+/// `oath.github.Live` talks to GitHub. An app without it provides `oath.Github.None`.
+pub service Github {
+    /// Where to send the browser, or `None` when GitHub sign-in is not set up.
+    fn address(state: str, code_challenge: str, callback: str) -> Option<str>
+    fn user(code: str, verifier: std.Redacted<str>, callback: str) -> GithubUser fails { GithubError }
+}
+
+pub layer Github.None: Github {
+    fn address(_state: str, _code_challenge: str, _callback: str) -> Option<str> { .None }
+    fn user(_code: str, _verifier: std.Redacted<str>, _callback: str) -> GithubUser fails { GithubError } { fail .Failed }
+}
+
+/// A sign-in on its way to GitHub.
+pub struct Departure {
+    pub url: str
+    /// Goes in a cookie, so only this browser can come back.
+    pub handle: std.Redacted<str>
+}
+
+pub struct Arrival {
+    pub redirect_to: str
+    /// A new session, or `None` when GitHub was added to the account already signed in.
+    pub made: Option<NewSession>
+}
+
+@derive(sql.Row)
+priv struct FlowRow { user_id: Option<str>, verifier: str, redirect_to: str }
+
+@derive(sql.Row)
+priv struct OwnerRow { user_id: str }
+
+/// `user_id` is set when the account signed in wants to add GitHub.
+priv fn leave_for_github(user_id: Option<str>, redirect_to: Option<str>, callback: str) -> Departure
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Github } fails { Error, sql.Error }
+{
+    let .Some(target) = oath.redirect.local(redirect_to ?? "/") else { fail Error.InvalidRequest }
+    let handle = new_token()?
+    let state = new_token()?
+    let verifier = new_token()?
+    let digest = std.crypto.sha256(verifier)
+    let code_challenge = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+    let .Some(url) = Github.address(state, code_challenge, callback) else { fail Error.GithubNotConfigured }
+    let now = now_ms()
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, state_hash, verifier, redirect_to, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(handle)}, 'github', $user_id, ${oath.token.hash_hex(state)}, $verifier, $target, 0, $now, ${now + GITHUB_MS})".exec()?
+    Departure { url, handle: std.Redacted.new(handle) }
+}
+
+priv fn return_from_github(handle: str, state: str, code: str, callback: str, token: str, user_agent: Option<str>) -> Arrival
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Github } fails { Error, sql.Error }
+{
+    let now = now_ms()
+    // The cookie and the address must belong together, and only one request gets the row.
+    let flow = sql"DELETE FROM oath_challenges WHERE token_hash = ${oath.token.hash_hex(handle)} AND state_hash = ${oath.token.hash_hex(state)} AND kind = 'github' AND expires_at > $now RETURNING user_id, verifier, redirect_to".returning_opt<FlowRow>()?
+    let .Some(flow) = flow else { fail Error.InvalidState }
+    if flow.user_id is .Some(id) { still_signed_in(token, id)? }
+    let person = try { Github.user(code, std.Redacted.new(flow.verifier), callback)? } catch { _ => fail Error.GithubError }
+    if flow.user_id is .Some(id) {
+        // GitHub took a while. A session ended meanwhile, by a password change, adds nothing.
+        still_signed_in(token, id)?
+        add_github(id, person, now)?
+        return Arrival { redirect_to: flow.redirect_to, made: .None }
+    }
+    let user = github_user(person, now)?
+    Arrival { redirect_to: flow.redirect_to, made: .Some(start_session(user, user_agent, now)?) }
+}
+
+priv fn still_signed_in(token: str, user_id: str) -> () needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
+    if signed_in(token, now_ms())?.user_id != user_id { fail Error.Unauthorized }
+}
+
+priv fn add_github(user_id: str, person: GithubUser, now: i64) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
+{
+    let subject = "${person.id}"
+    let account = new_id()?
+    // Both unique rules may refuse: this GitHub account has a user, or this user has a GitHub account.
+    let added = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, $user_id, 'github', $subject, $now, $now) ON CONFLICT DO NOTHING".exec()?
+    if added == 1 { return }
+    let owner = sql"SELECT user_id FROM oath_accounts WHERE provider = 'github' AND subject = $subject".query_opt<OwnerRow>()?
+    let .Some(owner) = owner else { fail Error.AccountTaken }
+    if owner.user_id != user_id { fail Error.AccountTaken }
+}
+
+priv fn github_owner(subject: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, a.password_hash FROM oath_accounts a JOIN oath_users u ON u.id = a.user_id WHERE a.provider = 'github' AND a.subject = $subject".query_opt<UserRow>()?
+}
+
+/// The user of this GitHub account, made now if there is none.
+priv fn github_user(person: GithubUser, now: i64) -> UserRow
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
+{
+    let subject = "${person.id}"
+    if github_owner(subject)? is .Some(known) { return known }
+    let .Some(raw) = person.email else { fail Error.GithubEmailUnverified }
+    let .Some(email) = oath.email.normalize(raw) else { fail Error.GithubEmailUnverified }
+    let user = UserRow {
+        id: new_id()?, email, name: cut(person.name, NAME_CHARS), image: person.image.clone(), credential_version: 1
+        created_at: now, updated_at: now, password_hash: .None
+    }
+    let account = new_id()?
+    let made = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let added = tx.exec(sql"INSERT INTO oath_users(id, email, name, image, credential_version, created_at, updated_at) VALUES(${user.id}, ${user.email}, ${user.name}, ${user.image}, 1, $now, $now) ON CONFLICT(email) DO NOTHING")?
+        if added == 1 {
+            let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, ${user.id}, 'github', $subject, $now, $now)")?
+        }
+        added == 1
+    })?
+    if made { return user }
+    // The address has an account. If the same person came back twice at once, it is theirs.
+    // Otherwise they must sign in first and add GitHub: a shared address proves nothing to us.
+    let .Some(known) = github_owner(subject)? else { fail Error.EmailTaken }
+    known
+}

@@ -1,0 +1,99 @@
+/// The same request from twelve threads at once.
+namespace checks
+
+const THREADS: u64 = 12
+
+/// How many of the threads got through, and how many failed for an unexpected reason.
+@derive(Copy, Eq, Show)
+struct Crowd { through: u64, broken: u64 }
+
+/// Each thread gets a service of its own, as separate servers on one database would have.
+fn alone(t: Try) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { provide { Memory, FakeGithub, oath.Auth.With(config()) } { attempt(t) } } catch { _ => "setup" }
+}
+
+fn once(t: Try) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let said = alone(t)
+    if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
+}
+
+fn crowd(t: Try) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..THREADS { tasks.push_linear(fork { once(t) }) }
+        for task in move tasks { total += task.join_ok() }
+    }
+    Crowd { through: total % 1_000, broken: total / 1_000 }
+}
+
+/// Signs in and answers the token, or an empty string.
+fn enter(email: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { provide { Memory, FakeGithub, oath.Auth.With(config()) } { key(oath.Auth.sign_in(email, password, .None)?) } } catch { _ => "" }
+}
+
+pub fn races() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    for round in 0..5 {
+        let email = "race$round@example.com"
+        // One link: one account and one way through.
+        oath.Auth.sign_up(email, PASSWORD, .None)?
+        assert crowd(.Confirm { token: mailed_token(), password: PASSWORD }) == Crowd { through: 1, broken: 0 }
+        assert rows("oath_users")? == round.to_i64() + 1
+
+        oath.Auth.forgot_password(email)?
+        assert crowd(.Reset { token: mailed_token(), password: PASSWORD }) == Crowd { through: 1, broken: 0 }
+
+        // Someone who knows the old password signs in while it changes. Every such session is
+        // closed by the change or dead on arrival.
+        let owner = key(oath.Auth.sign_in(email, PASSWORD, .None)?)
+        let late: Vec<str> = []
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for _ in 0..4 { tasks.push_linear(fork { enter(email, PASSWORD) }) }
+            let changing = fork { alone(.Change { token: owner.clone(), old: PASSWORD, new: "in between" }) }
+            assert changing.join_ok() == "ok"
+            for task in move tasks { late.push(task.join_ok()) }
+        }
+        for token in late { assert !opens(token)? }
+        assert opens(owner)?
+        assert attempt(.Change { token: owner.clone(), old: "in between", new: PASSWORD }) == "ok"
+
+        // One session changes the password twelve times at once: one wins and only it stays.
+        let me = oath.Auth.sign_in(email, PASSWORD, .None)?
+        let _ = oath.Auth.sign_in(email, PASSWORD, .None)?
+        assert crowd(.Change { token: key(me), old: PASSWORD, new: "a new password" }) == Crowd { through: 1, broken: 0 }
+        let user = me.current.user.id.clone()
+        assert sql"SELECT count(*) FROM oath_sessions WHERE user_id = $user".scalar<i64>()? == 1
+
+        // Two ways in, twelve requests to remove one or the other: one way stays.
+        let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($email, $user, 'github', $email, 0, 0)".exec()?
+        let token = key(me)
+        let total: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for i in 0..THREADS {
+                tasks.push_linear(fork { once(.Unlink { token: token.clone(), provider: if i % 2 == 0 { .Password } else { .Github } }) })
+            }
+            for task in move tasks { total += task.join_ok() }
+        }
+        assert total == 1
+        assert sql"SELECT count(*) FROM oath_accounts WHERE user_id = $user".scalar<i64>()? == 1
+    }
+
+    // The same person comes back from GitHub twelve times at once: one address works once, and
+    // twelve addresses make one user.
+    let back = oath.Auth.github_sign_in(.None, CALLBACK)?
+    let code = "${field(back.url, "challenge")}~70~octo@example.com"
+    assert crowd(.Return { handle: back.handle.expose().to_owned(), state: field(back.url, "state"), code, token: "" }) == Crowd { through: 1, broken: 0 }
+    assert crowd(.WithGithub { who: "71~cat@example.com" }) == Crowd { through: THREADS, broken: 0 }
+    assert sql"SELECT count(*) FROM oath_users WHERE email = 'cat@example.com'".scalar<i64>()? == 1
+
+    // Guesses are counted before they are made, so a crowd gets no more of them than one person.
+    let _ = account("guess@example.com")?
+    let _ = crowd(.SignIn { email: "guess@example.com", password: "wrong password" })
+    let counted = sql"SELECT max(count) FROM oath_limits".scalar<i64>()?
+    assert counted <= 7
+}

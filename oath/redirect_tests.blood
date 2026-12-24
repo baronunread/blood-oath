@@ -1,0 +1,82 @@
+namespace oath.redirect
+
+fn with_byte(prefix: str, byte: u8, suffix: str) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    b.push_byte(byte)
+    b.push_str(suffix)
+    std.bytes.to_str(b.view_of())?
+}
+
+test "hostile targets are refused" {
+    assert local("").is_none()
+    assert local("//evil.com").is_none()
+    assert local("//evil.com/path").is_none()
+    assert local("///evil.com").is_none()
+    assert local("/\\evil.com").is_none()
+    assert local("/path\\evil.com").is_none()
+    assert local("\\\\evil.com").is_none()
+    assert local("\\evil.com").is_none()
+    assert local("http://evil.com").is_none()
+    assert local("https://evil.com/path").is_none()
+    assert local("HTTPS://evil.com").is_none()
+    assert local("http:evil.com").is_none()
+    assert local("javascript:alert(1)").is_none()
+    assert local("data:text/html,hi").is_none()
+    assert local("mailto:a@b.c").is_none()
+    assert local("ftp://evil.com").is_none()
+    assert local("evil.com/path").is_none()
+    assert local(" /dashboard").is_none()
+    assert local("/a b").is_none()
+    assert local("/http://evil.com").is_none()
+    assert local("/javascript:alert(1)").is_none()
+
+    assert local(with_byte("/a", 0u8, "b")?).is_none()
+    assert local(with_byte("/a", 9u8, "b")?).is_none()
+    assert local(with_byte("/a", 10u8, "b")?).is_none()
+    assert local(with_byte("/a", 13u8, "b")?).is_none()
+    assert local(with_byte("/a", 31u8, "b")?).is_none()
+    assert local(with_byte("/a", 127u8, "b")?).is_none()
+}
+
+test "percent-encoded hostile forms are refused" {
+    assert local("%2f%2fevil.com").is_none()
+    assert local("%5cevil.com").is_none()
+    assert local("/%2f%2fevil.com").is_none()
+    assert local("/%2F%2Fevil.com").is_none()
+    assert local("/%2f/evil.com").is_none()
+    assert local("/%5cevil.com").is_none()
+    assert local("/%5Cevil.com").is_none()
+    assert local("/%5c%5cevil.com").is_none()
+    assert local("/%255cevil.com").is_none()
+    assert local("/%252f%252fevil.com").is_none()
+    assert local("/%25255cevil.com").is_none()
+    assert local("/%00").is_none()
+    assert local("/a%00b").is_none()
+    assert local("/a%09b").is_none()
+    assert local("/%0a").is_none()
+    assert local("/a%0d%0aSet-Cookie:x=1").is_none()
+    assert local("/a%7f").is_none()
+    assert local("/a%20b").is_none()
+    assert local("/a%zzb").is_none()
+    assert local("/a%2").is_none()
+    assert local("/100%").is_none()
+    assert local("/%68ttps%3a%2f%2fevil.com").is_none()
+    assert local("/https%3A//evil.com").is_none()
+    assert local("/javascript%3aalert(1)").is_none()
+    assert local("/%6aavascript:alert(1)").is_none()
+    assert local("/%ff%fe").is_none()
+}
+
+test "plain local paths are accepted unchanged" {
+    assert local("/") == Option.Some("/")
+    assert local("/dashboard") == Option.Some("/dashboard")
+    assert local("/settings/profile?tab=security") == Option.Some("/settings/profile?tab=security")
+    assert local("/docs/blood#intro") == Option.Some("/docs/blood#intro")
+    assert local("/reset?token=abc-123_XYZ") == Option.Some("/reset?token=abc-123_XYZ")
+    assert local("/a/b/c") == Option.Some("/a/b/c")
+    assert local("/caf%C3%A9") == Option.Some("/caf%C3%A9")
+    assert local("/a%2Fb") == Option.Some("/a%2Fb")
+    assert local("/search?next=https%3A%2F%2Fexample.com") == Option.Some("/search?next=https%3A%2F%2Fexample.com")
+    assert local("/path/to:thing") == Option.Some("/path/to:thing")
+}

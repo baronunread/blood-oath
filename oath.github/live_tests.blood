@@ -1,0 +1,83 @@
+/// What goes to GitHub and what is believed of its answers, against a stub.
+namespace oath.github
+
+const CALLBACK: str = "https://app.example/api/auth/callback/github"
+
+fn config() -> Config { Config { client_id: "id&1", client_secret: std.Redacted.new("s3cret/+") } }
+
+fn answers(token: str, user: str, emails: str) -> () needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on_post("/login/oauth/access_token", 200, token)
+    http.ClientStubCtrl.on_get("/user", 200, user)
+    http.ClientStubCtrl.on_get("/user/emails", 200, emails)
+}
+
+/// The person GitHub names, or "failed".
+fn ask() -> str needs { oath.Github } {
+    try {
+        let p = oath.Github.user("the code", std.Redacted.new("the verifier"), CALLBACK)?
+        "${p.id} ${p.email ?? "-"} ${p.name ?? "-"} ${p.image ?? "-"}"
+    } catch { _ => "failed" }
+}
+
+const TOKEN: str = "{\"access_token\":\"gho_x\",\"scope\":\"user:email\",\"token_type\":\"bearer\"}"
+const USER: str = "{\"login\":\"octo\",\"id\":583231,\"name\":\"Octo\",\"avatar_url\":\"https://a.test/1\",\"email\":\"public@example.com\"}"
+const EMAILS: str = "[{\"email\":\"old@example.com\",\"primary\":false,\"verified\":true,\"visibility\":null},{\"email\":\"octo@example.com\",\"primary\":true,\"verified\":true,\"visibility\":\"private\"}]"
+
+test "GitHub: the address people are sent to" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Live(config()) } {
+        assert oath.Github.address("st", "ch", CALLBACK) == .Some("https://github.com/login/oauth/authorize?client_id=id%261&redirect_uri=https%3A%2F%2Fapp.example%2Fapi%2Fauth%2Fcallback%2Fgithub&scope=user%3Aemail&state=st&code_challenge=ch&code_challenge_method=S256")
+    } }
+    let off = config()
+    off.client_id = ""
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Live(off) } { assert oath.Github.address("st", "ch", CALLBACK) is .None } }
+}
+
+test "GitHub: the three requests" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Live(config()) } {
+        answers(TOKEN, USER, EMAILS)
+        assert ask() == "583231 octo@example.com Octo https://a.test/1"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3 && http.ClientStubCtrl.open_body_count() == 0
+        assert sent[0].url == "https://github.com/login/oauth/access_token" && sent[1].url == "https://api.github.com/user" && sent[2].url == "https://api.github.com/user/emails"
+        let form = match sent[0].body { .Text { data } => data.clone(), _ => "" }
+        assert form == "client_id=id%261&client_secret=s3cret%2F%2B&code=the%20code&redirect_uri=https%3A%2F%2Fapp.example%2Fapi%2Fauth%2Fcallback%2Fgithub&code_verifier=the%20verifier"
+        assert sent[0].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded") && sent[0].headers.get("Authorization") is .None
+        assert sent[1].headers.get("Authorization") == .Some("Bearer gho_x") && sent[2].headers.get("Authorization") == .Some("Bearer gho_x")
+        for r in sent { assert r.headers.get("Accept") == .Some("application/json") && r.headers.get("User-Agent") is .Some(_) }
+    } }
+}
+
+test "GitHub: only a verified primary address counts" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Live(config()) } {
+        for emails in ["[]", "[{\"email\":\"a@b.c\",\"primary\":true,\"verified\":false}]", "[{\"email\":\"a@b.c\",\"primary\":false,\"verified\":true}]"] {
+            answers(TOKEN, USER, emails)
+            assert ask() == "583231 - Octo https://a.test/1"
+        }
+        answers(TOKEN, "{\"id\":1,\"name\":null,\"avatar_url\":\"javascript:alert(1)\"}", EMAILS)
+        assert ask() == "1 octo@example.com - -"
+    } }
+}
+
+test "GitHub: anything unexpected is a failure" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Live(config()) } {
+        for (token, user, emails) in [
+            ("{\"error\":\"bad_verification_code\"}", USER, EMAILS), ("", USER, EMAILS), ("access_token=gho_x", USER, EMAILS)
+            ("{\"access_token\":\"a\\nb\"}", USER, EMAILS)
+            (TOKEN, "{}", EMAILS), (TOKEN, "{\"id\":-1}", EMAILS), (TOKEN, "{\"id\":\"1\"}", EMAILS), (TOKEN, "<html>", EMAILS)
+            (TOKEN, USER, "{}"), (TOKEN, USER, "{\"message\":\"no\"}"), (TOKEN, USER, std.text.repeat(" ", 300_000))
+        ] {
+            answers(token, user, emails)
+            assert ask() == "failed"
+        }
+        http.ClientStubCtrl.clear_routes()
+        assert ask() == "failed"
+        http.ClientStubCtrl.on_post("/login/oauth/access_token", 500, TOKEN)
+        assert ask() == "failed"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/login/oauth/access_token", 200, TOKEN)
+        http.ClientStubCtrl.on_get("/user", 403, USER)
+        assert ask() == "failed" && http.ClientStubCtrl.open_body_count() == 0
+    } }
+}
