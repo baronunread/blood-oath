@@ -1,4 +1,4 @@
-# blood-oath: MVP plan
+# Blood Oath: MVP plan
 
 Date: 2026-12-24. Status: steps 0 to 6 of section 10 are built. Decisions are in section 13. Sections 6 and 7 describe the code as it is; the rest is the plan as it was accepted.
 

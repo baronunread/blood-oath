@@ -5,7 +5,7 @@ description: Hand letters to a queue, so that sign-up stays fast and tells stran
 import { Code } from "@astrojs/starlight/components"
 import { blood } from "../../../code.ts"
 
-blood-oath writes the letters, and your app sends them. It gives each one to your `oath.Mailer`, which has a single function.
+Blood Oath writes the letters, and your app sends them. It gives each one to your `oath.Mailer`, which has a single function.
 
 **Write it down and return.** Don't send it there and then. An address with an account would take longer to answer than one without, and anyone could tell them apart.
 
@@ -17,9 +17,9 @@ It uses the `letters` table from [Protect a page](/guides/protect/#your-own-tabl
 provide { Queue, oath.Github.None, oath.Auth.With(config), Pages } {
 ```
 
-Something else then reads the table, sends each letter and deletes its row: a small program next to your app, or a thread in it. blood-oath has no sender for you yet. [That is planned](https://github.com/baronunread/blood-oath/issues/4).
+Something else then reads the table, sends each letter and deletes its row: a small program next to your app, or a thread in it. Blood Oath has no sender for you yet. [That is planned](https://github.com/baronunread/blood-oath/issues/4).
 
-- **Delete the row** once the letter is sent. It has a link that works for 30 minutes, and the only copy of it: in blood-oath's own tables there is just a hash.
+- **Delete the row** once the letter is sent. It has a link that works for 30 minutes, and the only copy of it: in Blood Oath's own tables there is just a hash.
 - **Never log `mail.text()`**, for the same reason.
 - If `send` fails, sign-up answers `ServerError`. The other letters are dropped without telling the person, so log it yourself.
 

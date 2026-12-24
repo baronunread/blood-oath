@@ -1,6 +1,6 @@
 ---
 title: Set up a proxy
-description: Tell blood-oath who is calling, so that one computer can't wear it out.
+description: Tell Blood Oath who is calling, so that one computer can't wear it out.
 ---
 
 Blood's HTTP server doesn't tell a handler which address a request came from, and it stops accepting anyone at about 11,000 open connections. Put a proxy in front. It writes the caller's address in a header, and you name that header:

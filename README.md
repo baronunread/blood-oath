@@ -1,4 +1,4 @@
-# blood-oath
+# Blood Oath
 
 Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth.
 
@@ -94,7 +94,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oat
 blood pkg lock && blood run app.main
 ```
 
-`blood pkg update` gets a newer blood-oath. CI builds these two files and signs someone up on every push.
+`blood pkg update` gets a newer Blood Oath. CI builds these two files and signs someone up on every push.
 
 - **GitHub sign-in:** add `oath.github` like `oath.http`, and see the example.
 - **PostgreSQL:** take `sql.pg` instead of `sql.sqlite`. Its lines are in [workspace.blood](workspace.blood) and [checks/package.blood](checks/package.blood).

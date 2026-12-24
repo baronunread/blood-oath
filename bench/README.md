@@ -1,6 +1,6 @@
 # bench
 
-blood-oath next to [Better Auth](https://better-auth.com) on the same machine. [What came out, and what it doesn't show](https://oath.bloodpkgs.org/speed/). The raw lines are in [results.txt](results.txt).
+Blood Oath next to [Better Auth](https://better-auth.com) on the same machine. [What came out, and what it doesn't show](https://oath.bloodpkgs.org/speed/). The raw lines are in [results.txt](results.txt).
 
 ```sh
 bash run.sh sqlite blood node bun node-cache node-argon2id bun-argon2id
@@ -14,7 +14,7 @@ You need Linux with four cores, Blood 0.0.22, Clang, Bun, Node 24.7 or newer, `w
 | `blood` | [blood/main.blood](blood/main.blood) |
 | `node`, `bun` | [better-auth/server.mjs](better-auth/server.mjs), with Better Auth's defaults |
 | `node-cache` | The same, with its cookie cache on |
-| `node-argon2id`, `bun-argon2id` | The same, with blood-oath's password hash |
+| `node-argon2id`, `bun-argon2id` | The same, with Blood Oath's password hash |
 
 The server gets three cores and `wrk` the fourth. Each round starts with an empty database, signs up 200 people and measures five things for 8 seconds each. `hash/` times the password hashes alone:
 

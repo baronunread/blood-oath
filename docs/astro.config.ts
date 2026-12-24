@@ -8,7 +8,7 @@ export default defineConfig({
   devToolbar: { enabled: false },
   integrations: [
     starlight({
-      title: "blood-oath",
+      title: "Blood Oath",
       description: "Accounts and sign-in for apps written in Blood.",
       favicon: "/favicon.svg",
       social: [
