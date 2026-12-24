@@ -1,0 +1,61 @@
+import { Schema } from "effect"
+
+const fields = { message: Schema.String }
+
+/** The request body, or where it asked to be sent afterwards, was refused. */
+export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()("InvalidRequest", fields, { httpApiStatus: 400 }) {}
+
+/** The password is shorter than 8 or longer than 128 characters. */
+export class WeakPassword extends Schema.TaggedError<WeakPassword>()("WeakPassword", fields, { httpApiStatus: 400 }) {}
+
+/** The link is unknown, expired or already used. */
+export class InvalidToken extends Schema.TaggedError<InvalidToken>()("InvalidToken", fields, { httpApiStatus: 400 }) {}
+
+/** Wrong address or password. The server never says which. */
+export class InvalidCredentials extends Schema.TaggedError<InvalidCredentials>()("InvalidCredentials", fields, { httpApiStatus: 401 }) {}
+
+/** Nobody is signed in. */
+export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", fields, { httpApiStatus: 401 }) {}
+
+/** The request came from another website. */
+export class OriginNotAllowed extends Schema.TaggedError<OriginNotAllowed>()("OriginNotAllowed", fields, { httpApiStatus: 403 }) {}
+
+/** This action needs a sign-in from the last 15 minutes. */
+export class FreshSignInRequired extends Schema.TaggedError<FreshSignInRequired>()("FreshSignInRequired", fields, { httpApiStatus: 403 }) {}
+
+export class SessionNotFound extends Schema.TaggedError<SessionNotFound>()("SessionNotFound", fields, { httpApiStatus: 404 }) {}
+
+export class AccountNotFound extends Schema.TaggedError<AccountNotFound>()("AccountNotFound", fields, { httpApiStatus: 404 }) {}
+
+export class EmailTaken extends Schema.TaggedError<EmailTaken>()("EmailTaken", fields, { httpApiStatus: 409 }) {}
+
+/** Removing this would leave the person with no way to sign in. */
+export class LastSignInMethod extends Schema.TaggedError<LastSignInMethod>()("LastSignInMethod", fields, { httpApiStatus: 409 }) {}
+
+export class RateLimited extends Schema.TaggedError<RateLimited>()(
+  "RateLimited",
+  { ...fields, retryAfterSeconds: Schema.Int },
+  { httpApiStatus: 429 },
+) {}
+
+export class ServerError extends Schema.TaggedError<ServerError>()("ServerError", fields, { httpApiStatus: 500 }) {}
+
+export class GithubNotConfigured extends Schema.TaggedError<GithubNotConfigured>()("GithubNotConfigured", fields, { httpApiStatus: 503 }) {}
+
+/** No usable answer: offline, blocked, or a reply that does not follow the contract. */
+export class RequestFailed extends Schema.TaggedError<RequestFailed>()("RequestFailed", { cause: Schema.Defect() }) {}
+
+/** Why GitHub sign-in sent the person back without signing them in: the `error` in the address. */
+export const GithubFailure = Schema.Literals([
+  "InvalidRequest",
+  "InvalidState",
+  "Unauthorized",
+  "EmailTaken",
+  "AccountTaken",
+  "GithubEmailUnverified",
+  "GithubError",
+  "GithubNotConfigured",
+  "RateLimited",
+  "ServerError",
+])
+export type GithubFailure = typeof GithubFailure.Type

@@ -1,6 +1,6 @@
 # blood-oath: MVP plan
 
-Date: 2026-12-24. Status: accepted, work has started. Decisions are in section 12.
+Date: 2026-12-24. Status: accepted, work has started. Decisions are in section 13.
 
 ## 1. Short version
 
@@ -235,18 +235,10 @@ pub service oath.Auth {
 
 ### Browser client
 
-```ts
-const auth = createAuthClient({ basePath: "/api/auth" })
-
-const result = await auth.signIn.email({ email, password })
-if (result.error) show(result.error.code)
-
-auth.session.subscribe((session) => render(session))
-await auth.signOut()
-```
-
-- Plain `fetch` and one small session store, with no dependencies.
+- Written for Effect 4: typed errors, redacted passwords, the session as a stream. `effect` is a peer dependency.
+- `client/src/Api.ts` defines the whole HTTP API as schemas. The client and its fake test server come from it.
 - The token stays in an HttpOnly cookie. The client never sees it.
+- See `client/README.md` and `client/CONTRACT.md`.
 
 ## 7. Data model
 
@@ -368,7 +360,22 @@ These are estimates, not measurements. They assume one agent working through the
 - Passkeys would add about 1 to 1.5 hours if blood-passkey can be reused.
 - Not included: the owner's review, VM setup, an outside audit, and moving to new Blood releases.
 
-## 12. Decisions
+## 12. Spike results
+
+**Hashing under load: passed** (2026-12-24, Blood 0.0.21, 4 vCPU VM, 3 for the server).
+
+| Server | `/ping` p99 with 16 clients hashing | Extra requests |
+|---|---|---|
+| Plain `http.serve` | 369 ms | Queue without a limit |
+| Worker pool, 64 waiting | 10 ms | All wait, about 99 ms each |
+| Worker pool, 2 at once | 13 ms | Refused at once with 503 |
+
+- One Argon2id hash takes about 13 ms and 19 MiB. Three outputs matched the reference C tool.
+- A two-minute run had no errors and memory stayed flat at about 41 MiB.
+- **What it changes:** `http.serve` can't use the worker pool. Auth routes must go through `http.serve_exchange` with `BodyPlan.Worker`, so `oath.http` has to be built on `http.Exchange`, not `http.App`.
+- Refusing the third sign-in is too strict for a real app. Start with two workers and a short queue, about 16.
+
+## 13. Decisions
 
 The owner accepted every recommendation on 2026-12-24.
 
@@ -385,4 +392,5 @@ The owner accepted every recommendation on 2026-12-24.
 | 9 | Licence | MIT |
 | 10 | Going public | With a finished website and a repo in good shape. Remaining blockers are stated openly |
 
+- The browser client is Effect native.
 - The website has its own repo, `baronunread/blood-oath-site`.

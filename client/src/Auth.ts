@@ -1,0 +1,212 @@
+import { Context, Data, Effect, Fiber, Layer, Schema, Scope, Semaphore, Stream, SubscriptionRef } from "effect"
+import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http"
+import { HttpApiClient } from "effect/http-api"
+import {
+  type AccountsApi, type Current, OathApi, type PasswordApi, type SessionsApi, type SignInApi, type SignUpApi,
+} from "./Api.ts"
+import { Browser } from "./Browser.ts"
+import { RequestFailed } from "./Errors.ts"
+
+/** Who is signed in, as far as this tab knows. */
+export type State = Data.TaggedEnum<{
+  /** The first answer has not arrived. */
+  Loading: {}
+  SignedIn: { readonly current: Current }
+  SignedOut: {}
+  /** The first read failed, so nobody knows. Not the same as signed out. */
+  Unknown: { readonly error: ReadError }
+}>
+export const State = Data.taggedEnum<State>()
+
+type Groups = {
+  readonly signUp: typeof SignUpApi["endpoints"]
+  readonly signIn: typeof SignInApi["endpoints"]
+  readonly password: typeof PasswordApi["endpoints"]
+  readonly sessions: typeof SessionsApi["endpoints"]
+  readonly accounts: typeof AccountsApi["endpoints"]
+}
+type Endpoint = {
+  readonly "~Payload": { readonly Type: unknown }
+  readonly "~Success": { readonly Type: unknown }
+  readonly "~Error": { readonly Type: unknown }
+}
+type Failure<E extends Endpoint> = E["~Error"]["Type"] | RequestFailed
+type Read<E extends Endpoint, A = E["~Success"]["Type"]> = Effect.Effect<A, Failure<E>>
+type Method<E extends Endpoint, A = E["~Success"]["Type"]> = (payload: E["~Payload"]["Type"]) => Read<E, A>
+
+export type ReadError = Failure<Groups["sessions"]["current"]>
+
+const failed = (error: unknown): error is HttpClientError.HttpClientError | Schema.SchemaError =>
+  HttpClientError.isHttpClientError(error) || Schema.isSchemaError(error)
+
+const tidy = <A, E>(
+  effect: Effect.Effect<A, E>,
+): Effect.Effect<A, Exclude<E, HttpClientError.HttpClientError | Schema.SchemaError> | RequestFailed> =>
+  Effect.mapError(effect, (error) => failed(error) ? new RequestFailed({ cause: error }) : error) as any
+
+export class Auth extends Context.Service<Auth, {
+  readonly signUp: {
+    /** Sends a confirmation link. The answer is the same when the address already has an account. */
+    readonly email: Method<Groups["signUp"]["email"]>
+    /** Finish with the token from the link and the same password. Signs in. */
+    readonly confirm: Method<Groups["signUp"]["confirm"]>
+  }
+  readonly signIn: {
+    readonly email: Method<Groups["signIn"]["email"]>
+    /** Leaves the page for GitHub. */
+    readonly github: Method<Groups["signIn"]["github"], void>
+  }
+  readonly signOut: Read<Groups["sessions"]["signOut"]>
+  readonly password: {
+    readonly forgot: Method<Groups["password"]["forgot"]>
+    /** Ends every session of the account. */
+    readonly reset: Method<Groups["password"]["reset"]>
+    /** Ends every other session of the account. */
+    readonly change: Method<Groups["password"]["change"]>
+  }
+  readonly sessions: {
+    readonly list: Read<Groups["sessions"]["list"]>
+    readonly revoke: Method<Groups["sessions"]["revoke"]>
+    /** Returns how many were ended. */
+    readonly revokeOthers: Read<Groups["sessions"]["revokeOthers"], number>
+  }
+  readonly accounts: {
+    readonly list: Read<Groups["accounts"]["list"]>
+    /** Leaves the page for GitHub. */
+    readonly linkGithub: Method<Groups["accounts"]["linkGithub"], void>
+    readonly unlink: Method<Groups["accounts"]["unlink"]>
+  }
+  readonly state: Effect.Effect<State>
+  /** The current state, then every change. */
+  readonly changes: Stream.Stream<State>
+  /** Ask the server again. Callers at the same moment share one request. */
+  readonly refresh: Effect.Effect<State, ReadError>
+}>()("blood-oath/Auth") {
+  static readonly make = Effect.fnUntraced(function*(options?: { readonly basePath?: string | undefined }) {
+    const browser = yield* Browser
+    const scope = yield* Scope.Scope
+    const api = yield* HttpApiClient.make(OathApi, {
+      transformClient: HttpClient.mapRequest(HttpClientRequest.prependUrl(options?.basePath ?? "/api/auth")),
+    })
+
+    const ref = yield* SubscriptionRef.make<State>(State.Loading())
+    const oneAtATime = yield* Semaphore.make(1)
+
+    // A read that started before the last sign-in or sign-out says nothing about now.
+    let version = 0
+    let reading: { readonly version: number; readonly fiber: Fiber.Fiber<State, ReadError> } | undefined
+
+    const become = (next: State) =>
+      Effect.suspend(() => {
+        version++
+        return SubscriptionRef.set(ref, next)
+      }).pipe(Effect.andThen(browser.announce), Effect.uninterruptible)
+
+    const read = Effect.fnUntraced(function*(started: number) {
+      const next = yield* tidy(api.sessions.current({})).pipe(
+        Effect.map((current): State => State.SignedIn({ current })),
+        Effect.catchTag("Unauthorized", () => Effect.succeed<State>(State.SignedOut())),
+        Effect.tapError((error) =>
+          SubscriptionRef.update(ref, (now) =>
+            started === version && (now._tag === "Loading" || now._tag === "Unknown") ? State.Unknown({ error }) : now)
+        ),
+      )
+      if (started !== version) return yield* SubscriptionRef.get(ref)
+      yield* SubscriptionRef.set(ref, next)
+      return next
+    })
+
+    const refresh: Effect.Effect<State, ReadError> = Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function*() {
+        if (reading?.version !== version) {
+          const started = version
+          const fiber = yield* Effect.forkIn(
+            Effect.ensuring(read(started), Effect.sync(() => {
+              if (reading?.fiber === fiber) reading = undefined
+            })),
+            scope,
+          )
+          reading = { version: started, fiber }
+        }
+        return yield* restore(Fiber.join(reading.fiber))
+      })
+    )
+
+    const quietly = Effect.ignore(refresh)
+
+    // Interrupting a call that changes the session leaves its outcome unknown, so ask.
+    const change = <A, E>(effect: Effect.Effect<A, E>, next: (value: A) => State | undefined) =>
+      tidy(effect).pipe(
+        Effect.tap((value) => {
+          const state = next(value)
+          return state ? become(state) : Effect.void
+        }),
+        Effect.onInterrupt(() =>
+          Effect.suspend(() => {
+            version++
+            return Effect.forkIn(quietly, scope)
+          })
+        ),
+        oneAtATime.withPermit,
+      )
+    const signedIn = (current: Current) => State.SignedIn({ current })
+    const signedOut = () => State.SignedOut()
+
+    yield* Effect.forkScoped(quietly)
+    yield* browser.shown.pipe(
+      Stream.throttle({ cost: () => 1, units: 1, duration: "30 seconds", strategy: "enforce" }),
+      Stream.runForEach(() => quietly),
+      Effect.forkScoped,
+    )
+    yield* browser.changed.pipe(
+      Stream.runForEach(() => {
+        version++
+        return quietly
+      }),
+      Effect.forkScoped,
+    )
+
+    return Auth.of({
+      signUp: {
+        email: (payload) => tidy(api.signUp.email({ payload })),
+        confirm: (payload) => change(api.signUp.confirm({ payload }), signedIn),
+      },
+      signIn: {
+        email: (payload) => change(api.signIn.email({ payload }), signedIn),
+        github: (payload) => tidy(api.signIn.github({ payload })).pipe(Effect.flatMap(({ url }) => browser.open(url))),
+      },
+      signOut: change(api.sessions.signOut({}), signedOut),
+      password: {
+        forgot: (payload) => tidy(api.password.forgot({ payload })),
+        reset: (payload) => change(api.password.reset({ payload }), signedOut),
+        change: (payload) => change(api.password.change({ payload }), signedIn),
+      },
+      sessions: {
+        list: tidy(api.sessions.list({})),
+        revoke: (payload) =>
+          change(api.sessions.revoke({ payload }), () => {
+            const now = SubscriptionRef.getUnsafe(ref)
+            return now._tag === "SignedIn" && now.current.session.id === payload.sessionId ? signedOut() : undefined
+          }),
+        revokeOthers: tidy(api.sessions.revokeOthers({})).pipe(Effect.map(({ revoked }) => revoked)),
+      },
+      accounts: {
+        list: tidy(api.accounts.list({})),
+        linkGithub: (payload) =>
+          tidy(api.accounts.linkGithub({ payload })).pipe(Effect.flatMap(({ url }) => browser.open(url))),
+        unlink: (payload) => tidy(api.accounts.unlink({ payload })),
+      },
+      state: SubscriptionRef.get(ref),
+      changes: SubscriptionRef.changes(ref),
+      refresh,
+    })
+  })
+
+  /** Needs an `HttpClient` and a `Browser`. Most apps want `Auth.layer`. */
+  static readonly layerWith = (options?: { readonly basePath?: string | undefined }) =>
+    Layer.effect(Auth, Auth.make(options))
+
+  /** For a web page: `fetch`, tabs that keep each other up to date, and a refresh when the tab returns. */
+  static readonly layer = (options?: { readonly basePath?: string | undefined }) =>
+    Auth.layerWith(options).pipe(Layer.provide([FetchHttpClient.layer, Browser.layer]))
+}

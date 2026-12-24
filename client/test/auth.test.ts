@@ -1,0 +1,172 @@
+import { expect, test } from "bun:test"
+import { Deferred, Effect, Fiber, Redacted, type Scope, Stream } from "effect"
+import { Auth, State } from "../src/index.ts"
+import { current, email, make, password, settle } from "./fake.ts"
+
+type Fake = Effect.Success<typeof make>
+
+const check = (name: string, body: (fake: Fake, auth: Auth["Service"]) => Effect.Effect<void, unknown, Scope.Scope>, setup?: (fake: Fake) => void) =>
+  test(name, () =>
+    Effect.runPromise(Effect.scoped(Effect.gen(function*() {
+      const fake = yield* make
+      setup?.(fake)
+      yield* Effect.gen(function*() {
+        const auth = yield* Auth
+        yield* settle
+        yield* body(fake, auth)
+      }).pipe(Effect.provide(fake.layer))
+    }))))
+
+const tag = (auth: Auth["Service"]) => Effect.map(auth.state, (state) => state._tag)
+
+check("starts by asking who is signed in", (fake, auth) => Effect.gen(function*() {
+  expect(yield* tag(auth)).toBe("SignedOut")
+  expect(fake.world.reads).toBe(1)
+}))
+
+check("signs in and out, and tells the other tabs", (fake, auth) => Effect.gen(function*() {
+  const got = yield* auth.signIn.email({ email, password })
+  expect(got.user.email).toBe(email)
+  expect(yield* auth.state).toEqual(State.SignedIn({ current }))
+  yield* auth.signOut
+  expect(yield* tag(auth)).toBe("SignedOut")
+  expect(fake.world.announced).toBe(2)
+}))
+
+check("sends JSON, and keeps the password out of printed values", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  const sent = fake.world.requests.at(-1)!
+  expect(sent.path).toBe("/api/auth/sign-in/email")
+  expect(sent.type).toContain("application/json")
+  expect(JSON.parse(sent.body)).toEqual({ email, password: Redacted.value(password) })
+  expect(JSON.stringify({ email, password })).not.toContain("horse")
+}))
+
+check("fails with the error the server named", (_, auth) => Effect.gen(function*() {
+  const wrong = yield* Effect.flip(auth.signIn.email({ email, password: Redacted.make("wrong password") }))
+  expect(wrong._tag).toBe("InvalidCredentials")
+  const slow = yield* Effect.flip(auth.password.forgot({ email }))
+  expect(slow._tag === "RateLimited" && slow.retryAfterSeconds).toBe(30)
+  const used = yield* Effect.flip(auth.signUp.confirm({ token: Redacted.make("bad"), password }))
+  expect(used._tag).toBe("InvalidToken")
+  const last = yield* Effect.flip(auth.accounts.unlink({ provider: "github" }))
+  expect(last._tag).toBe("LastSignInMethod")
+  expect(yield* tag(auth)).toBe("SignedOut")
+}))
+
+check("offline and broken replies fail as RequestFailed, not as a crash", (fake, auth) => Effect.gen(function*() {
+  fake.world.offline = true
+  expect((yield* Effect.flip(auth.signIn.email({ email, password })))._tag).toBe("RequestFailed")
+  fake.world.offline = false
+  fake.world.garbage = true
+  expect((yield* Effect.flip(auth.sessions.list))._tag).toBe("RequestFailed")
+}))
+
+check("a failed first read is unknown, not signed out", (fake, auth) => Effect.gen(function*() {
+  expect(yield* tag(auth)).toBe("Unknown")
+  fake.world.offline = false
+  fake.world.signedIn = true
+  yield* auth.refresh
+  expect(yield* tag(auth)).toBe("SignedIn")
+}), (fake) => { fake.world.offline = true })
+
+check("a failed refresh does not sign anyone out", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.offline = true
+  expect((yield* Effect.flip(auth.refresh))._tag).toBe("RequestFailed")
+  expect(yield* tag(auth)).toBe("SignedIn")
+}))
+
+check("a late answer from before sign-out is ignored", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  const hold = yield* Deferred.make<void>()
+  fake.world.holdRead = hold
+  const slow = yield* Effect.forkChild(auth.refresh)
+  yield* settle
+  yield* auth.signOut
+  yield* Deferred.succeed(hold, undefined)
+  expect((yield* Fiber.join(slow))._tag).toBe("SignedOut")
+  expect(yield* tag(auth)).toBe("SignedOut")
+}))
+
+check("a late answer from before sign-in is ignored", (fake, auth) => Effect.gen(function*() {
+  const hold = yield* Deferred.make<void>()
+  fake.world.holdRead = hold
+  const slow = yield* Effect.forkChild(auth.refresh)
+  yield* settle
+  yield* auth.signIn.email({ email, password })
+  yield* Deferred.succeed(hold, undefined)
+  yield* Fiber.join(slow)
+  expect(yield* tag(auth)).toBe("SignedIn")
+}))
+
+check("refreshes at the same moment share one request, and one caller leaving doesn't cancel it", (fake, auth) => Effect.gen(function*() {
+  const before = fake.world.reads
+  const hold = yield* Deferred.make<void>()
+  fake.world.holdRead = hold
+  const first = yield* Effect.forkChild(auth.refresh)
+  const rest = yield* Effect.forkChild(Effect.all([auth.refresh, auth.refresh], { concurrency: "unbounded" }))
+  yield* settle
+  yield* Fiber.interrupt(first)
+  yield* Deferred.succeed(hold, undefined)
+  yield* Fiber.join(rest)
+  expect(fake.world.reads - before).toBe(1)
+}))
+
+check("interrupting a sign-in that reached the server still ends up signed in", (fake, auth) => Effect.gen(function*() {
+  fake.world.holdSignIn = yield* Deferred.make<void>()
+  const fiber = yield* Effect.forkChild(auth.signIn.email({ email, password }))
+  yield* settle
+  yield* Fiber.interrupt(fiber)
+  yield* settle
+  expect(yield* tag(auth)).toBe("SignedIn")
+}))
+
+check("another tab signing in is noticed, without announcing back", (fake, auth) => Effect.gen(function*() {
+  fake.world.signedIn = true
+  yield* fake.change
+  yield* settle
+  expect(yield* tag(auth)).toBe("SignedIn")
+  expect(fake.world.announced).toBe(0)
+}))
+
+check("coming back to the tab refreshes at most once in 30 seconds", (fake, auth) => Effect.gen(function*() {
+  const before = fake.world.reads
+  yield* fake.show
+  yield* fake.show
+  yield* fake.show
+  yield* settle
+  expect(fake.world.reads - before).toBe(1)
+  expect(yield* tag(auth)).toBe("SignedOut")
+}))
+
+check("changes starts with the current state", (_, auth) => Effect.gen(function*() {
+  const seen = yield* Effect.forkChild(Stream.runCollect(Stream.take(auth.changes, 3)))
+  yield* settle
+  yield* auth.signIn.email({ email, password })
+  yield* auth.signOut
+  expect(Array.from(yield* Fiber.join(seen)).map((state) => state._tag)).toEqual(["SignedOut", "SignedIn", "SignedOut"])
+}))
+
+check("ending this session signs out; ending another does not", (_, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  yield* auth.sessions.revoke({ sessionId: "s2" })
+  expect(yield* tag(auth)).toBe("SignedIn")
+  yield* auth.sessions.revoke({ sessionId: "s1" })
+  expect(yield* tag(auth)).toBe("SignedOut")
+}))
+
+check("the rest of the calls", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signUp.email({ email, password, name: "Ada" })
+  yield* auth.signUp.confirm({ token: Redacted.make("good"), password })
+  expect(yield* tag(auth)).toBe("SignedIn")
+  expect(yield* auth.sessions.list).toHaveLength(1)
+  expect(yield* auth.sessions.revokeOthers).toBe(2)
+  expect((yield* auth.accounts.list)[0]!.provider).toBe("github")
+  yield* auth.password.change({ currentPassword: password, newPassword: Redacted.make("another password") })
+  yield* auth.accounts.linkGithub({})
+  yield* auth.signIn.github({ redirectTo: "/home" })
+  expect(fake.world.opened).toHaveLength(2)
+  yield* auth.password.reset({ token: Redacted.make("good"), password })
+  expect(yield* tag(auth)).toBe("SignedOut")
+}))
