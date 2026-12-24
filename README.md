@@ -25,9 +25,84 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `checks` | Tests against both databases and over HTTP | |
 | `proofs` | [Models of the rules](proofs/README.md), checked in every order of events | |
 
+## Install
+
+You need Blood 0.0.22, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. There is no release yet, so they follow `main`; `package.lock` keeps you on the commit you first got.
+
+`package.blood` says what the app uses and what each package may reach:
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["oath", "sql"], caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
+`main.blood` is the app:
+
+```blood
+namespace app
+
+/// Prints letters instead of sending them. A real app puts them in a queue here.
+layer Letters: oath.Mailer needs { std.sys.Stdio } {
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        std.sys.Stdio.eprintln("--- to ${mail.to}: ${mail.subject()}\n${mail.text()}---")
+    }
+}
+
+layer Pages: http.Exchange needs { oath.Auth } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 1)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(if meta.route_id == 1 { home(req) } else { http.unmatched_response(req) ?? http.Response.status(404) })
+    }
+}
+
+fn home(req: http.Request) -> http.Response needs { oath.Auth } {
+    try {
+        let .Some(now) = oath.http.session(req)? else { return http.Response.text(200, "Nobody is signed in.") }
+        http.Response.text(200, "Hello ${now.user.email}")
+    } catch { _ => http.Response.status(500) }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
+        let _ = oath.migrate()?
+        let config = oath.Config { origin: "http://localhost:3000" }
+        provide { log.Stderr(log.Stderr.Config {}), Letters, oath.Github.None, oath.Auth.With(config), Pages } {
+            oath.http.serve(3000, oath.http.Options {})?
+        }
+    }
+}
+```
+
+```sh
+blood pkg lock && blood run app.main
+```
+
+`blood pkg update` gets a newer blood-oath. CI builds these two files and signs someone up on every push.
+
+- **GitHub sign-in:** add `oath.github` like `oath.http`, and see the example.
+- **PostgreSQL:** take `sql.pg` instead of `sql.sqlite`. Its lines are in [workspace.blood](workspace.blood) and [checks/package.blood](checks/package.blood).
+- **Your pages:** `bun add blood-oath effect` gets the [browser client](client/README.md).
+
 ## Run the example
 
-You need Blood 0.0.21 and [Bun](https://bun.sh).
+You need [Bun](https://bun.sh) as well.
 
 ```sh
 (cd client && bun install && bun run build)
@@ -39,9 +114,9 @@ Open http://localhost:3000. Letters are printed in the terminal instead of sent.
 
 For GitHub sign-in, make an OAuth app under [github.com/settings/developers](https://github.com/settings/developers) with the callback address `http://localhost:3000/api/auth/callback/github`, and set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
 
-## Add it to an app
+## Set it up
 
-This is the setup block of [example/example.blood](example/example.blood):
+This is the setup block of [example/example.blood](example/example.blood), which also has GitHub and pages of its own:
 
 ```blood
 provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Auth.With(config()), Pages(html, script) } {
@@ -56,7 +131,7 @@ provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.Clie
 | `config()` | `oath.Config`. Only `origin` is required: the address people use, such as `https://app.example.com` |
 | `github()` | `oath.github.Config`. To leave GitHub out, provide `oath.Github.None` and drop the HTTP client |
 | `options` | `oath.http.Options`. **Set `client_header`** to the header in which your proxy writes the client's address, such as `CF-Connecting-IP` |
-| Tables | Add `oath.migrations(100)` after your own and pass both to `sql.migrate` |
+| Tables | Call `oath.migrate()` at every start, before `sql.migrate`. It has a list of its own, so number your tables as you like |
 
 In a handler:
 
