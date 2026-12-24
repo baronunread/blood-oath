@@ -1,7 +1,8 @@
 #!/bin/bash
-# bash run.sh <sqlite|pg> <server>...     servers: blood node bun, node-cache, node-argon2id bun-argon2id
+# bash run.sh <sqlite|pg> <server>...     servers: blood node bun, by-hand (sqlite only), node-cache, node-argon2id bun-argon2id
 # Needs blood, bun, node, wrk, taskset and four cores. For pg, set PG_URL to a scratch database: it is emptied.
 # The server gets cores 0 to 2, wrk gets core 3. SEC and ROUNDS change the length.
+# CHECK=1 checks the answers instead of timing them (sqlite, not by-hand).
 set -u; cd "$(dirname "$0")"; HERE=$PWD; SEC=${SEC:-8}; ROUNDS=${ROUNDS:-3}; DB=$1; shift; export NODE_ENV=production
 if [ "$DB" = pg ]; then : "${PG_URL:?}"; else unset PG_URL; fi
 [ -x blood/server ] || (cd blood && blood pkg lock && blood build app.main -o server) || exit 1
@@ -21,12 +22,18 @@ for R in $(seq "$ROUNDS"); do for K in "$@"; do
   [ "$DB" = pg ] && psql "$PG_URL" -qc 'drop schema public cascade' -c 'create schema public' 2>/dev/null
   case $K in *-cache) export CACHE=1 ;; *-argon2id) export ARGON2ID=1 ;; esac
   BEGAN=$(date +%s%N)
-  if [ "$K" = blood ]; then (cd "$D"; exec taskset -c 0-2 "$HERE/blood/server") >/dev/null 2>"$D/log" &
+  if [ "$K" = blood ] || [ "$K" = by-hand ]; then (cd "$D"; exec taskset -c 0-2 "$HERE/blood/server") >/dev/null 2>"$D/log" &
   else ln -s "$HERE/better-auth/node_modules" "$D/"; cp better-auth/server.mjs "$D/"; (cd "$D"; exec taskset -c 0-2 "${K%%-*}" server.mjs) >"$D/log" 2>&1 & fi
   PID=$!
   until curl -s -o /dev/null localhost:3000/plain; do sleep .005; kill -0 $PID || { cat "$D/log"; exit 1; }; done
   UP=$((($(date +%s%N) - BEGAN) / 1000000)); FIRST=$(rss)
-  bun seed.ts "$K" "$D/log" >"$D/seed" 2>&1 || { cat "$D/seed"; stopit; exit 1; }
+  bun seed.ts "${K/by-hand/blood}" "$D/log" >"$D/seed" 2>&1 || { cat "$D/seed"; stopit; exit 1; }
+  if [ "$K" = by-hand ]; then # It only checks sessions, so Blood Oath signs the people up.
+    stopit; ln -s "$HERE/better-auth/node_modules" "$D/"; cp by-hand/server.mjs "$D/"; (cd "$D"; exec taskset -c 0-2 node server.mjs) >"$D/log" 2>&1 & PID=$!
+    until curl -s -o /dev/null localhost:3000/plain; do sleep .005; kill -0 $PID || { cat "$D/log"; exit 1; }; done
+    measure plain /plain 32 get.lua; measure page /me 32 get.lua; stopit; rm -rf "$D"; continue
+  fi
+  if [ -n "${CHECK:-}" ]; then bun check.ts "$K" "$D/app.db"; stopit; rm -rf "$D"; continue; fi
   API=/api/auth/get-session; [ "$K" = blood ] && API=/api/auth/session
   measure plain /plain 32 get.lua
   measure page /me 32 get.lua

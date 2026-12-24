@@ -1,9 +1,9 @@
 ---
 title: How fast it is
-description: Blood Oath and Better Auth on the same machine, how it was measured, and what the numbers don't show.
+description: Blood Oath and Better Auth on the same machines, how it was measured, and what the numbers don't show.
 ---
 
-We ran Blood Oath next to [Better Auth](https://better-auth.com), which gave us the idea for this library, on one small server. The numbers are from 24 December 2026.
+We ran Blood Oath next to [Better Auth](https://better-auth.com), which gave us the idea for this library, on twelve small rented servers, on 24 December 2026. Servers differ a lot, even when you rent the same one twice. So the tables show the middle one, and the text says how far apart they were.
 
 ## Asking who is signed in
 
@@ -11,12 +11,38 @@ This happens on every request, so it matters most. A page of the app reads the c
 
 | Per second | Blood Oath | Better Auth, Node | Better Auth, Bun |
 |---|---:|---:|---:|
-| SQLite | **25,100** | 1,260 | 1,340 |
-| PostgreSQL | **2,120** | 630 | 500 |
+| SQLite | **46,700** | 2,100 | 2,300 |
+| PostgreSQL | **24,600** | 3,200 | 3,000 |
 
-With SQLite there is no trip to another process, so what is left is the library and the language. With PostgreSQL much of the time goes to the database, and the gap shrinks from 20 times to about 3.
+- **SQLite:** about 18 times Better Auth on Node. The seven servers gave anything from 9 to 28 times.
+- **PostgreSQL:** about 7 times, from 3 to 9. Here every answer also needs a trip to the database.
 
-Better Auth can also keep the session in a signed cookie and skip the database. That gave 1,620 on Node with SQLite. An ended session then keeps working until that cookie runs out.
+### Why the gap is so big
+
+Mostly because Blood Oath does less for each request. To see how much of it is the language, we wrote the same check in plain Node: one query, one hash, no library.
+
+| SQLite, per second | |
+|---|---:|
+| Blood Oath | **46,700** |
+| Plain Node, no library | 19,900 |
+| Better Auth, Node | 2,100 |
+
+So Blood Oath is about twice as fast as Node written by hand, and once, on a noisy server, it was slightly slower. The rest of the gap is the work a bigger library does before it answers.
+
+### Does it really check?
+
+A fast wrong answer is easy, so we tried to catch it out:
+
+- **Right answers:** 257,000 answers under load, each compared with the person who asked. None was wrong.
+- **No hidden cache:** we deleted sessions straight from the database, and the next request got a 401. PostgreSQL counted one session read for every request.
+- **Changed cookies:** we changed each character of a session cookie in turn. None of them got in.
+- **More people:** with 100,000 users in the database it still gave 22,000 to 45,000 a second.
+
+Better Auth passes the same checks. You can [run them yourself](https://github.com/baronunread/blood-oath/tree/main/bench).
+
+### Better Auth's cookie cache
+
+Better Auth can also keep the session in a signed cookie and skip the database. We tried that on two servers, on Node with SQLite. It gave 1,600 a second instead of 1,300 on one, and 7,000 instead of 4,200 on the other. An ended session then keeps working until that cookie runs out.
 
 ## Signing in
 
@@ -24,12 +50,12 @@ This is slow on purpose. Nearly all of it is the password hash, which has to be 
 
 | SQLite | Blood Oath | Better Auth, Node | Better Auth, Bun |
 |---|---:|---:|---:|
-| One sign-in, own hash | 17 ms | 82 ms | 67 ms |
-| **One sign-in, same hash** | **17 ms** | **37 ms** | **36 ms** |
-| Per second, 8 at once, own hash | 88 | 33 | 43 |
-| **Per second, 8 at once, same hash** | **91** | **74** | **69** |
+| One sign-in, own hash | 16 ms | 74 ms | 56 ms |
+| **One sign-in, same hash** | **12 ms** | **26 ms** | **25 ms** |
+| Per second, 8 at once, own hash | 138 | 39 | 47 |
+| **Per second, 8 at once, same hash** | **158** | **117** | **123** |
 
-The rows with the same hash are the fair ones. Most of the rest is Argon2id itself: one hash takes 14 ms in Blood and 29 ms in Node.
+The rows with the same hash are the fair ones. They mostly ran on other servers than the rows above them, which is why our own number differs too. Most of the rest is Argon2id itself: on the first server one hash took 14 ms in Blood and 29 ms in Node.
 
 Blood Oath uses Argon2id with 19 MiB and 2 rounds, which is [OWASP's first choice](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). Better Auth uses scrypt with 32 MiB, and lets you plug in another. Blood's scrypt is as fast as Node's.
 
@@ -37,22 +63,24 @@ Blood Oath uses Argon2id with 19 MiB and 2 rounds, which is [OWASP's first choic
 
 | SQLite | Blood Oath | Better Auth, Node | Better Auth, Bun |
 |---|---:|---:|---:|
-| Memory after the start | 32 MB | 106 MB | 84 MB |
-| Memory after the test | 121 MB | 309 MB | 221 MB |
-| Time to the first answer | 0.1 s | 0.8 s | 0.3 s |
+| Memory after the start | 32 MB | 106 MB | 83 MB |
+| Memory after the test | 121 MB | 332 MB | 226 MB |
+| Time to the first answer | 0.07 s | 0.5 s | 0.3 s |
 
 ## What this doesn't show
 
 - **Better Auth does much more.** It has dozens of plugins, is used in production and works with many frameworks. Blood Oath is [not for real users](/before/).
-- **You may never notice.** 1,260 checks a second is plenty for most apps, and most spend their time elsewhere.
-- **The machine was noisy.** It was a rented virtual one, with the load coming from the same machine. The plainest test, a page with one word, differed by more than three times between rounds. These numbers are the middle of three.
-- **There were only 200 users**, in an almost empty database.
+- **You may never notice.** 2,100 checks a second is plenty for most apps, and most spend their time elsewhere.
+- **The servers were noisy.** They were rented virtual ones, and the load came from the same machine. On the worst one, Blood Oath gave 13,000 a second in one round and 75,000 in another.
+- **The tables come from 200 users**, in an almost empty database.
 
 ## How we measured
 
-- A virtual server with 4 cores of an AMD EPYC 9255. The server had three of them, and `wrk` the fourth. PostgreSQL ran on the same machine.
+- Twelve virtual servers, each with 4 cores of an AMD EPYC. The program had three of them, and `wrk` the fourth. PostgreSQL ran on the same machine.
+- Not every test ran everywhere: each table counts the servers where everything in it ran. That is seven, and five for plain Node.
+- For each server we took the middle of three rounds, and then the middle server. "18 times" is the middle of each server's own ratio, not one table number divided by the other.
 - Blood 0.0.22, Better Auth 1.7.32, Node 24.22.1, Bun 1.3.14, PostgreSQL 16.16.
-- 32 connections for the session checks. Three rounds of 8 seconds, each with a new database.
+- 32 connections for the session checks. Each round took 6 or 8 seconds and began with a new database.
 - The same SQLite settings for all. Better Auth's request limits and its logging were off, and so was our limit for each client address. Everything else was left as it comes.
 - Blood Oath hashes at most two passwords at once unless you change it. Node and Bun used all three cores.
 
