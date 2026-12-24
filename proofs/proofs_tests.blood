@@ -25,3 +25,24 @@ test "the report the website shows" {
     }
     assert run(9, true) == "unknown"
 }
+
+test "the map has the situations and steps the checker counted" {
+    for which in 0..5 {
+        let report: Vec<str> = Vec.new()
+        for line in run(which.to_u32(), true).split("\n") { report.push(line.clone()) }
+        let map = chart(which.to_u32())
+        assert map.starts_with("${report[1]}\n")
+        let steps: u64 = 0
+        let leaks: u64 = 0
+        for line in map.split("\n") {
+            let words: Vec<str> = Vec.new()
+            if line.starts_with("state ") && line.len() > 6 { leaks += 1 }
+            for word in line.split(" ") { words.push(word.clone()) }
+            if words[0] == "step" && words[3] == "1" { steps += 1 }
+        }
+        assert "$steps" == report[2]
+        // Broken, every map has somewhere to bleed.
+        assert leaks > 0
+    }
+    assert chart(9) == "unknown"
+}

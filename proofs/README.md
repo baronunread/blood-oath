@@ -18,7 +18,7 @@ blood test
 
 **What this does not prove.** These are models of the design, not the finished code. They cover only the steps written in them, with two or three requests at a time. Once the code exists, `verify.refine` can run it against the same models.
 
-[blood-oath.dev](https://blood-oath.dev) runs this checker in the reader's browser:
+[blood-oath.dev](https://blood-oath.dev) runs this checker in the reader's browser. `chart.blood` also hands out each rule's whole map, with the rule and without it, and the site draws it as veins. The tests hold the map to the number of situations and steps the checker counted.
 
 ```sh
 blood build proofs --cdylib --target wasm32-unknown-unknown -o oath.wasm   # needs wasm-ld

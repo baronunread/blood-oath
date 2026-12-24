@@ -42,7 +42,10 @@ fn run(which: u32, kept: bool) -> str {
 /// The website runs the checker itself, in the reader's browser. Returns the bytes written.
 @export("oath_check")
 pub fn check_in_browser(mut out: [u8], which: u32, kept: u32) -> u32 {
-    let text = run(which, kept != 0)
+    write_out(mut out, run(which, kept != 0))
+}
+
+fn write_out(mut out: [u8], text: str) -> u32 {
     let bytes = std.bytes.of_str(text)
     if bytes.len() > out.len() { return 0 }
     for i in 0..bytes.len() { out[i] = bytes[i] }

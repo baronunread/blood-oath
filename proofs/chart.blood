@@ -1,0 +1,96 @@
+namespace proofs
+
+/// One step of the map: where it starts, where it ends, and in which version of the rule it exists.
+struct Road { from: u64, to: u64, kept: bool, broken: bool, name: str }
+
+/// Every situation of a rule, and every step between them, with the rule kept and broken.
+struct Chart<S> { states: Vec<S>, wrong: Vec<str>, roads: Vec<Road>, kept_states: u64 }
+
+/// The number of a situation, adding it if it is new.
+fn place<S: std.Clone + std.Eq>(mut chart: Chart<S>, move s: S, what: str) -> u64 {
+    for i in 0..chart.states.len() {
+        if chart.states[i] == s { return i }
+    }
+    chart.states.push(s)
+    chart.wrong.push(what.clone())
+    chart.states.len() - 1
+}
+
+/// What is wrong in a situation, or nothing.
+fn wrong_in<M: verify.Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, s: S) -> str {
+    let found: Vec<verify.FailureId> = Vec.new()
+    m.check(s, mut found)
+    if found.len() > 0 && found[0].kind is verify.FailureKind.Custom(what) { return what.clone() }
+    ""
+}
+
+/// Walks one version of a rule from its start, nearest situations first. Like the checker, it goes
+/// no further once something is wrong.
+fn walk<M: verify.Model<S, A> + verify.Named<A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(mut chart: Chart<S>, m: M, kept: bool) {
+    let queue: Vec<u64> = Vec.new()
+    let starts: Vec<S> = Vec.new()
+    m.init(mut starts)
+    for s in starts { queue.push(place<S>(mut chart, s.clone(), wrong_in<M, S, A>(m, s))) }
+    let at: u64 = 0
+    while at < queue.len() {
+        let from = queue[at]
+        at += 1
+        if chart.wrong[from].len() > 0 { continue }
+        let here = chart.states[from].clone()
+        let actions: Vec<A> = Vec.new()
+        m.actions(here, mut actions)
+        for i in 0..actions.len() {
+            let .Some(next) = m.step(here, actions[i].clone()) else { continue }
+            let what = wrong_in<M, S, A>(m, next)
+            let to = place<S>(mut chart, next, what)
+            let seen = false
+            for q in queue { if q == to { seen = true } }
+            if !seen { queue.push(to) }
+            pave<S>(mut chart, from, to, kept, m.action_name(actions[i]))
+        }
+    }
+}
+
+/// Adds a step, or marks the one that is already there.
+fn pave<S>(mut chart: Chart<S>, from: u64, to: u64, kept: bool, move name: str) {
+    for i in 0..chart.roads.len() {
+        if chart.roads[i].from == from && chart.roads[i].to == to && chart.roads[i].name == name {
+            if kept { chart.roads[i].kept = true } else { chart.roads[i].broken = true }
+            return
+        }
+    }
+    chart.roads.push(Road { from, to, kept, broken: !kept, name })
+}
+
+/// The first line is the number of situations with the rule kept; they come first in the list.
+/// Then `state <what is wrong>` and `step <from> <to> <kept> <broken> <name>`, one per line.
+fn chart_of<M: verify.Model<S, A> + verify.Named<A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(kept: M, broken: M) -> str {
+    let chart: Chart<S> = Chart { states: Vec.new(), wrong: Vec.new(), roads: Vec.new(), kept_states: 0 }
+    walk<M, S, A>(mut chart, kept, true)
+    chart.kept_states = chart.states.len()
+    walk<M, S, A>(mut chart, broken, false)
+    let text = "${chart.kept_states}"
+    for what in chart.wrong { text.push("\nstate $what") }
+    for road in chart.roads {
+        let k: u8 = if road.kept { 1 } else { 0 }
+        let b: u8 = if road.broken { 1 } else { 0 }
+        text.push("\nstep ${road.from} ${road.to} $k $b ${road.name}")
+    }
+    text
+}
+
+/// The same numbers as `run`.
+fn chart(which: u32) -> str {
+    match which {
+        0 => chart_of<Link, LinkState, LinkStep>(Link { trust_the_delete: true }, Link { trust_the_delete: false }),
+        1 => chart_of<Password, PasswordState, PasswordStep>(Password { stamp_with_hash: true }, Password { stamp_with_hash: false }),
+        2 => chart_of<Unlink, UnlinkState, UnlinkStep>(Unlink { lock_first: true }, Unlink { lock_first: false }),
+        3 => chart_of<Confirm, ConfirmState, ConfirmStep>(Confirm { ask_password: true }, Confirm { ask_password: false }),
+        4 => chart_of<Github, GithubState, GithubStep>(Github { match_cookie: true }, Github { match_cookie: false }),
+        _ => "unknown",
+    }
+}
+
+/// The website draws these maps as veins. Returns the bytes written, or 0 if `out` is too small.
+@export("oath_chart")
+pub fn chart_in_browser(mut out: [u8], which: u32) -> u32 { write_out(mut out, chart(which)) }
