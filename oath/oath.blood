@@ -118,6 +118,8 @@ pub enum Error {
     /// This GitHub account has another user, or this user has another GitHub account.
     AccountTaken,
     GithubEmailUnverified,
+    /// The GitHub account to add has another primary address than the user.
+    GithubEmailMismatch,
     GithubError,
     GithubNotConfigured,
     RateLimited { retry_after_seconds: u64 },

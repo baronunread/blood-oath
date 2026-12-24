@@ -202,8 +202,8 @@ priv fn lock_user(mut tx: sql.Tx, user_id: str, postgres: bool) -> () needs { sq
 /// Passes on why a transaction changed nothing.
 ///
 /// Refusals that people can cause again and again leave a transaction this way, without a rollback.
-/// After a rollback Blood 0.0.21's SQLite reads the whole database before its next write: three
-/// seconds with 370 MB.
+/// After a rollback Blood 0.0.21's SQLite can read a whole table and its index again before the next
+/// write to it: https://github.com/anomalyco/blood/issues/3785
 priv fn refuse(why: Option<Error>) -> () fails { Error } {
     if why is .Some(e) { fail e }
 }

@@ -109,6 +109,7 @@ pub fn attempt(t: Try) -> str needs { oath.Auth } {
         oath.Error.InvalidState => "InvalidState"
         oath.Error.AccountTaken => "AccountTaken"
         oath.Error.GithubEmailUnverified => "GithubEmailUnverified"
+        oath.Error.GithubEmailMismatch => "GithubEmailMismatch"
         oath.Error.GithubError => "GithubError"
         oath.Error.GithubNotConfigured => "GithubNotConfigured"
         oath.Error.Internal => "Internal"

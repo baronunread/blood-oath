@@ -37,7 +37,8 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 | `AccountNotFound` | 404 | The user has no account for that provider |
 | `EmailTaken` | 409 | GitHub sign-in found an existing user with the same email; confirm found the email already registered |
 | `AccountTaken` | 409 | The GitHub account belongs to a different user, or this user already has another GitHub account |
-| `GithubEmailUnverified` | 409 | GitHub sign-in needs a primary verified email and GitHub did not provide one |
+| `GithubEmailUnverified` | 409 | Signing up with GitHub or adding it needs a primary verified email and GitHub did not provide one |
+| `GithubEmailMismatch` | 409 | The GitHub account being added has another primary verified email than the user |
 | `LastSignInMethod` | 409 | Unlink would remove the user's last sign-in method |
 | `RateLimited` | 429 | Too many attempts for this e-mail address or browser, too many requests from this client address (any POST, and the GitHub callback), or too many passwords being hashed at once |
 | `ServerError` | 500 | Unexpected server fault; details stay in server logs |
@@ -384,6 +385,6 @@ Behavior:
    - If a `github` account with that numeric id exists, create a session for its user, set the session cookie, and redirect.
    - Otherwise require a primary verified email (`409 GithubEmailUnverified` if absent). If a user with that email already exists, refuse with `409 EmailTaken`; the person must sign in first and link. Never link by email automatically.
    - Otherwise create the user (email, optional name and image), the `github` account and a session in one transaction, set the session cookie, and redirect.
-4. A challenge with a user id, from `/accounts/link/github`: the current session must exist and its user id must equal the challenge's, both before and after asking GitHub (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user, or this user has another GitHub account: `409 AccountTaken`. Otherwise add the `github` account to the current user, send the owner a letter and redirect. The current session stays valid and no session cookie is required.
+4. A challenge with a user id, from `/accounts/link/github`: the current session must exist and its user id must equal the challenge's, both before and after asking GitHub (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user, or this user has another GitHub account: `409 AccountTaken`. Its primary verified email must be the user's own (`409 GithubEmailUnverified` if absent, `409 GithubEmailMismatch` if different), so someone with a stolen session can't add a GitHub account of theirs. Otherwise add the `github` account to the current user, send the owner a letter and redirect. The current session stays valid and no session cookie is required.
 
-Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 AccountTaken`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.
+Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 GithubEmailMismatch`, `409 AccountTaken`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.

@@ -14,6 +14,7 @@ const explain = (error: Failure) => {
     case "EmailTaken": return "This address already has an account."
     case "GithubNotConfigured": return "GitHub sign-in is not set up here."
     case "GithubEmailUnverified": return "GitHub has no verified address for this account."
+    case "GithubEmailMismatch": return "That GitHub account has a different e-mail address than yours here."
     case "AccountTaken": return "That GitHub account, or yours here, is already linked to another."
     case "InvalidState": return "That sign-in was used, expired or started in another browser."
     case "FreshSignInRequired": return "Sign in again first."

@@ -53,6 +53,7 @@ export const GithubFailure = Schema.Literals([
   "EmailTaken",
   "AccountTaken",
   "GithubEmailUnverified",
+  "GithubEmailMismatch",
   "GithubError",
   "GithubNotConfigured",
   "RateLimited",

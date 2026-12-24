@@ -68,17 +68,23 @@ pub fn github() -> ()
     let ada = key(account("ada@example.com")?)
     assert attempt(.WithGithub { who: "9~ada@example.com" }) == "EmailTaken"
     assert rows("oath_users")? == 2 && rows("oath_accounts")? == 2
-    // Signed in, the person can add it. Doing it twice changes nothing.
-    assert attempt(.LinkGithub { token: ada.clone(), who: "9~other@example.com" }) == "ok"
+    // Signed in, only a GitHub account with the same address can be added. A thief has another one.
+    let before = Outbox.count()
+    assert attempt(.LinkGithub { token: ada.clone(), who: "9~thief@example.com" }) == "GithubEmailMismatch"
+    assert attempt(.LinkGithub { token: ada.clone(), who: "9~ada+1@example.com" }) == "GithubEmailMismatch"
+    assert attempt(.LinkGithub { token: ada.clone(), who: "9~" }) == "GithubEmailUnverified"
+    assert rows("oath_accounts")? == 2 && Outbox.count() == before
+    // Doing it twice changes nothing, also after the address changed at GitHub.
+    assert attempt(.LinkGithub { token: ada.clone(), who: "9~Ada@Example.com" }) == "ok"
     assert Outbox.last_subject() == "A new way to sign in was added" && Outbox.last_to() == "ada@example.com"
     let letters = Outbox.count()
-    assert attempt(.LinkGithub { token: ada.clone(), who: "9~" }) == "ok"
+    for who in ["9~ada@example.com", "9~moved@example.com", "9~"] { assert attempt(.LinkGithub { token: ada.clone(), who: who.clone() }) == "ok" }
     assert Outbox.count() == letters
     let through = oath.Auth.current(enter_with_github("9~")?)?
     assert through is .Some(now) && now.user.email == "ada@example.com"
     // One GitHub account per user, one user per GitHub account.
-    assert attempt(.LinkGithub { token: ada.clone(), who: "10~" }) == "AccountTaken"
-    assert attempt(.LinkGithub { token: ada.clone(), who: "7~" }) == "AccountTaken"
+    assert attempt(.LinkGithub { token: ada.clone(), who: "10~ada@example.com" }) == "AccountTaken"
+    assert attempt(.LinkGithub { token: ada.clone(), who: "7~ada@example.com" }) == "AccountTaken"
     assert attempt(.Unlink { token: ada.clone(), provider: .Password }) == "ok"
     assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "InvalidCredentials"
 

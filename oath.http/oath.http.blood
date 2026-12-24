@@ -175,6 +175,7 @@ priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, 
         oath.Error.LastSignInMethod => .Err(Refusal { status: 409, tag: "LastSignInMethod", message: "This is the only way left to sign in" })
         oath.Error.AccountTaken => .Err(Refusal { status: 409, tag: "AccountTaken", message: "This GitHub account or this user is already linked to another" })
         oath.Error.GithubEmailUnverified => .Err(Refusal { status: 409, tag: "GithubEmailUnverified", message: "GitHub has no verified primary address for this account" })
+        oath.Error.GithubEmailMismatch => .Err(Refusal { status: 409, tag: "GithubEmailMismatch", message: "This GitHub account has another primary address than you" })
         oath.Error.GithubError => .Err(Refusal { status: 502, tag: "GithubError", message: "GitHub did not answer as expected" })
         oath.Error.GithubNotConfigured => .Err(Refusal { status: 503, tag: "GithubNotConfigured", message: "GitHub sign-in is not set up" })
         oath.Error.RateLimited { retry_after_seconds } => .Err(too_many(retry_after_seconds))

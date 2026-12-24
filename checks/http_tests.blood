@@ -266,8 +266,10 @@ test "HTTP: GitHub, there and back" {
                 // Adding GitHub to an account that is signed in keeps its session.
                 assert said(http.call_exchange(post("/accounts/link/github", "{}"))) == "401 Unauthorized"
                 let ada = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
+                let stealing = http.call_exchange(post("/accounts/link/github", "{}", ada))
+                assert went_to(http.call_exchange(get(way_back(stealing, "8~thief%40example.com"), "${cookie_of(stealing)}; $ada"))) == "302 https://app.example/?error=GithubEmailMismatch"
                 let adding = http.call_exchange(post("/accounts/link/github", "{}", ada))
-                let added = http.call_exchange(get(way_back(adding, "9~"), "${cookie_of(adding)}; $ada"))
+                let added = http.call_exchange(get(way_back(adding, "9~ada%40example.com"), "${cookie_of(adding)}; $ada"))
                 assert went_to(added) == "302 https://app.example/" && added.headers_all("Set-Cookie").len() == 1
                 assert text(http.call_exchange(get("/api/auth/accounts", ada))).contains("\"provider\":\"github\"")
             } }

@@ -98,6 +98,9 @@ pub fn races() -> ()
     assert crowd(.Return { handle: back.handle.expose().to_owned(), state: field(back.url, "state"), code, token: "" }) == Crowd { through: 1, broken: 0 }
     assert crowd(.WithGithub { who: "71~cat@example.com" }) == Crowd { through: THREADS, broken: 0 }
     assert sql"SELECT count(*) FROM oath_users WHERE email = 'cat@example.com'".scalar<i64>()? == 1
+    let dog = key(account("dog@example.com")?)
+    assert crowd(.LinkGithub { token: dog, who: "72~dog@example.com" }) == Crowd { through: THREADS, broken: 0 }
+    assert sql"SELECT count(*) FROM oath_accounts WHERE subject = '72'".scalar<i64>()? == 1
 
     // Guesses are counted before they are made, so a crowd gets no more of them than one person.
     let _ = account("guess@example.com")?

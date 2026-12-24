@@ -92,6 +92,11 @@ priv fn add_github(me: SessionUser, person: GithubUser, now: i64) -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Random, Mailer } fails { Error, sql.Error }
 {
     let subject = "${person.id}"
+    if has_github(me.user_id, subject)? { return }
+    // Otherwise a thief with a fresh cookie could add a GitHub account of their own, and a password
+    // reset would not remove it.
+    let .Some(email) = verified_email(person) else { fail Error.GithubEmailUnverified }
+    if email != me.email { fail Error.GithubEmailMismatch }
     let account = new_id()?
     let postgres = sql.Db.dialect() == sql.Dialect.Postgres
     let added = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
@@ -106,10 +111,19 @@ priv fn add_github(me: SessionUser, person: GithubUser, now: i64) -> ()
         tell(me.email, .SignInAdded { provider: .Github })
         return
     }
-    let owner = sql"SELECT user_id FROM oath_accounts WHERE provider = 'github' AND subject = $subject".query_opt<OwnerRow>()?
-    let .Some(owner) = owner else { fail Error.AccountTaken }
-    if owner.user_id != me.user_id { fail Error.AccountTaken }
+    // The same person may have come back twice at once.
+    if !has_github(me.user_id, subject)? { fail Error.AccountTaken }
 }
+
+/// Whether this GitHub account is the user's already. Fails when it is someone else's.
+priv fn has_github(user_id: str, subject: str) -> bool needs { sql.Db } fails { Error, sql.Error } {
+    let owner = sql"SELECT user_id FROM oath_accounts WHERE provider = 'github' AND subject = $subject".query_opt<OwnerRow>()?
+    let .Some(owner) = owner else { return false }
+    if owner.user_id != user_id { fail Error.AccountTaken }
+    true
+}
+
+priv fn verified_email(person: GithubUser) -> Option<str> { oath.email.normalize(person.email.clone() ?? "") }
 
 priv fn github_owner(subject: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
     sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, a.password_hash FROM oath_accounts a JOIN oath_users u ON u.id = a.user_id WHERE a.provider = 'github' AND a.subject = $subject".query_opt<UserRow>()?
@@ -121,8 +135,7 @@ priv fn github_user(person: GithubUser, now: i64) -> UserRow
 {
     let subject = "${person.id}"
     if github_owner(subject)? is .Some(known) { return known }
-    let .Some(raw) = person.email else { fail Error.GithubEmailUnverified }
-    let .Some(email) = oath.email.normalize(raw) else { fail Error.GithubEmailUnverified }
+    let .Some(email) = verified_email(person) else { fail Error.GithubEmailUnverified }
     let user = UserRow {
         id: new_id()?, email, name: cut(person.name, NAME_CHARS), image: person.image.clone(), credential_version: 1
         created_at: now, updated_at: now, password_hash: .None

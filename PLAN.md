@@ -150,7 +150,7 @@ Date: 2026-12-24. Status: steps 0 to 6 of section 10 are built. Decisions are in
 5. Organizations with roles and invitations.
 6. Google and other OpenID providers, which need RS256 and key-set fetching.
 
-This order ends with the features Sproutboat Cloud uses today. That is a useful target list, not planned work.
+This is a useful target list, not planned work.
 
 ### Left out
 
@@ -277,7 +277,7 @@ A person or a separate agent who didn't write the code should review each of the
 7. **Rate limits and lockout.** Counting per address lets an attacker lock someone out. Prefer growing delays to a hard lock, and test it.
 8. **Races.** Two uses of one link, a sign-in during a password change, two GitHub callbacks, two unlinks that would leave no sign-in method.
 9. **GitHub sign-in.** State and PKCE tied to the browser, exact callback address, no redirects followed, numeric id as the identity, only the primary verified e-mail.
-10. **Same e-mail from GitHub and an existing user.** Refuse, and ask the person to sign in and link. Better Auth can link here in some cases; we don't.
+10. **Same e-mail from GitHub and an existing user.** Refuse, and ask the person to sign in and link. Linking needs the same address too. Better Auth can link here in some cases; we don't.
 11. **Redirect targets.** Local paths only. Try `//host`, backslashes and encoded forms.
 12. **Logs and errors.** No tokens, passwords, hashes or full links. Remember that traps skip clean-up.
 13. **Dependencies.** Exact pins, the smallest access per package, and read every update before taking it.
@@ -294,7 +294,7 @@ A person or a separate agent who didn't write the code should review each of the
 - **Timing:** compare known and unknown addresses over many requests. This finds large differences, not small ones.
 - **GitHub:** a fake GitHub in tests, then one manual run with a test OAuth app. Done on 24 December 2026: signing in made one account with the right numeric id and stored no token, and signing in again found the same account.
 - **Browser:** the example app in Chromium, Firefox and WebKit: sign up, confirm, sign in, reload, sign out, reset.
-- **CI:** none for now. GitHub-hosted jobs in a private repo need the owner's approval first.
+- **CI:** only for publishing the client. The Blood tests run by hand on a Linux VM.
 
 ## 10. Order of work
 
@@ -379,7 +379,7 @@ A separate agent that had not written the code reviewed it on 2026-12-24 and tri
 | A stranger could keep someone locked out for good | Browsers that proved themselves count apart (`oath_browsers`) |
 | Deleting two million expired rows froze the server for 20 seconds | It now happens every minute in steps of 200 rows |
 | One computer could use up all auth threads | A limit per client address, when the proxy names it. `GET /session` no longer waits for a thread |
-| A thief with a fresh cookie could add their GitHub account unnoticed | The owner gets a letter. Asking for the password first is still open |
+| A thief with a fresh cookie could add their GitHub account unnoticed | Only a GitHub account with the user's own verified address can be added, and the owner gets a letter |
 | A copied cookie survived a password change | The session gets a new token |
 | Raising the hash cost made old accounts recognizable | Passwords are hashed again at sign-in. Accounts nobody returns to stay recognizable |
 | Slow answers from GitHub could hold every thread | At most two at a time, 5 seconds per request |
