@@ -1,6 +1,6 @@
 # blood-oath: MVP plan
 
-Date: 2026-12-24. Status: accepted, work has started. Decisions are in section 13.
+Date: 2026-12-24. Status: steps 0 to 6 of section 10 are built. Decisions are in section 13. Sections 6 and 7 describe the code as it is; the rest is the plan as it was accepted.
 
 ## 1. Short version
 
@@ -14,7 +14,6 @@ Date: 2026-12-24. Status: accepted, work has started. Decisions are in section 1
 
 - I read source code. I did not build, test or run any of the external code.
 - "Blood has X" therefore means "the source has X", not "X works".
-- The API sketch in section 6 has not been compiled.
 
 | Project | Commit read | Licence |
 |---|---|---|
@@ -139,7 +138,7 @@ Date: 2026-12-24. Status: accepted, work has started. Decisions are in section 1
 - Rate limits stored in the database.
 - SQLite and PostgreSQL.
 - An adapter for `pkg/http`.
-- A small typed browser client, kept in this repo and not published.
+- A small typed browser client.
 - One example app.
 
 ### After the MVP, in this order
@@ -157,70 +156,32 @@ This order ends with the features Sproutboat Cloud uses today. That is a useful 
 
 - Real users, publishing, an artery adapter, SAML, enterprise SSO, SMS, magic links, user names, anonymous users, account deletion, e-mail change, an admin screen, UI components, importing Better Auth data.
 
-## 6. Public API sketch
-
-Not compiled. Names will change.
+## 6. Public API
 
 ### Packages
 
 | Package | Holds | Access it needs |
 |---|---|---|
-| `oath` | Rules, storage, mail interface | Clock and random |
-| `oath.http` | Routes, cookies, origin checks for `pkg/http` | None beyond `oath`, if the spike confirms it |
-| `oath.github` | GitHub sign-in | Network, through Blood's HTTP client |
-| `client/` | TypeScript browser client | None |
+| `oath` | Rules, storage, mail interface, the GitHub flow | Clock and random |
+| `oath.http` | Routes, cookies, origin checks and serving for `pkg/http` | What `pkg/http` needs: clock, files, network, process, random, scheduler |
+| `oath.github` | The three requests to GitHub | The same, for Blood's HTTP client |
+| `client/` | Effect browser client | None |
 
-Blood gives each package only the access you grant it. With separate packages, an app without GitHub sign-in never gives the auth code network access. It is still one repo and one setup block.
+Blood gives each package only the access you grant it. `oath`, which holds the rules, can't reach the network or the disk.
 
 ### Setup
 
-```blood
-let config = oath.Config {
-    origin: "https://app.example.com"   // fixed here, never taken from the request
-    base_path: "/api/auth"
-    proxy: .None                        // or the proxies we may believe
-}
+See the README and `example/example.blood`. Three things differ from the first sketch:
 
-provide {
-    sql.sqlite.Open("app.db", .{}),
-    AppMailer,                          // the app's own oath.Mailer
-    oath.Auth.With(config),
-    MyApp,                              // the app's own http.App
-    oath.http.Mount,                    // adds /api/auth/* around MyApp
-} {
-    sql.migrate(oath.migrations(first: 1, dialect))?
-    http.serve(...)?
-}
-```
-
-### In a handler
-
-```blood
-let .Some(current) = oath.http.session(req)? else { return Response.status(401u16) }
-current.user.email
-
-oath.http.require_fresh(req)?           // signed in recently
-```
+- `oath.http` is built on `http.Exchange`, not `http.App`, because only that can move a route off the server's own thread.
+- Blood's worker handlers can't use a database, because `sql.Db` isn't `shareable`. A forked thread can. `oath.http.serve` hands each auth request to one of a few such threads and lets 16 more wait; the rest get a 503.
+- `oath.Config` has no path and no proxy setting. The path is an argument of `oath.http.serve`. Nothing reads an IP address yet.
 
 ### Services
 
-```blood
-pub service oath.Mailer {
-    // Must queue the message and return quickly. See section 8, point 6.
-    fn send(message: oath.Mail) -> () fails { oath.MailError }
-}
-
-pub service oath.Auth {
-    fn sign_up(input: SignUp) -> () fails { oath.Error }
-    fn confirm(token: str, password: str) -> NewSession fails { oath.Error }
-    fn sign_in(input: SignIn) -> NewSession fails { oath.Error }
-    fn session(token: str) -> Option<Current> fails { oath.Error }
-    fn sign_out(token: str) -> () fails { oath.Error }
-    // forgot, reset and change password; list and end sessions; link and unlink
-}
-```
-
-`oath.Auth` knows nothing about HTTP. That is how other servers can be supported: each one needs only an adapter like `oath.http`.
+- `oath.Mailer`: the app writes it. It must queue the letter and return quickly (section 8, point 6).
+- `oath.Github`: `oath.github.Live`, or `oath.Github.None` for an app without it.
+- `oath.Auth`: every operation. It knows nothing about HTTP, so another server needs only an adapter like `oath.http`.
 
 ### Routes, under `/api/auth`
 
@@ -280,11 +241,17 @@ Times are milliseconds and are passed in as values. Ids are UUID v7 text.
 |---|---|
 | `token_hash` | Primary key |
 | `kind` | `sign_up`, `reset`, `github`; later `passkey` |
-| `user_id` | Empty for sign-up |
-| `data` | What the step needs, such as the pending e-mail and password hash |
+| `user_id` | For `reset`, and for `github` when it is being added to an account |
+| `credential_version` | For `reset`: the version the link was made for |
+| `email`, `name`, `password_hash` | For `sign_up` |
+| `state_hash`, `verifier`, `redirect_to` | For `github` |
+| `attempts` | A sign-up link stops working after 10 |
 | `created_at`, `expires_at` | |
 
-**`oath_limits`**: `key` (hashed), `window_start`, `count`, `expires_at`.
+**`oath_limits`**: `key` (hashed), `count`, `blocked_until`, `expires_at`.
+
+- Passwords: 5 free attempts, then a wait of 1 second that doubles up to 5 minutes. Letters: 3 free, then 1 minute up to 1 hour.
+- A wait is short enough that a stranger can slow someone down but not lock them out.
 
 - **No user exists before the address is confirmed.** Sign-up only writes a challenge. An unconfirmed sign-up can't reserve someone's address, and every user has a confirmed one.
 - **Challenges are taken with `DELETE ... RETURNING`.** When two requests race, one gets the row.

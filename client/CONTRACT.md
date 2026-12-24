@@ -1,6 +1,6 @@
 # blood-oath client wire contract (version 0)
 
-This is what the Blood server has to do. `src/Api.ts` defines every route, body and error as Effect schemas and wins if the two ever disagree. This page adds the rules a schema can't express. The server does not exist yet.
+This is what the server does. `src/Api.ts` defines every route, body and error as Effect schemas and wins if the two ever disagree. This page adds the rules a schema can't express. `oath.http` implements it, and `checks/http_tests.blood` tests it.
 
 Routes are relative to `basePath`, whose default is `/api/auth`. The examples use the default.
 
@@ -17,7 +17,7 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 - The client turns everything else into `RequestFailed`: no connection, a reply that is not JSON, or one that does not match the schema.
 - Unknown extra fields in a response object are ignored. Listed fields are required with the listed types.
 - All times are Unix epoch milliseconds as JSON numbers.
-- POST request bodies are JSON objects. Malformed JSON, a non-object body, a missing required field or a field with the wrong type returns `400 InvalidRequest`. Unknown extra fields in a request body are ignored. A request body larger than 16384 bytes returns `400 InvalidRequest`.
+- POST request bodies are JSON objects. Malformed JSON, a non-object body, a missing required field or a field with the wrong type returns `400 InvalidRequest`. Unknown extra fields in a request body are ignored. A request body larger than 16384 bytes returns `413` without a JSON body. When too many requests wait for a thread, the answer is `503` without a JSON body. The client reports both as `RequestFailed`.
 - Passwords are 8 to 128 characters inclusive. The server checks length before hashing. New or changed passwords outside the range return `400 WeakPassword`.
 - Link tokens and session tokens are 256-bit random values encoded as base64url. The server stores only their SHA-256. Link tokens are single-use and are removed atomically (`DELETE ... RETURNING`) so two concurrent uses cannot both succeed.
 
@@ -36,12 +36,12 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 | `SessionNotFound` | 404 | Session id does not exist for this user, including already revoked ids |
 | `AccountNotFound` | 404 | The user has no account for that provider |
 | `EmailTaken` | 409 | GitHub sign-in found an existing user with the same email; confirm found the email already registered |
-| `AccountTaken` | 409 | GitHub account is already linked to a different user |
+| `AccountTaken` | 409 | The GitHub account belongs to a different user, or this user already has another GitHub account |
 | `GithubEmailUnverified` | 409 | GitHub sign-in needs a primary verified email and GitHub did not provide one |
 | `LastSignInMethod` | 409 | Unlink would remove the user's last sign-in method |
-| `RateLimited` | 429 | Too many attempts for this address, user or IP key |
+| `RateLimited` | 429 | Too many attempts for this address, or too many passwords being hashed at once (then `retryAfterSeconds` is 1) |
 | `ServerError` | 500 | Unexpected server fault; details stay in server logs |
-| `GithubError` | 502 | GitHub token or profile request failed, or GitHub denied the callback |
+| `GithubError` | 502 | GitHub refused the code, or a request to it failed |
 | `GithubNotConfigured` | 503 | GitHub sign-in is not configured on this server |
 
 ## Shapes
@@ -89,7 +89,7 @@ The server never sends `token_hash`, `credential_version`, password hashes, GitH
 - **Session cookie name:** `__Host-blood_oath_session` when the configured origin is HTTPS. When the configured origin is `http://localhost` or `http://localhost:<port>`, the name is `blood_oath_session` without the `__Host-` prefix and without `Secure`. Any other plain-HTTP origin is refused by server configuration.
 - **Session cookie attributes:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`. HTTPS cookies use `Secure` and the `__Host-` name. `Max-Age=2592000` (30 days) when issued. The value is the random session token; the database stores only its SHA-256.
 - **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, and the sign-in branch of `GET /callback/github`. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
-- **OAuth state cookie:** `__Host-blood_oath_oauth` on HTTPS or `blood_oath_oauth` on localhost, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS, `Max-Age=600`. Its value is an opaque random handle of a `github` challenge in `oath_challenges`; the challenge holds the GitHub `state`, PKCE verifier, flow kind (`sign_in` or `link`), optional user id for `link`, and the validated `redirectTo`. It is set by `POST /sign-in/github` and `POST /accounts/link/github`, checked and cleared by `GET /callback/github`.
+- **OAuth state cookie:** `__Host-blood_oath_oauth` on HTTPS or `blood_oath_oauth` on localhost, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS, `Max-Age=600`. Its value is an opaque random handle of a `github` challenge in `oath_challenges`; the challenge holds the hash of the GitHub `state`, the PKCE verifier, the user id when GitHub is being added to an account, and the validated `redirectTo`. It is set by `POST /sign-in/github` and `POST /accounts/link/github`, checked and cleared by `GET /callback/github`.
 - The browser client never reads cookies and never writes tokens to JavaScript storage, the URL, or cookies. Session state comes only from JSON responses.
 - E-mail links put the token in the fragment: `#token=<token>`. `readLinkToken()` reads and removes that fragment parameter with `history.replaceState`. The full link never reaches server logs.
 
@@ -139,8 +139,9 @@ Success: `200` plus `Set-Cookie` session cookie
 { "user": {}, "session": {} }
 ```
 
+- Check password length first (`400 WeakPassword`).
 - Read the `sign_up` challenge by token hash without taking it. Unknown, expired, used or wrong-kind token: `400 InvalidToken`.
-- Check password length before hashing (`400 WeakPassword`). Verify the supplied password against the hash stored with the challenge (`401 InvalidCredentials` on mismatch; the challenge stays, so the person can retry). Wrong passwords are counted per challenge, and the challenge is deleted after 10.
+- Verify the supplied password against the hash stored with the challenge (`401 InvalidCredentials` on mismatch; the challenge stays, so the person can retry). Attempts are counted per challenge, and it stops working after 10.
 - In one transaction, take the challenge (`DELETE ... RETURNING`; no row means `400 InvalidToken`), then create the user, the `password` account and a new session. If the email was confirmed by a competing request in the meantime: `409 EmailTaken`.
 - The session has a new random token; the client learns only the session id and fields in `Session`.
 
@@ -187,7 +188,7 @@ Success: `200`
 { "user": {}, "session": {} }
 ```
 
-- Reads the session cookie, hashes it, and checks the session exists, is not idle-expired, is not past its absolute expiry, and its `credential_version` matches the user's. It updates `lastSeenAt` and `idleExpiresAt` (sliding 7 days, capped by `expiresAt`).
+- Reads the session cookie, hashes it, and checks the session exists, is not idle-expired, is not past its absolute expiry, and its `credential_version` matches the user's. It updates `lastSeenAt` and `idleExpiresAt` (sliding 7 days, capped by `expiresAt`) at most once a minute.
 - No valid session: `401 Unauthorized` with the standard error body. The client treats this as `signed-out` with `error: null`.
 
 Errors: `401 Unauthorized`, `500 ServerError`.
@@ -219,7 +220,7 @@ Success: `204` plus a cookie-clearing `Set-Cookie`
 
 - Check password length first (`400 WeakPassword`).
 - Atomically take the `reset` challenge by token hash (`400 InvalidToken` for unknown, expired, used or wrong kind; two concurrent uses produce one success and one `InvalidToken`).
-- Update the password hash, increment the user's `credential_version`, end all sessions of that user, and invalidate other outstanding challenges for that user. Does not sign the user in.
+- Update the password hash, or add a password to a user who only had GitHub. Increment the user's `credential_version`, end all sessions of that user, and invalidate other outstanding challenges for that user. Does not sign the user in.
 
 Errors: `400 InvalidRequest`, `400 WeakPassword`, `400 InvalidToken`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
 
@@ -321,7 +322,7 @@ Success: `200` plus OAuth state cookie `Set-Cookie`
 ```
 
 - `redirectTo` must be a local path starting with a single `/` (no `//` prefix, no backslash, no control characters, percent-encoded forms of these are refused too). Anything else, absolute URLs included: `400 InvalidRequest`.
-- Creates a `github` challenge with kind `sign_in` (expires in 10 minutes), holding `state`, the PKCE verifier and `redirectTo`, and sets the OAuth state cookie bound to that challenge. `url` is the GitHub authorization URL with the exact callback `<origin><basePath>/callback/github`, the state and the S256 PKCE challenge.
+- Creates a `github` challenge (expires in 10 minutes), holding `state`, the PKCE verifier and `redirectTo`, and sets the OAuth state cookie bound to that challenge. `url` is the GitHub authorization URL with the exact callback `<origin><basePath>/callback/github`, the state and the S256 PKCE challenge.
 - When GitHub is not configured: `503 GithubNotConfigured`.
 
 Errors: `400 InvalidRequest`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`, `503 GithubNotConfigured`.
@@ -342,7 +343,7 @@ Success: `200` plus OAuth state cookie `Set-Cookie`
 { "url": "https://github.com/login/oauth/authorize?..." }
 ```
 
-- Same `redirectTo`, challenge and URL rules as `POST /sign-in/github`, with kind `link` and the current user id stored in the challenge.
+- Same `redirectTo`, challenge and URL rules as `POST /sign-in/github`, with the current user id stored in the challenge.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `429 RateLimited`, `500 ServerError`, `503 GithubNotConfigured`.
 
@@ -378,10 +379,10 @@ Behavior:
 
 1. Atomically take the `github` challenge matching the state cookie handle and the `state` query value (10 minute expiry, single use). Missing, expired, used or mismatched state: `400 InvalidState`. Missing `code`/`state` or a GitHub `error` query: `400 InvalidRequest`.
 2. Exchange the code with GitHub using the stored PKCE verifier and the exact callback URL, without following redirects, then read the numeric GitHub user id and the primary verified email. GitHub failure or network error: `502 GithubError`. Not configured: `503 GithubNotConfigured`.
-3. `sign_in` challenge:
+3. A challenge without a user id, from `/sign-in/github`:
    - If a `github` account with that numeric id exists, create a session for its user, set the session cookie, and redirect.
    - Otherwise require a primary verified email (`409 GithubEmailUnverified` if absent). If a user with that email already exists, refuse with `409 EmailTaken`; the person must sign in first and link. Never link by email automatically.
    - Otherwise create the user (email, optional name and image), the `github` account and a session in one transaction, set the session cookie, and redirect.
-4. `link` challenge: the current session must exist and its user id must equal the challenge's user id (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user: `409 AccountTaken`. Otherwise add the `github` account to the current user and redirect. The current session stays valid and no session cookie is required.
+4. A challenge with a user id, from `/accounts/link/github`: the current session must exist and its user id must equal the challenge's, both before and after asking GitHub (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user, or this user has another GitHub account: `409 AccountTaken`. Otherwise add the `github` account to the current user and redirect. The current session stays valid and no session cookie is required.
 
 Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 AccountTaken`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.

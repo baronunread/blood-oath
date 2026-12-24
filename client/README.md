@@ -2,7 +2,7 @@
 
 The browser client for [blood-oath](https://blood-oath.dev): accounts and sign-in for apps written in Blood.
 
-**Early pre-alpha.** The server library is still being built, so there is nothing to connect this to yet. Don't use it for real users.
+**Early pre-alpha.** Don't use it for real users. It needs the `oath` server packages for Blood, which live in the same repository and are not public yet.
 
 It is written for [Effect](https://effect.website) 4. Every call is an `Effect` with typed errors, passwords are `Redacted`, and the session is a `Stream`.
 
@@ -50,7 +50,7 @@ const follow = Auth.use((auth) =>
 - `Auth.layerWith({ basePath })` when you bring your own `HttpClient` and `Browser`, for example in tests.
 - `Browser.takeLinkToken` reads the token of an e-mail link and removes it from the address bar.
 - `OathApi`, the whole API as an Effect `HttpApi`. Effect marks that module unstable, so it may change with Effect.
-- `CONTRACT.md` in the repository says what the server has to do. The repository is not public yet.
+- `CONTRACT.md` in the repository says what the server does.
 
 `effect` is a peer dependency. With Effect included, a small page is about 75 KB gzipped, and most of that is shared with any other Effect code you have.
 
