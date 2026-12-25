@@ -1,0 +1,145 @@
+/// A whole app moves, and its people go on with what they had. Runs on any database.
+namespace oath.better_auth
+
+const APP_KEY: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl"
+const TEAM_KEY: str = "ba_lkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba"
+
+/// Ada has a password and GitHub, Bob a password, Cat only GitHub, and Dan never confirmed.
+fn small_app() -> () needs { sql.Db } fails { sql.Error } {
+    old_user("ada", "Ada@X.example")?
+    old_password("ada")?
+    old_github("ada", "101")?
+    old_user("bob", "bob@x.example")?
+    old_password("bob")?
+    old_user("cat", "cat@x.example")?
+    old_github("cat", "103")?
+    old_user("dan", "dan@x.example", false)?
+    old_password("dan")?
+    old_organization("org-acme", "acme")?
+    old_member("m-ada", "org-acme", "ada", "owner")?
+    old_member("m-bob", "org-acme", "bob", "member")?
+    old_member("m-cat", "org-acme", "cat", "admin")?
+    old_invitation(Ask { id: "inv-eve", email: "Eve@x.example" })?
+    old_invitation(Ask { id: "inv-old", email: "fay@x.example", status: "canceled" })?
+    old_key(Old { id: "k-ada", key: APP_KEY, permissions: .Some("{\"posts\":[\"read\",\"write\"]}"), metadata: .Some("{\"plan\":\"pro\"}") })?
+    old_key(Old { id: "k-team", key: TEAM_KEY, config: "team", owner: "org-acme", limited: false })?
+}
+
+fn signing_in(email: str, password: str) -> str needs { oath.Auth } {
+    try {
+        checks.opened(oath.Auth.sign_in(email, password, "", .None)?)?.current.user.id.clone()
+    } catch {
+        oath.Error.InvalidCredentials => "no"
+        _ => "other"
+    }
+}
+
+/// The id of who GitHub's `who`, `<id>~<address>`, comes in as.
+fn entering(who: str) -> str needs { oath.Auth } fails { oath.Error, sql.Error } {
+    let to = oath.Auth.github_sign_in(.None, "https://app.example/api/auth/callback/github")?
+    let code = "${checks.field(to.url, "challenge")}~$who"
+    let back = oath.Auth.github_return(to.handle.expose().to_owned(), checks.field(to.url, "state"), code, "", .None)?
+    match back.made {
+        .Some(made) => checks.opened(made)?.current.user.id.clone(),
+        .None => "",
+    }
+}
+
+fn opening(key: str) -> str needs { oath.keys.Keys } {
+    try {
+        let found = oath.keys.Keys.check(key)?
+        "${found.owner.kind} ${found.owner.id}"
+    } catch {
+        oath.keys.Refusal.Unknown => "unknown"
+        oath.keys.Refusal.Expired => "expired"
+        oath.keys.Refusal.RateLimited { .. } => "wait"
+        _ => "database"
+    }
+}
+
+priv fn password_hash(user: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT password_hash FROM oath_accounts WHERE provider = 'password' AND user_id = $user".scalar<str>()?
+}
+
+priv fn people_go_on() -> ()
+    needs { oath.Auth, oath.orgs.Orgs, oath.keys.Keys, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, oath.orgs.Error, oath.keys.Refusal, sql.Error }
+{
+    assert password_hash("bob")? == moved_hash()
+    assert signing_in("bob@x.example", "wrong horse") == "no"
+    assert signing_in("bob@x.example", OLD_PASSWORD) == "bob"
+    // Signing in replaced the old kind of hash.
+    assert password_hash("bob")?.starts_with("$$argon2id$$")
+    assert signing_in("bob@x.example", OLD_PASSWORD) == "bob"
+    assert signing_in("ADA@x.example", OLD_PASSWORD) == "ada"
+    assert signing_in("dan@x.example", OLD_PASSWORD) == "no"
+
+    assert entering("101~ada@x.example")? == "ada"
+    // The number is what counts, whatever address GitHub has for it now.
+    assert entering("103~other@x.example")? == "cat"
+
+    let bob = checks.key(checks.opened(oath.Auth.sign_in("bob@x.example", OLD_PASSWORD, "", .None)?)?)
+    let seen = oath.orgs.Orgs.get(bob, "org-acme")?
+    assert (seen.slug, seen.name, seen.created_at) == ("acme", "Acme", THEN_MS)
+    assert oath.orgs.Orgs.members(bob, "org-acme")?.len() == 3
+
+    // Somebody without a password can set one with the letter for a forgotten one.
+    assert signing_in("cat@x.example", "a new password") == "no"
+    oath.Auth.forgot_password("cat@x.example", "", checks.HOME)?
+    let _ = oath.Auth.reset_password(checks.mailed_token(), "a new password")?
+    assert signing_in("cat@x.example", "a new password") == "cat"
+
+    // A moved invitation can be accepted.
+    oath.Auth.sign_up("eve@x.example", "a long password", .None, checks.HOME)?
+    let eve = checks.key(oath.Auth.confirm(checks.mailed_token(), "a long password", .None)?)
+    let joined = oath.orgs.Orgs.accept(eve, "inv-eve")?
+    assert joined.organization.id == "org-acme"
+
+    assert opening(APP_KEY) == "user ada"
+    assert opening(TEAM_KEY) == "organization org-acme"
+    let changed = "${APP_KEY[..63].clone()}m"
+    assert opening(changed) == "unknown"
+    assert opening("ba_$APP_KEY") == "unknown"
+    let key = oath.keys.Keys.check(APP_KEY)?
+    assert key.permissions == ["posts:read", "posts:write"]
+    assert key.data == .Some("{\"plan\":\"pro\"}")
+    assert (key.name, key.start, key.created_by, key.created_at) == ("ci", "abcdef", "ada", THEN_MS)
+    assert (key.limit.requests, key.limit.window_ms) == (10, 86_400_000)
+    // Without a limit of its own, the app's.
+    let team = oath.keys.Keys.check(TEAM_KEY)?
+    assert (team.limit.requests, team.limit.window_ms) == (600, 60_000)
+
+    let header = "Bearer $APP_KEY"
+    assert oath.keys.from_authorization(header, "app", key_settings().moved).is_some()
+    assert oath.keys.from_authorization(header, "app").is_none()
+}
+
+/// The hash as `oath.phc` writes Better Auth's, before anyone signs in.
+priv fn moved_hash() -> str {
+    match (try oath.phc.from_better_auth(OLD_HASH)) { .Ok(written) => written, .Err(_) => "" }
+}
+
+fn whole_app() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, oath.ConfigError, oath.orgs.Error, oath.orgs.SettingsError, oath.keys.Error, oath.keys.Refusal, oath.keys.SettingsError, sql.Error }
+{
+    fresh()?
+    small_app()?
+    let report = check_then_move(everything_of())?
+    assert counts(report) == "3+0 2+0 2+0 1+0 3+0 1+0 2+0"
+    assert left(report) == of(["User dan Unconfirmed"])
+    assert report.left_count == 1
+
+    // Again: everything is there, and nothing is written.
+    let before = snapshot()?
+    let again = check_then_move(everything_of())?
+    assert counts(again) == "0+3 0+2 0+2 0+1 0+3 0+1 0+2"
+    assert left(again) == of(["User dan Unconfirmed"])
+    assert snapshot()? == before
+
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { oath.orgs.Hooks.None, oath.orgs.Orgs.With(oath.orgs.Settings {}), oath.keys.Keys.With(key_settings()) } {
+            people_go_on()?
+        }
+    }
+}

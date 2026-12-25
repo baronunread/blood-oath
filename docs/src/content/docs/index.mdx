@@ -29,6 +29,7 @@ New here? [Get started](/start/) goes from an empty folder to a signed-in user.
 - Sign in a [command line tool](/guides/device-login/) with a code the person approves in their browser.
 - Tell your app when an account is made, used or deleted, and let it refuse.
 - Work with SQLite and PostgreSQL, next to your own tables.
+- [Move from Better Auth](/guides/better-auth/), with everyone's password.
 
 There is no e-mail change and there are no passkeys yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
 
@@ -43,6 +44,7 @@ There is no e-mail change and there are no passkeys yet. [What is planned](https
 | `oath.orgs`, `oath.orgs.http` | [Organizations](/guides/organizations/). Leave them out if you don't need them | Your server |
 | `oath.keys`, `oath.keys.http` | [API keys](/guides/api-keys/) | Your server |
 | `oath.device`, `oath.device.http` | [Device login](/guides/device-login/) | Your server |
+| `oath.better_auth` | [Moves an app](/guides/better-auth/) from Better Auth. For one run | Your server |
 | `blood-oath` on npm | A client for your pages, written for [Effect](https://effect.website) | The browser |
 
 Blood makes you say what each package may reach. `oath`, which holds the passwords, gets the clock and random numbers, and no network or files.

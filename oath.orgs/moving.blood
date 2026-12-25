@@ -1,0 +1,116 @@
+/// Adding organizations that another system made, for moving an app over. `oath.better_auth` uses it.
+///
+/// Nothing here asks who is calling, and no [[Hooks]] run: the app has its own rows about these
+/// organizations already. It is for a program that runs while the app's server is stopped, never for
+/// a request. The limits of [[Settings]] don't apply: what existed before stays.
+///
+/// Each call looks before it writes, so no unique rule fails, and with `write` false it only says
+/// what it would do. What it can't see because nothing was written before, such as the user behind
+/// a member, it then takes on trust.
+namespace oath.orgs
+
+@derive(Copy, Eq, Show)
+pub enum MoveProblem {
+    /// An id `oath.moved_id_ok` refuses.
+    BadId,
+    BadSlug,
+    SlugTaken,
+    /// Nothing is left of the name.
+    BadName,
+    /// The first member doesn't have the owner's role.
+    NoOwner,
+    /// The settings don't have the role.
+    BadRole,
+    /// There is no such user, or no such organization.
+    NoUser,
+    Expired,
+    BadAddress,
+    /// The organization has an invitation to the address.
+    Duplicate,
+    AlreadyMember,
+    /// The inviter could not send it: see [[Orgs]]'s `invite`.
+    InviterMayNot,
+}
+
+pub struct MovedMember {
+    pub user_id: str
+    pub role: str
+    pub joined_at: i64
+}
+
+pub struct MovedInvitation {
+    pub id: str
+    pub email: str
+    pub role: str
+    pub inviter_id: str
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+priv fn there_is_user(mut tx: sql.Tx, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE id = $id")?.is_some()
+}
+
+/// Adds an organization with its first owner, so it is never there without one. One whose id is
+/// there already is left as it is, and so is `owner`: add them with [[add_moved_member]].
+pub fn add_moved(mut tx: sql.Tx, organization: Organization, owner: MovedMember, settings: Settings, write: bool = true) -> oath.Move<MoveProblem>
+    needs { sql.Db } fails { sql.Error }
+{
+    if !oath.moved_id_ok(organization.id) { return .Refused(.BadId) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_orgs WHERE id = ${organization.id}")?.is_some() { return .There }
+    if !slug_ok(organization.slug) { return .Refused(.BadSlug) }
+    let .Some(name) = clean_name(organization.name) else { return .Refused(.BadName) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_orgs WHERE slug = ${organization.slug}")?.is_some() { return .Refused(.SlugTaken) }
+    if owner.role != settings.owner || !oath.moved_id_ok(owner.user_id) { return .Refused(.NoOwner) }
+    if write {
+        if !there_is_user(mut tx, owner.user_id)? { return .Refused(.NoOwner) }
+        let _ = tx.exec(sql"INSERT INTO oath_orgs(id, slug, name, created_at, updated_at) VALUES(${organization.id}, ${organization.slug}, $name, ${organization.created_at}, ${organization.updated_at})")?
+        add_member(mut tx, organization.id, owner.user_id, owner.role, owner.joined_at)?
+    }
+    .Added
+}
+
+/// Adds a member to an organization that [[add_moved]] added.
+pub fn add_moved_member(mut tx: sql.Tx, organization: str, member: MovedMember, settings: Settings, write: bool = true) -> oath.Move<MoveProblem>
+    needs { sql.Db } fails { sql.Error }
+{
+    if !oath.moved_id_ok(organization) || !oath.moved_id_ok(member.user_id) { return .Refused(.BadId) }
+    if role_in(mut tx, organization, member.user_id)? is .Some(_) { return .There }
+    if !known_role(settings, member.role) { return .Refused(.BadRole) }
+    if write {
+        if tx.scalar_opt<str>(sql"SELECT id FROM oath_orgs WHERE id = $organization")?.is_none() { return .Refused(.NoUser) }
+        if !there_is_user(mut tx, member.user_id)? { return .Refused(.NoUser) }
+        add_member(mut tx, organization, member.user_id, member.role, member.joined_at)?
+    }
+    .Added
+}
+
+/// Adds an open invitation. It ends when it did before, but no later than `invitation_ms` from now.
+///
+/// `inviter_role` is the role the inviter has, for a look without writing. When the database has
+/// their role, that counts.
+pub fn add_moved_invitation(mut tx: sql.Tx, organization: str, invitation: MovedInvitation, inviter_role: str, settings: Settings, write: bool = true) -> oath.Move<MoveProblem>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    if !oath.moved_id_ok(organization) || !oath.moved_id_ok(invitation.id) || !oath.moved_id_ok(invitation.inviter_id) { return .Refused(.BadId) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_orgs_invitations WHERE id = ${invitation.id}")?.is_some() { return .There }
+    let now = now_ms()
+    if invitation.expires_at <= now { return .Refused(.Expired) }
+    let .Some(email) = oath.email.normalize(invitation.email) else { return .Refused(.BadAddress) }
+    if !known_role(settings, invitation.role) { return .Refused(.BadRole) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_orgs_invitations WHERE organization_id = $organization AND email = $email")?.is_some() { return .Refused(.Duplicate) }
+    let member = tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_members m JOIN oath_users u ON u.id = m.user_id WHERE m.organization_id = $organization AND u.email = $email")?
+    if member > 0 { return .Refused(.AlreadyMember) }
+    let found = role_in(mut tx, organization, invitation.inviter_id)?
+    let inviter: Option<str> = match found {
+        .Some(role) => .Some(role.clone()),
+        .None => if write { .None } else { .Some(inviter_role.clone()) },
+    }
+    if !stands(settings, inviter, invitation.role) { return .Refused(.InviterMayNot) }
+    if write {
+        let created = std.num.min(invitation.created_at, now)
+        let expires = std.num.min(invitation.expires_at, now + settings.invitation_ms)
+        let _ = tx.exec(sql"INSERT INTO oath_orgs_invitations(id, organization_id, email, role, inviter_id, created_at, expires_at) VALUES(${invitation.id}, $organization, $email, ${invitation.role}, ${invitation.inviter_id}, $created, $expires)")?
+    }
+    .Added
+}

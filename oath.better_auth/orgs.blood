@@ -1,0 +1,290 @@
+/// Organizations with their members and open invitations, one organization at a time.
+namespace oath.better_auth
+
+@derive(sql.Row)
+priv struct OldOrganization { id: str, name: Option<str>, slug: Option<str>, created: Option<str> }
+
+@derive(sql.Row)
+priv struct OldMember { id: str, user_id: Option<str>, role: Option<str>, created: Option<str> }
+
+@derive(sql.Row)
+priv struct OldInvitation {
+    id: str
+    email: Option<str>
+    role: Option<str>
+    status: Option<str>
+    expires: Option<str>
+    created: Option<str>
+    inviter_id: Option<str>
+}
+
+/// A member row, and what keeps it behind.
+priv struct Joining {
+    id: str
+    at: i64
+    member: oath.orgs.MovedMember
+    why: Option<Why>
+}
+
+priv fn organizations_after(t: OrganizationTable, last: Option<str>) -> Vec<OldOrganization> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.name, d)} AS name, ${text_of(t.slug, d)} AS slug, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldOrganization>()?
+}
+
+priv fn members_of(t: MemberTable, organization: str) -> Vec<OldMember> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, CAST(t.${sql.ident(t.user_id)} AS TEXT) AS user_id, ${text_of(t.role, d)} AS role, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE t.${sql.ident(t.organization_id)} = $organization ORDER BY t.${sql.ident(t.id)}".query_as<OldMember>()?
+}
+
+priv fn invitations_of(t: InvitationTable, organization: str) -> Vec<OldInvitation> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.email, d)} AS email, ${text_of(t.role, d)} AS role, ${text_of(t.status, d)} AS status, ${text_of(t.expires_at, d)} AS expires, ${text_of(t.created_at, d)} AS created, CAST(t.${sql.ident(t.inviter_id)} AS TEXT) AS inviter_id FROM ${sql.ident(t.table)} AS t WHERE t.${sql.ident(t.organization_id)} = $organization ORDER BY t.${sql.ident(t.id)}".query_as<OldInvitation>()?
+}
+
+priv fn role_for(from: Source, old: str) -> str {
+    for role in from.roles {
+        if role.from == old { return role.to.clone() }
+    }
+    old.clone()
+}
+
+priv fn known(from: Source, role: str) -> bool {
+    for one in from.organization_settings.roles {
+        if one.name == role { return true }
+    }
+    false
+}
+
+/// The members in the order they joined, each with what is wrong with them.
+priv fn joining(run: Run, from: Source, rows: Vec<OldMember>) -> Vec<Joining> {
+    let out: Vec<Joining> = []
+    for row in rows {
+        let user_id = row.user_id.clone() ?? ""
+        let role = role_for(from, row.role.clone() ?? "")
+        let at = time_of(row.created)
+        let why: Option<Why> = if !run.present.contains_str(user_id) {
+            .Some(.UserNotMoved)
+        } else if at is .None {
+            .Some(.BadTime)
+        } else if !known(from, role) {
+            .Some(.BadRole)
+        } else {
+            .None
+        }
+        out.push(Joining { id: row.id.clone(), at: at ?? 0, member: oath.orgs.MovedMember { user_id, role, joined_at: at ?? 0 }, why })
+    }
+    std.Vec.sort_by_key(mut out, |one| (one.at, one.id.clone()))
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(run.secret)
+    for i in 0..out.len() {
+        if out[i].why is .Some(_) { continue }
+        if seen.contains_str(out[i].member.user_id) {
+            out[i].why = .Some(.Duplicate)
+        } else {
+            let _ = seen.insert(out[i].member.user_id.clone(), true)
+        }
+    }
+    out
+}
+
+priv fn why_org(problem: oath.orgs.MoveProblem) -> Why {
+    match problem {
+        .BadId => .BadId,
+        .BadSlug => .BadSlug,
+        .SlugTaken => .SlugTaken,
+        .BadName => .BadName,
+        .NoOwner => .NoOwner,
+        .BadRole => .BadRole,
+        .NoUser => .UserNotMoved,
+        .Expired => .Expired,
+        .BadAddress => .BadAddress,
+        .Duplicate => .Duplicate,
+        .AlreadyMember => .AlreadyMember,
+        .InviterMayNot => .InviterMayNot,
+    }
+}
+
+/// Whether the organization is moved or there, with its first owner added when it is new. `owner`
+/// answers which of `members` that was.
+priv fn move_organization(mut run: Run, from: Source, row: OldOrganization, members: Vec<Joining>) -> (bool, Option<u64>)
+    needs { sql.Db } fails { sql.Error }
+{
+    let first: Option<u64> = .None
+    for i in 0..members.len() {
+        if members[i].why is .None && members[i].member.role == from.organization_settings.owner {
+            first = .Some(i)
+            break
+        }
+    }
+    // Without an owner the look is still made, for what else is wrong.
+    let owner = match first {
+        .Some(i) => members[i].member.clone(),
+        .None => oath.orgs.MovedMember { user_id: "", role: "", joined_at: 0 },
+    }
+    let created = time_of(row.created)
+    let organization = oath.orgs.Organization {
+        id: row.id.clone(), slug: row.slug.clone() ?? "", name: row.name.clone() ?? "", created_at: created ?? 0, updated_at: created ?? 0
+    }
+    let settings = from.organization_settings
+    let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> oath.Move<oath.orgs.MoveProblem> {
+        oath.orgs.add_moved(mut tx, organization, owner, settings, false)?
+    })?
+    let why: Option<Why> = match looked {
+        .There => .None,
+        .Added => if run.slugs.contains_str(organization.slug) { .Some(.SlugTaken) } else if created is .None { .Some(.BadTime) } else { .None },
+        // In a move that writes, the database says so itself.
+        .Refused(.NoOwner) => if run.slugs.contains_str(organization.slug) { .Some(.SlugTaken) } else { .Some(.NoOwner) },
+        .Refused(problem) => .Some(why_org(problem)),
+    }
+    if why is .Some(reason) {
+        leave(mut run.report, .Organization, row.id, reason)
+        return (false, .None)
+    }
+    if looked == .There {
+        run.report.organizations.there += 1
+        return (true, .None)
+    }
+    let _ = run.slugs.insert(organization.slug.clone(), true)
+    let done = looked
+    if run.write {
+        done = sql.tx_write(|mut tx: sql.Tx| -> oath.Move<oath.orgs.MoveProblem> {
+            oath.orgs.add_moved(mut tx, organization, owner, settings)?
+        })?
+    }
+    if tally(mut run.report.organizations, done) is .Some(problem) {
+        leave(mut run.report, .Organization, row.id, why_org(problem))
+        return (false, .None)
+    }
+    run.report.members.moved += 1
+    (true, first)
+}
+
+/// All members but the one who came with the organization, a page in each transaction.
+priv fn move_members(mut run: Run, from: Source, organization: str, members: Vec<Joining>, added: Option<u64>) -> ()
+    needs { sql.Db } fails { sql.Error }
+{
+    let settings = from.organization_settings
+    let write = run.write
+    let mode = if write { sql.TxMode.Immediate } else { sql.TxMode.ReadOnly }
+    let page: u64 = PAGE.to_u64()
+    let start: u64 = 0
+    while start < members.len() {
+        let end = std.num.min(start + page, members.len())
+        let moved = sql.tx_with(mode, |mut tx: sql.Tx| -> Vec<Option<oath.Move<oath.orgs.MoveProblem>>> {
+            let out: Vec<Option<oath.Move<oath.orgs.MoveProblem>>> = []
+            for i in start..end {
+                if members[i].why is .Some(_) || added == .Some(i) {
+                    out.push(.None)
+                } else {
+                    out.push(.Some(oath.orgs.add_moved_member(mut tx, organization, members[i].member, settings, write)?))
+                }
+            }
+            out
+        })?
+        for i in start..end {
+            if members[i].why is .Some(reason) { leave(mut run.report, .Member, members[i].id, reason) }
+            if moved[i - start] is .Some(result) {
+                if tally(mut run.report.members, result) is .Some(problem) { leave(mut run.report, .Member, members[i].id, why_org(problem)) }
+            }
+        }
+        start = end
+    }
+}
+
+/// The open invitations, the latest first: of several to one address the latest that can be moved is.
+priv fn move_invitations(mut run: Run, from: Source, organization: str, members: Vec<Joining>, rows: Vec<OldInvitation>) -> ()
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    // The addresses of those who will be members.
+    let joined: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(run.secret)
+    for one in members {
+        if one.why is .None {
+            let hashed = run.present.get_cloned_str(one.member.user_id) ?? ""
+            if !hashed.is_empty() { let _ = joined.insert(hashed, true) }
+        }
+    }
+    let invited: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(run.secret)
+    let order: Vec<(i64, str, u64)> = []
+    for i in 0..rows.len() {
+        // Answered and cancelled ones are history.
+        if rows[i].status == .Some("pending") { order.push((time_of(rows[i].created) ?? 0, rows[i].id.clone(), i)) }
+    }
+    std.Vec.sort_by_key(mut order, |one| (one.0, one.1.clone()))
+    let settings = from.organization_settings
+    let at = order.len()
+    while at > 0 {
+        at -= 1
+        let row = rows[order[at].2].clone()
+        let inviter_id = row.inviter_id.clone() ?? ""
+        let inviter_role = ""
+        for one in members {
+            if one.why is .None && one.member.user_id == inviter_id { inviter_role = one.member.role.clone() }
+        }
+        let created = time_of(row.created)
+        let expires = time_of(row.expires)
+        let invitation = oath.orgs.MovedInvitation {
+            id: row.id.clone(), email: row.email.clone() ?? "", role: role_for(from, row.role.clone() ?? "")
+            inviter_id, created_at: created ?? 0, expires_at: expires ?? std.i64.MAX
+        }
+        let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> oath.Move<oath.orgs.MoveProblem> {
+            oath.orgs.add_moved_invitation(mut tx, organization, invitation, inviter_role, settings, false)?
+        })?
+        if looked == .There {
+            run.report.invitations.there += 1
+            let _ = invited.insert(address_hash(row.email), true)
+            continue
+        }
+        let hashed = address_hash(row.email)
+        let why: Option<Why> = if looked == .Refused(.BadId) {
+            .Some(.BadId)
+        } else if created is .None || expires is .None {
+            .Some(.BadTime)
+        } else if looked == .Refused(.Expired) {
+            .Some(.Expired)
+        } else if !run.present.contains_str(invitation.inviter_id) {
+            .Some(.UserNotMoved)
+        } else if invited.contains_str(hashed) {
+            .Some(.Duplicate)
+        } else if joined.contains_str(hashed) {
+            .Some(.AlreadyMember)
+        } else {
+            match looked {
+                .Refused(problem) => .Some(why_org(problem)),
+                _ => .None,
+            }
+        }
+        if why is .Some(reason) {
+            leave(mut run.report, .Invitation, row.id, reason)
+            continue
+        }
+        let _ = invited.insert(hashed, true)
+        let done = looked
+        if run.write {
+            done = sql.tx_write(|mut tx: sql.Tx| -> oath.Move<oath.orgs.MoveProblem> {
+                oath.orgs.add_moved_invitation(mut tx, organization, invitation, inviter_role, settings)?
+            })?
+        }
+        if tally(mut run.report.invitations, done) is .Some(problem) { leave(mut run.report, .Invitation, row.id, why_org(problem)) }
+    }
+}
+
+priv fn move_organizations(mut run: Run, from: Source, organizations: OrganizationTable, member: MemberTable) -> ()
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let last: Option<str> = .None
+    loop {
+        let page = organizations_after(organizations, last)?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        for row in page {
+            let members = joining(run, from, members_of(member, row.id)?)
+            let (moving, added) = move_organization(mut run, from, row, members)?
+            if !moving { continue }
+            let _ = run.organizations.insert(row.id.clone(), true)
+            move_members(mut run, from, row.id, members, added)?
+            if from.invitation is .Some(table) {
+                let rows = invitations_of(table, row.id)?
+                move_invitations(mut run, from, row.id, members, rows)?
+            }
+        }
+    }
+}

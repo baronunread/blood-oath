@@ -1,0 +1,175 @@
+/// Adding what another system made, for moving an app over to us. `oath.better_auth` uses it.
+///
+/// Nothing here asks who is calling, and no [[Hooks]] run: the app has its own rows about these
+/// people already. It is for a program that runs while the app's server is stopped, never for a
+/// request.
+namespace oath
+
+/// The longest id of anything that is moved in. Ids of ours are 36. Passkeys can't take a user's id
+/// longer than this.
+pub const MOST_MOVED_ID: u64 = 64
+/// The longest address of a picture that is moved in.
+priv const MOST_MOVED_IMAGE: u64 = 2_048
+
+/// What became of one thing that was moved in. `P` says why it was refused.
+@derive(Copy, Eq, Show)
+pub enum Move<P> {
+    Added,
+    /// It was there already, and nothing about it was changed.
+    There,
+    Refused(P),
+}
+
+@derive(Copy, Eq, Show)
+pub enum UserProblem {
+    /// Empty, longer than [[MOST_MOVED_ID]] bytes, or with a control character.
+    BadId,
+    /// [[oath.email.normalize]] refuses the address.
+    BadAddress,
+    /// The address has a user with another id.
+    AddressTaken,
+    /// `oath.phc` can't read the password hash.
+    BadHash,
+    /// Not a number as our GitHub sign-in writes it.
+    BadGithubId,
+    /// The GitHub account has another user, or this user has another GitHub account.
+    GithubTaken,
+}
+
+/// A password as `oath.phc` writes it, such as what `oath.phc.from_better_auth` answers.
+pub struct MovedPassword {
+    pub hash: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+pub struct MovedGithub {
+    /// GitHub's number for the account, in digits.
+    pub id: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Times are Unix milliseconds. The address must be one the other system has confirmed: every
+/// address we keep is, and sign-in and invitations rely on it.
+pub struct MovedUser {
+    pub id: str
+    pub email: str
+    /// Cut to 100 characters, without control characters.
+    pub name: Option<str>
+    /// Kept when it is an `https://` address of at most 2048 bytes.
+    pub image: Option<str>
+    pub created_at: i64
+    pub updated_at: i64
+    pub password: Option<MovedPassword>
+    pub github: Option<MovedGithub>
+}
+
+@derive(Copy, Eq, Show)
+pub struct UserMoved {
+    pub user: Move<UserProblem>
+    /// `None` when none was given, or there is no user to give it to.
+    pub password: Option<Move<UserProblem>>
+    pub github: Option<Move<UserProblem>>
+}
+
+/// Whether `id` can be kept: 1 to [[MOST_MOVED_ID]] bytes, without control characters.
+pub fn moved_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > MOST_MOVED_ID { return false }
+    for i in 0..id.len() {
+        if id.byte(i) < 32 || id.byte(i) == 127 { return false }
+    }
+    true
+}
+
+/// Whether `id` is GitHub's number for an account as our sign-in writes it: digits without a
+/// leading zero.
+pub fn moved_github_ok(id: str) -> bool {
+    if id.is_empty() || id.starts_with("0") { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(id)
+    parsed.is_some() && !id.starts_with("+")
+}
+
+/// Verifying no password reads the whole hash and stops before any hashing.
+priv fn readable_hash(hash: str) -> bool {
+    (try oath.phc.verify("", hash)) is .Ok(_)
+}
+
+priv fn moved_image(image: Option<str>) -> Option<str> {
+    let .Some(url) = image else { return .None }
+    if !url.starts_with("https://") || url.len() > MOST_MOVED_IMAGE { return .None }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) == 127 { return .None }
+    }
+    .Some(url.clone())
+}
+
+priv fn refused_user(why: UserProblem) -> UserMoved {
+    UserMoved { user: .Refused(why), password: .None, github: .None }
+}
+
+priv fn account_of(mut tx: sql.Tx, user_id: str, provider: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"SELECT subject FROM oath_accounts WHERE user_id = $user_id AND provider = $provider")?
+}
+
+/// Whether the password was, or would be, added. A user who is there already keeps what they have.
+priv fn moved_password(mut tx: sql.Tx, user_id: str, password: MovedPassword, there: bool, write: bool) -> Option<Move<UserProblem>>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
+{
+    if there && account_of(mut tx, user_id, "password")? is .Some(_) { return .Some(.There) }
+    if !readable_hash(password.hash) { return .Some(.Refused(.BadHash)) }
+    // They have changed how they sign in since they were moved.
+    if there { return .None }
+    if write {
+        let account = new_id()?
+        let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account, $user_id, 'password', $user_id, ${password.hash}, ${password.created_at}, ${password.updated_at})")?
+    }
+    .Some(.Added)
+}
+
+/// As [[moved_password]]. One GitHub account has one user, and one user has one GitHub account.
+priv fn moved_github(mut tx: sql.Tx, user_id: str, github: MovedGithub, there: bool, write: bool) -> Option<Move<UserProblem>>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
+{
+    if !moved_github_ok(github.id) { return .Some(.Refused(.BadGithubId)) }
+    let owner = tx.scalar_opt<str>(sql"SELECT user_id FROM oath_accounts WHERE provider = 'github' AND subject = ${github.id}")?
+    if owner is .Some(other) {
+        return .Some(if other == user_id { .There } else { .Refused(.GithubTaken) })
+    }
+    if there { return .None }
+    if write {
+        let account = new_id()?
+        let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, $user_id, 'github', ${github.id}, ${github.created_at}, ${github.updated_at})")?
+    }
+    .Some(.Added)
+}
+
+/// Adds one user with their ways to sign in, inside the caller's transaction. It looks before it
+/// writes, so no unique rule fails. With `write` false it only says what it would do.
+///
+/// The id is checked, then the address as [[oath.email.normalize]] has it. A user whose id is there
+/// already is left as they are.
+pub fn add_moved_user(mut tx: sql.Tx, user: MovedUser, write: bool = true) -> UserMoved
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
+{
+    if !moved_id_ok(user.id) { return refused_user(.BadId) }
+    let there = tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE id = ${user.id}")?.is_some()
+    if !there {
+        let .Some(email) = oath.email.normalize(user.email) else { return refused_user(.BadAddress) }
+        if tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE email = $email")?.is_some() { return refused_user(.AddressTaken) }
+        if write {
+            let name = cut(user.name, NAME_CHARS)
+            let image = moved_image(user.image)
+            let _ = tx.exec(sql"INSERT INTO oath_users(id, email, name, image, credential_version, created_at, updated_at) VALUES(${user.id}, $email, $name, $image, 1, ${user.created_at}, ${user.updated_at})")?
+        }
+    }
+    let password: Option<Move<UserProblem>> = match user.password {
+        .Some(one) => moved_password(mut tx, user.id, one, there, write)?,
+        .None => .None,
+    }
+    let github: Option<Move<UserProblem>> = match user.github {
+        .Some(one) => moved_github(mut tx, user.id, one, there, write)?,
+        .None => .None,
+    }
+    UserMoved { user: if there { .There } else { .Added }, password, github }
+}

@@ -1,0 +1,143 @@
+/// Keys that another system made: the shapes [[Settings]] takes for them, and [[add_moved]].
+namespace oath.keys
+
+/// 32 and 64 letters.
+const SHORT: str = "abcdefghijklmnopqrstuvwxyz012345"
+const LONG: str = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
+
+fn takes(moved: Vec<Moved>) -> str {
+    try { Settings { prefix: "app", moved: moved.clone() }.check()?; "ok" } catch {
+        SettingsError.Moved => "Moved"
+        _ => "other"
+    }
+}
+
+fn shape(prefix: str, chars: u64) -> Vec<Moved> { [Moved { prefix: prefix.clone(), chars }] }
+
+/// `count` shapes, all different.
+fn many_shapes(count: u64) -> Vec<Moved> {
+    let out: Vec<Moved> = []
+    for i in 0..count { out.push(Moved { prefix: "k$i", chars: 50 }) }
+    out
+}
+
+test "what settings take for moved keys" {
+    assert takes([]) == "ok"
+    assert takes(shape("", 64)) == "ok"
+    assert takes(shape("sk-live_", 64)) == "ok"
+    assert takes(shape("", 31)) == "Moved"
+    assert takes(shape("", 32)) == "ok"
+    assert takes(shape("", 512)) == "ok"
+    assert takes(shape("", 513)) == "Moved"
+    assert takes(shape("a b", 64)) == "Moved"
+    assert takes(shape("a.b", 64)) == "Moved"
+    assert takes(shape(LONG, 64)) == "ok"
+    assert takes(shape("${LONG}a", 64)) == "Moved"
+    // As long as a session token.
+    assert takes(shape("", 43)) == "Moved"
+    assert takes(shape("abc", 40)) == "Moved"
+    assert takes(shape("", 44)) == "ok"
+    assert takes(many_shapes(16)) == "ok"
+    assert takes(many_shapes(17)) == "Moved"
+}
+
+fn read(key: str, moved: Vec<Moved>) -> bool { from_authorization("Bearer $key", "app", moved).is_some() }
+
+test "which keys have a moved shape" {
+    let moved = shape("sk_", 32)
+    assert read("sk_$SHORT", moved.clone())
+    assert !read("sk_$SHORT", [])
+    assert !read("sk_${SHORT[..31]}", moved.clone())
+    assert !read("sk_${SHORT}a", moved.clone())
+    assert !read("pk_$SHORT", moved.clone())
+    assert !read("sk_${SHORT[..31]}_", moved.clone())
+    assert !read("sk_${SHORT[..31]} ", moved.clone())
+    assert read(LONG, [Moved { prefix: "sk_", chars: 32 }, Moved { prefix: "", chars: 64 }])
+}
+
+fn looked_up(key: str) -> str needs { Keys } {
+    try { let _ = Keys.check(key)?; "ok" } catch {
+        Refusal.Unknown => "unknown"
+        _ => "database"
+    }
+}
+
+test "only a key with a known shape reaches the database" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        // There is no table, so reading it fails.
+        provide { Keys.With(Settings { prefix: "app", moved: shape("sk_", 32) }) } {
+            assert looked_up("sk_$SHORT") == "database"
+            assert looked_up("sk_${SHORT}a") == "unknown"
+        }
+        provide { Keys.With(Settings { prefix: "app" }) } {
+            assert looked_up("sk_$SHORT") == "unknown"
+        }
+    }
+}
+
+fn moved(id: str, hash: str) -> MovedKey {
+    MovedKey {
+        id: id.clone(), owner: Owner { kind: "user", id: "ada" }, name: "ci", hash: hash.clone(), start: "sk_abc"
+        permissions: ["posts:read"], data: .None, limit: .None, ends_at: .None, created_by: "ada"
+        created_at: 1_000_000, updated_at: 1_000_000, last_used_at: .None
+    }
+}
+
+fn adding(key: MovedKey, settings: Settings, write: bool = true) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let did = sql.tx_write(|mut tx: sql.Tx| -> oath.Move<MoveProblem> { add_moved(mut tx, key, settings, write)? })?
+    "$did".replace("Move.", "").replace("MoveProblem.", "")
+}
+
+priv fn hash_of(letter: str) -> str { oath.token.hash_hex(letter) }
+
+test "adding a moved key" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        std.sys.Clock.TestControl.advance(std.time.millis(2_000_000))
+        let _ = oath.migrate()?
+        let _ = migrate()?
+        let settings = Settings { prefix: "app" }
+
+        assert adding(moved("a", hash_of("a")), settings, false)? == "Added"
+        assert checks.rows("oath_keys")? == 0
+        assert adding(moved("a", hash_of("a")), settings)? == "Added"
+        assert adding(moved("a", hash_of("other")), settings)? == "There"
+        assert adding(moved("b", hash_of("a")), settings)? == "Refused { 0: Duplicate }"
+        assert adding(moved("", hash_of("b")), settings)? == "Refused { 0: BadId }"
+
+        let key = moved("b", hash_of("b"))
+        key.owner = Owner { kind: "user", id: "" }
+        assert adding(key, settings)? == "Refused { 0: BadOwner }"
+        let key = moved("b", hash_of("b"))
+        key.created_by = ""
+        assert adding(key, settings)? == "Refused { 0: BadOwner }"
+        let key = moved("b", hash_of("b"))
+        key.permissions = ["posts"]
+        assert adding(key, settings)? == "Refused { 0: BadPermissions }"
+        let key = moved("b", hash_of("b"))
+        key.data = .Some("a\u{0}b")
+        assert adding(key, settings)? == "Refused { 0: BadData }"
+        assert adding(moved("b", "ab"), settings)? == "Refused { 0: BadHash }"
+        assert adding(moved("b", "${hash_of("b")[..63]}G"), settings)? == "Refused { 0: BadHash }"
+        let key = moved("b", hash_of("b"))
+        key.ends_at = .Some(2_000_000)
+        assert adding(key, settings)? == "Refused { 0: Expired }"
+        // Made too long ago for keys that may only live a second.
+        assert adding(moved("b", hash_of("b")), Settings { prefix: "app", longest_life_ms: .Some(1_000) })? == "Refused { 0: Expired }"
+        assert checks.rows("oath_keys")? == 1
+
+        let key = moved("c", hash_of("c"))
+        key.name = "a\nb"
+        key.start = "sk_a b"
+        key.limit = .Some(Limit { requests: 0, window_ms: 1 })
+        key.permissions = ["posts:read", "posts:read"]
+        assert adding(key, Settings { prefix: "app", longest_life_ms: .Some(5_000_000) })? == "Added"
+        assert sql"SELECT name || '/' || start || '/' || permissions FROM oath_keys WHERE id = 'c'".scalar<str>()? == "ab/sk_a/posts:read"
+        assert sql"SELECT limit_requests FROM oath_keys WHERE id = 'c'".scalar<i64>()? == 600
+        assert sql"SELECT ends_at FROM oath_keys WHERE id = 'c'".scalar<i64>()? == 6_000_000
+
+        let key = moved("d", hash_of("d"))
+        key.name = "${LONG}tail"
+        assert adding(key, settings)? == "Added"
+        assert sql"SELECT name FROM oath_keys WHERE id = 'd'".scalar<str>()? == LONG
+    }
+}

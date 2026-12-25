@@ -1,0 +1,129 @@
+/// Each scenario on both databases.
+namespace oath.better_auth
+
+/// A schema for each test, so they can run side by side with the others.
+fn address(schema: str) -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("PG_URL") ?? ""
+    let sep: str = if url.contains("?") { "&" } else { "?" }
+    "${url}${sep}options=-c%20search_path%3D$schema"
+}
+
+test "SQLite: a whole app moves" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { whole_app()? }
+}
+
+test "PostgreSQL: a whole app moves" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_whole"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_whole".exec()?
+            whole_app()?
+        }
+    }
+}
+
+test "SQLite: users left behind" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { users_left()? }
+}
+
+test "PostgreSQL: users left behind" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_users"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_users".exec()?
+            users_left()?
+        }
+    }
+}
+
+test "SQLite: organizations left behind" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { organizations_left()? }
+}
+
+test "PostgreSQL: organizations left behind" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_orgs"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_orgs".exec()?
+            organizations_left()?
+        }
+    }
+}
+
+test "SQLite: keys left behind" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { keys_left()? }
+}
+
+test "PostgreSQL: keys left behind" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_keys"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_keys".exec()?
+            keys_left()?
+        }
+    }
+}
+
+test "SQLite: renamed tables and columns" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { renamed_moves()? }
+}
+
+test "PostgreSQL: renamed tables and columns" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_renamed"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_renamed".exec()?
+            renamed_moves()?
+        }
+    }
+}
+
+test "SQLite: a cut off move goes on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { cut_off()? }
+}
+
+test "PostgreSQL: a cut off move goes on" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_cut"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_cut".exec()?
+            cut_off()?
+        }
+    }
+}
+
+test "SQLite: more than a page" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { many()? }
+}
+
+test "PostgreSQL: more than a page" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_many"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_many".exec()?
+            many()?
+        }
+    }
+}
+
+test "SQLite: the packages check for themselves" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { packages_refuse()? }
+}
+
+test "PostgreSQL: the packages check for themselves" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_core"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_core".exec()?
+            packages_refuse()?
+        }
+    }
+}

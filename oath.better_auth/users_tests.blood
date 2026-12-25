@@ -1,0 +1,152 @@
+/// Every user and account that stays behind, and why. Runs on any database.
+namespace oath.better_auth
+
+/// A hash of the password "correct horse" that is not the first one.
+const OTHER_HASH: str = "ffeeddccbbaa99887766554433221100:13af89ff6a88bb0fb3277e79ba724c6c0731b15919ca892969d63abd1534b867d110179e3bc8af39995ede0f9b2ac14b2b97573df10ba3802c498dbeb61e4f64"
+/// Sixty-five bytes, one more than an id may have.
+const LONG_ID: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+/// Somebody who signed up with us before the move, and somebody an earlier run moved.
+fn ours() -> () needs { sql.Db } fails { sql.Error } {
+    run_sql([
+        "INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES('someone', 'taken@x.example', 1, 1, 1)",
+        "INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES('a1', 'someone', 'github', '200', 1, 1)",
+        "INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES('here', 'here@x.example', 1, 1, 1)",
+    ])?
+}
+
+fn person(id: str) -> () needs { sql.Db } fails { sql.Error } { old_user(id, "$id@x.example")? }
+
+priv fn set(id: str, column: str, value: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE \"user\" SET ${sql.ident(column)} = $value WHERE \"id\" = $id".exec()?
+}
+
+priv fn yes(id: str, column: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE \"user\" SET ${sql.ident(column)} = TRUE WHERE \"id\" = $id".exec()?
+}
+
+fn messy_users() -> () needs { sql.Db } fails { sql.Error } {
+    ours()?
+    person("ok")?
+    old_password("ok")?
+    old_user(LONG_ID, "long@x.example")?
+    old_user("unconfirmed", "unconfirmed@x.example", false)?
+    person("banned")?
+    yes("banned", "banned")?
+    person("banned-still")?
+    yes("banned-still", "banned")?
+    set("banned-still", "banExpires", SOON)?
+    // An end that can't be read is no end.
+    person("banned-odd")?
+    yes("banned-odd", "banned")?
+    set("banned-odd", "banExpires", "infinity")?
+    // Better Auth lifts this one.
+    person("ban-over")?
+    yes("ban-over", "banned")?
+    set("ban-over", "banExpires", LATER)?
+    old_user("bad-address", "nobody")?
+    old_user("same-a", "Same@x.example")?
+    old_user("same-b", "same@x.example")?
+    old_user("taken", "TAKEN@x.example")?
+    person("bad-time")?
+    set("bad-time", "createdAt", "infinity")?
+    person("bad-hash")?
+    old_password("bad-hash", "a-hash-of-the-apps-own")?
+    person("no-password")?
+    old_account("no-password-row", "no-password", "credential", "no-password", .None)?
+    person("two-passwords")?
+    old_account("two-new", "two-passwords", "credential", "two-passwords", .Some(OTHER_HASH.clone()), LATER)?
+    old_password("two-passwords")?
+    person("password-time")?
+    old_account("password-time-row", "password-time", "credential", "password-time", .Some(OLD_HASH.clone()), "infinity")?
+    person("bad-github")?
+    old_github("bad-github", "octocat")?
+    person("gh-a")?
+    old_github("gh-a", "300")?
+    person("gh-b")?
+    old_github("gh-b", "300", LATER)?
+    person("gh-taken")?
+    old_github("gh-taken", "200")?
+    person("gh-two")?
+    // Its id sorts after the other one, so the time has to decide.
+    old_account("z-first", "gh-two", "github", "301", .None)?
+    old_account("a-second", "gh-two", "github", "302", .None, LATER)?
+    person("gh-time")?
+    old_github("gh-time", "400", "infinity")?
+    person("google")?
+    old_account("google-row", "google", "google", "g-1", .None)?
+    person("two-step")?
+    yes("two-step", "twoFactorEnabled")?
+    old_user("here", "here-before@x.example", false)?
+    old_password("here")?
+}
+
+fn expected_left() -> str {
+    of([
+        "User ${LONG_ID[..64]} BadId",
+        "User unconfirmed Unconfirmed",
+        "User banned Banned",
+        "User banned-still Banned",
+        "User banned-odd Banned",
+        "User bad-address BadAddress",
+        "User same-a SameAddress",
+        "User same-b SameAddress",
+        "User taken AddressTaken",
+        "User bad-time BadTime",
+        "Password bad-hash BadHash",
+        "Password two-passwords Duplicate",
+        "Password password-time BadTime",
+        "Github bad-github BadGithubId",
+        "Github gh-b GithubTaken",
+        "Github gh-taken GithubTaken",
+        "Github gh-two SecondGithub",
+        "Github gh-time BadTime",
+        "Provider google OtherProvider",
+        "SecondStep two-step NoSecondStep",
+    ])
+}
+
+priv fn subject_of(user: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(subject), '') FROM oath_accounts WHERE provider = 'github' AND user_id = $user".scalar<str>()?
+}
+
+priv fn hash_of(user: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(password_hash), '') FROM oath_accounts WHERE provider = 'password' AND user_id = $user".scalar<str>()?
+}
+
+fn users_left() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    messy_users()?
+    let report = check_then_move(everything_of())?
+    assert left(report) == expected_left()
+    assert report.left_count == 20
+    // ok, ban-over, bad-hash, no-password, two-passwords, password-time, bad-github, gh-a, gh-b,
+    // gh-taken, gh-two, gh-time, google and two-step move. `here` is there.
+    assert counts(report) == "14+1 2+0 2+0 0+0 0+0 0+0 0+0"
+    assert rows("oath_users")? == 16
+    let first = match (try oath.phc.from_better_auth(OLD_HASH)) { .Ok(written) => written, .Err(_) => "" }
+    assert hash_of("ok")? == first
+    assert hash_of("two-passwords")? == first
+    assert hash_of("bad-hash")? == ""
+    assert hash_of("password-time")? == ""
+    assert hash_of("no-password")? == ""
+    assert hash_of("here")? == ""
+    assert subject_of("gh-a")? == "300"
+    assert subject_of("gh-b")? == ""
+    assert subject_of("gh-two")? == "301"
+    assert subject_of("gh-taken")? == ""
+    assert subject_of("someone")? == "200"
+    assert sql"SELECT email FROM oath_users WHERE id = 'here'".scalar<str>()? == "here@x.example"
+    assert sql"SELECT created_at FROM oath_users WHERE id = 'ok'".scalar<i64>()? == THEN_MS
+
+    // Without the end of a ban, every ban counts.
+    let _ = sql"DELETE FROM oath_accounts WHERE user_id NOT IN ('someone', 'here')".exec()?
+    let _ = sql"DELETE FROM oath_users WHERE id NOT IN ('someone', 'here')".exec()?
+    let no_end = check(Source { user: UserTable { banned: .Some("banned"), two_factor_enabled: .Some("twoFactorEnabled") } })?
+    assert no_end.users.moved == 13
+}
+
+priv fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } { checks.rows(table)? }

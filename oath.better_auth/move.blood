@@ -1,0 +1,98 @@
+/// The two calls. They run the same code: [[run]] writes what [[check]] only reports.
+namespace oath.better_auth
+
+/// What a run knows so far. It keeps ids, and hashes where it would have had to keep an address.
+priv struct Run {
+    write: bool
+    now: i64
+    secret: std.crypto.SipKey
+    report: Report
+    /// How often each address is among the old users, by its hash.
+    addresses: std.SecureMap<str, u64>
+    /// Old users with a user here after the move, each with the hash of their address.
+    present: std.SecureMap<str, str>
+    /// The GitHub account each of them gets.
+    github: std.SecureMap<str, oath.MovedGithub>
+    organizations: std.SecureMap<str, bool>
+    slugs: std.SecureMap<str, bool>
+    hashes: std.SecureMap<str, bool>
+}
+
+/// Fails unless what `from` says goes together and every table and column is there.
+priv fn look_over(from: Source) -> () needs { sql.Db } fails { Error, sql.Error } {
+    if from.organization.is_some() != from.member.is_some() { fail Error.Incomplete }
+    if from.invitation is .Some(_) && from.organization is .None { fail Error.Incomplete }
+    if from.apikey is .Some(_) {
+        let .Some(settings) = from.key_settings else { fail Error.Incomplete }
+        try { settings.check()? } catch { _ => fail Error.BadSettings }
+        // Without one, every key would move and none would work.
+        if settings.moved.is_empty() { fail Error.Incomplete }
+    }
+    if from.organization is .Some(_) {
+        try { from.organization_settings.check()? } catch { _ => fail Error.BadSettings }
+        for role in from.roles {
+            if !known(from, role.to) { fail Error.UnknownRole { role: role.to.clone() } }
+        }
+    }
+    let u = from.user
+    let columns: Vec<str> = [u.id.clone(), u.name.clone(), u.email.clone(), u.email_verified.clone(), u.image.clone(), u.created_at.clone(), u.updated_at.clone()]
+    for column in [u.two_factor_enabled.clone(), u.banned.clone(), u.ban_expires.clone()] {
+        if column is .Some(name) { columns.push(name.clone()) }
+    }
+    look_for(u.table, columns)?
+    for plugin in [("banned", u.banned.is_some()), ("twoFactorEnabled", u.two_factor_enabled.is_some())] {
+        if !plugin.1 && has_column(u.table, plugin.0)? { fail Error.NotNamed { column: plugin.0.clone() } }
+    }
+    let a = from.account
+    look_for(a.table, [a.id.clone(), a.account_id.clone(), a.provider_id.clone(), a.user_id.clone(), a.password.clone(), a.created_at.clone(), a.updated_at.clone()])?
+    if from.organization is .Some(o) { look_for(o.table, [o.id.clone(), o.name.clone(), o.slug.clone(), o.created_at.clone()])? }
+    if from.member is .Some(m) { look_for(m.table, [m.id.clone(), m.organization_id.clone(), m.user_id.clone(), m.role.clone(), m.created_at.clone()])? }
+    if from.invitation is .Some(i) {
+        look_for(i.table, [i.id.clone(), i.organization_id.clone(), i.email.clone(), i.role.clone(), i.status.clone(), i.expires_at.clone(), i.created_at.clone(), i.inviter_id.clone()])?
+    }
+    if from.apikey is .Some(k) {
+        look_for(k.table, [
+            k.id.clone(), k.config_id.clone(), k.name.clone(), k.start.clone(), k.reference_id.clone(), k.key.clone(), k.enabled.clone()
+            k.expires_at.clone(), k.remaining.clone(), k.refill_interval.clone(), k.refill_amount.clone(), k.rate_limit_enabled.clone()
+            k.rate_limit_time_window.clone(), k.rate_limit_max.clone(), k.permissions.clone(), k.metadata.clone(), k.created_at.clone()
+            k.updated_at.clone(), k.last_request.clone()
+        ])?
+    }
+}
+
+priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
+    look_over(from)?
+    let secret = try { std.crypto.SipKey.random()? } catch { _ => fail oath.Error.Internal }
+    let run = Run {
+        write, now: std.sys.Clock.wall().ns / 1_000_000, secret, report: Report {}
+        addresses: std.SecureMap.with_key<str, u64>(secret)
+        present: std.SecureMap.with_key<str, str>(secret)
+        github: std.SecureMap.with_key<str, oath.MovedGithub>(secret)
+        organizations: std.SecureMap.with_key<str, bool>(secret)
+        slugs: std.SecureMap.with_key<str, bool>(secret)
+        hashes: std.SecureMap.with_key<str, bool>(secret)
+    }
+    move_users(mut run, from)?
+    if from.organization is .Some(organizations) {
+        if from.member is .Some(members) { move_organizations(mut run, from, organizations, members)? }
+    }
+    if from.apikey is .Some(table) {
+        if from.key_settings is .Some(settings) { move_keys(mut run, from, table, settings)? }
+    }
+    run.report.clone()
+}
+
+/// What [[run]] would do. It changes nothing.
+pub fn check(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
+    go(from, false)?
+}
+
+/// Moves users with their passwords and GitHub accounts, then organizations, then API keys. Better
+/// Auth's tables stay as they are. No hooks run. Run it while the app's server is stopped.
+///
+/// A row whose id is here already is left as it is and counted as there, so a move that was cut off
+/// goes on when run again. Sessions don't move: people sign in again. `oath.Error` is only
+/// `Internal`, when random numbers fail.
+pub fn run(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
+    go(from, true)?
+}

@@ -34,13 +34,53 @@ priv fn shaped(text: str, prefix: str) -> bool {
     oath.token.parse(text[head..].clone()).is_some()
 }
 
+priv const MOST_MOVED_SHAPES: u64 = 16
+priv const MOST_MOVED_PREFIX: u64 = 64
+/// 32 letters are 182 bits. Fewer would be guessable sooner than we accept.
+priv const FEWEST_MOVED_CHARS: u64 = 32
+priv const MOST_MOVED_CHARS: u64 = 512
+
+/// The shape of keys another system made: `chars` letters or digits after `prefix`.
+@derive(Eq)
+pub struct Moved {
+    /// Everything before the random part, a `_` at its end included. Letters, digits, `_` and `-`,
+    /// at most 64, or empty.
+    pub prefix: str
+    /// From 32 to 512. Prefix and characters together are never 43, the length of a session token,
+    /// so one can't be taken for the other.
+    pub chars: u64
+}
+
+priv fn moved_ok(shape: Moved) -> bool {
+    if shape.chars < FEWEST_MOVED_CHARS || shape.chars > MOST_MOVED_CHARS { return false }
+    if shape.prefix.len() > MOST_MOVED_PREFIX || shape.prefix.len() + shape.chars == oath.token.CHARS { return false }
+    for i in 0..shape.prefix.len() {
+        let b = shape.prefix.byte(i)
+        if !letter_or_digit(b) && b != 95 && b != 45 { return false }
+    }
+    true
+}
+
+priv fn moved_shaped(text: str, shapes: Vec<Moved>) -> bool {
+    for shape in shapes {
+        if text.len() != shape.prefix.len() + shape.chars || !text.starts_with(shape.prefix) { continue }
+        let plain_end = true
+        for i in shape.prefix.len()..text.len() {
+            if !letter_or_digit(text.byte(i)) { plain_end = false }
+        }
+        if plain_end { return true }
+    }
+    false
+}
+
 /// The key in the text of an `Authorization` header, `Bearer <key>` and nothing else. `None` for
-/// anything that isn't a key with this app's prefix, session tokens among them. It says nothing
-/// about whether the key exists: ask [[Keys.check]].
-pub fn from_authorization(header: str, prefix: str) -> Option<std.Redacted<str>> {
+/// anything that isn't a key with this app's prefix or of a shape in `moved`, session tokens among
+/// them. Give it [[Settings]]' `moved` when keys were moved in. It says nothing about whether the
+/// key exists: ask [[Keys.check]].
+pub fn from_authorization(header: str, prefix: str, moved: Vec<Moved> = []) -> Option<std.Redacted<str>> {
     if !header.starts_with("Bearer ") { return .None }
     let key = header[7..].clone()
-    if !shaped(key, prefix) { return .None }
+    if !shaped(key, prefix) && !moved_shaped(key, moved) { return .None }
     .Some(std.Redacted.new(key))
 }
 

@@ -1,0 +1,118 @@
+/// Every organization, member and invitation that stays behind, and why. Runs on any database.
+namespace oath.better_auth
+
+const LONG_ORG: str = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+const LONG_INVITATION: str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+
+/// Ada owns it. Cat's role has another name here, and `the app says which of ours it is.
+fn messy_organizations() -> () needs { sql.Db } fails { sql.Error } {
+    run_sql(["INSERT INTO oath_orgs(id, slug, name, created_at, updated_at) VALUES('theirs', 'taken-slug', 'Theirs', 1, 1)"])?
+    for id in ["ada", "bob", "cat", "eve", "fred", "gus", "hal"] { person(id)? }
+    old_user("dan", "dan@x.example", false)?
+
+    old_organization("org-acme", "acme")?
+    old_member("m-ada", "org-acme", "ada", "owner")?
+    old_member("m-bob", "org-acme", "bob", "admin,member")?
+    old_member("m-cat", "org-acme", "cat", "boss")?
+    old_member("m-chief", "org-acme", "eve", "chief")?
+    old_member("m-dan", "org-acme", "dan", "member")?
+    old_member("m-fred", "org-acme", "fred", "member", "infinity")?
+    old_member("m-gus-2", "org-acme", "gus", "admin", LATER)?
+    old_member("m-gus-1", "org-acme", "gus", "member")?
+    old_member("m-hal", "org-acme", "hal", "member")?
+
+    old_organization("org-slug", "taken-slug")?
+    old_member("m-slug", "org-slug", "ada", "owner")?
+    old_organization("org-bad", "No Such")?
+    old_member("m-bad", "org-bad", "ada", "owner")?
+    old_organization("org-name", "no-name", " ")?
+    old_member("m-name", "org-name", "ada", "owner")?
+    old_organization("org-noowner", "no-owner")?
+    old_member("m-noowner", "org-noowner", "bob", "member")?
+    old_organization("org-deadowner", "dead-owner")?
+    old_member("m-dead", "org-deadowner", "dan", "owner")?
+    old_organization("org-time", "no-time")?
+    old_member("m-time", "org-time", "ada", "owner")?
+    let _ = sql"UPDATE \"organization\" SET \"createdAt\" = ${"infinity"} WHERE \"id\" = 'org-time'".exec()?
+    old_organization(LONG_ORG, "long-one")?
+    old_invitation(Ask { id: "inv-of-left", organization: "org-slug", email: "nobody@x.example" })?
+
+    old_invitation(Ask { id: "i-ok", email: "New@x.example", created: LATER })?
+    old_invitation(Ask { id: "i-dup-old", email: "new@x.example" })?
+    old_invitation(Ask { id: "i-member", email: "GUS@x.example" })?
+    old_invitation(Ask { id: "i-may-not", email: "a@x.example", inviter: "hal" })?
+    old_invitation(Ask { id: "i-more", email: "b@x.example", role: .Some("owner"), inviter: "cat" })?
+    old_invitation(Ask { id: "i-outsider", email: "c@x.example", inviter: "eve" })?
+    old_invitation(Ask { id: "i-gone", email: "d@x.example", inviter: "dan" })?
+    old_invitation(Ask { id: "i-expired", email: "e@x.example", expires: LATER })?
+    old_invitation(Ask { id: "i-address", email: "nobody" })?
+    old_invitation(Ask { id: "i-role", email: "f@x.example", role: .Some("chief") })?
+    old_invitation(Ask { id: "i-norole", email: "g@x.example", role: .None })?
+    old_invitation(Ask { id: "i-time", email: "h@x.example", created: "infinity" })?
+    old_invitation(Ask { id: LONG_INVITATION, email: "j@x.example" })?
+    // By cat, an admin once the roles are told apart.
+    old_invitation(Ask { id: "i-boss", email: "k@x.example", role: .Some("boss"), inviter: "cat" })?
+    old_invitation(Ask { id: "i-accepted", email: "l@x.example", status: "accepted" })?
+}
+
+fn expected_organizations_left() -> str {
+    of([
+        "User dan Unconfirmed",
+        "Organization org-slug SlugTaken",
+        "Organization org-bad BadSlug",
+        "Organization org-name BadName",
+        "Organization org-noowner NoOwner",
+        "Organization org-deadowner NoOwner",
+        "Organization org-time BadTime",
+        "Organization ${LONG_ORG[..64]} BadId",
+        "Member m-bob BadRole",
+        "Member m-chief BadRole",
+        "Member m-dan UserNotMoved",
+        "Member m-fred BadTime",
+        "Member m-gus-2 Duplicate",
+        "Invitation i-dup-old Duplicate",
+        "Invitation i-member AlreadyMember",
+        "Invitation i-may-not InviterMayNot",
+        "Invitation i-more InviterMayNot",
+        "Invitation i-outsider InviterMayNot",
+        "Invitation i-gone UserNotMoved",
+        "Invitation i-expired Expired",
+        "Invitation i-address BadAddress",
+        "Invitation i-role BadRole",
+        "Invitation i-norole BadRole",
+        "Invitation i-time BadTime",
+        "Invitation ${LONG_INVITATION[..64]} BadId",
+    ])
+}
+
+fn with_roles() -> Source {
+    let from = everything_of()
+    from.roles = [Role { from: "boss", to: "admin" }]
+    from
+}
+
+priv fn role_of(user: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(role), '') FROM oath_orgs_members WHERE organization_id = 'org-acme' AND user_id = $user".scalar<str>()?
+}
+
+fn organizations_left() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    messy_organizations()?
+    let report = check_then_move(with_roles())?
+    assert left(report) == expected_organizations_left()
+    // Ada, cat, gus and hal. The invitations of new@ and k@.
+    assert counts(report) == "7+0 0+0 0+0 1+0 4+0 2+0 0+0"
+    assert checks.rows("oath_orgs")? == 2
+    assert role_of("ada")? == "owner"
+    assert role_of("cat")? == "admin"
+    assert role_of("gus")? == "member"
+    assert role_of("bob")? == ""
+    assert sql"SELECT id FROM oath_orgs_invitations WHERE email = 'new@x.example'".scalar<str>()? == "i-ok"
+    assert sql"SELECT role FROM oath_orgs_invitations WHERE id = 'i-boss'".scalar<str>()? == "admin"
+    // It ends when it did before, but no later than the app's own invitations would.
+    let ends = sql"SELECT expires_at FROM oath_orgs_invitations WHERE id = 'i-ok'".scalar<i64>()?
+    assert ends == NOW_MS + oath.orgs.Settings {}.invitation_ms
+}

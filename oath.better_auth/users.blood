@@ -1,0 +1,274 @@
+/// Users and their accounts. Three looks at the old tables: which addresses are used twice, who
+/// moves, and who gets a GitHub account two rows claim. Then the users are moved in pages, each with
+/// their accounts.
+namespace oath.better_auth
+
+@derive(sql.Row)
+priv struct OldUser {
+    id: str
+    name: Option<str>
+    email: Option<str>
+    verified: Option<str>
+    image: Option<str>
+    created: Option<str>
+    updated: Option<str>
+    second_step: Option<str>
+    banned: Option<str>
+    ban_expires: Option<str>
+}
+
+@derive(sql.Row)
+priv struct OldAccount {
+    id: str
+    account_id: Option<str>
+    provider: Option<str>
+    user_id: Option<str>
+    password: Option<str>
+    created: Option<str>
+    updated: Option<str>
+}
+
+/// A GitHub account that somebody who moves claims.
+priv struct Claim {
+    created: i64
+    updated: i64
+    id: str
+    user_id: str
+    github: str
+}
+
+priv fn users_after(t: UserTable, last: Option<str>) -> Vec<OldUser> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.name, d)} AS name, ${text_of(t.email, d)} AS email, ${text_of(t.email_verified, d)} AS verified, ${text_of(t.image, d)} AS image, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${optional(t.two_factor_enabled, d)} AS second_step, ${optional(t.banned, d)} AS banned, ${optional(t.ban_expires, d)} AS ban_expires FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldUser>()?
+}
+
+/// The rows of one provider, a page of them.
+priv fn accounts_of_provider(t: AccountTable, provider: str, last: Option<str>) -> Vec<OldAccount> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.account_id, d)} AS account_id, ${text_of(t.provider_id, d)} AS provider, CAST(t.${sql.ident(t.user_id)} AS TEXT) AS user_id, ${text_of(t.password, d)} AS password, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated FROM ${sql.ident(t.table)} AS t WHERE t.${sql.ident(t.provider_id)} = $provider AND ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldAccount>()?
+}
+
+/// Every account of a page of users.
+priv fn accounts_of_users(t: AccountTable, users: Vec<str>) -> Vec<OldAccount> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.account_id, d)} AS account_id, ${text_of(t.provider_id, d)} AS provider, CAST(t.${sql.ident(t.user_id)} AS TEXT) AS user_id, ${text_of(t.password, d)} AS password, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated FROM ${sql.ident(t.table)} AS t WHERE t.${sql.ident(t.user_id)} IN ${sql.list(users.view_of())} ORDER BY t.${sql.ident(t.id)}".query_as<OldAccount>()?
+}
+
+/// The hash of an address as we write it, or empty when we refuse it. Kept in place of the address.
+priv fn address_hash(email: Option<str>) -> str {
+    let .Some(written) = oath.email.normalize(email.clone() ?? "") else { return "" }
+    oath.token.hash_hex(written)
+}
+
+/// How often each address is used, by its hash.
+priv fn addresses(mut run: Run, t: UserTable) -> () needs { sql.Db } fails { sql.Error } {
+    let last: Option<str> = .None
+    loop {
+        let page = users_after(t, last)?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        for user in page {
+            let hashed = address_hash(user.email)
+            if hashed.is_empty() { continue }
+            let before = run.addresses.get_cloned_str(hashed) ?? 0
+            let _ = run.addresses.insert(hashed, before + 1)
+        }
+    }
+}
+
+priv fn banned(user: OldUser, t: UserTable, now: i64) -> bool {
+    if t.banned is .None { return false }
+    let .Some(text) = user.banned else { return false }
+    if flag(text) == .Some(false) { return false }
+    // Better Auth lifts a ban that has ended when its owner signs in.
+    match time_of(user.ban_expires) {
+        .Some(end) => end >= now,
+        .None => true,
+    }
+}
+
+/// The user without their accounts, for a look at whether they can be added.
+priv fn moved_user(user: OldUser) -> oath.MovedUser {
+    oath.MovedUser {
+        id: user.id.clone(), email: user.email.clone() ?? "", name: user.name.clone(), image: user.image.clone()
+        created_at: time_of(user.created) ?? 0, updated_at: time_of(user.updated) ?? 0
+        password: .None, github: .None
+    }
+}
+
+/// Why this user stays behind, given what [[oath.add_moved_user]] says about them.
+priv fn why_left(run: Run, user: OldUser, t: UserTable, looked: oath.Move<oath.UserProblem>) -> Option<Why> {
+    let problem: Option<oath.UserProblem> = match looked {
+        .Refused(problem) => .Some(problem),
+        _ => .None,
+    }
+    if problem == .Some(.BadId) { return .Some(.BadId) }
+    if banned(user, t, run.now) { return .Some(.Banned) }
+    if flag(user.verified ?? "") != .Some(true) { return .Some(.Unconfirmed) }
+    if problem == .Some(.BadAddress) { return .Some(.BadAddress) }
+    if (run.addresses.get_cloned_str(address_hash(user.email)) ?? 0) > 1 { return .Some(.SameAddress) }
+    if problem == .Some(.AddressTaken) { return .Some(.AddressTaken) }
+    if time_of(user.created) is .None || time_of(user.updated) is .None { return .Some(.BadTime) }
+    .None
+}
+
+/// Remembers who has a user here after the move, and lists who doesn't.
+priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+    let last: Option<str> = .None
+    loop {
+        let page = users_after(t, last)?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<oath.UserMoved> {
+            let out: Vec<oath.UserMoved> = []
+            for user in page { out.push(oath.add_moved_user(mut tx, moved_user(user), false)?) }
+            out
+        })?
+        for i in 0..page.len() {
+            let there = looked[i].user == .There
+            let why: Option<Why> = if there { .None } else { why_left(run, page[i], t, looked[i].user) }
+            if why is .Some(reason) {
+                leave(mut run.report, .User, page[i].id, reason)
+                continue
+            }
+            let _ = run.present.insert(page[i].id.clone(), address_hash(page[i].email))
+        }
+    }
+}
+
+/// Decides who gets each GitHub account that somebody who moves claims: the first by `createdAt`.
+/// One account has one user, and one user has one account.
+priv fn share_github(mut run: Run, t: AccountTable) -> () needs { sql.Db } fails { sql.Error } {
+    let claims: Vec<Claim> = []
+    let last: Option<str> = .None
+    loop {
+        let page = accounts_of_provider(t, "github", last)?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        for account in page {
+            let user_id = account.user_id.clone() ?? ""
+            if !run.present.contains_str(user_id) { continue }
+            let github = account.account_id.clone() ?? ""
+            if !oath.moved_github_ok(github) {
+                leave(mut run.report, .Github, user_id, .BadGithubId)
+                continue
+            }
+            let created = time_of(account.created)
+            let updated = time_of(account.updated)
+            if created is .Some(at) && updated is .Some(changed) {
+                claims.push(Claim { created: at, updated: changed, id: account.id.clone(), user_id, github })
+            } else {
+                leave(mut run.report, .Github, user_id, .BadTime)
+            }
+        }
+    }
+    std.Vec.sort_by_key(mut claims, |claim| (claim.created, claim.id.clone()))
+    let taken: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(run.secret)
+    for claim in claims {
+        if run.github.contains_str(claim.user_id) {
+            leave(mut run.report, .Github, claim.user_id, .SecondGithub)
+        } else if taken.contains_str(claim.github) {
+            leave(mut run.report, .Github, claim.user_id, .GithubTaken)
+        } else {
+            let _ = taken.insert(claim.github.clone(), true)
+            let _ = run.github.insert(claim.user_id.clone(), oath.MovedGithub { id: claim.github.clone(), created_at: claim.created, updated_at: claim.updated })
+        }
+    }
+}
+
+/// The password among a user's rows: the first by `createdAt`. Lists what else is there.
+priv fn password_of(mut run: Run, user_id: str, rows: Vec<OldAccount>) -> Option<oath.MovedPassword> {
+    let found: Option<oath.MovedPassword> = .None
+    let first = ""
+    for account in rows {
+        if account.user_id != .Some(user_id.clone()) { continue }
+        let provider = account.provider.clone() ?? ""
+        if provider == "github" { continue }
+        if provider != "credential" {
+            leave(mut run.report, .Provider, user_id, .OtherProvider)
+            continue
+        }
+        let .Some(stored) = account.password else { continue }
+        let created = time_of(account.created)
+        let updated = time_of(account.updated)
+        if created is .Some(at) && updated is .Some(changed) {
+            // A hash we can't read goes on as nothing, which `oath` refuses, unless the user has a
+            // password by now.
+            let hash: str = match (try oath.phc.from_better_auth(stored)) { .Ok(written) => written, .Err(_) => "" }
+            if found is .Some(before) {
+                leave(mut run.report, .Password, user_id, .Duplicate)
+                if (at, account.id.clone()) > (before.created_at, first.clone()) { continue }
+            }
+            first = account.id.clone()
+            found = .Some(oath.MovedPassword { hash, created_at: at, updated_at: changed })
+        } else {
+            leave(mut run.report, .Password, user_id, .BadTime)
+        }
+    }
+    found
+}
+
+priv fn why_problem(problem: oath.UserProblem) -> Why {
+    match problem {
+        .BadId => .BadId,
+        .BadAddress => .BadAddress,
+        .AddressTaken => .AddressTaken,
+        .BadHash => .BadHash,
+        .BadGithubId => .BadGithubId,
+        .GithubTaken => .GithubTaken,
+    }
+}
+
+priv fn count_user(mut run: Run, user_id: str, moved: oath.UserMoved) {
+    if tally(mut run.report.users, moved.user) is .Some(problem) { leave(mut run.report, .User, user_id, why_problem(problem)) }
+    if moved.password is .Some(result) {
+        if tally(mut run.report.passwords, result) is .Some(problem) { leave(mut run.report, .Password, user_id, why_problem(problem)) }
+    }
+    if moved.github is .Some(result) {
+        if tally(mut run.report.github, result) is .Some(problem) { leave(mut run.report, .Github, user_id, why_problem(problem)) }
+    }
+}
+
+/// Moves those [[choose]] picked, a page in each transaction.
+priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+    let last: Option<str> = .None
+    loop {
+        let page = users_after(from.user, last)?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        let ids: Vec<str> = []
+        for user in page {
+            if run.present.contains_str(user.id) { ids.push(user.id.clone()) }
+        }
+        if ids.is_empty() { continue }
+        let rows = accounts_of_users(from.account, ids)?
+        let batch: Vec<oath.MovedUser> = []
+        for user in page {
+            if !run.present.contains_str(user.id) { continue }
+            let one = moved_user(user)
+            one.password = password_of(mut run, user.id, rows)
+            one.github = run.github.get_cloned_str(user.id)
+            if from.user.two_factor_enabled is .Some(_) {
+                if user.second_step is .Some(on) {
+                    if flag(on) != .Some(false) { leave(mut run.report, .SecondStep, user.id, .NoSecondStep) }
+                }
+            }
+            batch.push(one)
+        }
+        let write = run.write
+        let mode = if write { sql.TxMode.Immediate } else { sql.TxMode.ReadOnly }
+        let moved = sql.tx_with(mode, |mut tx: sql.Tx| -> Vec<oath.UserMoved> {
+            let out: Vec<oath.UserMoved> = []
+            for one in batch { out.push(oath.add_moved_user(mut tx, one, write)?) }
+            out
+        })?
+        for i in 0..batch.len() { count_user(mut run, batch[i].id, moved[i]) }
+    }
+}
+
+priv fn move_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+    addresses(mut run, from.user)?
+    choose(mut run, from.user)?
+    share_github(mut run, from.account)?
+    add_users(mut run, from)?
+}

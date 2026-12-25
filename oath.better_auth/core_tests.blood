@@ -1,0 +1,96 @@
+/// What the packages refuse that [[run]] never asks of them, and how the old tables are read.
+namespace oath.better_auth
+
+priv fn said<P: std.Show>(did: oath.Move<P>) -> str { "$did" }
+
+priv fn moved_person(id: str, email: str) -> oath.MovedUser {
+    oath.MovedUser { id: id.clone(), email: email.clone(), name: .None, image: .None, created_at: 5, updated_at: 6, password: .None, github: .None }
+}
+
+priv fn adding_user(user: oath.MovedUser) -> oath.UserMoved needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> oath.UserMoved { oath.add_moved_user(mut tx, user)? })?
+}
+
+fn packages_refuse() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    fresh()?
+    let ada = moved_person("ada", "Ada@X.example")
+    ada.name = .Some("A\nda")
+    ada.image = .Some("http://img.example/ada.png")
+    ada.github = .Some(oath.MovedGithub { id: "007", created_at: 1, updated_at: 1 })
+    let did = adding_user(ada)?
+    assert did.user == .Added
+    assert did.github == .Some(.Refused(.BadGithubId))
+    assert sql"SELECT email || ' ' || name FROM oath_users".scalar<str>()? == "ada@x.example Ada"
+    assert sql"SELECT count(*) FROM oath_users WHERE image IS NULL".scalar<i64>()? == 1
+    assert checks.rows("oath_accounts")? == 0
+    for bad in ["", "+7", "07", "7a", "99999999999999999999999"] {
+        assert !oath.moved_github_ok(bad)
+    }
+    assert oath.moved_github_ok("7")
+
+    let settings = oath.orgs.Settings {}
+    let acme = oath.orgs.Organization { id: "org", slug: "acme", name: "Acme", created_at: 1, updated_at: 1 }
+    let nobody = oath.orgs.MovedMember { user_id: "nobody", role: "owner", joined_at: 1 }
+    let owner = oath.orgs.MovedMember { user_id: "ada", role: "owner", joined_at: 1 }
+    let ask = oath.orgs.MovedInvitation { id: "inv", email: "new@x.example", role: "member", inviter_id: "", created_at: 1, expires_at: SOON_MS }
+    let answers: Vec<str> = []
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // No organization without its owner.
+        answers.push(said(oath.orgs.add_moved(mut tx, acme, oath.orgs.MovedMember { user_id: "ada", role: "member", joined_at: 1 }, settings)?))
+        answers.push(said(oath.orgs.add_moved(mut tx, acme, nobody, settings)?))
+        answers.push(said(oath.orgs.add_moved_member(mut tx, "org", owner, settings)?))
+        answers.push(said(oath.orgs.add_moved(mut tx, acme, owner, settings)?))
+        answers.push(said(oath.orgs.add_moved_member(mut tx, "org", nobody, settings)?))
+        answers.push(said(oath.orgs.add_moved_member(mut tx, "", owner, settings)?))
+        answers.push(said(oath.orgs.add_moved_member(mut tx, "org", oath.orgs.MovedMember { user_id: "bob", role: "chief", joined_at: 1 }, settings, false)?))
+        answers.push(said(oath.orgs.add_moved_invitation(mut tx, "org", ask, "owner", settings)?))
+    })?
+    let expected: [oath.Move<oath.orgs.MoveProblem>; 8] = [
+        .Refused(.NoOwner), .Refused(.NoOwner), .Refused(.NoUser), .Added, .Refused(.NoUser), .Refused(.BadId), .Refused(.BadRole), .Refused(.BadId)
+    ]
+    for i in 0..expected.len() { assert answers[i] == said<oath.orgs.MoveProblem>(expected[i]) }
+    assert checks.rows("oath_orgs_members")? == 1
+}
+
+/// [[SOON]] in milliseconds.
+const SOON_MS: i64 = 1_798_761_600_000
+
+test "times, however they are written" {
+    assert time_of(.Some("2024-01-02T03:04:05.123Z")) == .Some(THEN_MS)
+    // PostgreSQL through to_json, with an offset.
+    assert time_of(.Some("2024-01-02T05:04:05.123+02:00")) == .Some(THEN_MS)
+    assert time_of(.Some("2024-01-02T03:04:05.123456+00:00")) == .Some(THEN_MS)
+    assert time_of(.Some("2024-01-01T22:04:05.123-05:00")) == .Some(THEN_MS)
+    assert time_of(.Some("2024-01-02 03:04:05.123")) == .Some(THEN_MS)
+    assert time_of(.Some("2024-01-02T03:04:05Z")) == .Some(THEN_MS - 123)
+    assert time_of(.Some("2024-02-29T00:00:00Z")) == .Some(1_709_164_800_000)
+    assert time_of(.Some("1704164645123")) == .Some(THEN_MS)
+    assert time_of(.Some("1704164645123.0")) == .Some(THEN_MS)
+    for bad in ["", "soon", "infinity", "2024-13-01T00:00:00Z", "2023-02-29T00:00:00Z", "2024-01-02T24:00:00Z", "2024-01-02", "2024-01-02T03:04:05.123Zx", "1704164645", "1704164645123.5", "-1704164645123"] {
+        assert time_of(.Some(bad.clone())) == .None
+    }
+    assert time_of(.None) == .None
+}
+
+test "keys, permissions and metadata, however they are written" {
+    assert hex_of(old_hash("a key")) == .Some(oath.token.hash_hex("a key"))
+    assert hex_of("${old_hash("a key")}=") == .None
+    assert hex_of("c2hvcnQ") == .None
+    assert permissions_of(.Some("{\"a\":[\"x\",\"y\"],\"b\":[]}")) == .Some(["a:x", "a:y"])
+    assert permissions_of(.Some("null")) == .Some([])
+    for bad in ["[]", "\"a\"", "{\"a\":\"x\"}", "{\"a\":[1]}", "{"] {
+        assert permissions_of(.Some(bad.clone())) == .None
+    }
+    assert data_of(.Some("\"{\\\"a\\\":1}\"")) == .Some("{\"a\":1}")
+    assert data_of(.Some("\"a\"")) == .Some("\"a\"")
+    assert data_of(.Some("null")) == .None
+}
+
+test "a report's ids are safe to print" {
+    assert printable("a\n\u{1b}b") == "ab"
+    assert printable(LETTERS).len() == 64
+    assert printable("${LETTERS}tail") == LETTERS
+}

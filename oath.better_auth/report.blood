@@ -1,0 +1,130 @@
+/// What a move did, or would do. It holds ids of the old tables and nothing about people: no
+/// addresses, names, hashes or keys.
+namespace oath.better_auth
+
+/// The most rows that [[Report]] lists. `left_count` counts them all.
+priv const MOST_LEFT: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    /// Moved by this run, or would be.
+    pub moved: u64 = 0
+    /// There already, from an earlier run.
+    pub there: u64 = 0
+}
+
+/// What an entry of `left` is about. The id is of the user for `User`, `Password`, `Github`,
+/// `Provider` and `SecondStep`, and of the row for the others.
+@derive(Copy, Eq, Show)
+pub enum What {
+    User,
+    Password,
+    Github,
+    /// A sign-in with another provider than GitHub.
+    Provider,
+    SecondStep,
+    Organization,
+    Member,
+    Invitation,
+    Key,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// Empty, longer than 64 bytes, or with a control character.
+    BadId,
+    /// The address was never confirmed, so it may be somebody else's.
+    Unconfirmed,
+    Banned,
+    BadAddress,
+    /// Two users here have the same address once it is written our way. Neither is moved.
+    SameAddress,
+    /// The address has a user with another id already.
+    AddressTaken,
+    /// A time is missing or can't be read.
+    BadTime,
+    /// A password hash that isn't Better Auth's own, or a key that isn't stored as its SHA-256.
+    BadHash,
+    BadGithubId,
+    /// The GitHub account is another user's.
+    GithubTaken,
+    /// The user has another GitHub account, and may have one.
+    SecondGithub,
+    /// Only passwords and GitHub are moved.
+    OtherProvider,
+    /// The user moves, without a second step until they set one up.
+    NoSecondStep,
+    BadSlug,
+    SlugTaken,
+    BadName,
+    /// Nobody who moves has the owner's role.
+    NoOwner,
+    /// The settings don't have the role. See [[Source]]'s `roles`.
+    BadRole,
+    UserNotMoved,
+    /// Another row says the same, and that one is used.
+    Duplicate,
+    AlreadyMember,
+    /// The inviter could not send this invitation here.
+    InviterMayNot,
+    Expired,
+    Disabled,
+    /// A key with a number of uses left, or refills. We count no uses.
+    Counted,
+    OwnerNotMoved,
+    /// The key's `configId` isn't in `key_configs`, so whose it is isn't known.
+    UnknownConfig,
+    BadPermissions,
+    BadData,
+}
+
+@derive(Eq, Show)
+pub struct Left {
+    pub what: What
+    pub id: str
+    pub why: Why
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub users: Tally = Tally {}
+    pub passwords: Tally = Tally {}
+    pub github: Tally = Tally {}
+    pub organizations: Tally = Tally {}
+    pub members: Tally = Tally {}
+    pub invitations: Tally = Tally {}
+    pub keys: Tally = Tally {}
+    /// What was left behind, at most 1000. Members and invitations of an organization that was left
+    /// are not listed, and nothing about the accounts of a user who was left.
+    pub left: Vec<Left> = []
+    pub left_count: u64 = 0
+}
+
+/// An id that is safe to print: the database may hold anything.
+priv fn printable(id: str) -> str {
+    let out = ""
+    let chars: u64 = 0
+    for c in id.chars() {
+        if chars == oath.MOST_MOVED_ID { break }
+        let one = ""
+        one.push_char(c)
+        if one.byte(0) < 32 || one.byte(0) == 127 { continue }
+        out.push(one)
+        chars += 1
+    }
+    out
+}
+
+priv fn leave(mut report: Report, what: What, id: str, why: Why) {
+    report.left_count += 1
+    if report.left.len() < MOST_LEFT { report.left.push(Left { what, id: printable(id), why }) }
+}
+
+/// Counts what moved or was there, and answers why it was refused.
+priv fn tally<P: std.Clone>(mut count: Tally, result: oath.Move<P>) -> Option<P> {
+    match result {
+        .Added => { count.moved += 1; .None }
+        .There => { count.there += 1; .None }
+        .Refused(why) => .Some(why.clone())
+    }
+}

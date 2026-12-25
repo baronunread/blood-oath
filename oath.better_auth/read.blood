@@ -1,0 +1,172 @@
+/// Reading Better Auth's tables, as its own migration makes them in 1.7.30:
+///
+/// - PostgreSQL: `text`, `boolean`, `timestamptz`, and `integer` or `bigint` for numbers. Ids are
+///   `text`, or `uuid` or `integer` when the app set `advanced.database.generateId` so.
+/// - SQLite: `text`, `integer` for booleans, and columns called `date` that hold text such as
+///   `2024-01-02T03:04:05.123Z`. Other adapters on the same tables store milliseconds.
+///
+/// Permissions and metadata of keys are JSON in a `text` column on both.
+///
+/// Everything is read as text and parsed here, so both databases go the same way. A column is always
+/// written as `t."name"`: SQLite reads a bare `"name"` that doesn't exist as the word itself.
+namespace oath.better_auth
+
+/// Rows read at a time, and the most that one transaction writes.
+priv const PAGE: i64 = 500
+/// Milliseconds before this are seconds, or nonsense: it is 1973.
+priv const EARLIEST_MS: i64 = 100_000_000_000
+/// The end of the year 9999.
+priv const LATEST_MS: i64 = 253_402_300_799_999
+
+priv fn text_of(column: str, dialect: sql.Dialect) -> sql.Query {
+    // to_json writes times the ISO way whatever the connection's DateStyle is.
+    if dialect == sql.Dialect.Postgres { sql"(to_json(t.${sql.ident(column)}) #>> '{}')" } else { sql"CAST(t.${sql.ident(column)} AS TEXT)" }
+}
+
+priv fn optional(column: Option<str>, dialect: sql.Dialect) -> sql.Query {
+    match column { .Some(name) => text_of(name, dialect), .None => sql.frag("NULL") }
+}
+
+/// The condition for the page after the row `last`.
+priv fn after(column: str, last: Option<str>) -> sql.Query {
+    match last {
+        .Some(id) => sql"t.${sql.ident(column)} > $id",
+        .None => sql"t.${sql.ident(column)} IS NOT NULL",
+    }
+}
+
+priv fn runs(query: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    match (try query.exec()) {
+        .Ok(_) => true,
+        .Err(e) => match e {
+            .Busy => fail e,
+            .Connection => fail e,
+            .Timeout => fail e,
+            _ => false,
+        },
+    }
+}
+
+priv fn has_column(table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    runs(sql"SELECT t.${sql.ident(column)} FROM ${sql.ident(table)} AS t LIMIT 0")?
+}
+
+/// Fails unless the table and all its columns are there.
+priv fn look_for(table: str, columns: Vec<str>) -> () needs { sql.Db } fails { Error, sql.Error } {
+    if !runs(sql"SELECT 1 FROM ${sql.ident(table)} AS t LIMIT 0")? { fail Error.NoTable { table: table.clone() } }
+    for column in columns {
+        if !has_column(table, column)? { fail Error.NoColumn { table: table.clone(), column: column.clone() } }
+    }
+}
+
+priv fn flag(text: str) -> Option<bool> {
+    if text == "1" || text == "true" || text == "t" { return .Some(true) }
+    if text == "0" || text == "false" || text == "f" { return .Some(false) }
+    .None
+}
+
+/// The digits of `text` from `from`, `count` of them.
+priv fn digits(text: str, from: u64, count: u64) -> Option<i64> {
+    if count == 0 || count > 15 || from + count > text.len() { return .None }
+    let out: i64 = 0
+    for i in from..from + count {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        out = out * 10 + (b - 48).to_i64()
+    }
+    .Some(out)
+}
+
+priv fn month_days(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Days from 1 January 1970, for years from 1 on.
+priv fn days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// Where the digits that start at `from` end.
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+    i
+}
+
+/// Minutes east of UTC: nothing and `Z` are UTC, then `+HH`, `+HHMM` or `+HH:MM`.
+priv fn offset_minutes(zone: str) -> Option<i64> {
+    if zone == "" || zone == "Z" { return .Some(0) }
+    if zone.len() < 3 || (zone.byte(0) != 43 && zone.byte(0) != 45) { return .None }
+    let .Some(hours) = digits(zone, 1, 2) else { return .None }
+    let minutes: i64 = 0
+    if zone.len() > 3 {
+        let at: u64 = if zone.byte(3) == 58 { 4 } else { 3 }
+        if zone.len() != at + 2 { return .None }
+        let .Some(found) = digits(zone, at, 2) else { return .None }
+        minutes = found
+    }
+    if hours > 18 || minutes > 59 { return .None }
+    let total = hours * 60 + minutes
+    .Some(if zone.byte(0) == 45 { -total } else { total })
+}
+
+/// `YYYY-MM-DD`, `T` or a space, `HH:MM:SS`, then perhaps a fraction and a zone. Without a zone it
+/// is UTC, as PostgreSQL's `timestamp` is when an app writes it.
+priv fn iso_ms(text: str) -> Option<i64> {
+    if text.len() < 19 || text.byte(4) != 45 || text.byte(7) != 45 { return .None }
+    if (text.byte(10) != 84 && text.byte(10) != 32) || text.byte(13) != 58 || text.byte(16) != 58 { return .None }
+    let .Some(year) = digits(text, 0, 4) else { return .None }
+    let .Some(month) = digits(text, 5, 2) else { return .None }
+    let .Some(day) = digits(text, 8, 2) else { return .None }
+    let .Some(hour) = digits(text, 11, 2) else { return .None }
+    let .Some(minute) = digits(text, 14, 2) else { return .None }
+    let .Some(second) = digits(text, 17, 2) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let at: u64 = 19
+    let ms: i64 = 0
+    if at < text.len() && text.byte(at) == 46 {
+        let end = digits_end(text, at + 1)
+        if end == at + 1 { return .None }
+        let scale: i64 = 100
+        for i in at + 1..end {
+            ms += (text.byte(i) - 48).to_i64() * scale
+            scale /= 10
+        }
+        at = end
+    }
+    let .Some(offset) = offset_minutes(text[at..].clone()) else { return .None }
+    let seconds = days(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset * 60
+    .Some(seconds * 1_000 + ms)
+}
+
+/// Unix milliseconds from either form, or `None` for anything else.
+priv fn time_of(text: Option<str>) -> Option<i64> {
+    let .Some(written) = text else { return .None }
+    let end = digits_end(written, 0)
+    let whole: Option<i64> = if end == 0 {
+        .None
+    } else if end == written.len() {
+        digits(written, 0, end)
+    } else {
+        // SQLite writes a number that was bound as a float as `1700000000000.0`.
+        if written[end..] == ".0" { digits(written, 0, end) } else { .None }
+    }
+    let ms: Option<i64> = match whole { .Some(n) => .Some(n), .None => iso_ms(written) }
+    let .Some(ms) = ms else { return .None }
+    if ms < EARLIEST_MS || ms > LATEST_MS { return .None }
+    .Some(ms)
+}
+
+priv fn number(text: str) -> Option<i64> {
+    let end = digits_end(text, 0)
+    if end == text.len() || text[end..] == ".0" { digits(text, 0, end) } else { .None }
+}

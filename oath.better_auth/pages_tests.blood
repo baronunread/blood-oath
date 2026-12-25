@@ -1,0 +1,135 @@
+/// Moves that are cut off and run again, and more rows than one page. Runs on any database.
+namespace oath.better_auth
+
+/// Puts `rows` after `head`, 500 in a statement.
+priv fn insert(head: str, rows: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    let batch = ""
+    for i in 0..rows.len() {
+        if !batch.is_empty() { batch.push(", ") }
+        batch.push(rows[i])
+        if i % 500 == 499 || i + 1 == rows.len() {
+            run_sql(["$head VALUES $batch"])?
+            batch = ""
+        }
+    }
+}
+
+const USERS: str = "INSERT INTO \"user\"(\"id\", \"name\", \"email\", \"emailVerified\", \"createdAt\", \"updatedAt\")"
+const ACCOUNTS: str = "INSERT INTO \"account\"(\"id\", \"accountId\", \"providerId\", \"userId\", \"password\", \"createdAt\", \"updatedAt\")"
+
+/// `count` confirmed users `u10001` and on, each with a password.
+priv fn crowd(count: u64) -> () needs { sql.Db } fails { sql.Error } {
+    let users: Vec<str> = []
+    let accounts: Vec<str> = []
+    for i in 1..count + 1 {
+        let id = 10_000 + i
+        users.push("('u$id', 'Name $i', 'p$i@x.example', TRUE, '$THEN', '$THEN')")
+        accounts.push("('a$id', 'u$id', 'credential', 'u$id', '$OLD_HASH', '$THEN', '$THEN')")
+    }
+    insert(USERS, users)?
+    insert(ACCOUNTS, accounts)?
+}
+
+priv fn cut(from: Source) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { let _ = run(from)?; false } catch { _ => true }
+}
+
+fn cut_off() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    crowd(1_100)?
+    old_organization("org-acme", "acme")?
+    old_member("m-owner", "org-acme", "u10001", "owner")?
+    old_member("m-two", "org-acme", "u10002", "member")?
+    old_member("m-three", "org-acme", "u10003", "member")?
+
+    // Something goes wrong in the second page of users. The first stays.
+    run_sql(["CREATE UNIQUE INDEX test_cut ON oath_users(name)", "UPDATE \"user\" SET \"name\" = 'Name 10' WHERE \"id\" = 'u10700'"])?
+    assert cut(everything_of())
+    assert checks.rows("oath_users")? == 500
+    assert checks.rows("oath_accounts")? == 500
+    assert checks.rows("oath_orgs")? == 0
+
+    // Then between an organization and its other members.
+    run_sql(["DROP INDEX test_cut", "CREATE UNIQUE INDEX test_cut ON oath_orgs_members(organization_id, role)"])?
+    assert cut(everything_of())
+    assert checks.rows("oath_users")? == 1_100
+    assert checks.rows("oath_orgs")? == 1
+    assert checks.rows("oath_orgs_members")? == 1
+
+    run_sql(["DROP INDEX test_cut"])?
+    let report = check_then_move(everything_of())?
+    assert left(report) == ""
+    assert counts(report) == "0+1100 0+1100 0+0 0+1 2+1 0+0 0+0"
+    assert checks.rows("oath_orgs_members")? == 3
+}
+
+/// Better Auth with `generateId: "serial"`: ids are numbers, and ours are their text.
+priv fn numbered_tables() -> () needs { sql.Db } fails { sql.Error } {
+    let pg = sql.Db.dialect() == sql.Dialect.Postgres
+    let yes: str = if pg { "boolean" } else { "integer" }
+    let date: str = if pg { "timestamptz" } else { "date" }
+    run_sql([
+        "DROP TABLE \"account\"",
+        "DROP TABLE \"member\"",
+        "DROP TABLE \"invitation\"",
+        "DROP TABLE \"user\"",
+        "CREATE TABLE \"user\"(\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL, \"email\" text NOT NULL UNIQUE, \"emailVerified\" $yes NOT NULL, \"image\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL, \"role\" text, \"banned\" $yes, \"banReason\" text, \"banExpires\" $date, \"twoFactorEnabled\" $yes)",
+        "CREATE TABLE \"account\"(\"id\" integer NOT NULL PRIMARY KEY, \"accountId\" text NOT NULL, \"providerId\" text NOT NULL, \"userId\" integer NOT NULL, \"password\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL)",
+        "CREATE TABLE \"member\"(\"id\" integer NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL, \"userId\" integer NOT NULL, \"role\" text NOT NULL, \"createdAt\" $date NOT NULL)",
+        "CREATE TABLE \"invitation\"(\"id\" integer NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL, \"email\" text NOT NULL, \"role\" text, \"status\" text NOT NULL, \"expiresAt\" $date NOT NULL, \"createdAt\" $date NOT NULL, \"inviterId\" integer NOT NULL)",
+    ])?
+}
+
+/// 2000 who move and 1100 who never confirmed, in an organization of 600, with 600 keys.
+fn many() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    numbered_tables()?
+    let users: Vec<str> = []
+    let accounts: Vec<str> = []
+    for i in 1..3_101 {
+        let confirmed: str = if i <= 2_000 { "TRUE" } else { "FALSE" }
+        // Users 4 and 1700 have one address, two pages apart.
+        let email: str = if i == 4 { "Twin@x.example" } else if i == 1_700 { "twin@x.example" } else { "p$i@x.example" }
+        users.push("($i, 'Name $i', '$email', $confirmed, '$THEN', '$THEN')")
+        accounts.push("($i, '$i', 'credential', $i, '$OLD_HASH', '$THEN', '$THEN')")
+        if i % 3 == 0 && i <= 2_000 {
+            // So have users 6 and 1998 with one GitHub account. The later row loses.
+            let github: u64 = if i == 1_998 { 6 } else { i }
+            let at: str = if i == 1_998 { LATER.clone() } else { THEN.clone() }
+            accounts.push("(${10_000 + i}, '$github', 'github', $i, NULL, '$at', '$at')")
+        }
+    }
+    insert(USERS, users)?
+    insert(ACCOUNTS, accounts)?
+
+    old_organization("org-acme", "acme")?
+    let members: Vec<str> = []
+    for i in 1..602 {
+        let role: str = if i == 1 { "owner" } else { "member" }
+        members.push("($i, 'org-acme', $i, '$role', '$THEN')")
+    }
+    insert("INSERT INTO \"member\"(\"id\", \"organizationId\", \"userId\", \"role\", \"createdAt\")", members)?
+    let keys: Vec<str> = []
+    for i in 1..601 {
+        // Each a hash of its own, as base64url of 32 bytes.
+        keys.push("('k${1_000 + i}', 'default', '$i', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA${1_000 + i}A', '$THEN', '$THEN')")
+    }
+    insert("INSERT INTO \"apikey\"(\"id\", \"configId\", \"referenceId\", \"key\", \"createdAt\", \"updatedAt\")", keys)?
+
+    let report = check_then_move(everything_of())?
+    // 1100 unconfirmed, two with one address, one GitHub account, one member and one key of theirs.
+    assert report.left_count == 1_105
+    assert report.left.len() == 1_000
+    assert counts(report) == "1998+0 1998+0 665+0 1+0 600+0 0+0 599+0"
+    assert checks.rows("oath_users")? == 1_998
+    assert checks.rows("oath_keys")? == 599
+
+    let again = check_then_move(everything_of())?
+    assert counts(again) == "0+1998 0+1998 0+665 0+1 0+600 0+0 0+599"
+}

@@ -1,0 +1,107 @@
+/// Adding keys that another system made, for moving an app over. `oath.better_auth` uses it.
+///
+/// Nothing here asks who is calling. It is for a program that runs while the app's server is
+/// stopped, never for a request. `keys_per_owner` doesn't apply: keys that worked go on working.
+///
+/// A moved key is found by the hash of the whole key, like ours. For [[Keys.check]] to look, its
+/// shape has to be in [[Settings]]' `moved`.
+namespace oath.keys
+
+/// For a key that had none.
+priv const UNNAMED: str = "API key"
+/// Characters of a moved key's start that are kept, enough to tell keys apart.
+priv const MOST_START: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum MoveProblem {
+    BadId,
+    /// The owner or `created_by` is not as [[New]] takes them.
+    BadOwner,
+    BadPermissions,
+    BadData,
+    /// Not a SHA-256 hash in 64 lower-case hex characters.
+    BadHash,
+    /// Another key has the hash.
+    Duplicate,
+    Expired,
+}
+
+pub struct MovedKey {
+    pub id: str
+    pub owner: Owner
+    /// Cut to 64 characters, without control characters.
+    pub name: str
+    /// SHA-256 of the whole key, as 64 lower-case hex characters.
+    pub hash: str
+    /// The first characters of the key, or empty.
+    pub start: str
+    pub permissions: Vec<str>
+    pub data: Option<str>
+    /// `None`, or a limit we don't take, gives [[Settings]]' `default_limit`.
+    pub limit: Option<Limit>
+    pub ends_at: Option<i64>
+    pub created_by: str
+    pub created_at: i64
+    pub updated_at: i64
+    pub last_used_at: Option<i64>
+}
+
+priv fn moved_name(name: str) -> str {
+    let out = ""
+    let chars: u64 = 0
+    for c in name.chars() {
+        if chars == MOST_NAME { break }
+        let one = ""
+        one.push_char(c)
+        if one.byte(0) < 32 || one.byte(0) == 127 { continue }
+        out.push(one)
+        chars += 1
+    }
+    if out.is_empty() { UNNAMED.clone() } else { out }
+}
+
+priv fn moved_start(start: str) -> str {
+    let out = ""
+    for i in 0..start.len() {
+        let b = start.byte(i)
+        if out.len() == MOST_START || !(letter_or_digit(b) || b == 95 || b == 45) { break }
+        out.push(start[i..i + 1])
+    }
+    out
+}
+
+/// The end of a moved key: no later than `longest_life_ms` after it was made.
+priv fn moved_end(asked: Option<i64>, longest: Option<i64>, created_at: i64) -> Option<i64> {
+    let .Some(life) = longest else { return asked }
+    let latest = created_at + life
+    let .Some(end) = asked else { return .Some(latest) }
+    .Some(std.num.min(end, latest))
+}
+
+/// Adds one key inside the caller's transaction. It looks before it writes, so no unique rule
+/// fails, and with `write` false it only says what it would do. The settings are the ones given to
+/// [[Keys.With]]. Whether the owner exists is for the caller to know.
+pub fn add_moved(mut tx: sql.Tx, key: MovedKey, settings: Settings, write: bool = true) -> oath.Move<MoveProblem>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    if !oath.moved_id_ok(key.id) { return .Refused(.BadId) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_keys WHERE id = ${key.id}")?.is_some() { return .There }
+    if !owner_ok(key.owner) || !plain(key.created_by, MOST_ID) { return .Refused(.BadOwner) }
+    let permissions: str = match (try granted(key.permissions, key.permissions)) {
+        .Ok(asked) => stored(asked),
+        .Err(_) => return .Refused(.BadPermissions),
+    }
+    if !data_ok(key.data) { return .Refused(.BadData) }
+    if key.hash.len() != 64 || !std.enc.is_lower_hex(key.hash) { return .Refused(.BadHash) }
+    let ends_at = moved_end(key.ends_at, settings.longest_life_ms, key.created_at)
+    if ended(ends_at, now_ms()) { return .Refused(.Expired) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_keys WHERE token_hash = ${key.hash}")?.is_some() { return .Refused(.Duplicate) }
+    if write {
+        let asked = key.limit ?? settings.default_limit
+        let limit = if limit_ok(asked) { asked } else { settings.default_limit }
+        let name = moved_name(key.name)
+        let start = moved_start(key.start)
+        let _ = tx.exec(sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at) VALUES(${key.id}, ${key.owner.kind}, ${key.owner.id}, $name, ${key.hash}, $start, $permissions, ${key.data}, ${limit.requests}, ${limit.window_ms}, $ends_at, ${key.created_by}, ${key.created_at}, ${key.updated_at}, ${key.last_used_at})")?
+    }
+    .Added
+}

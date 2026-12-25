@@ -1,0 +1,83 @@
+/// Ids that aren't text: Better Auth can let PostgreSQL make them as `uuid` or as numbers.
+namespace oath.better_auth
+
+fn id_tables(kind: str) -> () needs { sql.Db } fails { sql.Error } {
+    run_sql([
+        "CREATE TABLE \"user\"(\"id\" $kind PRIMARY KEY, \"name\" text, \"email\" text, \"emailVerified\" boolean, \"image\" text, \"createdAt\" timestamptz, \"updatedAt\" timestamptz)",
+        "CREATE TABLE \"account\"(\"id\" $kind PRIMARY KEY, \"accountId\" text, \"providerId\" text, \"userId\" $kind, \"password\" text, \"createdAt\" timestamptz, \"updatedAt\" timestamptz)",
+        "CREATE TABLE \"organization\"(\"id\" $kind PRIMARY KEY, \"name\" text, \"slug\" text, \"createdAt\" timestamptz)",
+        "CREATE TABLE \"member\"(\"id\" $kind PRIMARY KEY, \"organizationId\" $kind, \"userId\" $kind, \"role\" text, \"createdAt\" timestamptz)",
+        "CREATE TABLE \"invitation\"(\"id\" $kind PRIMARY KEY, \"organizationId\" $kind, \"email\" text, \"role\" text, \"status\" text, \"expiresAt\" timestamptz, \"createdAt\" timestamptz, \"inviterId\" $kind)",
+        "CREATE TABLE \"apikey\"(\"id\" $kind PRIMARY KEY, \"configId\" text, \"name\" text, \"start\" text, \"referenceId\" text, \"key\" text, \"enabled\" boolean, \"expiresAt\" timestamptz, \"remaining\" integer, \"refillInterval\" integer, \"refillAmount\" integer, \"rateLimitEnabled\" boolean, \"rateLimitTimeWindow\" integer, \"rateLimitMax\" integer, \"permissions\" text, \"metadata\" text, \"createdAt\" timestamptz, \"updatedAt\" timestamptz, \"lastRequest\" timestamptz)",
+    ])?
+}
+
+/// 600 users, so that there is a second page. The first owns an organization and a key. `id` is SQL
+/// that makes an id from the number `n`.
+fn other_ids(kind: str, id: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    drop_all()?
+    let _ = oath.migrate()?
+    let _ = oath.orgs.migrate()?
+    let _ = oath.keys.migrate()?
+    id_tables(kind)?
+    std.sys.Clock.TestControl.advance(std.time.millis(NOW_MS))
+    let digest = old_hash(LETTERS)
+    run_sql([
+        "INSERT INTO \"user\" SELECT $id, 'Name', 'u' || n || '@x.example', true, NULL, '$THEN', '$THEN' FROM generate_series(1, 600) AS n",
+        "INSERT INTO \"account\" SELECT $id, 'x', 'credential', $id, '$OLD_HASH', '$THEN', '$THEN' FROM generate_series(1, 600) AS n",
+        "INSERT INTO \"organization\" SELECT $id, 'Acme', 'acme', '$THEN' FROM generate_series(1, 1) AS n",
+        "INSERT INTO \"member\" SELECT $id, $id, $id, 'owner', '$THEN' FROM generate_series(1, 1) AS n",
+        "INSERT INTO \"invitation\" SELECT $id, $id, 'new@x.example', 'member', 'pending', '$SOON', '$THEN', $id FROM generate_series(1, 1) AS n",
+        "INSERT INTO \"apikey\"(\"id\", \"configId\", \"referenceId\", \"key\", \"createdAt\", \"updatedAt\") SELECT $id, 'default', CAST($id AS text), '$digest', '$THEN', '$THEN' FROM generate_series(1, 1) AS n",
+    ])?
+    let from = Source {
+        organization: .Some(OrganizationTable {}), member: .Some(MemberTable {}), invitation: .Some(InvitationTable {}), apikey: .Some(ApiKeyTable {})
+        key_settings: .Some(key_settings())
+    }
+    let looked = check(from.clone())?
+    let report = run(from)?
+    assert looked == report
+    assert left(report) == ""
+    assert counts(report) == "600+0 600+0 0+0 1+0 1+0 1+0 1+0"
+    let owner = sql"SELECT owner_id FROM oath_keys".scalar<str>()?
+    assert sql"SELECT email FROM oath_users WHERE id = $owner".scalar<str>()? == "u1@x.example"
+}
+
+test "PostgreSQL: ids that are numbers" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_numbers"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_numbers".exec()?
+            other_ids("integer", "n")?
+        }
+    }
+}
+
+test "PostgreSQL: ids that are UUIDs" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_uuids"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_uuids".exec()?
+            other_ids("uuid", "CAST(lpad(CAST(n AS text), 32, '0') AS uuid)")?
+        }
+    }
+}
+
+/// Better Auth's own columns for bans and second steps can't be passed over in silence.
+test "plugin columns have to be named" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        let from = everything_of()
+        from.user.banned = .None
+        assert trying(from) == "not named banned"
+        let from = everything_of()
+        from.user.two_factor_enabled = .None
+        assert trying(from) == "not named twoFactorEnabled"
+        assert trying(everything_of()) == "ok"
+    }
+}

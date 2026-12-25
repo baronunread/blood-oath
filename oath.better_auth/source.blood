@@ -1,0 +1,156 @@
+/// Moving an app from Better Auth: its people keep their accounts and passwords. Better Auth's tables
+/// are in the same database as ours, and are only read.
+///
+/// [[check]] says what would happen and changes nothing. [[run]] does it. Both take a [[Source]],
+/// which starts with Better Auth 1.7's names for the tables and columns, since apps can rename them.
+///
+/// Call `oath.migrate` first, and `oath.orgs.migrate` and `oath.keys.migrate` when those are moved.
+/// Stop the old server, run [[run]] once, then start the new one. A move that was cut off goes on
+/// when it is run again. Don't run it after people use the new server: it would bring back what they
+/// have deleted there.
+///
+/// Blood is pre-alpha and its cryptography is unaudited. Not for real users.
+namespace oath.better_auth
+
+/// Better Auth's `user`. The last three columns are of its plugins, and are `None` without them.
+pub struct UserTable {
+    pub table: str = "user"
+    pub id: str = "id"
+    pub name: str = "name"
+    pub email: str = "email"
+    pub email_verified: str = "emailVerified"
+    pub image: str = "image"
+    pub created_at: str = "createdAt"
+    pub updated_at: str = "updatedAt"
+    /// The two-factor plugin's `twoFactorEnabled`. The second step is not moved yet, so the report
+    /// lists who had one.
+    pub two_factor_enabled: Option<str> = .None
+    /// The admin plugin's `banned`. Set it with that plugin: banned users are then not moved.
+    pub banned: Option<str> = .None
+    /// The admin plugin's `banExpires`. A ban that has ended doesn't count.
+    pub ban_expires: Option<str> = .None
+}
+
+pub struct AccountTable {
+    pub table: str = "account"
+    pub id: str = "id"
+    pub account_id: str = "accountId"
+    pub provider_id: str = "providerId"
+    pub user_id: str = "userId"
+    pub password: str = "password"
+    pub created_at: str = "createdAt"
+    pub updated_at: str = "updatedAt"
+}
+
+/// The organization plugin's `organization`.
+pub struct OrganizationTable {
+    pub table: str = "organization"
+    pub id: str = "id"
+    pub name: str = "name"
+    pub slug: str = "slug"
+    pub created_at: str = "createdAt"
+}
+
+pub struct MemberTable {
+    pub table: str = "member"
+    pub id: str = "id"
+    pub organization_id: str = "organizationId"
+    pub user_id: str = "userId"
+    pub role: str = "role"
+    pub created_at: str = "createdAt"
+}
+
+pub struct InvitationTable {
+    pub table: str = "invitation"
+    pub id: str = "id"
+    pub organization_id: str = "organizationId"
+    pub email: str = "email"
+    pub role: str = "role"
+    pub status: str = "status"
+    pub expires_at: str = "expiresAt"
+    pub created_at: str = "createdAt"
+    pub inviter_id: str = "inviterId"
+}
+
+/// The API key plugin's `apikey`.
+pub struct ApiKeyTable {
+    pub table: str = "apikey"
+    pub id: str = "id"
+    pub config_id: str = "configId"
+    pub name: str = "name"
+    pub start: str = "start"
+    pub reference_id: str = "referenceId"
+    pub key: str = "key"
+    pub enabled: str = "enabled"
+    pub expires_at: str = "expiresAt"
+    pub remaining: str = "remaining"
+    pub refill_interval: str = "refillInterval"
+    pub refill_amount: str = "refillAmount"
+    pub rate_limit_enabled: str = "rateLimitEnabled"
+    pub rate_limit_time_window: str = "rateLimitTimeWindow"
+    pub rate_limit_max: str = "rateLimitMax"
+    pub permissions: str = "permissions"
+    pub metadata: str = "metadata"
+    pub created_at: str = "createdAt"
+    pub updated_at: str = "updatedAt"
+    pub last_request: str = "lastRequest"
+}
+
+/// A role as Better Auth has it, and ours for it. `from` is the whole text of the column, so
+/// `admin,member` is one.
+pub struct Role {
+    pub from: str
+    pub to: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Owners { Users, Organizations }
+
+/// A `configId` of the API key plugin and whom its keys belong to, its `references` setting. Name
+/// `default` too when its keys belong to organizations: where ids are numbers, user 5 and
+/// organization 5 both exist, and the key would go to the wrong one.
+pub struct KeyConfig {
+    pub config_id: str
+    pub owners: Owners
+}
+
+/// What to move. `organization`, `member`, `invitation` and `apikey` stay `None` unless the app has
+/// those tables. Names are letters, digits and `_`. A table outside the connection's schema needs
+/// its schema on the search path.
+pub struct Source {
+    pub user: UserTable = UserTable {}
+    pub account: AccountTable = AccountTable {}
+    /// Goes with `member`.
+    pub organization: Option<OrganizationTable> = .None
+    pub member: Option<MemberTable> = .None
+    /// Needs the two above.
+    pub invitation: Option<InvitationTable> = .None
+    pub apikey: Option<ApiKeyTable> = .None
+    /// What the app gives `oath.orgs.Orgs.With`.
+    pub organization_settings: oath.orgs.Settings = oath.orgs.Settings {}
+    /// For roles whose name changes. Others keep theirs.
+    pub roles: Vec<Role> = []
+    /// What the app gives `oath.keys.Keys.With`. Needed with `apikey`, and its `moved` has to name
+    /// the shapes of the old keys.
+    pub key_settings: Option<oath.keys.Settings> = .None
+    /// Every `configId` in the table. Keys of one that isn't here are left. Only `default` can be
+    /// missing, and then belongs to users.
+    pub key_configs: Vec<KeyConfig> = []
+}
+
+/// Why nothing was done. A name that isn't there is found before anything is written.
+@derive(Eq, Show)
+pub enum Error {
+    NoTable { table: str },
+    NoColumn { table: str, column: str },
+    /// `organization` and `member` go together, `invitation` needs them, and `apikey` needs
+    /// `key_settings` with a shape in `moved`.
+    Incomplete,
+    /// `roles` gives a role that `organization_settings` doesn't have.
+    UnknownRole { role: str },
+    /// `organization_settings` or `key_settings` is refused by its own `check`.
+    BadSettings,
+    /// The user table has this column of a plugin and [[UserTable]] doesn't name it. Without that,
+    /// banned users would come back, or nobody would hear of a second step that is gone.
+    NotNamed { column: str },
+}

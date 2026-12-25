@@ -1,0 +1,167 @@
+---
+title: Move from Better Auth
+description: Keep your users, their passwords, organizations and API keys when you switch from Better Auth to Blood Oath.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import move from "../../../../guide/better_auth.blood?raw"
+
+export const part = (name) =>
+  move.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+`oath.better_auth` reads Better Auth's tables and fills ours, in the same database. People keep their accounts and passwords. You stop your old server, run the move once, and start the new one.
+
+:::danger[Not for real users]
+Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Try the move on a copy, and keep your app on Better Auth until [that changes](/before/).
+:::
+
+It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL.
+
+## What moves
+
+| From Better Auth | What happens |
+|---|---|
+| Users with a confirmed address | Moved, with the same id, name and times. The image only if it is an `https://` address |
+| Users who never confirmed their address | Not moved. The address could be somebody else's. They sign up again |
+| Banned users (admin plugin) | Not moved, unless the ban has ended |
+| Passwords | Moved. The first sign-in turns each into our own kind of hash |
+| GitHub sign-ins | Moved, without their tokens |
+| Other providers | Not moved |
+| Organizations, members | Moved with the same ids and slugs |
+| Invitations | Those that are open, not expired and still allowed. They end no later than a new one would |
+| Organization `logo`, `metadata`, teams | Not moved |
+| API keys | Moved, and the same keys go on working |
+| Keys that are disabled, expired, or count uses (`remaining`, refills) | Not moved |
+| Sessions, verification tokens | Not moved. Everyone signs in again |
+| Second-step secrets, recovery codes, passkeys | Not moved |
+| Your own columns on `user` | Not moved. [Copy them](#your-own-columns) |
+
+Ids stay the same, so your own `user_id` columns stay right. Better Auth's tables are only read.
+
+Two users whose addresses become one once written our way (capitals, for example) are both left, and so is a user whose address somebody here has already. Nothing is ever joined.
+
+## The steps
+
+<Steps>
+
+1. Add the package, then run `blood pkg lock`. Add `oath.orgs` and `oath.keys` for what you use of them.
+
+   ```blood
+   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.better_auth" }, caps: [.Clock, .Random] }
+   ```
+
+2. Say where your old tables are. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned` or `twoFactorEnabled` column you didn't name.
+
+   <Code code={part("source")} lang="blood" />
+
+3. Write the program that moves. Leave out the `migrate` lines for packages you don't use.
+
+   <Code code={part("move")} lang="blood" />
+
+   <Code code={part("program")} lang="blood" />
+
+   Call `better_auth_program()?` from a `main` that provides `std.sys.Host`, and give `sql.pg` the grant from [Use PostgreSQL](/guides/postgres/). On SQLite, open the database as your server does.
+
+4. **Copy your database**, and run the program against the copy. Without `MOVE=yes` it only calls `check`: it makes our tables, leaves Better Auth's alone, and says what `run` would do.
+
+5. Read what is left behind, fix what you want in the old data, and check again.
+
+6. Stop your old server, take another copy, and run with `MOVE=yes`.
+
+7. Start your new server.
+
+</Steps>
+
+A move that stops halfway goes on when you run it again: what is there already is counted and left as it is.
+
+**Don't run it again after people have used the new server.** Whatever they deleted there is still in the old tables, and would come back.
+
+## Read the report
+
+`check` and `run` answer the same `Report`: for users, passwords, GitHub accounts, organizations, members, invitations and keys, how many `moved` and how many were `there` already. `left` lists up to 1000 rows that stayed behind, and `left_count` counts all of them. An entry has ids only, never an address, a name, a hash or a key.
+
+For `User`, `Password`, `Github`, `Provider` and `SecondStep` the id is the user's. For the others it is the row's.
+
+| `why` | What it means |
+|---|---|
+| `Unconfirmed`, `Banned` | See the table above |
+| `BadId` | The id is empty, longer than 64 bytes, or has a control character |
+| `BadAddress` | We don't take the address |
+| `SameAddress` | Two old users have it. Both are left |
+| `AddressTaken` | Somebody with another id has it already |
+| `BadTime` | A time is missing or can't be read |
+| `BadHash` | The password isn't Better Auth's own kind of hash (your app used its own), or the key isn't stored as its SHA-256. The user moves without a password |
+| `BadGithubId`, `GithubTaken`, `SecondGithub` | Not GitHub's number for an account; the account is another user's; or this user has one already. The first by `createdAt` wins |
+| `OtherProvider` | A sign-in with another provider |
+| `NoSecondStep` | The user moves, **and the password alone now signs them in** until they set up a second step |
+| `BadSlug`, `SlugTaken`, `BadName` | The organization's slug or name. It is left with everything in it |
+| `NoOwner` | No member who moves has the owner's role |
+| `BadRole` | Your settings don't have the role, or the member has several |
+| `UserNotMoved` | The member or inviter didn't move |
+| `Duplicate` | Another row says the same, and that one is used |
+| `AlreadyMember`, `InviterMayNot`, `Expired` | The invitation or key would not stand |
+| `Disabled`, `Counted`, `OwnerNotMoved` | A key that is off, that counts uses, or whose owner didn't move |
+| `UnknownConfig` | The key's `configId` isn't in `key_configs` |
+| `BadPermissions`, `BadData` | The key's permissions aren't `resource:action` words, or its metadata is over 4096 bytes |
+
+## Roles
+
+Give `organization_settings` the settings your app gives `oath.orgs.Orgs.With`. Better Auth's `owner`, `admin` and `member` are in our default roles. For any other name, or for several roles in one member such as `admin,member`, add an entry to `roles` with the old text in `from` and one of your roles in `to`.
+
+The limits on members, invitations and organizations for each person don't apply to the move, and neither does `keys_per_owner`. What is over a limit works, but nothing can be added until it is under it again. Our lists of members, invitations and a person's organizations stop at 1000, and the account of somebody in more than 1000 organizations can't be deleted.
+
+## What people notice
+
+- **They sign in again**, with the same password or the same GitHub account.
+- Somebody whose only way in was another provider uses **Forgot password**: the letter lets them set a password.
+- A password with unusual characters, such as full-width letters or accents typed as two characters, may be refused: Better Auth rewrote such text before hashing it, and Blood can't yet. Forgot password fixes it.
+- Those who had a second step have none until they [set one up](/guides/two-factor/) again. Ask them to.
+- GitHub's callback address is the same as Better Auth's default, `/api/auth/callback/github`, so your GitHub OAuth app needs no change.
+
+## The browser
+
+Better Auth's client doesn't work with our server. Replace it with ours: see [your own pages](/guides/pages/). For example, `authClient.signIn.email({ email, password })` becomes:
+
+```ts
+Auth.use((auth) => auth.signIn.email({ email, password: Redacted.make(password) }))
+```
+
+## API keys
+
+Better Auth stores the SHA-256 of a key, as we do, so the keys themselves don't change. But they look different from ours, and `oath.keys` doesn't look up a key whose shape it doesn't know. Put the shape in `moved`: the prefix, then how many letters or digits follow it. A key made with Better Auth's defaults is 64 letters after the prefix. Give your server these settings too, not only the move:
+
+```blood
+oath.keys.Keys.With(moved_key_settings())
+```
+
+- **Better Auth's clients send `x-api-key`** by default. We read `Authorization: Bearer <key>`. If your clients can't change yet, read the old header in your handler:
+
+  <Code code={part("api_key_header")} lang="blood" />
+
+- With `Authorization`, pass the shapes: `oath.keys.from_authorization(header, "notes", moved_key_settings().moved)`.
+- New keys have our shape.
+- **Name each `configId` in `key_configs`**, and whether its keys belong to users or organizations. Keys of one you didn't name are left. Only `default` can be missing, and its keys then belong to users.
+- `{"posts": ["read"]}` becomes the permission `posts:read`, and `metadata` becomes `data`.
+- A key keeps its own request limit when we take it, and else gets your `default_limit`.
+
+## Your own columns
+
+Copy them into a table of yours, after the move:
+
+```sql
+CREATE TABLE profiles(
+    user_id TEXT PRIMARY KEY REFERENCES oath_users(id) ON DELETE CASCADE,
+    plan TEXT
+);
+INSERT INTO profiles(user_id, plan)
+SELECT u.id, b."plan" FROM "user" b JOIN oath_users u ON u.id = CAST(b."id" AS TEXT);
+```
+
+Foreign keys of yours that point at Better Auth's `user` should point at `oath_users` when you drop the old tables. Numbers and UUIDs as ids become their text there.
+
+A PostgreSQL time without a time zone is read as UTC.
+
+## Go back
+
+Stop the new server and start the old one. Its tables are as you left them. What happened on the new server, such as new accounts and changed passwords, is not in them.
+
+When you are sure, drop Better Auth's tables. Until then they hold password hashes and tokens, so guard them like ours.

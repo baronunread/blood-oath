@@ -1,0 +1,151 @@
+/// An app that renamed everything and keeps times as milliseconds, and what is refused before
+/// anything is read. Runs on any database.
+namespace oath.better_auth
+
+/// Tables and columns with other names, and two teams with one handle, which Better Auth's own
+/// unique rule would not let by.
+fn renamed_app() -> () needs { sql.Db } fails { sql.Error } {
+    let made = "1704164645123"
+    let ends = "1798761600000"
+    let digest = old_hash(LETTERS)
+    run_sql([
+        "CREATE TABLE people(pk text PRIMARY KEY, full_name text, mail text, confirmed integer, photo text, made bigint, changed bigint)",
+        "CREATE TABLE logins(pk text PRIMARY KEY, outside text, kind text, person text, secret text, made bigint, changed bigint)",
+        "CREATE TABLE teams(pk text PRIMARY KEY, title text, handle text, made bigint)",
+        "CREATE TABLE seats(pk text PRIMARY KEY, team text, person text, job text, made bigint)",
+        "CREATE TABLE asks(pk text PRIMARY KEY, team text, mail text, job text, state text, ends bigint, made bigint, sender text)",
+        "CREATE TABLE tokens(pk text PRIMARY KEY, setup text, label text, first_letters text, holder text, secret_hash text, is_on integer, ends bigint, uses integer, every_ms integer, top_up integer, limited integer, span integer, most integer, may text, extra text, made bigint, changed bigint, used bigint)",
+        "INSERT INTO people VALUES('ada', 'Ada', 'ada@x.example', 1, 'https://img.example/ada.png', $made, $made)",
+        "INSERT INTO logins VALUES('l1', 'ada', 'credential', 'ada', '$OLD_HASH', $made, $made)",
+        "INSERT INTO teams VALUES('team-1', 'First', 'twins', $made)",
+        "INSERT INTO teams VALUES('team-2', 'Second', 'twins', $made)",
+        "INSERT INTO seats VALUES('s1', 'team-1', 'ada', 'owner', $made)",
+        "INSERT INTO seats VALUES('s2', 'team-2', 'ada', 'owner', $made)",
+        "INSERT INTO asks VALUES('ask-1', 'team-1', 'new@x.example', 'member', 'pending', $ends, $made, 'ada')",
+        "INSERT INTO tokens VALUES('t1', 'default', 'ci', 'abcdef', 'ada', '$digest', 1, $ends, NULL, NULL, NULL, 1, 60000, 7, NULL, NULL, $made, $made, $made)",
+    ])?
+}
+
+fn renamed() -> Source {
+    Source {
+        user: UserTable { table: "people", id: "pk", name: "full_name", email: "mail", email_verified: "confirmed", image: "photo", created_at: "made", updated_at: "changed" }
+        account: AccountTable { table: "logins", id: "pk", account_id: "outside", provider_id: "kind", user_id: "person", password: "secret", created_at: "made", updated_at: "changed" }
+        organization: .Some(OrganizationTable { table: "teams", id: "pk", name: "title", slug: "handle", created_at: "made" })
+        member: .Some(MemberTable { table: "seats", id: "pk", organization_id: "team", user_id: "person", role: "job", created_at: "made" })
+        invitation: .Some(InvitationTable { table: "asks", id: "pk", organization_id: "team", email: "mail", role: "job", status: "state", expires_at: "ends", created_at: "made", inviter_id: "sender" })
+        apikey: .Some(ApiKeyTable {
+            table: "tokens", id: "pk", config_id: "setup", name: "label", start: "first_letters", reference_id: "holder", key: "secret_hash", enabled: "is_on"
+            expires_at: "ends", remaining: "uses", refill_interval: "every_ms", refill_amount: "top_up", rate_limit_enabled: "limited"
+            rate_limit_time_window: "span", rate_limit_max: "most", permissions: "may", metadata: "extra", created_at: "made", updated_at: "changed", last_request: "used"
+        })
+        key_settings: .Some(key_settings())
+    }
+}
+
+fn trying(from: Source) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { let _ = run(from)?; "ok" } catch {
+        Error.NoTable { table } => "table $table"
+        Error.NoColumn { table, column } => "column $table $column"
+        Error.Incomplete => "incomplete"
+        Error.UnknownRole { role } => "role $role"
+        Error.BadSettings => "settings"
+        Error.NotNamed { column } => "not named $column"
+        _ => "other"
+    }
+}
+
+/// Every name in [[renamed]] that is wrong in turn is found, and nothing is written.
+priv fn names_are_checked() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let from = renamed()
+    from.user.email = "nope"
+    assert trying(from) == "column people nope"
+    let from = renamed()
+    from.user.two_factor_enabled = .Some("nope")
+    assert trying(from) == "column people nope"
+    let from = renamed()
+    from.user.banned = .Some("nope")
+    assert trying(from) == "column people nope"
+    let from = renamed()
+    from.user.ban_expires = .Some("nope")
+    assert trying(from) == "column people nope"
+    let from = renamed()
+    from.account.table = "nothing"
+    assert trying(from) == "table nothing"
+    let from = renamed()
+    from.account.password = "nope"
+    assert trying(from) == "column logins nope"
+    let from = renamed()
+    from.organization = .Some(OrganizationTable { table: "teams", id: "pk", name: "title", slug: "nope", created_at: "made" })
+    assert trying(from) == "column teams nope"
+    let from = renamed()
+    from.member = .Some(MemberTable { table: "nothing" })
+    assert trying(from) == "table nothing"
+    let from = renamed()
+    from.invitation = .Some(InvitationTable { table: "asks", id: "pk", organization_id: "team", email: "mail", role: "job", status: "state", expires_at: "ends", created_at: "made", inviter_id: "nope" })
+    assert trying(from) == "column asks nope"
+    // The key table comes last, and still nothing before it is written.
+    let from = renamed()
+    from.apikey = .Some(ApiKeyTable { table: "nothing" })
+    assert trying(from) == "table nothing"
+    let from = renamed()
+    from.apikey = .Some(ApiKeyTable { table: "tokens", id: "pk" })
+    assert trying(from) == "column tokens configId"
+    // A name that isn't a name is no more a table than one that is missing.
+    let from = renamed()
+    from.user.table = "people; DROP TABLE logins"
+    assert trying(from) == "table people; DROP TABLE logins"
+}
+
+priv fn settings_are_checked() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let from = renamed()
+    from.member = .None
+    assert trying(from) == "incomplete"
+    let from = renamed()
+    from.organization = .None
+    assert trying(from) == "incomplete"
+    let from = renamed()
+    from.organization = .None
+    from.member = .None
+    assert trying(from) == "incomplete"
+    let from = renamed()
+    from.key_settings = .None
+    assert trying(from) == "incomplete"
+    let from = renamed()
+    from.key_settings = .Some(oath.keys.Settings { prefix: "app" })
+    assert trying(from) == "incomplete"
+    let from = renamed()
+    from.key_settings = .Some(oath.keys.Settings { prefix: "", moved: key_settings().moved })
+    assert trying(from) == "settings"
+    let from = renamed()
+    from.organization_settings = oath.orgs.Settings { owner: "nobody" }
+    assert trying(from) == "settings"
+    let from = renamed()
+    from.roles = [Role { from: "boss", to: "chief" }]
+    assert trying(from) == "role chief"
+}
+
+fn renamed_moves() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    renamed_app()?
+    names_are_checked()
+    settings_are_checked()
+    assert checks.rows("oath_users")? == 0
+
+    let report = run(renamed())?
+    assert left(report) == of(["Organization team-2 SlugTaken"])
+    assert counts(report) == "1+0 1+0 0+0 1+0 1+0 1+0 1+0"
+    assert sql"SELECT created_at FROM oath_users".scalar<i64>()? == THEN_MS
+    assert sql"SELECT image FROM oath_users".scalar<str>()? == "https://img.example/ada.png"
+    assert sql"SELECT last_used_at FROM oath_keys".scalar<i64>()? == THEN_MS
+    assert sql"SELECT ends_at FROM oath_keys".scalar<i64>()? == 1_798_761_600_000
+
+    // Both say the same when nothing is there yet, too.
+    fresh()?
+    renamed_app()?
+    let looked = check(renamed())?
+    assert checks.rows("oath_users")? == 0
+    assert looked == run(renamed())?
+}

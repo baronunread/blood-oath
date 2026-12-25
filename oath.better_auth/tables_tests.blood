@@ -1,0 +1,219 @@
+/// Better Auth's tables as its own migration in 1.7.30 makes them, with the admin, two-factor,
+/// organization and API key plugins, and what the tests put in them.
+namespace oath.better_auth
+
+/// The password of every old user, and Better Auth's hash of it.
+const OLD_PASSWORD: str = "correct horse"
+const OLD_HASH: str = "00112233445566778899aabbccddeeff:13af89ff6a88bb0fb3277e79ba724c6c0731b15919ca892969d63abd1534b867d110179e3bc8af39995ede0f9b2ac14b2b97573df10ba3802c498dbeb61e4f64"
+/// How Better Auth writes a time on SQLite.
+const THEN: str = "2024-01-02T03:04:05.123Z"
+const THEN_MS: i64 = 1_704_164_645_123
+const LATER: str = "2024-02-02T00:00:00.000Z"
+/// Where the clock of the tests stands: December 2026.
+const NOW_MS: i64 = 1_798_000_000_000
+/// An open invitation ends here.
+const SOON: str = "2027-01-01T00:00:00.000Z"
+/// A key as Better Auth makes one: 64 letters, after the app's prefix if it has one.
+const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl"
+
+fn key_settings() -> oath.keys.Settings {
+    oath.keys.Settings { prefix: "app", moved: [oath.keys.Moved { prefix: "", chars: 64 }, oath.keys.Moved { prefix: "ba_", chars: 64 }] }
+}
+
+fn everything_of() -> Source {
+    Source {
+        user: UserTable { two_factor_enabled: .Some("twoFactorEnabled"), banned: .Some("banned"), ban_expires: .Some("banExpires") }
+        organization: .Some(OrganizationTable {}), member: .Some(MemberTable {}), invitation: .Some(InvitationTable {}), apikey: .Some(ApiKeyTable {})
+        key_settings: .Some(key_settings()), key_configs: [KeyConfig { config_id: "team", owners: .Organizations }]
+    }
+}
+
+fn run_sql(statements: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    for statement in statements { let _ = sql.frag(statement).exec()? }
+}
+
+fn drop_all() -> () needs { sql.Db } fails { sql.Error } {
+    for table in ["oath_keys", "oath_keys_migrations", "oath_orgs_active", "oath_orgs_invitations", "oath_orgs_members", "oath_orgs", "oath_orgs_migrations", "oath_challenges", "oath_limits", "oath_sessions", "oath_browsers", "oath_accounts", "oath_users", "oath_migrations", "apikey", "invitation", "member", "organization", "account", "user", "people", "logins", "teams", "seats", "asks", "tokens"] {
+        let _ = sql"DROP TABLE IF EXISTS ${sql.ident(table)}".exec()?
+    }
+}
+
+/// Better Auth's tables, empty.
+fn old_tables() -> () needs { sql.Db } fails { sql.Error } {
+    let pg = sql.Db.dialect() == sql.Dialect.Postgres
+    let yes: str = if pg { "boolean" } else { "integer" }
+    let date: str = if pg { "timestamptz" } else { "date" }
+    run_sql([
+        "CREATE TABLE \"user\"(\"id\" text NOT NULL PRIMARY KEY, \"name\" text NOT NULL, \"email\" text NOT NULL UNIQUE, \"emailVerified\" $yes NOT NULL, \"image\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL, \"role\" text, \"banned\" $yes, \"banReason\" text, \"banExpires\" $date, \"twoFactorEnabled\" $yes)",
+        "CREATE TABLE \"account\"(\"id\" text NOT NULL PRIMARY KEY, \"accountId\" text NOT NULL, \"providerId\" text NOT NULL, \"userId\" text NOT NULL REFERENCES \"user\"(\"id\") ON DELETE CASCADE, \"accessToken\" text, \"refreshToken\" text, \"idToken\" text, \"accessTokenExpiresAt\" $date, \"refreshTokenExpiresAt\" $date, \"scope\" text, \"password\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL)",
+        "CREATE TABLE \"organization\"(\"id\" text NOT NULL PRIMARY KEY, \"name\" text NOT NULL, \"slug\" text NOT NULL UNIQUE, \"logo\" text, \"createdAt\" $date NOT NULL, \"metadata\" text)",
+        "CREATE TABLE \"member\"(\"id\" text NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL REFERENCES \"organization\"(\"id\") ON DELETE CASCADE, \"userId\" text NOT NULL REFERENCES \"user\"(\"id\") ON DELETE CASCADE, \"role\" text NOT NULL, \"createdAt\" $date NOT NULL)",
+        "CREATE TABLE \"invitation\"(\"id\" text NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL REFERENCES \"organization\"(\"id\") ON DELETE CASCADE, \"email\" text NOT NULL, \"role\" text, \"status\" text NOT NULL, \"expiresAt\" $date NOT NULL, \"createdAt\" $date NOT NULL, \"inviterId\" text NOT NULL REFERENCES \"user\"(\"id\") ON DELETE CASCADE)",
+        "CREATE TABLE \"apikey\"(\"id\" text NOT NULL PRIMARY KEY, \"configId\" text NOT NULL, \"name\" text, \"start\" text, \"referenceId\" text NOT NULL, \"prefix\" text, \"key\" text NOT NULL, \"refillInterval\" integer, \"refillAmount\" integer, \"lastRefillAt\" $date, \"enabled\" $yes, \"rateLimitEnabled\" $yes, \"rateLimitTimeWindow\" integer, \"rateLimitMax\" integer, \"requestCount\" integer, \"remaining\" integer, \"lastRequest\" $date, \"expiresAt\" $date, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL, \"permissions\" text, \"metadata\" text)",
+    ])?
+}
+
+/// Old tables next to our empty ones, and the clock in December 2026.
+fn fresh() -> () needs { sql.Db, std.sys.Clock.TestControl } fails { sql.Error } {
+    drop_all()?
+    let _ = oath.migrate()?
+    let _ = oath.orgs.migrate()?
+    let _ = oath.keys.migrate()?
+    old_tables()?
+    std.sys.Clock.TestControl.advance(std.time.millis(NOW_MS))
+}
+
+fn old_user(id: str, email: str, verified: bool = true) -> () needs { sql.Db } fails { sql.Error } {
+    let name = "Name of $id"
+    let _ = sql"INSERT INTO \"user\"(\"id\", \"name\", \"email\", \"emailVerified\", \"createdAt\", \"updatedAt\") VALUES($id, $name, $email, $verified, $THEN, $THEN)".exec()?
+}
+
+fn old_account(id: str, user: str, provider: str, account_id: str, password: Option<str>, at: str = THEN) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO \"account\"(\"id\", \"accountId\", \"providerId\", \"userId\", \"password\", \"createdAt\", \"updatedAt\") VALUES($id, $account_id, $provider, $user, $password, $at, $at)".exec()?
+}
+
+/// A user's password, as Better Auth keeps it.
+fn old_password(user: str, hash: str = OLD_HASH) -> () needs { sql.Db } fails { sql.Error } {
+    old_account("$user-password", user, "credential", user, .Some(hash.clone()))?
+}
+
+fn old_github(user: str, github: str, at: str = THEN) -> () needs { sql.Db } fails { sql.Error } {
+    old_account("$user-github-$github", user, "github", github, .None, at)?
+}
+
+fn old_organization(id: str, slug: str, name: str = "Acme") -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO \"organization\"(\"id\", \"name\", \"slug\", \"createdAt\") VALUES($id, $name, $slug, $THEN)".exec()?
+}
+
+fn old_member(id: str, organization: str, user: str, role: str, at: str = THEN) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO \"member\"(\"id\", \"organizationId\", \"userId\", \"role\", \"createdAt\") VALUES($id, $organization, $user, $role, $at)".exec()?
+}
+
+struct Ask {
+    id: str
+    organization: str = "org-acme"
+    email: str
+    role: Option<str> = .Some("member")
+    status: str = "pending"
+    expires: str = SOON
+    created: str = THEN
+    inviter: str = "ada"
+}
+
+fn old_invitation(a: Ask) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO \"invitation\"(\"id\", \"organizationId\", \"email\", \"role\", \"status\", \"expiresAt\", \"createdAt\", \"inviterId\") VALUES(${a.id}, ${a.organization}, ${a.email}, ${a.role}, ${a.status}, ${a.expires}, ${a.created}, ${a.inviter})".exec()?
+}
+
+struct Old {
+    id: str
+    /// The key itself. The table holds its hash, unless `stored` says otherwise.
+    key: str
+    stored: Option<str> = .None
+    owner: str = "ada"
+    config: str = "default"
+    name: Option<str> = .Some("ci")
+    enabled: bool = true
+    remaining: Option<i64> = .None
+    refill_interval: Option<i64> = .None
+    refill_amount: Option<i64> = .None
+    expires: Option<str> = .None
+    limited: bool = true
+    window: Option<i64> = .Some(86_400_000)
+    most: Option<i64> = .Some(10)
+    permissions: Option<str> = .None
+    metadata: Option<str> = .None
+    created: str = THEN
+    used: Option<str> = .None
+}
+
+/// Better Auth's hash of a key: SHA-256 as base64url without padding.
+fn old_hash(key: str) -> str {
+    let digest = std.crypto.sha256(key)
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+fn old_key(k: Old) -> () needs { sql.Db } fails { sql.Error } {
+    let stored = k.stored.clone() ?? old_hash(k.key)
+    let start = if k.key.len() > 6 { k.key[..6].clone() } else { k.key.clone() }
+    let _ = sql"INSERT INTO \"apikey\"(\"id\", \"configId\", \"name\", \"start\", \"referenceId\", \"key\", \"enabled\", \"remaining\", \"refillInterval\", \"refillAmount\", \"expiresAt\", \"rateLimitEnabled\", \"rateLimitTimeWindow\", \"rateLimitMax\", \"permissions\", \"metadata\", \"createdAt\", \"updatedAt\", \"lastRequest\") VALUES(${k.id}, ${k.config}, ${k.name}, $start, ${k.owner}, $stored, ${k.enabled}, ${k.remaining}, ${k.refill_interval}, ${k.refill_amount}, ${k.expires}, ${k.limited}, ${k.window}, ${k.most}, ${k.permissions}, ${k.metadata}, ${k.created}, ${k.created}, ${k.used})".exec()?
+}
+
+@derive(sql.Row)
+struct Line { line: str }
+
+fn lines(query: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for row in sql.frag(query).query_as<Line>()? {
+        out.push(row.line)
+        out.push("\n")
+    }
+    out
+}
+
+/// Every row of every table a move could touch, old and ours, as one text.
+fn snapshot() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for query in [
+        "SELECT id || '|' || email || '|' || CAST(updated_at AS TEXT) AS line FROM oath_users ORDER BY id",
+        "SELECT user_id || '|' || provider || '|' || subject || '|' || coalesce(password_hash, '') AS line FROM oath_accounts ORDER BY user_id, provider",
+        "SELECT id || '|' || slug || '|' || name AS line FROM oath_orgs ORDER BY id",
+        "SELECT organization_id || '|' || user_id || '|' || role AS line FROM oath_orgs_members ORDER BY organization_id, user_id",
+        "SELECT id || '|' || email || '|' || role AS line FROM oath_orgs_invitations ORDER BY id",
+        "SELECT id || '|' || token_hash || '|' || permissions AS line FROM oath_keys ORDER BY id",
+        "SELECT \"id\" || '|' || \"email\" || '|' || CAST(\"updatedAt\" AS TEXT) AS line FROM \"user\" ORDER BY \"id\"",
+        "SELECT \"id\" || '|' || coalesce(\"password\", '') AS line FROM \"account\" ORDER BY \"id\"",
+        "SELECT \"id\" || '|' || \"slug\" AS line FROM \"organization\" ORDER BY \"id\"",
+        "SELECT \"id\" || '|' || \"role\" AS line FROM \"member\" ORDER BY \"id\"",
+        "SELECT \"id\" || '|' || \"status\" AS line FROM \"invitation\" ORDER BY \"id\"",
+        "SELECT \"id\" || '|' || \"key\" AS line FROM \"apikey\" ORDER BY \"id\"",
+    ] {
+        out.push(lines(query)?)
+        out.push("--\n")
+    }
+    out
+}
+
+/// The report's `left` as lines of text, in order of what, id and why, so tests read as lists.
+fn left(report: Report) -> str {
+    let all: Vec<str> = []
+    for one in report.left { all.push("${one.what} ${one.id} ${one.why}".replace("What.", "").replace("Why.", "")) }
+    std.Vec.sort_by_key(mut all, |line| line.clone())
+    let out = ""
+    for line in all {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+fn of(move all: Vec<str>) -> str {
+    std.Vec.sort_by_key(mut all, |line| line.clone())
+    let out = ""
+    for line in all {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+fn tally_text(t: Tally) -> str { "${t.moved}+${t.there}" }
+
+/// The numbers of a report: users, passwords, GitHub, organizations, members, invitations, keys,
+/// each as moved+there.
+fn counts(r: Report) -> str {
+    "${tally_text(r.users)} ${tally_text(r.passwords)} ${tally_text(r.github)} ${tally_text(r.organizations)} ${tally_text(r.members)} ${tally_text(r.invitations)} ${tally_text(r.keys)}"
+}
+
+/// [[check]] first, which must change nothing, then [[run]], which must say the same.
+fn check_then_move(from: Source) -> Report
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, oath.Error, sql.Error }
+{
+    let before = snapshot()?
+    let looked = check(from.clone())?
+    assert snapshot()? == before
+    let moved = run(from)?
+    assert counts(looked) == counts(moved)
+    assert left(looked) == left(moved)
+    assert looked == moved
+    moved
+}

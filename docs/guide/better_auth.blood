@@ -1,0 +1,89 @@
+/// The code of the guide "Move from Better Auth": where the old tables are, the program that moves
+/// them, and a handler for clients that send their key as they did.
+namespace guide
+
+// #region source
+/// The app's keys after the move. Better Auth's key is its prefix, then 64 letters, with nothing
+/// between. `notes_` is what this app had set as `defaultPrefix`.
+fn moved_key_settings() -> oath.keys.Settings {
+    oath.keys.Settings {
+        prefix: "notes"
+        moved: [oath.keys.Moved { prefix: "notes_", chars: 64 }]
+    }
+}
+
+/// Better Auth's tables. Leave out what your app doesn't have.
+fn better_auth_source() -> oath.better_auth.Source {
+    oath.better_auth.Source {
+        // The columns of the admin and two-factor plugins.
+        user: oath.better_auth.UserTable {
+            banned: .Some("banned")
+            ban_expires: .Some("banExpires")
+            two_factor_enabled: .Some("twoFactorEnabled")
+        }
+        // The organization plugin.
+        organization: .Some(oath.better_auth.OrganizationTable {})
+        member: .Some(oath.better_auth.MemberTable {})
+        invitation: .Some(oath.better_auth.InvitationTable {})
+        // A role of yours that we don't have, and which of ours it becomes.
+        roles: [oath.better_auth.Role { from: "editor", to: "member" }]
+        // The API key plugin.
+        apikey: .Some(oath.better_auth.ApiKeyTable {})
+        key_settings: .Some(moved_key_settings())
+        // The configs whose keys belong to organizations.
+        key_configs: [oath.better_auth.KeyConfig { config_id: "org-keys", owners: .Organizations }]
+    }
+}
+// #endregion
+
+// #region move
+/// Says what the move would do, or does it with `write`.
+fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { sql.Error, oath.Error, oath.better_auth.Error }
+{
+    // Our tables, next to Better Auth's. Theirs stay as they are.
+    let _ = oath.migrate()?
+    let _ = oath.orgs.migrate()?
+    let _ = oath.keys.migrate()?
+    let report = if write { oath.better_auth.run(from)? } else { oath.better_auth.check(from)? }
+    for part in [
+        ("users", report.users), ("passwords", report.passwords), ("GitHub accounts", report.github)
+        ("organizations", report.organizations), ("members", report.members), ("invitations", report.invitations)
+        ("API keys", report.keys)
+    ] {
+        std.sys.Stdio.eprintln("${part.0}: ${part.1.moved} to move or moved, ${part.1.there} there already")
+    }
+    std.sys.Stdio.eprintln("left behind: ${report.left_count}")
+    for left in report.left { std.sys.Stdio.eprintln("${left.what} ${left.id}: ${left.why}") }
+}
+// #endregion
+
+// #region program
+/// The whole program. It moves only when `MOVE` is `yes`.
+fn better_auth_program() -> ()
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    fails { sql.Error, oath.Error, oath.better_auth.Error }
+{
+    let pool = sql.pg.Pool.open_url(std.sys.Env.var("PG_URL") ?? "")?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        better_auth_run(better_auth_source(), std.sys.Env.var("MOVE") == .Some("yes"))?
+    }
+}
+// #endregion
+
+// #region api_key_header
+/// Better Auth's clients send a key in `x-api-key`. Ours is `Authorization: Bearer`, so read the old
+/// header for as long as they use it.
+fn moved_client_key(req: http.Request) -> http.Response needs { oath.keys.Keys } fails { sql.Error } {
+    let key = req.header("x-api-key") ?? ""
+    let info = try { oath.keys.Keys.check(key)? } catch {
+        oath.keys.Refusal.RateLimited { retry_after_seconds } => return http.Response.status(429).with_header("Retry-After", "$retry_after_seconds"),
+        oath.keys.Refusal.Unknown => return http.Response.status(401),
+        oath.keys.Refusal.Expired => return http.Response.status(401),
+        _ => ?,
+    }
+    http.Response.json(200, info)
+}
+// #endregion

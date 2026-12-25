@@ -28,10 +28,13 @@ pub struct Settings {
     pub keys_per_owner: u64 = 100
     /// For a key made without a limit of its own.
     pub default_limit: Limit = Limit { requests: 600, window_ms: 60_000 }
+    /// Shapes of keys that another system made and that go on working after a move, such as with
+    /// `oath.better_auth`. At most 16. New keys never have them.
+    pub moved: Vec<Moved> = []
 }
 
 @derive(Copy, Eq, Show)
-pub enum SettingsError { Prefix, LongestLife, KeysPerOwner, DefaultLimit }
+pub enum SettingsError { Prefix, LongestLife, KeysPerOwner, DefaultLimit, Moved }
 
 pub fn Settings.check(s: Settings) fails { SettingsError } {
     if !prefix_ok(s.prefix) { fail .Prefix }
@@ -40,6 +43,10 @@ pub fn Settings.check(s: Settings) fails { SettingsError } {
     }
     if s.keys_per_owner < 1 || s.keys_per_owner > 1_000 { fail .KeysPerOwner }
     if !limit_ok(s.default_limit) { fail .DefaultLimit }
+    if s.moved.len() > MOST_MOVED_SHAPES { fail .Moved }
+    for shape in s.moved {
+        if !moved_ok(shape) { fail .Moved }
+    }
 }
 
 /// Who a key belongs to, such as `user` and the user's id. Both are the app's own words.
@@ -272,7 +279,7 @@ pub layer Keys.With(settings: Settings): Keys
 
     fn check(key: str) -> Key fails { Refusal, sql.Error } {
         // Nothing else reaches the database.
-        if !shaped(key, settings.prefix) { fail Refusal.Unknown }
+        if !shaped(key, settings.prefix) && !moved_shaped(key, settings.moved) { fail Refusal.Unknown }
         let found = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE token_hash = ${oath.token.hash_hex(key)}".query_opt<KeyRow>()?
         let .Some(found) = found else { fail Refusal.Unknown }
         let now = now_ms()

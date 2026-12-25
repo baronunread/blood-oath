@@ -1,0 +1,205 @@
+/// API keys. Better Auth keeps the SHA-256 of the whole key as base64url without padding, and we
+/// keep the same hash as hex, so a key goes on working.
+///
+/// A key of 1.7 has no `_` of ours: it is `prefix` and then 64 letters, unless the app chose
+/// otherwise. That shape has to be in `oath.keys.Settings.moved`. Better Auth reads keys from
+/// `x-api-key` by default and `oath.keys.http` reads none, so an app that keeps that header hands it
+/// to `oath.keys.Keys.check` itself.
+namespace oath.better_auth
+
+/// Who made an organization's key is not in the table.
+priv const MAKER: str = "better-auth"
+
+@derive(sql.Row)
+priv struct OldKey {
+    id: str
+    config_id: Option<str>
+    name: Option<str>
+    start: Option<str>
+    reference_id: Option<str>
+    stored_key: Option<str>
+    enabled: Option<str>
+    expires: Option<str>
+    remaining: Option<str>
+    refill_interval: Option<str>
+    refill_amount: Option<str>
+    limited: Option<str>
+    window_ms: Option<str>
+    most: Option<str>
+    permissions: Option<str>
+    metadata: Option<str>
+    created: Option<str>
+    updated: Option<str>
+    used: Option<str>
+}
+
+priv fn keys_after(t: ApiKeyTable, last: Option<str>) -> Vec<OldKey> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.config_id, d)} AS config_id, ${text_of(t.name, d)} AS name, ${text_of(t.start, d)} AS start, CAST(t.${sql.ident(t.reference_id)} AS TEXT) AS reference_id, ${text_of(t.key, d)} AS stored_key, ${text_of(t.enabled, d)} AS enabled, ${text_of(t.expires_at, d)} AS expires, ${text_of(t.remaining, d)} AS remaining, ${text_of(t.refill_interval, d)} AS refill_interval, ${text_of(t.refill_amount, d)} AS refill_amount, ${text_of(t.rate_limit_enabled, d)} AS limited, ${text_of(t.rate_limit_time_window, d)} AS window_ms, ${text_of(t.rate_limit_max, d)} AS most, ${text_of(t.permissions, d)} AS permissions, ${text_of(t.metadata, d)} AS metadata, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${text_of(t.last_request, d)} AS used FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldKey>()?
+}
+
+/// Our hex for Better Auth's base64url of a SHA-256.
+priv fn hex_of(stored: str) -> Option<str> {
+    let bytes: Vec<u8> = match (try std.enc.base64_decode_vec_with(stored, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)) {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    if bytes.len() != 32 { return .None }
+    .Some(std.enc.hex_str(bytes.view_of()))
+}
+
+/// `{"posts":["read"]}` as `posts:read`. `None` when it is something else.
+priv fn permissions_of(text: Option<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let .Some(json) = text else { return .Some(out) }
+    if json == "" || json == "null" { return .Some(out) }
+    let value: std.json.Value = match (try std.json.Value.parse(json)) { .Ok(found) => found, .Err(_) => return .None }
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let actions = values.get(i)
+                if !actions.is_array() { return .None }
+                for j in 0..actions.len() {
+                    let .Some(action) = actions.at_view(j) else { return .None }
+                    let .Some(word) = action.as_str() else { return .None }
+                    out.push("${keys.get(i)}:$word")
+                }
+            }
+        }
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// The metadata as JSON text. Older versions wrote it as JSON inside a JSON string, and a key made
+/// without any has the word `null`.
+priv fn data_of(text: Option<str>) -> Option<str> {
+    let .Some(json) = text else { return .None }
+    if json == "" || json == "null" { return .None }
+    let value: std.json.Value = match (try std.json.Value.parse(json)) { .Ok(found) => found, .Err(_) => return .Some(json.clone()) }
+    if value.as_str() is .Some(inner) {
+        if (try std.json.Value.parse(inner)) is .Ok(found) {
+            if found.is_object() { return .Some(inner.clone()) }
+        }
+    }
+    .Some(json.clone())
+}
+
+/// The key's own limit while it is on. `oath.keys` gives the app's default for `None`.
+priv fn limit_of(row: OldKey) -> Option<oath.keys.Limit> {
+    if flag(row.limited ?? "true") == .Some(false) { return .None }
+    let .Some(most) = number(row.most ?? "") else { return .None }
+    let .Some(window) = number(row.window_ms ?? "") else { return .None }
+    .Some(oath.keys.Limit { requests: most, window_ms: window })
+}
+
+priv fn owners_of(from: Source, config_id: Option<str>) -> Option<Owners> {
+    let id = config_id ?? "default"
+    for config in from.key_configs {
+        if config.config_id == id { return .Some(config.owners) }
+    }
+    if id == "default" { .Some(.Users) } else { .None }
+}
+
+priv fn moved_key(from: Source, row: OldKey) -> oath.keys.MovedKey {
+    let users = owners_of(from, row.config_id) != .Some(.Organizations)
+    let owner = row.reference_id.clone() ?? ""
+    oath.keys.MovedKey {
+        id: row.id.clone()
+        owner: oath.keys.Owner { kind: if users { "user" } else { "organization" }, id: owner.clone() }
+        name: row.name.clone() ?? ""
+        hash: hex_of(row.stored_key.clone() ?? "") ?? ""
+        start: row.start.clone() ?? ""
+        permissions: permissions_of(row.permissions) ?? []
+        data: data_of(row.metadata)
+        limit: limit_of(row)
+        ends_at: time_of(row.expires)
+        created_by: if users { owner } else { MAKER.clone() }
+        created_at: time_of(row.created) ?? 0
+        updated_at: time_of(row.updated) ?? 0
+        last_used_at: time_of(row.used)
+    }
+}
+
+/// Why a key stays behind, apart from what `oath.keys` refuses.
+priv fn why_key_left(run: Run, from: Source, row: OldKey, key: oath.keys.MovedKey) -> Option<Why> {
+    if owners_of(from, row.config_id) is .None { return .Some(.UnknownConfig) }
+    if row.enabled is .Some(on) {
+        if flag(on) != .Some(true) { return .Some(.Disabled) }
+    }
+    if row.remaining is .Some(_) || row.refill_interval is .Some(_) || row.refill_amount is .Some(_) { return .Some(.Counted) }
+    let there = if key.owner.kind == "user" { run.present.contains_str(key.owner.id) } else { run.organizations.contains_str(key.owner.id) }
+    if !there { return .Some(.OwnerNotMoved) }
+    let bad_end = row.expires is .Some(_) && key.ends_at is .None
+    let bad_use = row.used is .Some(_) && key.last_used_at is .None
+    if time_of(row.created) is .None || time_of(row.updated) is .None || bad_end || bad_use { return .Some(.BadTime) }
+    if key.hash.is_empty() { return .Some(.BadHash) }
+    if permissions_of(row.permissions) is .None { return .Some(.BadPermissions) }
+    .None
+}
+
+priv fn why_key(problem: oath.keys.MoveProblem) -> Why {
+    match problem {
+        .BadId => .BadId,
+        .BadOwner => .OwnerNotMoved,
+        .BadPermissions => .BadPermissions,
+        .BadData => .BadData,
+        .BadHash => .BadHash,
+        .Duplicate => .Duplicate,
+        .Expired => .Expired,
+    }
+}
+
+priv fn move_keys(mut run: Run, from: Source, table: ApiKeyTable, settings: oath.keys.Settings) -> ()
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let last: Option<str> = .None
+    loop {
+        let page = keys_after(table, last)?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        let keys: Vec<oath.keys.MovedKey> = []
+        for row in page { keys.push(moved_key(from, row)) }
+        let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<oath.Move<oath.keys.MoveProblem>> {
+            let out: Vec<oath.Move<oath.keys.MoveProblem>> = []
+            for key in keys { out.push(oath.keys.add_moved(mut tx, key, settings, false)?) }
+            out
+        })?
+        // What the page is going to write. The others are done with.
+        let adding: Vec<oath.keys.MovedKey> = []
+        for i in 0..page.len() {
+            let result = looked[i]
+            if result == .There {
+                run.report.keys.there += 1
+                continue
+            }
+            let why: Option<Why> = if result == .Refused(.BadId) { .Some(.BadId) } else { why_key_left(run, from, page[i], keys[i]) }
+            if why is .Some(reason) {
+                leave(mut run.report, .Key, page[i].id, reason)
+                continue
+            }
+            if result is .Refused(problem) {
+                leave(mut run.report, .Key, page[i].id, why_key(problem))
+                continue
+            }
+            if run.hashes.contains_str(keys[i].hash) {
+                leave(mut run.report, .Key, page[i].id, .Duplicate)
+                continue
+            }
+            let _ = run.hashes.insert(keys[i].hash.clone(), true)
+            adding.push(keys[i].clone())
+        }
+        if !run.write {
+            run.report.keys.moved += adding.len()
+            continue
+        }
+        let moved = sql.tx_write(|mut tx: sql.Tx| -> Vec<oath.Move<oath.keys.MoveProblem>> {
+            let out: Vec<oath.Move<oath.keys.MoveProblem>> = []
+            for key in adding { out.push(oath.keys.add_moved(mut tx, key, settings)?) }
+            out
+        })?
+        for i in 0..adding.len() {
+            if tally(mut run.report.keys, moved[i]) is .Some(problem) { leave(mut run.report, .Key, adding[i].id, why_key(problem)) }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+/// Every API key that stays behind, and why. Runs on any database.
+namespace oath.better_auth
+
+const LONG_KEY_ID: str = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+
+/// A key of 64 letters that ends in `end`.
+priv fn made(end: str) -> str { "${LETTERS[..64 - end.len()]}$end" }
+
+/// JSON longer than `oath.keys` keeps.
+priv fn much() -> str {
+    let out = "{\"a\":\""
+    for _ in 0..500 { out.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+    out.push("\"}")
+    out
+}
+
+fn messy_keys() -> () needs { sql.Db } fails { sql.Error } {
+    old_user("ada", "ada@x.example")?
+    old_user("dan", "dan@x.example", false)?
+    old_organization("org-acme", "acme")?
+    old_member("m-ada", "org-acme", "ada", "owner")?
+    old_organization("org-bad", "No Such")?
+    old_member("m-bad", "org-bad", "ada", "owner")?
+    let taken = oath.token.hash_hex(made("ours"))
+    let _ = sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, limit_requests, limit_window_ms, created_by, created_at, updated_at) VALUES('ours', 'user', 'ada', 'ours', $taken, '', '', 1, 1000, 'ada', 1, 1)".exec()?
+
+    old_key(Old { id: "k-ok", key: made("ok") })?
+    old_key(Old { id: LONG_KEY_ID, key: made("long") })?
+    old_key(Old { id: "k-off", key: made("off"), enabled: false })?
+    old_key(Old { id: "k-past", key: made("past"), expires: .Some(LATER.clone()) })?
+    old_key(Old { id: "k-uses", key: made("uses"), remaining: .Some(5) })?
+    old_key(Old { id: "k-refill", key: made("refill"), refill_interval: .Some(1_000), refill_amount: .Some(1) })?
+    old_key(Old { id: "k-dan", key: made("dan"), owner: "dan" })?
+    old_key(Old { id: "k-org", key: made("org"), config: "team", owner: "org-bad" })?
+    // A config the app didn't name could be anybody's.
+    old_key(Old { id: "k-config", key: made("config"), config: "other", owner: "org-acme" })?
+    old_key(Old { id: "k-shape", key: made("shape"), permissions: .Some("{\"posts\":\"read\"}") })?
+    old_key(Old { id: "k-words", key: made("words"), permissions: .Some("{\"posts\":[\"read all\"]}") })?
+    old_key(Old { id: "k-data", key: made("data"), metadata: .Some(much()) })?
+    old_key(Old { id: "k-plain", key: made("plain"), stored: .Some(made("plain")) })?
+    old_key(Old { id: "k-ours", key: made("ours") })?
+    old_key(Old { id: "k-same-1", key: made("same") })?
+    old_key(Old { id: "k-same-2", key: made("same") })?
+    old_key(Old { id: "k-time", key: made("time"), created: "infinity" })?
+    old_key(Old { id: "k-end", key: made("end"), expires: .Some("infinity") })?
+    old_key(Old { id: "k-used", key: made("used"), used: .Some("infinity") })?
+    old_key(Old { id: "k-bare", key: made("bare"), name: .None, metadata: .Some("null"), limited: false, expires: .Some(SOON.clone()) })?
+    old_key(Old { id: "k-twice", key: made("twice"), metadata: .Some("\"{\\\"a\\\":1}\""), permissions: .Some("{}"), window: .Some(1), used: .Some(LATER.clone()) })?
+    old_key(Old { id: "k-team", key: made("team"), config: "team", owner: "org-acme", most: .None, metadata: .Some("\"words\"") })?
+}
+
+fn expected_keys_left() -> str {
+    of([
+        "User dan Unconfirmed",
+        "Organization org-bad BadSlug",
+        "Key ${LONG_KEY_ID[..64]} BadId",
+        "Key k-off Disabled",
+        "Key k-past Expired",
+        "Key k-uses Counted",
+        "Key k-refill Counted",
+        "Key k-dan OwnerNotMoved",
+        "Key k-org OwnerNotMoved",
+        "Key k-config UnknownConfig",
+        "Key k-shape BadPermissions",
+        "Key k-words BadPermissions",
+        "Key k-data BadData",
+        "Key k-plain BadHash",
+        "Key k-ours Duplicate",
+        "Key k-same-2 Duplicate",
+        "Key k-time BadTime",
+        "Key k-end BadTime",
+        "Key k-used BadTime",
+    ])
+}
+
+@derive(sql.Row)
+struct Stored {
+    name: str
+    data: Option<str>
+    permissions: str
+    limit_requests: i64
+    limit_window_ms: i64
+    ends_at: Option<i64>
+    last_used_at: Option<i64>
+}
+
+priv fn stored(id: str) -> Stored needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, data, permissions, limit_requests, limit_window_ms, ends_at, last_used_at FROM oath_keys WHERE id = $id".query_as<Stored>()?[0].clone()
+}
+
+fn keys_left() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    messy_keys()?
+    let report = check_then_move(everything_of())?
+    assert left(report) == expected_keys_left()
+    // ok, same-1, bare, twice and team.
+    assert counts(report) == "1+0 0+0 0+0 1+0 1+0 0+0 5+0"
+
+    let bare = stored("k-bare")?
+    assert (bare.name, bare.data, bare.permissions) == ("API key", .None, "")
+    assert (bare.limit_requests, bare.limit_window_ms) == (600, 60_000)
+    assert bare.ends_at == .Some(1_798_761_600_000)
+    let twice = stored("k-twice")?
+    assert twice.data == .Some("{\"a\":1}")
+    // A limit we don't take.
+    assert (twice.limit_requests, twice.limit_window_ms) == (600, 60_000)
+    assert twice.last_used_at == .Some(1_706_832_000_000)
+    let team = stored("k-team")?
+    assert team.data == .Some("\"words\"")
+    assert (team.limit_requests, team.limit_window_ms) == (600, 60_000)
+    assert stored("k-ok")?.limit_requests == 10
+}
