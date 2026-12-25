@@ -1,0 +1,66 @@
+/// What the database holds about a visitor, read from the real tables, and how it is wiped.
+namespace demo
+
+@derive(std.Json)
+struct Kept { what: str, value: str }
+
+@derive(sql.Row)
+priv struct UserRow { id: str, email: str }
+@derive(sql.Row)
+priv struct TextRow { value: str }
+
+/// The start of something long, as it is stored.
+priv fn start(value: str, most: u64 = 44) -> str {
+    let end = most
+    if value.len() <= end { return value.clone() }
+    while end > 0 && !value.is_char_boundary(end) { end -= 1 }
+    "${value[..end]}…"
+}
+
+priv fn user_with(address: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, email FROM oath_users WHERE email = $address".query_opt<UserRow>()?
+}
+
+/// Everything that names these addresses or belongs to their accounts. Left out: the limits, which are
+/// kept under hashes, and what a request in progress needs for a few minutes.
+fn kept_about(addresses: [str]) -> Vec<Kept> needs { sql.Db } fails { sql.Error } {
+    let found = Vec.new<Kept>()
+    for address in addresses {
+        collect(mut found, "link", "sha-256 ", sql"SELECT token_hash AS value FROM oath_challenges WHERE email = $address ORDER BY created_at LIMIT 5")?
+        let .Some(user) = user_with(address)? else { continue }
+        found.push(Kept { what: "address", value: user.email.clone() })
+        collect(mut found, "password", "", sql"SELECT password_hash AS value FROM oath_accounts WHERE user_id = ${user.id} AND password_hash IS NOT NULL")?
+        collect(mut found, "session", "sha-256 ", sql"SELECT token_hash AS value FROM oath_sessions WHERE user_id = ${user.id} ORDER BY created_at LIMIT 5")?
+        collect(mut found, "browser", "", sql"SELECT DISTINCT user_agent AS value FROM oath_sessions WHERE user_id = ${user.id} AND user_agent IS NOT NULL LIMIT 5")?
+        collect(mut found, "passkey", "public key ", sql"SELECT public_key AS value FROM oath_passkeys WHERE user_id = ${user.id} ORDER BY created_at LIMIT 5")?
+        collect(mut found, "two-factor", "encrypted ", sql"SELECT sealed AS value FROM oath_twofactor_secrets WHERE user_id = ${user.id}")?
+        collect(mut found, "recovery codes", "sha-256 ", sql"SELECT hash AS value FROM oath_twofactor_codes WHERE user_id = ${user.id} LIMIT 1")?
+        collect(mut found, "API key", "sha-256 ", sql"SELECT token_hash AS value FROM oath_keys WHERE owner_kind = 'user' AND owner_id = ${user.id} ORDER BY created_at LIMIT 5")?
+        collect(mut found, "organization", "", sql"SELECT o.name AS value FROM oath_orgs o JOIN oath_orgs_members m ON m.organization_id = o.id WHERE m.user_id = ${user.id} ORDER BY o.created_at LIMIT 5")?
+    }
+    found
+}
+
+priv fn collect(mut to: Vec<Kept>, what: str, before: str, query: sql.Query) -> () needs { sql.Db } fails { sql.Error } {
+    for row in query.query_as<TextRow>()? { to.push(Kept { what: what.clone(), value: "$before${start(row.value)}" }) }
+}
+
+/// Deletes the accounts of these addresses with everything of theirs. An app would never do this
+/// without asking for the password. Here the addresses belong to the demo, and the visitor's cookie
+/// says which are theirs. Organizations they own go too, whoever else is in them.
+fn wipe(addresses: [str]) -> () needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for address in addresses {
+            let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE email = $address")?
+            let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE email = $address")?
+            let .Some(id) = tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE email = $address")? else { continue }
+            let owned = sql"SELECT organization_id FROM oath_orgs_members WHERE user_id = $id AND role = 'owner'"
+            let _ = tx.exec(sql"DELETE FROM oath_keys WHERE owner_kind = 'user' AND owner_id = $id")?
+            let _ = tx.exec(sql"DELETE FROM oath_keys WHERE owner_kind = 'organization' AND owner_id IN (${owned.clone()})")?
+            let _ = tx.exec(sql"DELETE FROM oath_orgs WHERE id IN ($owned)")?
+            let _ = tx.exec(sql"DELETE FROM oath_orgs_members WHERE user_id = $id")?
+            let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = $id")?
+            let _ = tx.exec(sql"DELETE FROM oath_users WHERE id = $id")?
+        }
+    })?
+}

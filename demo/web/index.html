@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0808">
+<title>Blood Oath demo</title>
+<meta name="description" content="Try passwords, passkeys and codes on a real server, as somebody we made up.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+
+<div class="page">
+<header class="top">
+  <span class="brand">
+    <svg width="20" height="20" viewBox="4 4 24 25" fill="none" stroke="#d3132f" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M16 27v-9.5"/><path d="M11.5 25.5v-8a4.5 4.5 0 0 1 9 0v8"/><path d="M7 21.5v-4.5a9 9 0 0 1 18 0v4.5"/><path d="M8.5 8.5a11.5 11.5 0 0 1 15 0"/></svg>
+    Blood Oath demo
+  </span>
+  <span class="wipe">Everything is wiped in <b id="clock">--:--:--</b></span>
+</header>
+<div class="vein" aria-hidden="true"><i id="vein"></i></div>
+
+<main>
+<div class="hero">
+  <h1>Swear in. Be forgotten.</h1>
+  <p>Try passwords, passkeys and codes on a real server, as somebody we made up. Your letters land on this page, and everything is wiped each night.</p>
+</div>
+<noscript><p class="noscript">This demo needs JavaScript.</p></noscript>
+
+<div class="two">
+<section aria-label="The app">
+  <p class="cap">The app</p>
+  <div class="who" id="who" hidden>
+    <label for="person">Acting as</label>
+    <select id="person"></select>
+  </div>
+
+  <form id="out" hidden>
+    <h2 class="t" id="out-title">Sign up</h2>
+    <p class="sub" id="out-sub">We made these up for you.</p>
+    <label class="f" for="address">Address</label>
+    <input id="address" name="address" type="text" autocomplete="username webauthn" readonly>
+    <label class="f" for="password">Password</label>
+    <input id="password" name="password" type="text" autocomplete="new-password" spellcheck="false" autocapitalize="off" required minlength="8" maxlength="128">
+    <p class="hint">Don't use a password of your own.</p>
+    <div class="row">
+      <button class="b m" id="up">Sign up</button>
+      <button type="button" class="b l" id="else">Someone else</button>
+    </div>
+    <div class="more" id="more" hidden>
+      <button type="button" class="text" id="use-passkey">Sign in with a passkey</button>
+      <button type="button" class="text" id="forgot">Forgot your password?</button>
+    </div>
+  </form>
+
+  <form id="link" hidden>
+    <h2 class="t" id="link-title"></h2>
+    <p class="sub" id="link-sub"></p>
+    <div id="link-field">
+      <label class="f" for="link-password" id="link-label">Password</label>
+      <input id="link-password" name="password" type="text" spellcheck="false" autocapitalize="off" minlength="8" maxlength="128">
+    </div>
+    <div class="row">
+      <button class="b m" id="link-go"></button>
+      <button type="button" class="b l" id="link-cancel">Not now</button>
+    </div>
+  </form>
+
+  <form id="second" hidden>
+    <h2 class="t">One more step</h2>
+    <p class="sub">Two-factor is on for this account.</p>
+    <div id="second-typed">
+      <label class="f" for="second-kind">With</label>
+      <select id="second-kind" name="kind"></select>
+      <label class="f" for="second-answer">Code</label>
+      <input id="second-answer" name="answer" type="text" autocomplete="one-time-code" spellcheck="false" autocapitalize="off" required>
+    </div>
+    <div class="row">
+      <button class="b m" id="second-go">Continue</button>
+      <button type="button" class="b" id="second-passkey" hidden>Use a passkey</button>
+      <button type="button" class="b l" id="second-cancel">Back</button>
+    </div>
+  </form>
+
+  <div id="in" hidden>
+    <h2 class="t" id="hi" tabindex="-1"></h2>
+    <p class="sub">You are signed in.</p>
+    <div class="tabs" role="tablist" aria-label="Your account">
+      <button type="button" role="tab" id="tab-passkeys" aria-controls="panel-passkeys" aria-selected="true">Passkeys</button>
+      <button type="button" role="tab" id="tab-two-factor" aria-controls="panel-two-factor" aria-selected="false" tabindex="-1">2FA</button>
+      <button type="button" role="tab" id="tab-sessions" aria-controls="panel-sessions" aria-selected="false" tabindex="-1">Sessions</button>
+      <button type="button" role="tab" id="tab-keys" aria-controls="panel-keys" aria-selected="false" tabindex="-1">API keys</button>
+      <button type="button" role="tab" id="tab-orgs" aria-controls="panel-orgs" aria-selected="false" tabindex="-1">Orgs</button>
+      <button type="button" role="tab" id="tab-account" aria-controls="panel-account" aria-selected="false" tabindex="-1">Account</button>
+    </div>
+    <form id="again" hidden>
+      <p class="sub">This one asks for your second step again.</p>
+      <label class="f" for="again-kind">With</label>
+      <select id="again-kind" name="kind"><option value="code">Code from your app</option><option value="recovery">Recovery code</option></select>
+      <label class="f" for="again-answer">Code</label>
+      <input id="again-answer" name="answer" type="text" autocomplete="one-time-code" spellcheck="false" autocapitalize="off" required>
+      <div class="row">
+        <button class="b m">Continue</button>
+        <button type="button" class="b" id="again-passkey" hidden>Use a passkey</button>
+      </div>
+    </form>
+    <div class="panel" role="tabpanel" id="panel-passkeys" aria-labelledby="tab-passkeys" tabindex="-1"></div>
+    <div class="panel" role="tabpanel" id="panel-two-factor" aria-labelledby="tab-two-factor" tabindex="-1" hidden></div>
+    <div class="panel" role="tabpanel" id="panel-sessions" aria-labelledby="tab-sessions" tabindex="-1" hidden></div>
+    <div class="panel" role="tabpanel" id="panel-keys" aria-labelledby="tab-keys" tabindex="-1" hidden></div>
+    <div class="panel" role="tabpanel" id="panel-orgs" aria-labelledby="tab-orgs" tabindex="-1" hidden></div>
+    <div class="panel" role="tabpanel" id="panel-account" aria-labelledby="tab-account" tabindex="-1" hidden></div>
+    <div class="row"><button type="button" class="b" id="bye">Sign out</button></div>
+  </div>
+
+  <p class="say" id="say" role="status"></p>
+</section>
+
+<section aria-label="Your letters">
+  <p class="cap">Your letters</p>
+  <div class="letters" id="letters"><p class="empty">None yet. Sign up and one arrives.</p></div>
+</section>
+</div>
+
+<section class="led" aria-labelledby="led-title">
+  <h2 id="led-title">What the server keeps</h2>
+  <p>“Yours” is what you have. “Kept” is all that a stolen database would show.</p>
+  <dl class="rows" id="rows"><div><dt>nothing</dt></div></dl>
+</section>
+</main>
+
+<footer class="foot">
+  <a href="/privacy">Privacy</a>
+  <a href="/terms">Terms</a>
+  <a href="https://github.com/baronunread/blood-oath/tree/main/demo">Source</a>
+  <button type="button" id="now">Wipe me now</button>
+</footer>
+</div>
+
+<!-- The two halves of a wax seal, for every letter. -->
+<svg class="defs" width="0" height="0" aria-hidden="true">
+  <defs>
+    <clipPath id="seal-left"><path d="M0 0H27L23 14L30 25L22 36L27 52H0Z"/></clipPath>
+    <clipPath id="seal-right"><path d="M52 0H27L23 14L30 25L22 36L27 52H52Z"/></clipPath>
+    <g id="wax">
+      <path d="M26 3C34 2 39 6 43 11C49 15 48 21 49 27C50 34 45 38 41 43C36 49 30 48 24 49C16 50 12 45 8 40C3 36 4 30 3 24C2 17 7 13 11 9C15 4 20 4 26 3Z" fill="#b30f28"/>
+      <circle cx="26" cy="26" r="16.5" fill="#cf1531"/>
+      <g fill="none" stroke="#7d0b1e" stroke-width="2" stroke-linecap="round" transform="translate(10.5 10) scale(.97)"><path d="M16 27v-9.5"/><path d="M11.5 25.5v-8a4.5 4.5 0 0 1 9 0v8"/><path d="M7 21.5v-4.5a9 9 0 0 1 18 0v4.5"/><path d="M8.5 8.5a11.5 11.5 0 0 1 15 0"/></g>
+    </g>
+  </defs>
+</svg>
+<template id="seal"><svg class="seal" viewBox="0 0 52 52" aria-hidden="true"><g class="a"><g clip-path="url(#seal-left)"><use href="#wax"/></g></g><g class="z"><g clip-path="url(#seal-right)"><use href="#wax"/></g></g></svg></template>
+
+<script type="module" src="/app.js"></script>
+</html>

@@ -1,0 +1,143 @@
+/// Who is trying the demo. Nobody types an address: the demo makes them up, takes no others, and shows
+/// the letters to the browser it made them for. All of this is in memory and gone after a restart.
+namespace demo
+
+const DOMAIN: str = "demo.blood-oath.dev"
+const MOST_VISITORS: u64 = 2_000
+const MOST_ADDRESSES: u64 = 6
+const MOST_LETTERS: u64 = 20
+/// Addresses that one home or server may ask for until the next restart.
+const MOST_FROM_ONE_PLACE: u64 = 60
+
+priv fn how() -> Vec<str> { [
+    "quiet", "pale", "old", "small", "wild", "silent", "crooked", "gentle", "hollow", "lucky", "lonely", "patient"
+    "restless", "rusty", "sleepy", "stubborn", "velvet", "wandering", "winter", "crimson", "drowsy", "honest", "merry", "nimble"
+] }
+priv fn who() -> Vec<str> { [
+    "raven", "heron", "wolf", "lantern", "moth", "badger", "candle", "comet", "crow", "fox", "hare", "ivy"
+    "lynx", "magpie", "marten", "nettle", "otter", "owl", "sparrow", "stag", "thistle", "toad", "viper", "willow"
+] }
+/// Without letters and digits that look alike.
+priv const TAIL: str = "abcdefghjkmnpqrstuvwxyz23456789"
+
+@derive(std.Json)
+struct Letter { id: u64, to: str, subject: str, text: str, link: Option<str>, at: i64 }
+
+struct Visitor {
+    addresses: Vec<str>
+    /// The oldest first.
+    letters: Vec<Letter>
+}
+
+@derive(Copy, Eq, Show)
+enum Refused { Enough, Full, Unlucky }
+
+shareable service Visitors {
+    fn find(secret: str) -> Option<Visitor>
+    /// Makes up an address for whoever holds this secret. `from` is where the request comes from.
+    fn invent(secret: str, from: str) -> str fails { Refused }
+    fn made(address: str) -> bool
+    /// Forgets the visitor and answers the addresses that were theirs.
+    fn forget(secret: str) -> Vec<str>
+}
+
+struct Everybody {
+    /// By the hash of their secret.
+    visitors: std.SecureMap<str, Visitor>
+    /// Whose an address is.
+    owners: std.SecureMap<str, str>
+    /// How many addresses each place asked for, by a hash that is worth nothing after a restart.
+    places: std.SecureMap<str, u64>
+    salt: str
+    letters: u64
+}
+
+/// `quiet-raven-7f3k2a@demo.blood-oath.dev`, from 8 random bytes. Nobody can guess the address of
+/// somebody else, so nobody can write to them.
+priv fn address_from(bytes: [u8]) -> str {
+    let first = how()
+    let second = who()
+    let tail = ""
+    for i in 2..8 {
+        let at = bytes[i].to_u64() % TAIL.len()
+        tail = "$tail${TAIL[at..at + 1]}"
+    }
+    "${first[bytes[0].to_u64() % first.len()]}-${second[bytes[1].to_u64() % second.len()]}-$tail@$DOMAIN"
+}
+
+/// Nobody yet. `salt` hides which places asked, `key` keeps strangers from slowing the maps down.
+fn nobody() -> std.sync.Shared<std.sync.Mutex<Everybody>> needs { std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let key = std.crypto.SipKey.random()?
+    std.sync.Shared.new_mutex<Everybody>(Everybody {
+        visitors: std.SecureMap.with_key<str, Visitor>(key)
+        owners: std.SecureMap.with_key<str, str>(key)
+        places: std.SecureMap.with_key<str, u64>(key)
+        salt: oath.token.generate()?
+        letters: 0
+    })
+}
+
+priv fn add(mut e: Everybody, id: str, from: str, address: str) -> Option<Refused> {
+    let place = oath.token.hash_hex("${e.salt}$from")
+    let asked = e.places.get_cloned_str(place) ?? 0
+    if asked >= MOST_FROM_ONE_PLACE { return .Some(.Enough) }
+    if e.owners.contains_str(address) { return .Some(.Unlucky) }
+    let visitor = e.visitors.get_cloned_str(id) ?? Visitor { addresses: [], letters: [] }
+    if visitor.addresses.is_empty() && e.visitors.len() >= MOST_VISITORS { return .Some(.Full) }
+    if visitor.addresses.len() >= MOST_ADDRESSES { return .Some(.Enough) }
+    visitor.addresses.push(address.clone())
+    e.places.insert(place, asked + 1)
+    e.owners.insert(address.clone(), id.clone())
+    e.visitors.insert(id.clone(), visitor)
+    .None
+}
+
+/// The first link in a letter to a page of ours.
+priv fn link_in(text: str, origin: str) -> Option<str> {
+    let .Ok(start) = try text.find("$origin/") else { return .None }
+    let rest = text[start..]
+    let end = rest.find("\n") ?? rest.len()
+    .Some(rest[..end].trim().clone())
+}
+
+/// The visitors, and the mailer that puts their letters on the page instead of sending them.
+layer Visitors.InMemory(all: std.sync.Shared<std.sync.Mutex<Everybody>>, origin: str): Visitors, oath.Mailer needs { std.sys.Clock, std.sys.Random } {
+    fn find(secret: str) -> Option<Visitor> {
+        let id = oath.token.hash_hex(secret)
+        std.sync.Shared.with_mutex(all, { mut e => e.visitors.get_cloned_str(id) })
+    }
+
+    fn invent(secret: str, from: str) -> str fails { Refused } {
+        let id = oath.token.hash_hex(secret)
+        let address = address_from(try { std.sys.Random.bytes(8)? } catch { _ => fail Refused.Unlucky })
+        let refused = std.sync.Shared.with_mutex(all, { mut e => add(mut e, id, from, address) })
+        if refused is .Some(why) { fail why }
+        address
+    }
+
+    fn made(address: str) -> bool { std.sync.Shared.with_mutex(all, { mut e => e.owners.contains_str(address) }) }
+
+    fn forget(secret: str) -> Vec<str> {
+        let id = oath.token.hash_hex(secret)
+        std.sync.Shared.with_mutex(all, { mut e =>
+            let .Some(gone) = e.visitors.remove(id) else { return [] }
+            for address in gone.addresses { let _ = e.owners.remove(address) }
+            gone.addresses
+        })
+    }
+
+    /// A letter to an address that was wiped in the meantime is dropped.
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let text = mail.text()
+        let link = link_in(text, origin)
+        std.sync.Shared.with_mutex(all, { mut e =>
+            let .Some(id) = e.owners.get_cloned_str(mail.to) else { return }
+            let .Some(visitor) = e.visitors.get_cloned_str(id) else { return }
+            e.letters += 1
+            if visitor.letters.len() >= MOST_LETTERS { let _ = try visitor.letters.remove(0) }
+            visitor.letters.push(Letter { id: e.letters, to: mail.to.clone(), subject: mail.subject(), text: text.clone(), link: link.clone(), at: now })
+            e.visitors.insert(id, visitor)
+        })
+    }
+}

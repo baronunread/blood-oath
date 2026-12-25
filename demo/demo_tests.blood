@@ -1,0 +1,196 @@
+/// What the demo promises: only made-up people, your letters for you alone, and nothing left of you
+/// after a wipe.
+namespace demo
+
+const ADA: str = "ada's browser"
+const EVE: str = "eve's browser"
+
+fn token_of(link: str) -> str {
+    let at = link.find("#token=") ?? 0
+    link[at + 7..].clone()
+}
+
+fn latest(secret: str) -> Letter needs { Visitors } {
+    let none = Letter { id: 0, to: "", subject: "", text: "", link: .None, at: 0 }
+    let .Some(visitor) = Visitors.find(secret) else { return none }
+    if visitor.letters.is_empty() { none } else { visitor.letters[visitor.letters.len() - 1].clone() }
+}
+
+fn swear_in(secret: str) -> oath.NewSession needs { oath.Auth, Visitors } fails { oath.Error, sql.Error, Refused } {
+    let address = Visitors.invent(secret, "192.0.2.1")?
+    oath.Auth.sign_up(address, checks.PASSWORD, .None, checks.HOME)?
+    oath.Auth.confirm(token_of(latest(secret).link ?? ""), checks.PASSWORD, .Some("Firefox"))?
+}
+
+fn why_not(address: str) -> str needs { oath.Auth } {
+    try { oath.Auth.sign_up(address, checks.PASSWORD, .None, checks.HOME)?; "ok" } catch { oath.Error.NotAllowed => "NotAllowed", _ => "something else" }
+}
+
+fn about(kept: [Kept], what: str) -> str {
+    for one in kept { if one.what == what { return one.value.clone() } }
+    ""
+}
+
+fn rows_left() -> i64 needs { sql.Db } fails { sql.Error } {
+    let left = 0
+    for table in ["oath_users", "oath_accounts", "oath_sessions", "oath_browsers", "oath_challenges", "oath_keys", "oath_orgs", "oath_orgs_members", "oath_orgs_invitations"] {
+        left += sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
+    }
+    left
+}
+
+fn only_made_up() -> ()
+    needs { oath.Auth, Visitors, sql.Db, std.test.Asserts } fails { oath.Error, sql.Error, Refused }
+{
+    checks.no_limits()?
+    assert why_not("somebody@example.com") == "NotAllowed"
+    assert why_not("quiet-raven-aaaaaa@demo.blood-oath.dev") == "NotAllowed"
+    let ada = swear_in(ADA)?
+    assert ada.current.user.email.ends_with("@demo.blood-oath.dev")
+
+    // Nor can an account move to an address of somebody real.
+    let token = ada.token.expose().to_owned()
+    assert try { oath.Auth.change_email(token, "somebody@example.com", checks.PASSWORD, checks.HOME)?; "ok" } catch { oath.Error.NotAllowed => "NotAllowed", _ => "something else" } == "NotAllowed"
+    assert Visitors.find(EVE) is .None
+}
+
+fn letters_are_private() -> () needs { oath.Auth, Visitors, sql.Db, std.test.Asserts } fails { oath.Error, sql.Error, Refused } {
+    checks.no_limits()?
+    let address = Visitors.invent(ADA, "192.0.2.1")?
+    let _ = Visitors.invent(EVE, "192.0.2.2")?
+    oath.Auth.sign_up(address, checks.PASSWORD, .None, checks.HOME)?
+    let letter = latest(ADA)
+    assert letter.to == address && letter.subject == "Confirm your address"
+    assert (letter.link ?? "").starts_with("${checks.config().origin}/confirm#token=")
+    assert latest(EVE).to == ""
+}
+
+fn wiped() -> ()
+    needs { oath.Auth, oath.keys.Keys, oath.orgs.Orgs, Visitors, sql.Db, std.test.Asserts }
+    fails { oath.Error, oath.keys.Error, oath.orgs.Error, sql.Error, Refused }
+{
+    checks.no_limits()?
+    let eve = swear_in(EVE)?
+    let before = rows_left()?
+    let ada = swear_in(ADA)?
+    let token = ada.token.expose().to_owned()
+    let coven = oath.orgs.Orgs.create(token, "Coven", "coven")?
+    let _ = oath.orgs.Orgs.invite(token, coven.id, eve.current.user.email, "member")?
+    let key = oath.keys.Keys.create(oath.keys.New {
+        owner: oath.keys.Owner { kind: "user", id: ada.current.user.id.clone() }, name: "script", permissions: [HELLO.clone()], most_allowed: [HELLO.clone()], created_by: ada.current.user.id.clone()
+    })?
+
+    // The page shows what is stored, and that opens nothing.
+    let .Some(visitor) = Visitors.find(ADA) else { assert false; return }
+    let kept = kept_about(visitor.addresses)?
+    assert about(kept, "address") == ada.current.user.email && about(kept, "organization") == "Coven" && about(kept, "browser") == "Firefox"
+    assert about(kept, "password").starts_with("$$argon2id$$") && about(kept, "session").starts_with("sha-256 ")
+    for one in kept {
+        assert !one.value.contains(checks.PASSWORD) && !one.value.contains(token[..16]) && !one.value.contains(key.key.expose()[..16])
+    }
+
+    wipe(visitor.addresses)?
+    let _ = Visitors.forget(ADA)
+    assert rows_left()? == before
+    assert Visitors.find(ADA) is .None && !Visitors.made(ada.current.user.email)
+    assert oath.Auth.current(token)? is .None
+    assert oath.Auth.current(eve.token.expose().to_owned())? is .Some(_)
+}
+
+fn refusal(secret: str, from: str) -> str needs { Visitors } {
+    try { let _ = Visitors.invent(secret, from)?; "ok" } catch { why => "$why" }
+}
+
+fn not_too_many() -> () needs { Visitors, std.test.Asserts } {
+    for _ in 0..MOST_ADDRESSES { assert refusal(ADA, "192.0.2.1") == "ok" }
+    assert refusal(ADA, "192.0.2.1") == "Refused.Enough"
+    // New browsers in the same place, until the place has had enough. Others go on.
+    for i in MOST_ADDRESSES..MOST_FROM_ONE_PLACE { assert refusal("browser $i", "192.0.2.1") == "ok" }
+    assert refusal("one more", "192.0.2.1") == "Refused.Enough"
+    assert refusal("one more", "192.0.2.2") == "ok"
+}
+
+fn asked(move r: http.TestReq) -> http.TestRes needs { http.Exchange } { http.call_exchange(r) }
+
+fn over_http() -> () needs { http.Exchange, oath.Auth, sql.Db, Visitors, std.test.Asserts } fails { sql.Error, std.Malformed, std.json.Bad } {
+    let origin = oath.Auth.config().origin
+    // Another site can't make addresses or wipe anybody.
+    for path in ["/demo/address", "/demo/wipe"] {
+        assert asked(http.TestReq.post(path).body_json("{}")).status == 403
+        assert asked(http.TestReq.post(path).body_json("{}").header("Origin", "https://evil.example")).status == 403
+    }
+    let first = asked(http.TestReq.post("/demo/address").body_json("{}").header("Origin", origin))
+    assert first.status == 200
+    let set = first.header("Set-Cookie") ?? ""
+    assert set.starts_with("__Host-visitor=") && set.contains("HttpOnly") && set.contains("SameSite=Strict") && set.contains("Secure")
+    let cookie = set[..set.find(";") ?? 0].clone()
+    let address = first.json<Invented>()?.address
+
+    let seen = asked(http.TestReq.get("/demo/mine").header("Cookie", cookie))
+    assert seen.status == 200 && seen.header("Cache-Control") == .Some("no-store")
+    assert seen.json<Mine>()?.addresses == [address.clone()]
+    assert asked(http.TestReq.get("/demo/mine")).json<Mine>()?.addresses.is_empty()
+
+    assert asked(http.TestReq.post("/demo/wipe").body_json("{}").header("Origin", origin).header("Cookie", cookie)).status == 204
+    assert !Visitors.made(address)
+
+    let page = asked(http.TestReq.get("/confirm"))
+    assert page.status == 200 && page.content_type() == .Some("text/html; charset=utf-8")
+    assert asked(http.TestReq.get("/geist.woff2")).status == 200 && asked(http.TestReq.get("/nothing")).status == 404
+}
+
+test "demo: only made-up people, whose letters are their own" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        migrate()?
+        let everybody = nobody()?
+        defer everybody.release_mutex()
+        provide {
+            Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
+            oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings())
+        } {
+            only_made_up()?
+            letters_are_private()?
+        }
+    }
+}
+
+test "demo: a wipe leaves nothing of the visitor and everything of the others" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        migrate()?
+        let everybody = nobody()?
+        defer everybody.release_mutex()
+        provide {
+            Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
+            oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings())
+        } { wiped()? }
+    }
+}
+
+test "demo: nobody uses up all the places" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let everybody = nobody()?
+        defer everybody.release_mutex()
+        provide { Visitors.InMemory(everybody, "https://demo.example") } { not_too_many() }
+    }
+}
+
+test "demo: its own routes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        migrate()?
+        let everybody = nobody()?
+        defer everybody.release_mutex()
+        let found = Vec.new<File>()
+        for (name, kind) in names() { found.push(File { path: name.clone(), kind: kind.clone(), bytes: [1] }) }
+        provide {
+            Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
+            oath.SecondStep.None, oath.Auth.With(checks.config()), Pages(found, .None)
+        } { over_http()? }
+    }
+}
+
+test "demo: the wipe is at the next 04:00 UTC" {
+    assert wipe_at(0) == WIPE_MS
+    assert wipe_at(WIPE_MS - 1) == WIPE_MS
+    assert wipe_at(WIPE_MS) == DAY_MS + WIPE_MS
+    assert wipe_at(3 * DAY_MS + WIPE_MS + 5) == 4 * DAY_MS + WIPE_MS
+}

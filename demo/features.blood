@@ -1,0 +1,71 @@
+/// Two-factor, passkeys, organizations and API keys, put together as the guides have it. The example
+/// app has the same with device login.
+namespace demo
+
+const KEY_PREFIX: str = "demo"
+/// The permission that `/api/hello` asks of a key.
+const HELLO: str = "hello:read"
+
+/// The key lives as long as the database: until the next restart.
+fn two_factor_settings() -> oath.twofactor.Settings needs { std.sys.Random } fails { std.os.Errno } {
+    oath.twofactor.Settings {
+        issuer: "Blood Oath demo"
+        key: oath.twofactor.Key { id: "demo", secret: std.Redacted.new(std.sys.Random.bytes(32)?) }
+    }
+}
+
+fn passkey_settings() -> oath.passkeys.Settings { oath.passkeys.Settings { name: "Blood Oath demo" } }
+
+fn org_settings() -> oath.orgs.Settings {
+    let roles = oath.orgs.default_roles()
+    for i in 0..roles.len() { roles[i].may.push(HELLO.clone()) }
+    oath.orgs.Settings { roles, invitation_path: "/accept-invitation" }
+}
+
+fn key_settings() -> oath.keys.Settings { oath.keys.Settings { prefix: KEY_PREFIX } }
+
+fn migrate() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = oath.migrate()?
+    let _ = oath.twofactor.migrate()?
+    let _ = oath.passkeys.migrate()?
+    let _ = oath.orgs.migrate()?
+    let _ = oath.keys.migrate()?
+}
+
+/// Only the addresses that the demo made up get an account. A person's keys and organizations go with
+/// their account.
+layer OnlyInvented: oath.Hooks needs { Visitors, sql.Db, oath.orgs.Hooks, oath.keys.Keys } {
+    fn may_sign_up(who: oath.Newcomer) -> () fails { oath.HookError } { if !Visitors.made(who.email) { fail .Refused } }
+    fn may_change_email(_user: oath.User, email: str) -> () fails { oath.HookError } { if !Visitors.made(email) { fail .Refused } }
+    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
+        oath.orgs.user_deleted(mut tx, user, org_settings())?
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) {}
+}
+
+/// People manage their own keys. The demo has none for organizations.
+layer OwnKeys: oath.keys.http.Managers {
+    fn may(current: oath.Current, owner: oath.keys.Owner, _deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { sql.Error } {
+        if owner.kind == "user" && owner.id == current.user.id { .Some([HELLO.clone()]) } else { .None }
+    }
+}
+
+@derive(std.Json)
+struct Whose { owner: str, name: str }
+
+/// `GET /api/hello`, for programs. It takes an API key and never reads a cookie.
+fn hello(req: http.Request) -> http.Response needs { oath.keys.Keys } {
+    let .Some(sent) = oath.keys.from_authorization(req.header("authorization") ?? "", KEY_PREFIX) else { return http.Response.status(401) }
+    try {
+        let key = oath.keys.Keys.check(sent.expose().to_owned())?
+        if !key.permissions.contains(HELLO) { return http.Response.status(403) }
+        http.Response.json(200, Whose { owner: key.owner.id, name: key.name })
+    } catch {
+        oath.keys.Refusal.RateLimited { retry_after_seconds } => http.Response.status(429).with_header("Retry-After", "$retry_after_seconds")
+        oath.keys.Refusal.Unknown | oath.keys.Refusal.Expired => http.Response.status(401)
+        _ => http.Response.status(500)
+    }
+}

@@ -81,6 +81,28 @@ jobs:
             example/web/dist
           retention-days: 1
 
+  # The public demo, and its page in Chrome.
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - uses: ./.github/actions/blood
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: client
+      - run: bun install --frozen-lockfile && bun run typecheck && bun run build
+        working-directory: demo/web
+      - run: blood build demo -o demo-app
+      - run: |
+          ./demo-app > demo.log 2>&1 &
+          curl -fsS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null http://localhost:3000/
+          bun demo/web/e2e.ts
+      - if: failure()
+        run: cat demo.log
+
   # The guide. Its Blood code is compiled and run by `blood test`, its browser code is checked here.
   docs:
     runs-on: ubuntu-latest

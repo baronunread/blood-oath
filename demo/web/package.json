@@ -1,0 +1,23 @@
+{
+  "name": "demo-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.ts",
+    "e2e": "bun e2e.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "blood-oath": "file:../../client",
+    "effect": "4.2.2"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geist": "6.0.0",
+    "@fontsource-variable/geist-mono": "6.0.0",
+    "@fontsource/pirata-one": "6.0.0",
+    "@types/bun": "1.3.5",
+    "jsqr": "1.4.0",
+    "playwright-core": "1.66.1",
+    "typescript": "5.9.3"
+  }
+}

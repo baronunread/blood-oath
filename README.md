@@ -45,6 +45,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.better_auth` | Moves users, second steps, organizations, API keys and passkeys over from Better Auth. [How](https://oath.bloodpkgs.org/guides/better-auth/) | Clock, random numbers, and files because `oath.passkeys` asks for them |
 | `oath.testing` | Helpers for the [tests of your app](https://oath.bloodpkgs.org/guides/testing/): a signed-in user, the letters and cheap hashing | What `oath.http` can. Name it in `test_deps` |
 | `example` | A whole small app | |
+| `demo` | The public demo, which keeps everything in memory | |
 | `checks` | Tests against both databases and over HTTP | |
 | `proofs` | [Models of the rules](proofs/README.md), checked in every order of events | |
 

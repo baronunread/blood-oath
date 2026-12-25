@@ -1,5 +1,5 @@
 Workspace {
-    members: ["oath", "oath.http", "oath.github", "oath.twofactor", "oath.twofactor.http", "oath.mail", "oath.mail.cloudflare", "oath.device", "oath.device.http", "oath.keys", "oath.keys.http", "oath.better_auth", "oath.orgs", "oath.orgs.http", "oath.passkeys", "oath.passkeys.http", "oath.testing", "checks", "example", "proofs", "docs/guide"]
+    members: ["oath", "oath.http", "oath.github", "oath.twofactor", "oath.twofactor.http", "oath.mail", "oath.mail.cloudflare", "oath.device", "oath.device.http", "oath.keys", "oath.keys.http", "oath.better_auth", "oath.orgs", "oath.orgs.http", "oath.passkeys", "oath.passkeys.http", "oath.testing", "checks", "example", "demo", "proofs", "docs/guide"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

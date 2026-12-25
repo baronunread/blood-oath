@@ -1,0 +1,6 @@
+[Unit]
+Description=Wipe the Blood Oath demo
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl restart blood-oath-demo.service

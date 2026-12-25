@@ -1,0 +1,10 @@
+# The same hour as WIPE_MS in demo.blood, which the page counts down to.
+[Unit]
+Description=Wipe the Blood Oath demo every night
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

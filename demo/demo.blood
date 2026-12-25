@@ -1,0 +1,177 @@
+/// https://demo.blood-oath.dev: every way to sign in, for made-up people. The database is in memory, so
+/// a restart is the wipe, and `deploy/` restarts it every night.
+namespace demo
+
+const PORT: u16 = 3000
+const DAY_MS: i64 = 86_400_000
+/// 04:00 UTC, as in `deploy/blood-oath-demo-wipe.timer`.
+const WIPE_MS: i64 = 14_400_000
+const VISITOR: str = "visitor"
+
+struct File { path: str, kind: str, bytes: Vec<u8> }
+
+const LASTING: str = "public, max-age=604800"
+
+/// What `demo/web` builds. The first is the page itself.
+priv fn names() -> Vec<(str, str)> { [
+    ("index.html", "text/html; charset=utf-8"), ("privacy.html", "text/html; charset=utf-8"), ("terms.html", "text/html; charset=utf-8")
+    ("app.js", "text/javascript; charset=utf-8"), ("style.css", "text/css; charset=utf-8"), ("favicon.svg", "image/svg+xml")
+    ("pirata.woff2", "font/woff2"), ("geist.woff2", "font/woff2"), ("geist-mono.woff2", "font/woff2")
+] }
+
+fn files(folder: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let read = Vec.new<File>()
+    for (name, kind) in names() {
+        read.push(File { path: name.clone(), kind: kind.clone(), bytes: std.sys.Fs.read("$folder/$name")? })
+    }
+    read
+}
+
+fn wipe_at(now: i64) -> i64 {
+    let today = now - now % DAY_MS + WIPE_MS
+    if today > now { today } else { today + DAY_MS }
+}
+
+@derive(std.Json)
+struct Invented { address: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Mine { wipe_at: i64, addresses: Vec<str>, letters: Vec<Letter>, kept: Vec<Kept> }
+
+const FIRST_FILE: u32 = 100
+const HELLO_ROUTE: u32 = 1
+const ADDRESS_ROUTE: u32 = 2
+const MINE_ROUTE: u32 = 3
+const WIPE_ROUTE: u32 = 4
+
+/// The files, and the demo's own three routes. `client_header` is where the proxy writes the address
+/// of the browser.
+layer Pages(files: Vec<File>, client_header: Option<str>): http.Exchange needs { oath.Auth, oath.keys.Keys, Visitors, sql.Db, std.sys.Clock, std.sys.Random, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/hello", HELLO_ROUTE)?
+        b.add(.Post, "/demo/address", ADDRESS_ROUTE)?
+        b.add(.Get, "/demo/mine", MINE_ROUTE)?
+        b.add(.Post, "/demo/wipe", WIPE_ROUTE)?
+        // The page itself, and where the links in letters lead.
+        b.add(.Get, "/", 10)?
+        b.add(.Get, "/confirm", 11)?
+        b.add(.Get, "/reset", 12)?
+        b.add(.Get, "/new-email", 13)?
+        b.add(.Get, "/accept-invitation", 14)?
+        b.add(.Get, "/second-step", 15)?
+        b.add(.Get, "/privacy", 16)?
+        b.add(.Get, "/terms", 17)?
+        for i in 3..files.len() { b.add(.Get, "/${files[i].path}", FIRST_FILE + i.to_u32())? }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let id = meta.route_id
+        .Reply(match id {
+            HELLO_ROUTE => hello(req).with_header("Cache-Control", "no-store")
+            ADDRESS_ROUTE => new_address(req, req.header(client_header ?? "") ?? "").with_header("Cache-Control", "no-store")
+            MINE_ROUTE => mine(req).with_header("Cache-Control", "no-store")
+            WIPE_ROUTE => wipe_mine(req).with_header("Cache-Control", "no-store")
+            16 => file(files[1])
+            17 => file(files[2])
+            x if x >= 10 && x < 16 => file(files[0])
+            // An address without a route has the highest number there is.
+            _ => if id >= FIRST_FILE && (id - FIRST_FILE).to_u64() < files.len() { file(files[(id - FIRST_FILE).to_u64()]) } else { http.unmatched_response(req) ?? http.Response.status(404) }
+        })
+    }
+
+    /// The page may load only its own files, and nobody may frame it.
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'") ?? ()
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+        head.headers.set("Referrer-Policy", "no-referrer") ?? ()
+    }
+}
+
+fn file(f: File) -> http.Response {
+    http.Response.bytes(200, f.bytes.clone()).with_content_type(f.kind).with_header("Cache-Control", if f.kind == "font/woff2" { LASTING } else { "no-cache" })
+}
+
+/// `__Host-` needs HTTPS, which localhost doesn't have.
+priv fn cookie_name() -> str needs { oath.Auth } { if oath.Auth.config().origin.starts_with("https://") { "__Host-$VISITOR" } else { VISITOR } }
+
+priv fn secret_of(req: http.Request) -> Option<str> needs { oath.Auth } {
+    let secret = http.Cookie.get(req.header("cookie") ?? "", cookie_name())?
+    if oath.token.parse(secret) is .Some(_) { .Some(secret) } else { .None }
+}
+
+/// A `Set-Cookie` value. No seconds deletes the cookie.
+priv fn visitor_cookie(secret: str, seconds: u64) -> str needs { oath.Auth } {
+    let name = cookie_name()
+    http.Cookie.format(name, secret, http.CookieOptions { secure: name != VISITOR, same_site: .Strict, max_age: .Some(seconds) }) ?? ""
+}
+
+/// `POST /demo/address`. The first one makes the browser a visitor.
+fn new_address(req: http.Request, from: str) -> http.Response needs { oath.Auth, Visitors, std.sys.Random } {
+    if !oath.http.from_our_pages(req) { return http.Response.status(403) }
+    let secret = match secret_of(req) {
+        .Some(known) => known
+        .None => try { oath.token.generate()? } catch { _ => return http.Response.status(500) }
+    }
+    try {
+        let address = Visitors.invent(secret, oath.http.neighbourhood(from))?
+        http.Response.json(200, Invented { address }).with_header("Set-Cookie", visitor_cookie(secret, 86_400))
+    } catch {
+        Refused.Enough => http.Response.status(429)
+        Refused.Full | Refused.Unlucky => http.Response.status(503)
+    }
+}
+
+/// `GET /demo/mine`: the letters of this browser, and what the database has about it.
+fn mine(req: http.Request) -> http.Response needs { oath.Auth, Visitors, sql.Db, std.sys.Clock, std.Log } {
+    let me = secret_of(req).and_then({ move secret => Visitors.find(secret) }) ?? Visitor { addresses: [], letters: [] }
+    try {
+        let kept = kept_about(me.addresses)?
+        let letters = me.letters.clone()
+        letters.reverse()
+        http.Response.json(200, Mine { wipe_at: wipe_at(std.sys.Clock.wall().ns / 1_000_000), addresses: me.addresses, letters, kept })
+    } catch { _ => broken("mine") }
+}
+
+/// `POST /demo/wipe`. The accounts go first: if that fails, the visitor can try again.
+fn wipe_mine(req: http.Request) -> http.Response needs { oath.Auth, Visitors, sql.Db, std.Log } {
+    if !oath.http.from_our_pages(req) { return http.Response.status(403) }
+    let .Some(secret) = secret_of(req) else { return http.Response.no_content() }
+    try {
+        if Visitors.find(secret) is .Some(me) { wipe(me.addresses)? }
+        let _ = Visitors.forget(secret)
+        http.Response.no_content().with_header("Set-Cookie", visitor_cookie("", 0))
+    } catch { _ => broken("wipe") }
+}
+
+/// The log is on a disk, so it says what broke and nothing about anybody.
+priv fn broken(what: str) -> http.Response needs { std.Log } {
+    std.Log.error("demo: the database failed", [.Str("route", what)])
+    http.Response.status(500)
+}
+
+pub fn main() fails {
+    std.sys.IoError, std.Malformed, std.os.Errno, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
+    oath.twofactor.SettingsError, oath.passkeys.SettingsError, oath.orgs.SettingsError, oath.keys.SettingsError, oath.keys.Error
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory } {
+        let origin = std.sys.Env.var("ORIGIN") ?? "http://localhost:$PORT"
+        let client_header = std.sys.Env.var("CLIENT_HEADER")
+        let found = files(std.sys.Env.var("WEB") ?? "demo/web/dist")?
+        // One hash at a time: the demo's machine has one processor.
+        let config = oath.Config { origin: origin.clone(), hashes_at_once: 1 }
+        let two_factor = two_factor_settings()?
+        migrate()?
+        let everybody = nobody()?
+        defer everybody.release_mutex()
+        provide {
+            log.Stderr(log.Stderr.Config {}), Visitors.InMemory(everybody, origin.clone()), oath.Github.None
+            oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
+            oath.SecondStep.None, oath.twofactor.Step(two_factor.clone()), oath.passkeys.Step(passkey_settings(), config.clone()), oath.Auth.With(config)
+            oath.twofactor.TwoFactor.With(two_factor), oath.passkeys.Passkeys.With(passkey_settings()), oath.orgs.Orgs.With(org_settings()), OwnKeys
+            oath.http.Routes.None, oath.twofactor.http.Routes, oath.orgs.http.Routes, oath.keys.http.Routes, oath.passkeys.http.Routes
+            Pages(found, client_header.clone())
+        } {
+            std.sys.Stdio.eprintln(origin)
+            oath.http.serve(PORT, oath.http.Options { client_header: client_header.clone() })?
+        }
+    }
+}
