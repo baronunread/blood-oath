@@ -481,7 +481,7 @@ Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` de
 - TOTP (RFC 6238), one step of clock difference either way. The last accepted step is stored, so a code works once.
 - The secret is encrypted with ChaCha20-Poly1305 under the app's key and bound to the user's id.
 - Ten recovery codes, stored as hashes, each works once.
-- Turning it on needs a fresh sign-in and a first code. Turning it off needs a fresh sign-in and a code. Both send a letter.
+- Turning it on needs a fresh sign-in, the password if there is one, and a first code. Without the password, a stolen cookie could lock the owner out for good. Turning it off needs a fresh sign-in and a code. Both send a letter, and so does the use of a recovery code.
 - No trusted devices for now.
 
 ### Passkeys

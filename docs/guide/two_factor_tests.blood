@@ -1,0 +1,64 @@
+namespace guide
+
+/// What the person's authenticator app shows now.
+fn shown_by_the_app(secret: str) -> str needs { std.sys.Clock } {
+    let bytes: Vec<u8> = try { std.enc.base32_decode_vec(secret, std.enc.Base32.StandardNoPad)? } catch { _ => [] }
+    oath.twofactor.code(bytes.view_of(), std.sys.Clock.wall().ns / 30_000_000_000)
+}
+
+fn json_field(r: http.TestRes, name: str) -> str {
+    try { std.json.Cursor.new(r.body).opt_str(name)? ?? "" } catch { _ => "" }
+}
+
+/// The cookie of that name as a browser would send it back.
+fn cookie_named(r: http.TestRes, name: str) -> str {
+    for line in r.headers_all("Set-Cookie") {
+        if line.starts_with("$name=") { return line[..line.find(";") ?? line.len()].clone() }
+    }
+    ""
+}
+
+test "two-factor: on, a sign-in with a code, and off by support" {
+    // 64 hex characters, as `openssl rand -hex 32` prints them.
+    let keys = std.sys.EnvMap.from([("TWO_FACTOR_KEY", std.text.repeat("ab", 32)), ("TWO_FACTOR_OLD_KEY", std.text.repeat("cd", 32))])?
+    provide { std.sys.Env.Fixed(keys) } {
+        two_factor()?.check()?
+        rotated_two_factor()?.check()?
+        provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+            migrate_with_two_factor()?
+            std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
+            let settings = two_factor()?
+            provide { Queue, oath.Github.None, oath.Hooks.None } {
+                provide { oath.SecondStep.None, oath.twofactor.Step(settings.clone()), oath.Auth.With(oath.Config { origin: HOME }), oath.twofactor.TwoFactor.With(settings) } {
+                    provide { Pages, oath.http.Routes.None, oath.twofactor.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                        assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
+                        let letter = sql"SELECT body FROM letters".scalar<str>()?
+                        let at = (letter.find("#token=") ?? 0) + 7
+                        let token = letter[at..at + oath.token.CHARS].clone()
+                        let made = ask(http.TestReq.post("/api/auth/sign-up/confirm").body_text("{\"token\":\"$token\",\"password\":\"correct horse\"}"), "")
+                        let session = cookie_named(made, "__Host-blood_oath_session")
+
+                        let started = ask(http.TestReq.post("/api/auth/two-factor/start").body_text("{\"password\":\"correct horse\"}"), session)
+                        let code = shown_by_the_app(json_field(started, "secret"))
+                        assert ask(http.TestReq.post("/api/auth/two-factor/turn-on").body_text("{\"code\":\"$code\"}"), session).status == 200
+
+                        let first = ask(http.TestReq.post("/api/auth/sign-in/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "")
+                        assert first.status == 202
+                        std.sys.Clock.TestControl.advance(std.time.millis(30_000))
+                        let code = shown_by_the_app(json_field(started, "secret"))
+                        let done = ask(http.TestReq.post("/api/auth/second-step").body_text("{\"kind\":\"code\",\"answer\":\"$code\"}"), cookie_named(first, "__Host-blood_oath_step"))
+                        assert done.status == 200
+
+                        assert not_yet_under("2026-12")? == 0
+                        assert not_yet_under("2027-06")? == 1
+                        turn_off_two_factor_for(" Ada@Example.com ")?
+                        assert sql"SELECT count(*) FROM oath_twofactor_secrets".scalar<i64>()? == 0
+                        assert sql"SELECT count(*) FROM oath_twofactor_codes".scalar<i64>()? == 0
+                        let again = ask(http.TestReq.post("/api/auth/sign-in/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "")
+                        assert again.status == 200
+                    } }
+                }
+            }
+        }
+    }
+}

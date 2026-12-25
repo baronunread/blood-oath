@@ -1,0 +1,176 @@
+/// What two-factor does from start to end, through `oath.Auth`.
+namespace oath.twofactor
+
+/// Lowercase ASCII, as somebody may type a recovery code.
+fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        let b = one.byte(0)
+        if b >= 65 && b <= 90 { out.push("abcdefghijklmnopqrstuvwxyz"[(b - 65).to_u64()..(b - 65).to_u64() + 1]) } else { out.push(one) }
+    }
+    out
+}
+
+/// Whether the latest letter gives away the secret or one of the codes.
+fn letter_tells(secret: str, codes: Vec<str>) -> bool needs { checks.Outbox } {
+    let all = "${checks.Outbox.last_subject()} ${checks.Outbox.last()}"
+    if secret != "" && all.contains(secret) { return true }
+    for code in codes {
+        if all.contains(code) || all.contains(normalize(code) ?? code) { return true }
+    }
+    false
+}
+
+fn flows() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let off = TwoFactor.status(ada.token)?
+    assert off.on_since is .None && off.recovery_codes_left == 0
+    assert oath.SecondStep.kinds(ada.id)?.is_empty()
+
+    // What is started counts for nothing.
+    let started = TwoFactor.start(ada.token, .Some(checks.PASSWORD))?
+    let text = started.secret.expose().to_owned()
+    assert text.len() == 32 && bytes_of(text).len() == 20
+    assert started.address.expose() == "otpauth://totp/Notes:ada%40example.com?secret=$text&issuer=Notes"
+    assert TwoFactor.status(ada.token)?.on_since is .None
+    assert oath.SecondStep.kinds(ada.id)?.is_empty() && left_open(ada.email)? == ""
+    assert said(.Risky { token: ada.token.clone() }) == "ok"
+
+    // Starting again replaces it, with another secret and another nonce.
+    let first = kept(ada.id)?
+    let again = TwoFactor.start(ada.token, .Some(checks.PASSWORD))?
+    let secret_text = again.secret.expose().to_owned()
+    let secret = bytes_of(secret_text)
+    assert secret_text != text
+    let second = kept(ada.id)?
+    assert second.nonce != first.nonce && second.sealed != first.sealed && second.turned_on_at is .None
+    assert said(.TurnOn { token: ada.token.clone(), code: code_in(bytes_of(text), 0) }) == "InvalidAnswer"
+
+    // Turning on: ten codes, a letter, and the secret is nowhere in the clear.
+    checks.no_limits()?
+    let before = checks.Outbox.count()
+    let turned_with = code_in(secret, 0)
+    let codes = shown(TwoFactor.turn_on(ada.token, turned_with)?)
+    assert codes.len() == 10
+    for i in 0..10 {
+        assert normalize(codes[i]).is_some()
+        for j in i + 1..10 { assert codes[i] != codes[j] }
+    }
+    assert checks.Outbox.count() == before + 1 && checks.Outbox.last_to() == ada.email
+    assert checks.Outbox.last_subject() == "Two-factor sign-in was turned on"
+    assert !letter_tells(secret_text, codes)
+    let on = TwoFactor.status(ada.token)?
+    assert on.on_since.is_some() && on.recovery_codes_left == 10
+    let row = kept(ada.id)?
+    assert !row.sealed.contains(secret_text) && row.key_id == "k1"
+    let stored = sql"SELECT hash FROM oath_twofactor_codes WHERE user_id = ${ada.id}".query_as<HashRow>()?
+    for found in stored {
+        for code in codes { assert found.hash != code && found.hash != (normalize(code) ?? "") }
+    }
+    assert oath.SecondStep.kinds(ada.id)? == [.Code, .Recovery]
+
+    // The session that turned it on has not passed it, so what is risky asks.
+    assert said(.Risky { token: ada.token.clone() }) == "SecondStepRequired"
+
+    // Signing in asks for it. The code that turned it on is used.
+    let handle = left_open(ada.email)?
+    assert handle != ""
+    let step = oath.Auth.open_step(handle)?
+    assert step.kinds == [.Code, .Recovery]
+    assert said(.Finish { handle: handle.clone(), answer: app(turned_with) }) == "InvalidAnswer"
+    next_step()
+    let code = code_in(secret, 0)
+    let session = oath.Auth.finish_sign_in(handle, app(code), "", .None)?
+    assert session.current.session.second_step_at.is_some()
+    assert said(.Risky { token: checks.key(session) }) == "ok"
+
+    // A code works once, and no older one works after it.
+    assert said(.Finish { handle: left_open(ada.email)?, answer: app(code) }) == "InvalidAnswer"
+    assert said(.Finish { handle: left_open(ada.email)?, answer: app(code_in(secret, -1)) }) == "InvalidAnswer"
+    checks.no_limits()?
+    assert said(.Again { token: checks.key(session), answer: app(code) }) == "InvalidAnswer"
+    assert said(.Again { token: checks.key(session), answer: app(code_in(secret, 1)) }) == "ok"
+
+    // A recovery code signs in too, once, as a person may type it.
+    let used = codes[0].clone()
+    let typed = lower(normalize(used) ?? "")
+    assert said(.Finish { handle: left_open(ada.email)?, answer: spare(typed) }) == "ok"
+    assert TwoFactor.status(ada.token)?.recovery_codes_left == 9
+    assert said(.Finish { handle: left_open(ada.email)?, answer: spare(used) }) == "InvalidAnswer"
+    // And it is not a code from the app, nor the other way round.
+    checks.no_limits()?
+    assert said(.Finish { handle: left_open(ada.email)?, answer: app(codes[1]) }) == "InvalidAnswer"
+    next_step()
+    checks.no_limits()?
+    assert said(.Finish { handle: left_open(ada.email)?, answer: spare(code_in(secret, 1)) }) == "InvalidAnswer"
+    assert said(.Finish { handle: left_open(ada.email)?, answer: oath.Answer { kind: .Passkey, text: codes[1].clone() } }) == "InvalidAnswer"
+    assert codes_left(ada.id)? == 9
+
+    // New recovery codes, with a code from the app.
+    checks.no_limits()?
+    let sent = checks.Outbox.count()
+    let fresh_codes = shown(TwoFactor.new_recovery_codes(ada.token, app(code_in(secret, 1)))?)
+    assert fresh_codes.len() == 10 && codes_left(ada.id)? == 10
+    assert checks.Outbox.count() == sent + 1 && checks.Outbox.last_subject() == "Your recovery codes were replaced"
+    assert !checks.Outbox.last().contains("recovery code was used") && !letter_tells(secret_text, fresh_codes)
+    assert said(.Finish { handle: left_open(ada.email)?, answer: spare(codes[2]) }) == "InvalidAnswer"
+    checks.no_limits()?
+    assert said(.Finish { handle: left_open(ada.email)?, answer: spare(fresh_codes[0]) }) == "ok"
+    // With a recovery code, which the letter says.
+    checks.no_limits()?
+    let newest = shown(TwoFactor.new_recovery_codes(ada.token, spare(fresh_codes[1]))?)
+    assert checks.Outbox.last().contains("A recovery code was used to do it.") && !letter_tells(secret_text, newest)
+    assert said(.Finish { handle: left_open(ada.email)?, answer: spare(fresh_codes[2]) }) == "InvalidAnswer"
+
+    // When the last one is gone, only the app is left to ask for.
+    for code in newest {
+        checks.no_limits()?
+        assert said(.Finish { handle: left_open(ada.email)?, answer: spare(code) }) == "ok"
+    }
+    assert codes_left(ada.id)? == 0 && oath.SecondStep.kinds(ada.id)? == [.Code]
+
+    // A password reset leaves two-factor on.
+    checks.no_limits()?
+    oath.Auth.forgot_password(ada.email, "", checks.HOME)?
+    let _ = oath.Auth.reset_password(checks.mailed_token(), checks.PASSWORD)?
+    next_step()
+    let after_reset = left_open(ada.email)?
+    assert after_reset != ""
+    let back = oath.Auth.finish_sign_in(after_reset, app(code_in(secret, 1)), "", .None)?
+
+    // Turning off takes everything with it.
+    next_step()
+    checks.no_limits()?
+    let sent = checks.Outbox.count()
+    TwoFactor.turn_off(checks.key(back), app(code_in(secret, 1)))?
+    assert checks.Outbox.count() == sent + 1 && checks.Outbox.last_subject() == "Two-factor sign-in was turned off"
+    assert !checks.Outbox.last().contains("recovery code was used") && !letter_tells(secret_text, newest)
+    assert checks.rows("oath_twofactor_secrets")? == 0 && checks.rows("oath_twofactor_codes")? == 0
+    assert oath.SecondStep.kinds(ada.id)?.is_empty()
+    assert TwoFactor.status(checks.key(back))?.on_since is .None
+    assert left_open(ada.email)? == ""
+
+    // On again, and off with a recovery code.
+    let bob = person("bob@example.com")?
+    let his = enrol(bob)?
+    checks.no_limits()?
+    TwoFactor.turn_off(bob.token, spare(his.codes[3]))?
+    assert checks.Outbox.last().contains("A recovery code was used to do it.") && checks.Outbox.last_to() == bob.email
+    assert checks.rows("oath_twofactor_secrets")? == 0 && checks.rows("oath_twofactor_codes")? == 0
+
+    // Everything goes with the user.
+    let cat = person("cat@example.com")?
+    let hers = enrol(cat)?
+    assert said(.Again { token: cat.token.clone(), answer: spare(hers.codes[0]) }) == "ok"
+    oath.Auth.delete_account(cat.token)?
+    assert checks.rows("oath_twofactor_secrets")? == 0 && checks.rows("oath_twofactor_codes")? == 0
+}
+
+@derive(sql.Row)
+struct HashRow { hash: str }

@@ -1,0 +1,353 @@
+/// Twelve requests at once, and, on PostgreSQL, one request held half done while another runs.
+namespace oath.twofactor
+
+const THREADS: u64 = 12
+const ROUNDS: u64 = 3
+
+/// Each thread gets services of its own, as separate servers on one database would have.
+fn alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn run_all(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..acts.len() { tasks.push_linear(fork { alone(acts[i]) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+/// The answer to a second step inside a transaction of its own, with no lock of the core around it.
+fn check_in_tx(user_id: str, answer: oath.Answer, hold_ms: i64) -> bool
+    needs { oath.SecondStep, sql.Db, std.sys.Clock, std.tasks.Tasks } fails { oath.StepError, sql.Error }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let right = oath.SecondStep.check(mut tx, user_id, answer)?
+        if hold_ms > 0 { std.tasks.sleep(std.time.millis(hold_ms)) ?? () }
+        right
+    })?
+}
+
+fn check_alone(user_id: str, kind: oath.StepKind, text: str, wait_ms: i64, hold_ms: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if wait_ms > 0 { std.tasks.sleep(std.time.millis(wait_ms)) ?? () }
+    try {
+        provide { oath.SecondStep.None, Step(plain()) } {
+            if check_in_tx(user_id, oath.Answer { kind, text: text.clone() }, hold_ms)? { "ok" } else { "no" }
+        }
+    } catch { _ => "broken" }
+}
+
+fn check_all(user_id: str, kind: oath.StepKind, text: str) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..THREADS { tasks.push_linear(fork { check_alone(user_id, kind, text, 0, 0) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+/// Turns on, and answers the recovery codes it was shown, or the refusal.
+fn turn_on_alone(token: str, code: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            try { "ok ${std.text.join(shown(TwoFactor.turn_on(token, code)?), " ")}" } catch {
+                Error.AlreadyOn => "AlreadyOn"
+                oath.Error.SecondStepRequired => "SecondStepRequired"
+                oath.Error.RateLimited { .. } => "RateLimited"
+                _ => "other"
+            }
+        }
+    } catch { _ => "setup" }
+}
+
+fn how_many(answers: Vec<str>, what: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..answers.len() { if answers[i] == what { n += 1 } }
+    n
+}
+
+/// The first answer that is a database error, deadlocks included, or a failure for no reason.
+fn trouble(answers: Vec<str>) -> str {
+    for i in 0..answers.len() {
+        if answers[i].starts_with("database") || answers[i] == "setup" || answers[i] == "broken" || answers[i] == "Internal" { return answers[i].clone() }
+    }
+    ""
+}
+
+/// Somebody with two-factor on, with no attempts counted against anyone.
+fn enrolled(email: str) -> (Person, Enrolled) needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock } fails { oath.Error, Error, sql.Error } {
+    checks.no_limits()?
+    let who = person(email)?
+    let what = enrol(who)?
+    checks.no_limits()?
+    (who, what)
+}
+
+/// The code of the step after the one that turned it on: not used yet, and accepted now.
+fn unused_code(what: Enrolled) -> str needs { std.sys.Clock } { code_in(what.secret, 1) }
+
+/// Each way there is to answer with one code or one recovery code, by twelve at once.
+fn once_races() -> ()
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    for round in 0..ROUNDS {
+        // Straight to the second step, where no lock of the core lines them up.
+        let (ada, hers) = enrolled("ada$round@example.com")?
+        let answers = check_all(ada.id, .Code, unused_code(hers))
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        let answers = check_all(ada.id, .Recovery, hers.codes[0])
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && codes_left(ada.id)? == 9
+
+        // Twelve sign-ins, one code.
+        let (bob, his) = enrolled("bob$round@example.com")?
+        let code = unused_code(his)
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Finish { handle: left_open(bob.email)?, answer: app(code) }) }
+        checks.no_limits()?
+        let sessions = checks.rows("oath_sessions")?
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert checks.rows("oath_sessions")? == sessions + 1
+
+        // And one recovery code.
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Finish { handle: left_open(bob.email)?, answer: spare(his.codes[0]) }) }
+        checks.no_limits()?
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert checks.rows("oath_sessions")? == sessions + 2 && codes_left(bob.id)? == 9
+
+        // For a session that is open.
+        let (cat, hers) = enrolled("cat$round@example.com")?
+        let code = unused_code(hers)
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Again { token: cat.token.clone(), answer: app(code) }) }
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+
+        // New recovery codes, twelve times with one code.
+        let (dan, his) = enrolled("dan$round@example.com")?
+        let code = unused_code(his)
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.NewCodes { token: dan.token.clone(), answer: app(code) }) }
+        let letters = checks.Outbox.count()
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert codes_left(dan.id)? == 10
+
+        // Turned off once, by the app's code and by a recovery code.
+        let (eve, hers) = enrolled("eve$round@example.com")?
+        let acts: Vec<Act> = []
+        for i in 0..THREADS {
+            let answer = if i % 2 == 0 { app(unused_code(hers)) } else { spare(hers.codes[0]) }
+            acts.push(.TurnOff { token: eve.token.clone(), answer })
+        }
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert how_many(answers, "NotOn") + how_many(answers, "RateLimited") == THREADS - 1
+        assert kept(eve.id)?.key_id == "" && codes_left(eve.id)? == 0
+    }
+}
+
+fn turning_on_races() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StepError }
+{
+    for round in 0..ROUNDS {
+        // Twelve turn on with one code: one set of codes is shown, and it is the one that works.
+        checks.no_limits()?
+        let ada = person("ada$round@example.com")?
+        let secret = bytes_of(TwoFactor.start(ada.token, .Some(checks.PASSWORD))?.secret.expose())
+        let code = code_in(secret, 0)
+        let answers: Vec<str> = []
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { turn_on_alone(ada.token, code) }) }
+            for task in move tasks { answers.push(task.join_ok()) }
+        }
+        let winner = ""
+        let winners = 0u64
+        for i in 0..answers.len() {
+            if answers[i].starts_with("ok ") {
+                winner = answers[i][3..].clone()
+                winners += 1
+            } else {
+                // The late ones find it on: their session has not passed the step that is there now.
+                assert answers[i] == "AlreadyOn" || answers[i] == "SecondStepRequired" || answers[i] == "RateLimited"
+            }
+        }
+        assert winners == 1 && codes_left(ada.id)? == 10
+        for code in std.text.split(winner, " ") {
+            assert check_in_tx(ada.id, spare(code), 0)?
+        }
+        assert codes_left(ada.id)? == 0
+
+        // Turned on while starting again: what is on is the secret whose code was given.
+        checks.no_limits()?
+        let bob = person("bob$round@example.com")?
+        let his = bytes_of(TwoFactor.start(bob.token, .Some(checks.PASSWORD))?.secret.expose())
+        let acts: Vec<Act> = []
+        for i in 0..THREADS {
+            acts.push(if i % 2 == 0 { .Start { token: bob.token.clone() } } else { .TurnOn { token: bob.token.clone(), code: code_in(his, 0) } })
+        }
+        let answers = run_all(acts)
+        assert trouble(answers) == ""
+        if TwoFactor.status(bob.token)?.on_since is .Some(_) {
+            assert check_in_tx(bob.id, app(code_in(his, 1)), 0)?
+        }
+
+        // Turned off while others sign in: each gets in or is refused, and afterwards nothing asks.
+        let (cat, hers) = enrolled("cat$round@example.com")?
+        let acts: Vec<Act> = []
+        for i in 0..10 { acts.push(.Finish { handle: left_open(cat.email)?, answer: spare(hers.codes[i]) }) }
+        acts.push(.SignIn { email: cat.email.clone() })
+        acts.push(.TurnOff { token: cat.token.clone(), answer: app(unused_code(hers)) })
+        checks.no_limits()?
+        let answers = run_all(acts)
+        assert trouble(answers) == ""
+        assert answers[11] == "ok" && answers[10] != "broken"
+        for i in 0..10 { assert answers[i] == "ok" || answers[i] == "InvalidAnswer" || answers[i] == "RateLimited" }
+        assert kept(cat.id)?.key_id == "" && codes_left(cat.id)? == 0
+        checks.no_limits()?
+        assert left_open(cat.email)? == ""
+    }
+}
+
+/// Does `first` in a transaction and holds it open while `act` runs. PostgreSQL only: SQLite lets one
+/// write at a time, whatever we do.
+fn during(first: Vec<str>, user_id: str, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answer = ""
+    scope {
+        let holding = fork { hold_open(first, user_id) }
+        let acting = fork { later(act) }
+        answer = acting.join_ok()
+        if holding.join_ok() != "held" { answer = "setup" }
+    }
+    answer
+}
+
+fn hold_open(statements: Vec<str>, user_id: str) -> str needs { sql.Db, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for statement in statements { let _ = tx.exec(sql.frag(statement.replace("USER", user_id)))? }
+            std.tasks.sleep(std.time.millis(900)) ?? ()
+        })?
+        "held"
+    } catch { _ => "failed" }
+}
+
+fn later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(300)) ?? ()
+    alone(act)
+}
+
+/// A password change as the core makes it: the lock on the user's row, then the new version.
+fn password_change() -> Vec<str> {
+    [
+        "SELECT id FROM oath_users WHERE id = 'USER' FOR UPDATE",
+        "UPDATE oath_users SET credential_version = credential_version + 1 WHERE id = 'USER'",
+    ]
+}
+
+fn overlaps() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    // One code, and one recovery code, checked while the first check is not committed.
+    let (ada, hers) = enrolled("ada@example.com")?
+    let code = unused_code(hers)
+    for (kind, text) in [(oath.StepKind.Code, code), (oath.StepKind.Recovery, hers.codes[0].clone())] {
+        let first = ""
+        let second = ""
+        scope {
+            let one = fork { check_alone(ada.id, kind, text, 0, 900) }
+            let two = fork { check_alone(ada.id, kind, text, 300, 0) }
+            first = one.join_ok()
+            second = two.join_ok()
+        }
+        assert first == "ok" && second == "no"
+    }
+
+    // A code of a secret that is replaced while it is being checked.
+    let (bob, his) = enrolled("bob@example.com")?
+    let replaced: Vec<str> = ["UPDATE oath_twofactor_secrets SET sealed = 'another' WHERE user_id = 'USER'"]
+    assert during(replaced, bob.id, .Again { token: bob.token.clone(), answer: app(unused_code(his)) }) == "InvalidAnswer"
+
+    // Turning on while another turns it on, or replaces what was started. Neither happens with the
+    // lock we take, so the statements here don't take it.
+    for (email, change) in [("cat@example.com", "turned_on_at = 1"), ("dan@example.com", "sealed = 'another'")] {
+        checks.no_limits()?
+        let who = person(email)?
+        let secret = bytes_of(TwoFactor.start(who.token, .Some(checks.PASSWORD))?.secret.expose())
+        let first: Vec<str> = ["UPDATE oath_twofactor_secrets SET $change WHERE user_id = 'USER'"]
+        assert during(first, who.id, .TurnOn { token: who.token.clone(), code: code_in(secret, 0) }) == "AlreadyOn"
+        assert codes_left(who.id)? == 0 && kept(who.id)?.last_step is .None
+    }
+
+    // A password change under way ends the session, and what it asked for waits and then fails.
+    let (eve, hers) = enrolled("eve@example.com")?
+    assert during(password_change(), eve.id, .TurnOff { token: eve.token.clone(), answer: spare(hers.codes[0]) }) == "Unauthorized"
+    assert kept(eve.id)?.turned_on_at.is_some() && codes_left(eve.id)? == 10
+
+    let (fay, hers) = enrolled("fay@example.com")?
+    assert during(password_change(), fay.id, .NewCodes { token: fay.token.clone(), answer: spare(hers.codes[0]) }) == "Unauthorized"
+    assert codes_left(fay.id)? == 10
+
+    checks.no_limits()?
+    let gus = person("gus@example.com")?
+    let secret = bytes_of(TwoFactor.start(gus.token, .Some(checks.PASSWORD))?.secret.expose())
+    let was = kept(gus.id)?
+    assert during(password_change(), gus.id, .TurnOn { token: gus.token.clone(), code: code_in(secret, 0) }) == "Unauthorized"
+    assert kept(gus.id)?.turned_on_at is .None && codes_left(gus.id)? == 0
+
+    let hal = person("hal@example.com")?
+    assert during(password_change(), hal.id, .Start { token: hal.token.clone() }) == "Unauthorized"
+    assert kept(hal.id)?.key_id == ""
+}
+
+test "SQLite: twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-twofactor")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+                once_races()?
+                checks.no_limits()?
+                let _ = sql"DELETE FROM oath_users".exec()?
+                turning_on_races()?
+            }
+        }
+    }
+}
+
+test "PostgreSQL: twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_twofactor_races")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_twofactor_races".exec()?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+                once_races()?
+                checks.no_limits()?
+                let _ = sql"DELETE FROM oath_users".exec()?
+                turning_on_races()?
+                checks.no_limits()?
+                let _ = sql"DELETE FROM oath_users".exec()?
+                overlaps()?
+            }
+        }
+    }
+}

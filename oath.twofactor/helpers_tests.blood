@@ -1,0 +1,157 @@
+/// What the tests share: keys and settings, people with two-factor on, and every call as a value.
+namespace oath.twofactor
+
+/// A key of 32 times the same byte.
+fn test_key(id: str, fill: u8, bytes: u64 = 32) -> Key {
+    let secret: Vec<u8> = []
+    for _ in 0..bytes { secret.push(fill) }
+    Key { id: id.clone(), secret: std.Redacted.new(secret) }
+}
+
+fn plain() -> Settings { Settings { issuer: "Notes", key: test_key("k1", 1) } }
+
+/// `k2` has taken over, and `k1` still opens.
+fn rotated() -> Settings { Settings { issuer: "Notes", key: test_key("k2", 2), old_keys: [test_key("k1", 1)] } }
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    // Ours first: PostgreSQL won't drop a table that another refers to.
+    sql.exec_script("DROP TABLE IF EXISTS oath_twofactor_codes; DROP TABLE IF EXISTS oath_twofactor_secrets; DROP TABLE IF EXISTS oath_twofactor_migrations")?
+    checks.fresh_tables()?
+    let _ = migrate()?
+}
+
+struct Person { token: str, id: str, email: str }
+
+fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+    let session = checks.account(email)?
+    Person { token: checks.key(session), id: session.current.user.id.clone(), email: email.clone() }
+}
+
+/// The 30-second step the clock is in.
+fn step_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 30_000_000_000 }
+
+/// What the authenticator app shows `ahead` steps from now.
+fn code_in(secret: Vec<u8>, ahead: i64) -> str needs { std.sys.Clock } { code(secret.view_of(), step_now() + ahead) }
+
+/// Moves on to a step whose code has not been used.
+fn next_step() -> () needs { std.sys.Clock.TestControl } { std.sys.Clock.TestControl.advance(std.time.millis(30_000)) }
+
+/// Six digits that are not the code of any step near now.
+fn wrong_code(secret: Vec<u8>) -> str needs { std.sys.Clock } {
+    let near: Vec<str> = []
+    for i in 0..7 { near.push(code_in(secret, i.to_i64() - 3)) }
+    for guess in ["000000", "111111", "222222", "333333", "444444", "555555", "666666", "777777"] {
+        let taken = false
+        for code in near { if code == guess { taken = true } }
+        if !taken { return guess.clone() }
+    }
+    "999999"
+}
+
+fn bytes_of(secret: str) -> Vec<u8> {
+    try { std.enc.base32_decode_vec(secret, std.enc.Base32.StandardNoPad)? } catch { _ => [] }
+}
+
+struct Enrolled { secret: Vec<u8>, codes: Vec<str> }
+
+fn shown(codes: Vec<std.Redacted<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for code in codes { out.push(code.expose().to_owned()) }
+    out
+}
+
+/// Starts and turns on, as a person does.
+fn enrol(who: Person) -> Enrolled needs { TwoFactor, std.sys.Clock } fails { oath.Error, Error, sql.Error } {
+    let started = TwoFactor.start(who.token, .Some(checks.PASSWORD))?
+    let secret = bytes_of(started.secret.expose())
+    let codes = shown(TwoFactor.turn_on(who.token, code_in(secret, 0))?)
+    Enrolled { secret, codes }
+}
+
+fn app(text: str) -> oath.Answer { oath.Answer { kind: .Code, text: text.clone() } }
+fn spare(text: str) -> oath.Answer { oath.Answer { kind: .Recovery, text: text.clone() } }
+
+/// The handle of the step a sign-in left open, or an empty string if it gave a session.
+fn left_open(email: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    match oath.Auth.sign_in(email, checks.PASSWORD, "", .None)? {
+        .Session(_) => ""
+        .SecondStep(open) => open.handle.expose().to_owned()
+    }
+}
+
+/// One call, so every refusal can be compared in one place.
+enum Act {
+    Status { token: str },
+    Start { token: str },
+    TurnOn { token: str, code: str },
+    TurnOff { token: str, answer: oath.Answer },
+    NewCodes { token: str, answer: oath.Answer },
+    /// The password, and whatever comes of it.
+    SignIn { email: str },
+    Finish { handle: str, answer: oath.Answer },
+    Again { token: str, answer: oath.Answer },
+    Risky { token: str },
+}
+
+fn run(act: Act) -> () needs { oath.Auth, TwoFactor } fails { oath.Error, Error, sql.Error } {
+    match act {
+        .Status { token } => { let _ = TwoFactor.status(token)? },
+        .Start { token } => { let _ = TwoFactor.start(token, .Some(checks.PASSWORD))? },
+        .TurnOn { token, code } => { let _ = TwoFactor.turn_on(token, code)? },
+        .TurnOff { token, answer } => TwoFactor.turn_off(token, answer)?,
+        .NewCodes { token, answer } => { let _ = TwoFactor.new_recovery_codes(token, answer)? },
+        .SignIn { email } => { let _ = oath.Auth.sign_in(email, checks.PASSWORD, "", .None)? },
+        .Finish { handle, answer } => { let _ = oath.Auth.finish_sign_in(handle, answer, "", .None)? },
+        .Again { token, answer } => { let _ = oath.Auth.pass_second_step(token, answer)? },
+        .Risky { token } => { let _ = oath.Auth.signed_in_with_second_step(token)? },
+    }
+}
+
+/// `ok`, the name of the refusal, or `database`.
+fn said(act: Act) -> str needs { oath.Auth, TwoFactor } {
+    try { refusal_or_ok(act)? } catch { e => "database: $e" }
+}
+
+// Apart from `said`: one catch-all arm can print only one type of error.
+fn refusal_or_ok(act: Act) -> str needs { oath.Auth, TwoFactor } fails { sql.Error } {
+    try { run(act)?; "ok" } catch {
+        Error.AlreadyOn => "AlreadyOn"
+        Error.NotOn => "NotOn"
+        Error.NotStarted => "NotStarted"
+        oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.SecondStepRequired => "SecondStepRequired"
+        oath.Error.InvalidAnswer => "InvalidAnswer"
+        oath.Error.InvalidState => "InvalidState"
+        oath.Error.RateLimited { .. } => "RateLimited"
+        oath.Error.Internal => "Internal"
+        oath.Error.InvalidRequest => "InvalidRequest"
+        oath.Error.WeakPassword => "WeakPassword"
+        oath.Error.InvalidToken => "InvalidToken"
+        oath.Error.InvalidCredentials => "InvalidCredentials"
+        oath.Error.NotAllowed => "NotAllowed"
+        oath.Error.SessionNotFound => "SessionNotFound"
+        oath.Error.AccountNotFound => "AccountNotFound"
+        oath.Error.EmailTaken => "EmailTaken"
+        oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.AccountTaken => "AccountTaken"
+        oath.Error.GithubEmailUnverified => "GithubEmailUnverified"
+        oath.Error.GithubEmailMismatch => "GithubEmailMismatch"
+        oath.Error.GithubError => "GithubError"
+        oath.Error.GithubNotConfigured => "GithubNotConfigured"
+        _ => ?
+    }
+}
+
+@derive(sql.Row)
+struct Kept { key_id: str, nonce: str, sealed: str, turned_on_at: Option<i64>, last_step: Option<i64> }
+
+fn kept(user_id: str) -> Kept needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT key_id, nonce, sealed, turned_on_at, last_step FROM oath_twofactor_secrets WHERE user_id = $user_id".query_opt<Kept>()?
+    found ?? Kept { key_id: "", nonce: "", sealed: "", turned_on_at: .None, last_step: .None }
+}
+
+fn codes_left(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_twofactor_codes WHERE user_id = $user_id".scalar<i64>()?
+}

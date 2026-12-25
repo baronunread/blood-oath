@@ -13,7 +13,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - Several addresses, such as `www` and the bare name. Links and GitHub lead back to the one the person used.
 - Growing waiting times after wrong passwords. A stranger can't use them to keep someone out: a browser that has signed in since the last password change, or that used a mailed reset link, has a count of its own.
 - Deleting an account, with a last letter.
-- A second step after the password or GitHub, for a package to build on. Two-factor itself is not done yet.
+- Two-factor sign-in with an authenticator app, and recovery codes for a lost phone. [How to add it](https://oath.bloodpkgs.org/guides/two-factor/).
 - A letter to the owner when their password or a way to sign in changes.
 - Organizations, with roles and permissions of your own, and invitations. [How to add them](https://oath.bloodpkgs.org/guides/organizations/).
 - API keys for people and organizations, with permissions, an end and a request limit. [How to add them](https://oath.bloodpkgs.org/guides/api-keys/).
@@ -29,6 +29,8 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.github` | The three requests to GitHub | Network |
 | `oath.mail` | Sends letters from a queue in memory, and tries again | Clock, random numbers, threads |
 | `oath.mail.cloudflare` | The request to Cloudflare Email Sending | Network |
+| `oath.twofactor` | Two-factor: authenticator apps and recovery codes | Clock, random numbers |
+| `oath.twofactor.http` | Its routes | What the server needs |
 | `oath.orgs` | Organizations: members, roles, invitations | Clock, random numbers |
 | `oath.orgs.http` | Their routes | What the server needs |
 | `oath.keys` | API keys. Stores only their hash | Clock, random numbers |
@@ -145,7 +147,7 @@ provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.Clie
 | `Pages` | Your own pages, an `http.Exchange`. Our routes are added under `/api/auth` |
 | `config()` | `oath.Config`. Only `origin` is required: the address people use, such as `https://app.example.com`. List any others in `also` |
 | `oath.http.Routes.None` | The routes of other packages, or none. A package brings a layer that goes after this one |
-| `oath.SecondStep.None` | No [second step](client/CONTRACT.md#second-step). A package such as two-factor will bring its own |
+| `oath.SecondStep.None` | No [second step](client/CONTRACT.md#second-step). `oath.twofactor` brings one |
 | `oath.Hooks.None` | Your say in what happens to accounts, or none. Write an `oath.Hooks` to refuse sign-ups, to make and remove your own rows with the user, and to hear of sign-ins |
 | `github()` | `oath.github.Config`. To leave GitHub out, provide `oath.Github.None` and drop the HTTP client |
 | `options` | `oath.http.Options`. **Set `client_header`** to the header in which your proxy writes the client's address, such as `CF-Connecting-IP` |
@@ -158,7 +160,7 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 // now.user.id, now.user.email
 ```
 
-For server code that has the session token, `oath.Auth.signed_in(token)` answers the same, and `oath.Auth.signed_in_recently(token)` also asks for a sign-in from the last 15 minutes. `signed_in_with_second_step(token)` asks whoever has a second step to have passed it that recently. `oath.http.session_token(req)` reads the token from the cookie.
+For server code that has the session token, `oath.Auth.signed_in(token)` answers the same, and `oath.Auth.signed_in_recently(token)` also asks for a sign-in from the last 15 minutes. `signed_in_with_second_step(token)` asks whoever has a second step to have passed it that recently, and `signed_in_with_password(token, password)` asks for the password again. `oath.http.session_token(req)` reads the token from the cookie.
 
 - In a handler that changes something, check `oath.http.from_our_pages(req)` too. Without it another site could send the request for your user.
 - Your page needs routes for `/confirm`, `/reset`, and errors from GitHub (`/?error=...`). `oath.Config` can change all three.

@@ -200,8 +200,16 @@ pub fn second_step() -> ()
     give(user, "kept-safe", "recovery")?
     assert oath.Auth.open_step(second)?.kinds == [.Code, .Recovery]
     assert finish(second, "kept-safe") == "InvalidAnswer"
+    // The owner hears of a recovery code, and only when it was right.
+    let letters = Outbox.count()
+    try { let _ = oath.Auth.finish_sign_in(second, oath.Answer { kind: .Recovery, text: "a guess" }, "", .None)? } catch { oath.Error.InvalidAnswer => (), _ => ? }
+    assert Outbox.count() == letters
     let _ = oath.Auth.finish_sign_in(second, oath.Answer { kind: .Recovery, text: "kept-safe" }, "", .None)?
     assert !unused("kept-safe")?
+    assert Outbox.count() == letters + 1 && Outbox.last_to() == "ada@example.com" && Outbox.last_subject() == "A recovery code was used"
+    give(user, "kept-too", "recovery")?
+    let _ = oath.Auth.pass_second_step(key(ada), oath.Answer { kind: .Recovery, text: "kept-too" })?
+    assert Outbox.count() == letters + 2 && Outbox.last_subject() == "A recovery code was used" && !Outbox.last().contains("kept-too")
 
     // A second step that fails is no answer at all.
     no_limits()?

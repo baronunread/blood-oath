@@ -1,0 +1,92 @@
+namespace proofs
+
+/// Two requests turn two-factor on with the code of the same secret, as two tabs would, while one
+/// more starts again with a new secret and the password may be changed, which ends the sessions.
+///
+/// Three rules. Finding it off and turning it on are one step; broken, each request acts on what it
+/// saw before. That step also asks for the secret its code was checked against; broken, it turns on
+/// whatever is started by then. And it looks at the session again, under the lock a password change
+/// takes; broken, the look made when the request came in is trusted.
+@derive(Copy)
+struct TurnOn { find_and_write_at_once: bool, same_secret: bool, look_at_session_again: bool }
+
+@derive(Copy, Eq, Hash)
+enum Turner {
+    Waiting,
+    /// Signed in, found it off, and typed the code of secret `of`.
+    Came { of: u8 },
+    /// Got its recovery codes, for a code of secret `of`.
+    Shown { of: u8 },
+    Refused,
+}
+
+@derive(Copy, Eq, Hash)
+struct TurnOnState {
+    secret: u8
+    on: Option<u8>
+    /// Whose recovery codes are in the table.
+    codes: Option<u64>
+    ended: bool
+    ended_session_wrote: bool
+    turners: [Turner; 2]
+}
+
+@derive(Copy, Eq, Hash)
+enum TurnOnMove { Come { tab: u64 }, Write { tab: u64 }, StartAgain, ChangePassword }
+
+impl verify.Model<TurnOnState, TurnOnMove> for TurnOn {
+    fn init(_m: Self, mut out: Vec<TurnOnState>) {
+        out.push(TurnOnState { secret: 0, on: .None, codes: .None, ended: false, ended_session_wrote: false, turners: [.Waiting, .Waiting] })
+    }
+
+    fn actions(_m: Self, s: TurnOnState, mut out: Vec<TurnOnMove>) {
+        for tab in 0..2 {
+            if s.turners[tab] == Turner.Waiting && !s.ended && s.on is .None { out.push(.Come { tab }) }
+            if s.turners[tab] is .Came { .. } { out.push(.Write { tab }) }
+        }
+        if s.secret < 1 && !s.ended && s.on is .None { out.push(.StartAgain) }
+        if !s.ended { out.push(.ChangePassword) }
+    }
+
+    fn step(m: Self, s: TurnOnState, a: TurnOnMove) -> Option<TurnOnState> {
+        let next = s
+        match a {
+            .Come { tab } => { next.turners[tab] = .Came { of: s.secret } },
+            .Write { tab } => {
+                let .Came { of } = s.turners[tab] else { return .None }
+                if (m.look_at_session_again && s.ended) || (m.find_and_write_at_once && s.on is .Some(_)) || (m.same_secret && of != s.secret) {
+                    next.turners[tab] = .Refused
+                } else {
+                    next.on = .Some(s.secret)
+                    next.codes = .Some(tab)
+                    next.turners[tab] = .Shown { of }
+                    if s.ended { next.ended_session_wrote = true }
+                }
+            },
+            .StartAgain => { next.secret = s.secret + 1 },
+            .ChangePassword => { next.ended = true },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: TurnOnState, mut broken: Vec<verify.FailureId>) {
+        for tab in 0..2 {
+            if s.turners[tab] is .Shown { of } {
+                if s.codes != .Some(tab) { broken.push(rule("recovery codes were shown that don't work")) }
+                if s.on != .Some(of) { broken.push(rule("a secret was turned on that nobody gave a code of")) }
+            }
+        }
+        if s.ended_session_wrote { broken.push(rule("an ended session turned two-factor on")) }
+    }
+}
+
+impl verify.Named<TurnOnMove> for TurnOn {
+    fn action_name(_m: Self, a: TurnOnMove) -> str {
+        match a {
+            .Come { tab } => "Tab ${tab + 1} sends the code",
+            .Write { tab } => "Tab ${tab + 1} turns two-factor on",
+            .StartAgain => "Another request starts again with a new secret",
+            .ChangePassword => "You change the password, which ends every other session",
+        }
+    }
+}

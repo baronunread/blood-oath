@@ -1,0 +1,186 @@
+/// The app's keys: changing them, losing one, and rows that somebody has been at.
+namespace oath.twofactor
+
+/// Secrets under `k1`: two on, and one only started.
+fn under_the_first_key() -> ()
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    for email in ["ada@example.com", "bob@example.com", "cat@example.com", "dan@example.com"] {
+        let who = person(email)?
+        let started = TwoFactor.start(who.token, .Some(checks.PASSWORD))?
+        // The test needs the secret and the codes again under other keys, so it keeps them.
+        let secret = started.secret.expose().to_owned()
+        let _ = sql"INSERT INTO check_kept(email, user_id, token, secret, code) VALUES($email, ${who.id}, ${who.token}, $secret, '')".exec()?
+        if email != "dan@example.com" {
+            let codes = shown(TwoFactor.turn_on(who.token, code_in(bytes_of(secret), 0))?)
+            let _ = sql"UPDATE check_kept SET code = ${codes[0]} WHERE email = $email".exec()?
+        }
+        assert kept(who.id)?.key_id == "k1"
+    }
+}
+
+@derive(sql.Row)
+struct Saved { email: str, user_id: str, token: str, secret: str, code: str }
+
+fn saved(name: str) -> Saved needs { sql.Db } fails { sql.Error } {
+    let email = "$name@example.com"
+    let found = sql"SELECT email, user_id, token, secret, code FROM check_kept WHERE email = $email".query_opt<Saved>()?
+    found ?? Saved { email: "", user_id: "", token: "", secret: "", code: "" }
+}
+
+/// Under `k2`, with `k1` still here: whatever is used moves to `k2`.
+fn moving() -> ()
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    next_step()
+    let ada = saved("ada")?
+    let was = kept(ada.user_id)?
+    // A wrong code moves nothing.
+    assert said(.Finish { handle: left_open(ada.email)?, answer: app(wrong_code(bytes_of(ada.secret))) }) == "InvalidAnswer"
+    assert kept(ada.user_id)?.sealed == was.sealed
+    assert said(.Finish { handle: left_open(ada.email)?, answer: app(code_in(bytes_of(ada.secret), 0)) }) == "ok"
+    let now = kept(ada.user_id)?
+    assert now.key_id == "k2" && now.sealed != was.sealed && now.nonce != was.nonce && now.turned_on_at == was.turned_on_at
+    next_step()
+    assert said(.Finish { handle: left_open(ada.email)?, answer: app(code_in(bytes_of(ada.secret), 0)) }) == "ok"
+
+    // A recovery code moves it too.
+    let bob = saved("bob")?
+    assert said(.Finish { handle: left_open(bob.email)?, answer: spare(bob.code) }) == "ok"
+    assert kept(bob.user_id)?.key_id == "k2"
+
+    // And what was only started is turned on under the new key.
+    let dan = saved("dan")?
+    assert kept(dan.user_id)?.key_id == "k1"
+    let token = checks.key(checks.opened(oath.Auth.sign_in(dan.email, checks.PASSWORD, "", .None)?)?)
+    checks.no_limits()?
+    let _ = TwoFactor.turn_on(token, code_in(bytes_of(dan.secret), 0))?
+    assert kept(dan.user_id)?.key_id == "k2"
+}
+
+/// With `k1` gone: what moved still works, what didn't is an error for that user and nothing else.
+fn after_the_first_key() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    next_step()
+    for name in ["ada", "bob", "dan"] {
+        let who = saved(name)?
+        next_step()
+        assert said(.Finish { handle: left_open(who.email)?, answer: app(code_in(bytes_of(who.secret), 0)) }) == "ok"
+    }
+
+    // Cat never came back while `k1` was here.
+    let cat = saved("cat")?
+    let code = code_in(bytes_of(cat.secret), 0)
+    assert oath.SecondStep.kinds(cat.user_id)? == [.Code, .Recovery]
+    let handle = left_open(cat.email)?
+    assert handle != ""
+    assert said(.Finish { handle: handle.clone(), answer: app(code) }) == "Internal"
+    let session = oath.Auth.finish_sign_in(handle, spare(cat.code), "", .None)?
+    assert kept(cat.user_id)?.key_id == "k1"
+    let token = checks.key(session)
+    assert TwoFactor.status(token)?.on_since.is_some()
+    checks.no_limits()?
+    assert said(.Again { token: token.clone(), answer: app(code) }) == "Internal"
+    assert said(.TurnOff { token: token.clone(), answer: app(code) }) == "Internal"
+    assert said(.NewCodes { token: token.clone(), answer: app(code) }) == "Internal"
+    assert kept(cat.user_id)?.turned_on_at.is_some() && codes_left(cat.user_id)? == 9
+}
+
+/// Every way the secret of a row can be wrong. All are `Internal`, and the person is still asked.
+fn damaged() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StepError }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let hers = enrol(ada)?
+    let bob = person("bob@example.com")?
+    let _ = enrol(bob)?
+    next_step()
+    let good = kept(ada.id)?
+    let other = kept(bob.id)?
+    let short = seal(plain(), ada.id, hers.secret.view_of()[0..19])?
+    let nonce: [u8; 12] = [7; 12]
+    let unbound = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_seal(key_bytes(plain().key), nonce, ada.id, hers.secret.view_of(), mut unbound)? } catch { _ => fail oath.Error.Internal }
+    let unbound_text = std.enc.base64_str(unbound.view_of(), std.enc.Base64.StandardNoPad)
+    let nonce_text = std.enc.base64_str(nonce, std.enc.Base64.StandardNoPad)
+    let damage: Vec<Sealed> = [
+        Sealed { key_id: "k1", nonce: good.nonce.clone(), sealed: flipped(good.sealed) },
+        Sealed { key_id: "k1", nonce: flipped(good.nonce), sealed: good.sealed.clone() },
+        Sealed { key_id: "k1", nonce: "not base64!", sealed: good.sealed.clone() },
+        Sealed { key_id: "k1", nonce: "AAAA", sealed: good.sealed.clone() },
+        Sealed { key_id: "k1", nonce: good.nonce.clone(), sealed: "not base64!" },
+        Sealed { key_id: "k1", nonce: good.nonce.clone(), sealed: "" },
+        Sealed { key_id: "k9", nonce: good.nonce.clone(), sealed: good.sealed.clone() },
+        // Another user's, whole.
+        Sealed { key_id: "k1", nonce: other.nonce.clone(), sealed: other.sealed.clone() },
+        // Bound to the user, but not to what it is.
+        Sealed { key_id: "k1", nonce: nonce_text, sealed: unbound_text },
+        // Opens, and is not a secret.
+        short,
+    ]
+    let code = code_in(hers.secret, 0)
+    for i in 0..damage.len() {
+        let bad = damage[i].clone()
+        let _ = sql"UPDATE oath_twofactor_secrets SET key_id = ${bad.key_id}, nonce = ${bad.nonce}, sealed = ${bad.sealed} WHERE user_id = ${ada.id}".exec()?
+        checks.no_limits()?
+        assert oath.SecondStep.kinds(ada.id)? == [.Code, .Recovery]
+        let handle = left_open(ada.email)?
+        assert handle != ""
+        assert said(.Finish { handle, answer: app(code) }) == "Internal"
+        assert said(.TurnOff { token: ada.token.clone(), answer: app(code) }) == "Internal"
+        assert TwoFactor.status(ada.token)?.on_since.is_some()
+    }
+    let _ = sql"UPDATE oath_twofactor_secrets SET key_id = 'k1', nonce = ${good.nonce}, sealed = ${good.sealed} WHERE user_id = ${ada.id}".exec()?
+    checks.no_limits()?
+    assert said(.Finish { handle: left_open(ada.email)?, answer: app(code) }) == "ok"
+}
+
+/// The same base64 with another first letter.
+fn flipped(text: str) -> str {
+    let first = if text.starts_with("A") { "B" } else { "A" }
+    "$first${text[1..]}"
+}
+
+fn kept_table() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS check_kept; CREATE TABLE check_kept(email TEXT NOT NULL, user_id TEXT NOT NULL, token TEXT NOT NULL, secret TEXT NOT NULL, code TEXT NOT NULL)")?
+}
+
+test "SQLite: changing the key" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        kept_table()?
+        checks.forward(1_000)
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } { moving()? }
+        let only_the_new = Settings { issuer: "Notes", key: test_key("k2", 2) }
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } { after_the_first_key()? }
+    }
+}
+
+test "SQLite: the same key id with another key is an error" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        kept_table()?
+        checks.forward(1_000)
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
+        let wrong = Settings { issuer: "Notes", key: test_key("k1", 9) }
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(wrong.clone()), oath.Auth.With(checks.config()), TwoFactor.With(wrong) } {
+            next_step()
+            let ada = saved("ada")?
+            assert said(.Finish { handle: left_open(ada.email)?, answer: app(code_in(bytes_of(ada.secret), 0)) }) == "Internal"
+        }
+    }
+}
+
+test "SQLite: a damaged row" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { damaged()? }
+    }
+}

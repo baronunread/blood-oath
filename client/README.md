@@ -63,9 +63,10 @@ const enter = (code: string) =>
 
 ## Features
 
-Organizations, API keys and device login are separate entry points. An app that imports none of them doesn't ship them. 0.0.1 doesn't have them yet.
+Two-factor, organizations, API keys and device login are separate entry points. An app that imports none of them doesn't ship them. 0.0.1 doesn't have them yet.
 
 ```ts
+import { TwoFactor } from "blood-oath/two-factor"
 import { Orgs } from "blood-oath/orgs"
 import { ApiKeys } from "blood-oath/keys"
 import { DeviceLogin } from "blood-oath/device"

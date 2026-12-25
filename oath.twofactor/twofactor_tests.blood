@@ -1,0 +1,26 @@
+/// Every flow, refusal and race, on SQLite and on a real PostgreSQL (`PG_URL`).
+namespace oath.twofactor
+
+test "SQLite: every flow" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { flows()? }
+    }
+}
+
+test "PostgreSQL: every flow" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        // Its own schema, so this test can run beside the other PostgreSQL checks.
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_twofactor")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_twofactor".exec()?
+            fresh()?
+            assert migrate()? == 0
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { flows()? }
+        }
+    }
+}

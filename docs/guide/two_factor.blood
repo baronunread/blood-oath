@@ -1,0 +1,68 @@
+/// The code of the guide "Two-factor sign-in": the app of `guide.blood`, with `oath.twofactor`.
+namespace guide
+
+// #region key
+/// A key is 32 random bytes, here written as 64 hex characters in the environment. Without one the
+/// server does not start.
+fn two_factor_key(id: str, variable: str) -> oath.twofactor.Key needs { std.sys.Env } fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(std.sys.Env.var(variable) ?? "")?
+    oath.twofactor.Key { id: id.clone(), secret: std.Redacted.new(bytes) }
+}
+
+fn two_factor() -> oath.twofactor.Settings needs { std.sys.Env } fails { std.Malformed } {
+    oath.twofactor.Settings { issuer: "Notes", key: two_factor_key("2026-12", "TWO_FACTOR_KEY")? }
+}
+// #endregion
+
+// #region rotate
+fn rotated_two_factor() -> oath.twofactor.Settings needs { std.sys.Env } fails { std.Malformed } {
+    oath.twofactor.Settings {
+        issuer: "Notes"
+        // Encrypts from now on.
+        key: two_factor_key("2027-06", "TWO_FACTOR_KEY")?
+        // Still opens what was encrypted before.
+        old_keys: [two_factor_key("2026-12", "TWO_FACTOR_OLD_KEY")?]
+    }
+}
+// #endregion
+
+// #region left
+/// How many users' secrets are still under another key than the one called `id`.
+fn not_yet_under(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_twofactor_secrets WHERE turned_on_at IS NOT NULL AND key_id <> $id".scalar<i64>()?
+}
+// #endregion
+
+// #region migrate
+fn migrate_with_two_factor() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = oath.migrate()?
+    let _ = oath.twofactor.migrate()?
+    let _ = sql.migrate(tables())?
+}
+// #endregion
+
+// #region serve
+/// `main` has opened the database and migrated it, and provides what `main` in `guide.blood` does.
+fn serve_with_two_factor(config: oath.Config, settings: oath.twofactor.Settings) -> ()
+    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.twofactor.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    provide { Queue, oath.Github.None, oath.Hooks.None } {
+        // `Step` goes under `oath.Auth`, and `TwoFactor` on top of it.
+        provide { oath.SecondStep.None, oath.twofactor.Step(settings.clone()), oath.Auth.With(config), oath.twofactor.TwoFactor.With(settings) } {
+            provide { oath.http.Routes.None, oath.twofactor.http.Routes, Pages } {
+                oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+            }
+        }
+    }
+}
+// #endregion
+
+// #region support
+/// For somebody who lost their phone and their recovery codes. Make sure it is them first.
+fn turn_off_two_factor_for(email: str) -> () needs { sql.Db } fails { sql.Error } {
+    let address = oath.email.normalize(email) ?? ""
+    let _ = sql"DELETE FROM oath_twofactor_codes WHERE user_id IN (SELECT id FROM oath_users WHERE email = $address)".exec()?
+    let _ = sql"DELETE FROM oath_twofactor_secrets WHERE user_id IN (SELECT id FROM oath_users WHERE email = $address)".exec()?
+}
+// #endregion

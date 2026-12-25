@@ -1,0 +1,29 @@
+/// Our tables, the same on SQLite and PostgreSQL. Times are Unix milliseconds.
+namespace oath.twofactor
+
+/// Creates our tables or brings them up to date, and answers how many steps that took. Call it at
+/// every start, after `oath.migrate` and before `sql.migrate`.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    oath.migrate_package("twofactor", [TABLES.clone()])?
+}
+
+/// Step 1. Never change a step that is on `main`: add another one.
+///
+/// One row for each user. Without `turned_on_at` it is only started: it counts for nothing and stops
+/// at `expires_at`. The secret is encrypted, and recovery codes are kept as hashes.
+priv const TABLES: str = r#"
+CREATE TABLE oath_twofactor_secrets(
+    user_id TEXT PRIMARY KEY REFERENCES oath_users(id) ON DELETE CASCADE,
+    key_id TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    sealed TEXT NOT NULL,
+    turned_on_at BIGINT,
+    last_step BIGINT,
+    expires_at BIGINT NOT NULL
+);
+CREATE TABLE oath_twofactor_codes(
+    user_id TEXT NOT NULL REFERENCES oath_twofactor_secrets(user_id) ON DELETE CASCADE,
+    hash TEXT NOT NULL,
+    PRIMARY KEY(user_id, hash)
+)
+"#

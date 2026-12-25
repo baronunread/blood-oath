@@ -385,6 +385,18 @@ pub layer Auth.With(config: Config): Auth
         me.current()
     }
 
+    fn signed_in_with_password(token: str, password: Option<str>) -> Current fails { Error, sql.Error } {
+        let now = now_ms()
+        let me = fresh_session(token, now)?
+        let .Some(user) = user_by_id(me.user_id)? else { fail Error.Unauthorized }
+        let .Some(stored) = user.password_hash.clone() else { return me.current() }
+        let .Some(password) = password else { fail Error.InvalidCredentials }
+        // The same password as there, so the same count.
+        count_attempt(PASSWORD_LIMIT, limit_key("change", me.user_id), now)?
+        if !password_matches(turns, password, stored)? { fail Error.InvalidCredentials }
+        me.current()
+    }
+
     fn forgot_password(email: str, browser: str, address: str) -> () fails { Error, sql.Error } {
         listed_address(config, address)?
         let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }

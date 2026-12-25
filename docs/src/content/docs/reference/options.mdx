@@ -37,7 +37,7 @@ A service your app provides next to `oath.Auth.With`. `oath.Hooks.None` does not
 
 ## `oath.SecondStep`
 
-What is asked after the password or GitHub, from somebody who has set one up. A package such as two-factor brings a layer for it. An app without any provides `oath.SecondStep.None`. Two-factor is not built yet, so for now this is only for your own.
+What is asked after the password or GitHub, from somebody who has set one up. [Two-factor sign-in](/guides/two-factor/) brings a layer for it, and you can write your own. An app without any provides `oath.SecondStep.None`.
 
 | Function | What it answers |
 |---|---|
@@ -108,4 +108,4 @@ Goes into `oath.github.Live(config)`. It has `client_id` and `client_secret`. An
 
 ## `oath.Auth`
 
-The routes use this service, and so can your own code. The calls that mail a link also ask which of your addresses it should lead to: `sign_up(email, password, name, address)` and `forgot_password(email, browser, address)`. `sign_in` answers a session or an open [second step](#oathsecondstep). For example, `oath.Auth.current(token)` for something that isn't HTTP, `signed_in_recently(token)` or `signed_in_with_second_step(token)` before something risky, or `delete_account(token)` behind a route of your own. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).
+The routes use this service, and so can your own code. The calls that mail a link also ask which of your addresses it should lead to: `sign_up(email, password, name, address)` and `forgot_password(email, browser, address)`. `sign_in` answers a session or an open [second step](#oathsecondstep). For example, `oath.Auth.current(token)` for something that isn't HTTP, `signed_in_recently(token)`, `signed_in_with_second_step(token)` or `signed_in_with_password(token, password)` before something risky, or `delete_account(token)` behind a route of your own. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).

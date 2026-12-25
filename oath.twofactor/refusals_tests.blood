@@ -1,0 +1,326 @@
+/// Everything two-factor turns down, and what a stolen session cookie can do with it.
+namespace oath.twofactor
+
+/// Another kind of second step under ours: a passkey for whoever is in `check_passkeys`. It takes the
+/// answer "theirs" from them. While `check_leave` has a row, asking it ends every session, as another
+/// request could while ours is on its way.
+layer Other: oath.SecondStep needs { oath.SecondStep, sql.Db } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
+        let _ = sql"DELETE FROM oath_sessions WHERE (SELECT count(*) FROM check_leave) > 0".exec()?
+        let all = oath.SecondStep.kinds(user_id)?
+        if has_passkey(user_id)? { all.push(.Passkey) }
+        all
+    }
+    fn check(mut tx: sql.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } {
+        if answer.text == "theirs" && tx.scalar<i64>(sql"SELECT count(*) FROM check_passkeys WHERE user_id = $user_id")? > 0 { return true }
+        oath.SecondStep.check(mut tx, user_id, answer)?
+    }
+}
+
+fn has_passkey(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM check_passkeys WHERE user_id = $user_id".scalar<i64>()? > 0
+}
+
+fn other_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS check_passkeys; DROP TABLE IF EXISTS check_leave; CREATE TABLE check_passkeys(user_id TEXT NOT NULL); CREATE TABLE check_leave(yes BIGINT NOT NULL)")?
+}
+
+/// Signs in again, for somebody without a second step.
+fn again(who: Person) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    checks.key(checks.opened(oath.Auth.sign_in(who.email, checks.PASSWORD, "", .None)?)?)
+}
+
+/// Every call of the package, with this token.
+fn all_calls(token: str) -> Vec<str> needs { oath.Auth, TwoFactor } {
+    [
+        said(.Status { token: token.clone() }),
+        said(.Start { token: token.clone() }),
+        said(.TurnOn { token: token.clone(), code: "000000" }),
+        said(.TurnOff { token: token.clone(), answer: app("000000") }),
+        said(.NewCodes { token: token.clone(), answer: app("000000") }),
+    ]
+}
+
+fn refusals() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let nobody = ["Unauthorized", "Unauthorized", "Unauthorized", "Unauthorized", "Unauthorized"]
+    for token in ["", "made up", std.text.repeat("A", oath.token.CHARS)] { assert all_calls(token) == nobody }
+
+    // Nothing is on.
+    assert said(.TurnOn { token: ada.token.clone(), code: "000000" }) == "NotStarted"
+    assert said(.TurnOff { token: ada.token.clone(), answer: app("000000") }) == "NotOn"
+    assert said(.NewCodes { token: ada.token.clone(), answer: spare("x") }) == "NotOn"
+    // Started is not on.
+    let secret = bytes_of(TwoFactor.start(ada.token, .Some(checks.PASSWORD))?.secret.expose())
+    checks.no_limits()?
+    assert said(.TurnOff { token: ada.token.clone(), answer: app(code_in(secret, 0)) }) == "NotOn"
+    assert said(.NewCodes { token: ada.token.clone(), answer: app(code_in(secret, 0)) }) == "NotOn"
+
+    // A wrong first code changes nothing.
+    checks.no_limits()?
+    let before = kept(ada.id)?
+    for wrong in [wrong_code(secret), "12345", "abcdef", ""] {
+        assert said(.TurnOn { token: ada.token.clone(), code: wrong.clone() }) == "InvalidAnswer"
+    }
+    assert kept(ada.id)?.turned_on_at is .None && kept(ada.id)?.sealed == before.sealed && codes_left(ada.id)? == 0
+
+    // What was started lasts 10 minutes.
+    checks.no_limits()?
+    checks.forward(10)
+    assert said(.TurnOn { token: ada.token.clone(), code: code_in(secret, 0) }) == "NotStarted"
+    let secret = bytes_of(TwoFactor.start(ada.token, .Some(checks.PASSWORD))?.secret.expose())
+    let token = again(ada)?
+    checks.forward(9)
+    std.sys.Clock.TestControl.advance(std.time.millis(59_999))
+    assert said(.TurnOn { token: token.clone(), code: code_in(secret, 0) }) == "ok"
+
+    // On already: nothing is written over it.
+    let on = kept(ada.id)?
+    assert said(.Start { token: token.clone() }) == "SecondStepRequired"
+    assert said(.TurnOn { token: token.clone(), code: code_in(secret, 1) }) == "SecondStepRequired"
+    next_step()
+    assert said(.Again { token: token.clone(), answer: app(code_in(secret, 0)) }) == "ok"
+    checks.no_limits()?
+    assert said(.Start { token: token.clone() }) == "AlreadyOn"
+    assert said(.TurnOn { token: token.clone(), code: code_in(secret, 1) }) == "AlreadyOn"
+    assert kept(ada.id)?.sealed == on.sealed && codes_left(ada.id)? == 10
+
+    // Turning off and new codes take a right one.
+    checks.no_limits()?
+    let used = code_in(secret, 0)
+    for answer in [app(wrong_code(secret)), app(used), spare("22222222"), spare("2222-2222-2222-2222"), app(""), oath.Answer { kind: .Passkey, text: code_in(secret, 1) }] {
+        checks.no_limits()?
+        assert said(.TurnOff { token: token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "InvalidAnswer"
+        assert said(.NewCodes { token: token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "InvalidAnswer"
+    }
+    assert kept(ada.id)?.turned_on_at == on.turned_on_at && codes_left(ada.id)? == 10
+
+    // A sign-in from 15 minutes ago is not enough to change anything, whatever comes with it.
+    checks.no_limits()?
+    checks.forward(15)
+    std.sys.Clock.TestControl.advance(std.time.millis(1))
+    assert all_calls(token) == ["ok", "FreshSignInRequired", "FreshSignInRequired", "FreshSignInRequired", "FreshSignInRequired"]
+    assert said(.TurnOff { token: token.clone(), answer: app(code_in(secret, 0)) }) == "FreshSignInRequired"
+    assert kept(ada.id)?.turned_on_at == on.turned_on_at
+
+    // Guesses at the first code are counted: five free, one more, then a wait.
+    let bob = person("bob@example.com")?
+    let his = bytes_of(TwoFactor.start(bob.token, .Some(checks.PASSWORD))?.secret.expose())
+    for _ in 0..6 { assert said(.TurnOn { token: bob.token.clone(), code: wrong_code(his) }) == "InvalidAnswer" }
+    assert said(.TurnOn { token: bob.token.clone(), code: code_in(his, 0) }) == "RateLimited"
+    // Also from another session of his.
+    let other_session = checks.key(checks.opened(oath.Auth.sign_in(bob.email, checks.PASSWORD, "", .None)?)?)
+    assert said(.TurnOn { token: other_session, code: code_in(his, 0) }) == "RateLimited"
+    std.sys.Clock.TestControl.advance(std.time.millis(1_000))
+    let codes = shown(TwoFactor.turn_on(bob.token, code_in(his, 0))?)
+
+    // Turning off and new codes share one count.
+    for i in 0..6 {
+        let act: Act = if i % 2 == 0 { .TurnOff { token: bob.token.clone(), answer: app(wrong_code(his)) } } else { .NewCodes { token: bob.token.clone(), answer: app(wrong_code(his)) } }
+        assert said(act) == "InvalidAnswer"
+    }
+    assert said(.TurnOff { token: bob.token.clone(), answer: spare(codes[0]) }) == "RateLimited"
+    assert said(.NewCodes { token: bob.token.clone(), answer: spare(codes[0]) }) == "RateLimited"
+    assert codes_left(bob.id)? == 10
+    std.sys.Clock.TestControl.advance(std.time.millis(1_000))
+    assert said(.TurnOff { token: bob.token.clone(), answer: spare(codes[0]) }) == "ok"
+}
+
+/// Another second step under ours, and a session that ends on the way.
+fn stacked() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let _ = sql"INSERT INTO check_passkeys(user_id) VALUES(${ada.id})".exec()?
+    assert oath.SecondStep.kinds(ada.id)? == [.Passkey]
+
+    // A thief with a fresh cookie can't put an authenticator of theirs next to her passkey.
+    assert said(.Start { token: ada.token.clone() }) == "SecondStepRequired"
+    assert said(.TurnOn { token: ada.token.clone(), code: "000000" }) == "SecondStepRequired"
+    assert checks.rows("oath_twofactor_secrets")? == 0
+
+    // She passes it, with an answer we pass on, and adds the app.
+    assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: .Passkey, text: "theirs" } }) == "ok"
+    // Started is not on: a code is still for the one under us to answer.
+    let _ = TwoFactor.start(ada.token, .Some(checks.PASSWORD))?
+    for answer in [app("theirs"), spare("theirs")] {
+        checks.no_limits()?
+        assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "ok"
+    }
+    checks.no_limits()?
+    let hers = enrol(ada)?
+    assert oath.SecondStep.kinds(ada.id)? == [.Passkey, .Code, .Recovery]
+
+    // With two-factor on, other kinds still go to the one under us, and codes don't.
+    checks.no_limits()?
+    assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: .Passkey, text: "theirs" } }) == "ok"
+    assert said(.Again { token: ada.token.clone(), answer: app("theirs") }) == "InvalidAnswer"
+    assert said(.Again { token: ada.token.clone(), answer: spare("theirs") }) == "InvalidAnswer"
+    // And a passkey doesn't turn two-factor off.
+    assert said(.TurnOff { token: ada.token.clone(), answer: oath.Answer { kind: .Passkey, text: "theirs" } }) == "InvalidAnswer"
+    checks.no_limits()?
+    TwoFactor.turn_off(ada.token, spare(hers.codes[0]))?
+    // Without two-factor everything goes to the one under us.
+    for answer in [app("theirs"), spare("theirs")] {
+        checks.no_limits()?
+        assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "ok"
+    }
+
+    // A session that ends while it starts or turns on two-factor writes nothing.
+    let bob = person("bob@example.com")?
+    let his = bytes_of(TwoFactor.start(bob.token, .Some(checks.PASSWORD))?.secret.expose())
+    let before = kept(bob.id)?
+    let _ = sql"INSERT INTO check_leave(yes) VALUES(1)".exec()?
+    assert said(.TurnOn { token: bob.token.clone(), code: code_in(his, 0) }) == "Unauthorized"
+    assert kept(bob.id)?.turned_on_at is .None && codes_left(bob.id)? == 0
+    let _ = sql"DELETE FROM check_leave".exec()?
+    let token = again(bob)?
+    let _ = sql"INSERT INTO check_leave(yes) VALUES(1)".exec()?
+    assert said(.Start { token: token.clone() }) == "Unauthorized"
+    assert kept(bob.id)?.sealed == before.sealed
+}
+
+/// What happens to a session between the first look at it and the change. SQLite only: a trigger on
+/// the count of the attempt stands for the other request.
+fn ended_on_the_way() -> ()
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let goes = [
+        "DELETE FROM oath_sessions",
+        // A password change whose new session is not ours.
+        "UPDATE oath_users SET credential_version = credential_version + 1",
+    ]
+    for i in 0..goes.len() {
+        let ada = person("ada$i@example.com")?
+        let hers = enrol(ada)?
+        let bob = person("bob$i@example.com")?
+        let his = bytes_of(TwoFactor.start(bob.token, .Some(checks.PASSWORD))?.secret.expose())
+        sql.exec_script("CREATE TRIGGER check_first AFTER INSERT ON oath_limits BEGIN ${goes[i]}; END")?
+        let letters = checks.Outbox.count()
+        checks.no_limits()?
+        assert said(.TurnOff { token: ada.token.clone(), answer: spare(hers.codes[0]) }) == "Unauthorized"
+        assert kept(ada.id)?.turned_on_at.is_some() && codes_left(ada.id)? == 10
+        sql.exec_script("DROP TRIGGER check_first")?
+        // Her session is gone for good, so bob for the rest.
+        let before = kept(bob.id)?
+        sql.exec_script("CREATE TRIGGER check_first AFTER INSERT ON oath_limits BEGIN ${goes[i]}; END")?
+        checks.no_limits()?
+        assert said(.TurnOn { token: bob.token.clone(), code: code_in(his, 0) }) == "Unauthorized"
+        assert kept(bob.id)?.turned_on_at is .None && kept(bob.id)?.sealed == before.sealed && codes_left(bob.id)? == 0
+        assert checks.Outbox.count() == letters
+        sql.exec_script("DROP TRIGGER check_first")?
+
+        let cat = person("cat$i@example.com")?
+        let _ = enrol(cat)?
+        let theirs = codes_left(cat.id)?
+        let first = sql"SELECT hash FROM oath_twofactor_codes WHERE user_id = ${cat.id} ORDER BY hash LIMIT 1".scalar<str>()?
+        let dan = person("dan$i@example.com")?
+        let hers = enrol(dan)?
+        sql.exec_script("CREATE TRIGGER check_first AFTER INSERT ON oath_limits BEGIN ${goes[i]}; END")?
+        checks.no_limits()?
+        assert said(.NewCodes { token: dan.token.clone(), answer: spare(hers.codes[0]) }) == "Unauthorized"
+        assert codes_left(dan.id)? == 10 && codes_left(cat.id)? == theirs
+        assert sql"SELECT hash FROM oath_twofactor_codes WHERE user_id = ${cat.id} ORDER BY hash LIMIT 1".scalar<str>()? == first
+        sql.exec_script("DROP TRIGGER check_first")?
+    }
+}
+
+/// A row that can't be read is an error, never "no two-factor".
+fn unreadable() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let _ = enrol(ada)?
+    checks.no_limits()?
+    let sessions = checks.rows("oath_sessions")?
+    sql.exec_script("ALTER TABLE oath_twofactor_codes RENAME TO check_gone")?
+    assert said(.SignIn { email: ada.email.clone() }).starts_with("database")
+    assert checks.rows("oath_sessions")? == sessions
+    sql.exec_script("ALTER TABLE check_gone RENAME TO oath_twofactor_codes")?
+    sql.exec_script("ALTER TABLE oath_twofactor_secrets RENAME TO check_gone")?
+    assert said(.SignIn { email: ada.email.clone() }).starts_with("database")
+    assert checks.rows("oath_sessions")? == sessions
+    sql.exec_script("ALTER TABLE check_gone RENAME TO oath_twofactor_secrets")?
+    assert left_open(ada.email)? != ""
+}
+
+fn refused(settings: Settings) -> str {
+    try { settings.check()?; "ok" } catch {
+        SettingsError.Issuer => "Issuer"
+        SettingsError.KeyId => "KeyId"
+        SettingsError.KeyLength => "KeyLength"
+        SettingsError.DuplicateKeyId => "DuplicateKeyId"
+    }
+}
+
+test "settings that are refused" {
+    assert refused(plain()) == "ok" && refused(rotated()) == "ok"
+    for issuer in ["", "  ", "Not\nes", "No\u{0}tes", std.text.repeat("a", 101)] {
+        let settings = plain()
+        settings.issuer = issuer.clone()
+        assert refused(settings) == "Issuer"
+    }
+    for bytes in [0u64, 16, 31, 33] {
+        assert refused(Settings { issuer: "Notes", key: test_key("k1", 1, bytes) }) == "KeyLength"
+        assert refused(Settings { issuer: "Notes", key: test_key("k2", 1), old_keys: [test_key("k1", 1, bytes)] }) == "KeyLength"
+    }
+    for id in ["", "K1", "a b", "a.b", std.text.repeat("a", 33)] {
+        assert refused(Settings { issuer: "Notes", key: test_key(id, 1) }) == "KeyId"
+        assert refused(Settings { issuer: "Notes", key: test_key("k2", 1), old_keys: [test_key(id, 1)] }) == "KeyId"
+    }
+    assert refused(Settings { issuer: "Notes", key: test_key("k1", 2), old_keys: [test_key("k1", 1)] }) == "DuplicateKeyId"
+    assert refused(Settings { issuer: "Notes", key: test_key("k3", 3), old_keys: [test_key("k1", 1), test_key("k1", 2)] }) == "DuplicateKeyId"
+}
+
+test "settings that are refused stop both layers" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        let bad = Settings { issuer: "", key: test_key("k1", 1) }
+        let step = try { provide { oath.SecondStep.None, Step(bad.clone()) } { "started" } } catch { _ => "refused" }
+        assert step == "refused"
+        let service = try {
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), TwoFactor.With(bad) } { "started" }
+        } catch { _ => "refused" }
+        assert service == "refused"
+    }
+}
+
+test "SQLite: every refusal" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { refusals()? }
+    }
+}
+
+test "SQLite: another second step under ours" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        other_tables()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Other, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { stacked()? }
+    }
+}
+
+test "SQLite: a session that ends on the way changes nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { ended_on_the_way()? }
+    }
+}
+
+test "SQLite: what can't be read is never no two-factor" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { unreadable()? }
+    }
+}

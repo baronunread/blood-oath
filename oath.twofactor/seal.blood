@@ -1,0 +1,69 @@
+/// The secret, encrypted under one of the app's keys with ChaCha20-Poly1305.
+namespace oath.twofactor
+
+priv const NONCE_BYTES: u64 = 12
+priv const SECRET_BYTES: u64 = 20
+
+/// An encrypted secret, as the row keeps it.
+priv struct Sealed {
+    key_id: str
+    nonce: str
+    sealed: str
+}
+
+/// Binds what is encrypted to the user and to what it is, so a row copied to another user, or a value
+/// from elsewhere, doesn't open.
+priv fn bound_to(user_id: str) -> str { "oath.twofactor secret\n$user_id" }
+
+priv fn key_bytes(key: Key) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..KEY_BYTES { out[i] = key.secret.expose().byte(i) }
+    out
+}
+
+priv fn nonce_bytes(from: [u8]) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..NONCE_BYTES { out[i] = from[i] }
+    out
+}
+
+/// Encrypts under the current key, with a new nonce every time.
+priv fn seal(settings: Settings, user_id: str, secret: [u8]) -> Sealed needs { std.sys.Random } fails { oath.StepError } {
+    let random = try { std.sys.Random.bytes(NONCE_BYTES)? } catch { _ => fail oath.StepError.Failed }
+    let key = key_bytes(settings.key)
+    defer std.mem.volatile_zero(mut key)
+    let aad = bound_to(user_id)
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_seal(key, nonce_bytes(random.view_of()), aad, secret, mut out)? } catch { _ => fail oath.StepError.Failed }
+    Sealed {
+        key_id: settings.key.id.clone()
+        nonce: std.enc.base64_str(random.view_of(), std.enc.Base64.StandardNoPad)
+        sealed: std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)
+    }
+}
+
+priv fn open_with(key: Key, user_id: str, what: Sealed) -> Vec<u8> fails { oath.StepError } {
+    let nonce = try { std.enc.base64_decode_vec(what.nonce, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
+    let sealed = try { std.enc.base64_decode_vec(what.sealed, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
+    if nonce.len() != NONCE_BYTES { fail oath.StepError.Failed }
+    let bytes = key_bytes(key)
+    defer std.mem.volatile_zero(mut bytes)
+    let aad = bound_to(user_id)
+    let plain = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_open(bytes, nonce_bytes(nonce.view_of()), aad, sealed.view_of(), mut plain)? } catch { _ => fail oath.StepError.Failed }
+    if plain.len() != SECRET_BYTES { fail oath.StepError.Failed }
+    let out: Vec<u8> = []
+    for i in 0..SECRET_BYTES { out.push(plain.view_of()[i]) }
+    plain.truncate_zeroize(0)
+    out
+}
+
+/// The secret. A key we no longer have and a row that was changed both fail with `Internal`: the
+/// caller must never read that as "no two-factor".
+priv fn open(settings: Settings, user_id: str, what: Sealed) -> Vec<u8> fails { oath.StepError } {
+    if what.key_id == settings.key.id { return open_with(settings.key, user_id, what)? }
+    for old in settings.old_keys {
+        if what.key_id == old.id { return open_with(old, user_id, what)? }
+    }
+    fail oath.StepError.Failed
+}

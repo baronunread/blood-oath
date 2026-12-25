@@ -16,6 +16,9 @@ Most sign-in bugs are about two things happening at once. These rules of ours ar
 | GitHub's answer must match a cookie in the same browser | You end up inside the thief's account |
 | The code of a second step is used up in the transaction that opens the session | One code opens two sessions |
 | An open second step carries the version read with the password hash | An old password still opens the account after a change |
+| Two-factor is found off and turned on in one step, for the secret the code was checked against | Someone is shown recovery codes that don't work |
+| A device gets an approval only if its own delete removed the request | One approval signs in two devices |
+| Lock the organization before counting its owners | Two owners leave at once, and nobody owns it |
 
 Each model has a switch that removes its rule. The tests need both answers: proved with the rule, broken without it. You can run the first five in your browser at [blood-oath.dev](https://blood-oath.dev).
 

@@ -96,7 +96,7 @@ priv fn check_answer(mut tx: sql.Tx, user_id: str, answer: Answer) -> bool needs
 }
 
 priv fn answer_step(handle: str, answer: Answer, browser: str, user_agent: Option<str>) -> NewSession
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, SecondStep } fails { Error, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, sql.Error }
 {
     let now = now_ms()
     let step = read_step(handle, now)?
@@ -119,6 +119,7 @@ priv fn answer_step(handle: str, answer: Answer, browser: str, user_agent: Optio
         let _ = tx.exec(session_insert(session.current.session, token_hash, open.credential_version))?
         .None
     })?)?
+    if answer.kind == .Recovery { tell(user.email, .RecoveryCodeUsed) }
     // The shared count stays, as with passwords.
     if counted_apart { forget_attempts(limit)? }
     trim_sessions(user.id, session.current.session.id)?
@@ -129,7 +130,7 @@ priv fn answer_step(handle: str, answer: Answer, browser: str, user_agent: Optio
 
 /// The second step once more, for a session that is open already.
 priv fn answer_again(token: str, answer: Answer) -> SessionUser
-    needs { sql.Db, std.sys.Clock, SecondStep } fails { Error, sql.Error }
+    needs { sql.Db, std.sys.Clock, Mailer, SecondStep } fails { Error, sql.Error }
 {
     let now = now_ms()
     let me = open_session(token, now)?
@@ -146,6 +147,7 @@ priv fn answer_again(token: str, answer: Answer) -> SessionUser
         if kept == 0 { fail Error.Unauthorized }
         .None
     })?)?
+    if answer.kind == .Recovery { tell(me.email, .RecoveryCodeUsed) }
     // Only whoever holds the second step gets this far.
     forget_attempts(limit)?
     me.second_step_at = .Some(now)

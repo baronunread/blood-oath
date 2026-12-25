@@ -13,6 +13,7 @@ const sources = [
   "Errors.ts",
   "Orgs.ts",
   "Request.ts",
+  "TwoFactor.ts",
   "index.ts",
 ]
 
@@ -26,23 +27,30 @@ beforeAll(() => {
   }
 })
 
+// By name, so that type-checking doesn't need a build.
+const load = (name: string): Promise<Record<string, unknown>> => import(name)
+
 test("the feature entry points import from the built dist and the main entry does not export them", async () => {
   expect(import.meta.resolve("blood-oath/orgs")).toEndWith("/dist/Orgs.js")
   expect(import.meta.resolve("blood-oath/keys")).toEndWith("/dist/ApiKeys.js")
   expect(import.meta.resolve("blood-oath/device")).toEndWith("/dist/DeviceLogin.js")
   expect(import.meta.resolve("blood-oath")).toEndWith("/dist/index.js")
 
-  const orgs = await import("blood-oath/orgs")
-  const keys = await import("blood-oath/keys")
-  const device = await import("blood-oath/device")
+  const orgs = await load("blood-oath/orgs")
+  const keys = await load("blood-oath/keys")
+  const device = await load("blood-oath/device")
   expect(typeof orgs.Orgs).toBe("function")
   expect(typeof keys.ApiKeys).toBe("function")
   expect(typeof device.DeviceLogin).toBe("function")
 
-  const main = await import("blood-oath")
+  const twoFactor = await load("blood-oath/two-factor")
+  expect(typeof twoFactor.TwoFactor).toBe("function")
+
+  const main = await load("blood-oath")
   expect("Orgs" in main).toBe(false)
   expect("ApiKeys" in main).toBe(false)
   expect("DeviceLogin" in main).toBe(false)
+  expect("TwoFactor" in main).toBe(false)
 
   const index = readFileSync(join(dist, "index.js"), "utf8")
   expect(index).not.toContain("Orgs")
@@ -64,4 +72,5 @@ test("the feature entry points import from the built dist and the main entry doe
   expect(files).not.toContain("Orgs.js")
   expect(files).not.toContain("ApiKeys.js")
   expect(files).not.toContain("DeviceLogin.js")
+  expect(files).not.toContain("TwoFactor.js")
 })

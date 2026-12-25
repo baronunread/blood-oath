@@ -1,0 +1,86 @@
+/// Two-factor over HTTP. `CONTRACT.md` in this folder describes every route.
+///
+/// Each route reads the body, makes one call of `oath.twofactor` and writes the answer. Signing in
+/// with a code is `oath.http`'s own `POST /second-step`.
+namespace oath.twofactor.http
+
+priv const STATUS: u32 = 0x4F45_0001
+priv const START: u32 = 0x4F45_0002
+priv const TURN_ON: u32 = 0x4F45_0003
+priv const TURN_OFF: u32 = 0x4F45_0004
+priv const RECOVERY_CODES: u32 = 0x4F45_0005
+
+/// Left out by somebody who signs in only with GitHub.
+@derive(std.Json)
+priv struct Begin { password: Option<str> }
+@derive(std.Json)
+priv struct FirstCode { code: str }
+@derive(std.Json)
+priv struct Proof { kind: oath.StepKind, answer: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct Status { on_since: Option<i64>, recovery_codes_left: u64 }
+@derive(std.Json)
+priv struct Started { address: str, secret: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct RecoveryCodes { recovery_codes: Vec<str> }
+
+/// Add it to the other routes: `provide { oath.http.Routes.None, oath.twofactor.http.Routes }`, with
+/// `oath.twofactor.TwoFactor` already there.
+pub layer Routes: oath.http.Routes needs { oath.http.Routes, oath.Auth, oath.twofactor.TwoFactor } {
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.get("/two-factor", STATUS))
+        all.push(oath.http.Route.post("/two-factor/start", START))
+        all.push(oath.http.Route.post("/two-factor/turn-on", TURN_ON))
+        all.push(oath.http.Route.post("/two-factor/turn-off", TURN_OFF))
+        all.push(oath.http.Route.post("/two-factor/recovery-codes", RECOVERY_CODES))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        if id < STATUS || id > RECOVERY_CODES { return oath.http.Routes.answer(id, req)? }
+        // What `oath.Error` has no name for. The rest goes on as it is.
+        try { run(id, req)? } catch {
+            oath.twofactor.Error.AlreadyOn => fail oath.http.Refusal { status: 409, tag: "TwoFactorAlreadyOn", message: "Two-factor is on already" }
+            oath.twofactor.Error.NotOn => fail oath.http.Refusal { status: 409, tag: "TwoFactorNotOn", message: "Two-factor is not on" }
+            oath.twofactor.Error.NotStarted => fail oath.http.Refusal { status: 409, tag: "TwoFactorNotStarted", message: "Start again, then send a code within 10 minutes" }
+            _ => ?
+        }
+    }
+}
+
+priv fn run(id: u32, req: http.Request) -> http.Response
+    needs { oath.Auth, oath.twofactor.TwoFactor } fails { oath.Error, oath.twofactor.Error, sql.Error }
+{
+    match id {
+        STATUS => {
+            let status = oath.twofactor.TwoFactor.status(oath.http.session_token(req))?
+            http.Response.json(200, Status { on_since: status.on_since, recovery_codes_left: status.recovery_codes_left })
+        }
+        START => {
+            let password = oath.http.body<Begin>(req)?.password
+            let started = oath.twofactor.TwoFactor.start(oath.http.session_token(req), password)?
+            http.Response.json(200, Started { address: started.address.expose().to_owned(), secret: started.secret.expose().to_owned() })
+        }
+        TURN_ON => {
+            let code = oath.http.body<FirstCode>(req)?.code
+            shown(oath.twofactor.TwoFactor.turn_on(oath.http.session_token(req), code)?)
+        }
+        TURN_OFF => {
+            let proof = oath.http.body<Proof>(req)?
+            oath.twofactor.TwoFactor.turn_off(oath.http.session_token(req), oath.Answer { kind: proof.kind, text: proof.answer.clone() })?
+            http.Response.no_content()
+        }
+        _ => {
+            let proof = oath.http.body<Proof>(req)?
+            shown(oath.twofactor.TwoFactor.new_recovery_codes(oath.http.session_token(req), oath.Answer { kind: proof.kind, text: proof.answer.clone() })?)
+        }
+    }
+}
+
+/// The only time anybody sees them.
+priv fn shown(codes: Vec<std.Redacted<str>>) -> http.Response {
+    let plain: Vec<str> = []
+    for code in codes { plain.push(code.expose().to_owned()) }
+    http.Response.json(200, RecoveryCodes { recovery_codes: plain })
+}

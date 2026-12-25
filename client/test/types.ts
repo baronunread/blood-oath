@@ -5,6 +5,7 @@ import type * as DeviceModule from "../src/DeviceLogin.ts"
 import type * as Errors from "../src/Errors.ts"
 import type { Auth, Current, Kind, SignIn } from "../src/index.ts"
 import type * as OrgsModule from "../src/Orgs.ts"
+import type * as TwoFactorModule from "../src/TwoFactor.ts"
 
 type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
 type Service = Auth["Service"]
@@ -276,3 +277,35 @@ export const deviceDeny: Same<
 > = true
 export const deviceDenyValue: Same<Effect.Success<ReturnType<DeviceService["deny"]>>, void> = true
 export const deviceServices: Same<Effect.Services<ReturnType<DeviceService["look"]>>, never> = true
+
+type TwoFactorService = TwoFactorModule.TwoFactor["Service"]
+type RecoveryCodes = ReadonlyArray<Redacted.Redacted<string>>
+type TwoFactorPost = FeaturePost | Errors.RateLimited | Errors.FreshSignInRequired
+
+export const twoFactorStatus: Same<
+  Effect.Error<TwoFactorService["status"]>,
+  Errors.Unauthorized | Errors.RateLimited | Errors.ServerError | Errors.RequestFailed
+> = true
+export const twoFactorStatusValue: Same<Effect.Success<TwoFactorService["status"]>, TwoFactorModule.Status> = true
+export const twoFactorStart: Same<
+  Effect.Error<ReturnType<TwoFactorService["start"]>>,
+  TwoFactorPost | Errors.SecondStepRequired | Errors.InvalidCredentials | TwoFactorModule.TwoFactorAlreadyOn
+> = true
+export const twoFactorSecret: Same<TwoFactorModule.Started["secret"], Redacted.Redacted<string>> = true
+export const twoFactorOn: Same<
+  Effect.Error<ReturnType<TwoFactorService["turnOn"]>>,
+  TwoFactorPost | Errors.SecondStepRequired | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotStarted
+    | TwoFactorModule.TwoFactorAlreadyOn
+> = true
+export const twoFactorOnValue: Same<Effect.Success<ReturnType<TwoFactorService["turnOn"]>>, RecoveryCodes> = true
+export const twoFactorOff: Same<
+  Effect.Error<ReturnType<TwoFactorService["turnOff"]>>,
+  TwoFactorPost | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotOn
+> = true
+export const twoFactorOffValue: Same<Effect.Success<ReturnType<TwoFactorService["turnOff"]>>, void> = true
+export const twoFactorCodes: Same<
+  Effect.Error<ReturnType<TwoFactorService["newRecoveryCodes"]>>,
+  TwoFactorPost | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotOn
+> = true
+export const twoFactorCodesValue: Same<Effect.Success<ReturnType<TwoFactorService["newRecoveryCodes"]>>, RecoveryCodes> = true
+export const twoFactorServices: Same<Effect.Services<ReturnType<TwoFactorService["start"]>>, never> = true

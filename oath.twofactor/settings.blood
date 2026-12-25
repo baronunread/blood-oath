@@ -1,0 +1,68 @@
+/// The app's keys and name.
+namespace oath.twofactor
+
+priv const KEY_BYTES: u64 = 32
+
+/// One of the app's keys. The id is kept beside what was encrypted, so the key can be changed later.
+/// Make the 32 bytes with a random generator, keep them out of the database and the repository.
+pub struct Key {
+    /// 1 to 32 of `a` to `z`, `0` to `9`, `-` and `_`. Never give two keys the same one.
+    pub id: str
+    pub secret: std.Redacted<Vec<u8>>
+}
+
+pub struct Settings {
+    /// The app's name, as the authenticator app shows it.
+    pub issuer: str
+    /// Encrypts from now on.
+    pub key: Key
+    /// Only open what was encrypted before `key` took over.
+    pub old_keys: Vec<Key> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    /// Empty, longer than 100 bytes, or with a control character.
+    Issuer,
+    KeyId,
+    /// A key is not 32 bytes.
+    KeyLength,
+    DuplicateKeyId,
+}
+
+priv fn id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let letter = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if !letter && !digit && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn issuer_ok(issuer: str) -> bool {
+    if issuer.trim().is_empty() || issuer.len() > 100 { return false }
+    for i in 0..issuer.len() {
+        if issuer.byte(i) < 32 || issuer.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn key_ok(key: Key) fails { SettingsError } {
+    if !id_ok(key.id) { fail .KeyId }
+    if key.secret.expose().len() != KEY_BYTES { fail .KeyLength }
+}
+
+pub fn Settings.check(s: Settings) fails { SettingsError } {
+    if !issuer_ok(s.issuer) { fail .Issuer }
+    key_ok(s.key)?
+    let seen: Vec<str> = [s.key.id.clone()]
+    for old in s.old_keys {
+        key_ok(old)?
+        for id in seen {
+            if id == old.id { fail .DuplicateKeyId }
+        }
+        seen.push(old.id.clone())
+    }
+}

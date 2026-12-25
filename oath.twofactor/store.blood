@@ -1,0 +1,103 @@
+/// What we read and write. Every answer is used up by a write whose row count decides, so it works
+/// once also when two requests meet with no lock between them.
+namespace oath.twofactor
+
+@derive(sql.Row)
+priv struct SecretRow {
+    key_id: str
+    nonce: str
+    sealed: str
+    turned_on_at: Option<i64>
+    last_step: Option<i64>
+    expires_at: i64
+}
+
+fn sealed_of(row: SecretRow) -> Sealed {
+    Sealed { key_id: row.key_id.clone(), nonce: row.nonce.clone(), sealed: row.sealed.clone() }
+}
+
+priv fn read_row(mut tx: sql.Tx, user_id: str) -> Option<SecretRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<SecretRow>(sql"SELECT key_id, nonce, sealed, turned_on_at, last_step, expires_at FROM oath_twofactor_secrets WHERE user_id = $user_id")?
+}
+
+@derive(sql.Row)
+priv struct OnRow { turned_on_at: i64, codes: i64 }
+
+/// Whether two-factor is on, read from the row alone: nothing here can fail for want of a key.
+priv fn on_row(user_id: str) -> Option<OnRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT s.turned_on_at, (SELECT count(*) FROM oath_twofactor_codes c WHERE c.user_id = s.user_id) AS codes FROM oath_twofactor_secrets s WHERE s.user_id = $user_id AND s.turned_on_at IS NOT NULL".query_opt<OnRow>()?
+}
+
+/// What the row should hold from now on: what it holds already, or the same secret under the current
+/// key when it was under an old one.
+priv fn under_current_key(settings: Settings, user_id: str, what: Sealed, secret: [u8]) -> Sealed
+    needs { std.sys.Random } fails { oath.StepError }
+{
+    if what.key_id == settings.key.id { return what.clone() }
+    seal(settings, user_id, secret)?
+}
+
+priv fn use_code(mut tx: sql.Tx, settings: Settings, user_id: str, row: SecretRow, given: str, now: i64) -> bool
+    needs { sql.Db, std.sys.Random } fails { oath.StepError, sql.Error }
+{
+    let was = sealed_of(row)
+    let secret = open(settings, user_id, was)?
+    let .Some(step) = accepted_step(secret.view_of(), given, now, row.last_step) else { return false }
+    let kept = under_current_key(settings, user_id, was, secret.view_of())?
+    // `sealed` keeps a code of a secret that was replaced since we read it from counting.
+    let used = tx.exec(sql"UPDATE oath_twofactor_secrets SET last_step = $step, key_id = ${kept.key_id}, nonce = ${kept.nonce}, sealed = ${kept.sealed} WHERE user_id = $user_id AND turned_on_at IS NOT NULL AND sealed = ${was.sealed} AND (last_step IS NULL OR last_step < $step)")?
+    used == 1
+}
+
+/// A recovery code needs no key, so it still works when the app has lost one.
+priv fn use_recovery_code(mut tx: sql.Tx, settings: Settings, user_id: str, row: SecretRow, given: str) -> bool
+    needs { sql.Db, std.sys.Random } fails { oath.StepError, sql.Error }
+{
+    let .Some(plain) = normalize(given) else { return false }
+    let used = tx.exec(sql"DELETE FROM oath_twofactor_codes WHERE user_id = $user_id AND hash = ${hash_hex(plain, user_id)}")?
+    if used != 1 { return false }
+    // The row is in use, so it moves to the current key if the old one is still here.
+    if row.key_id != settings.key.id {
+        let was = sealed_of(row)
+        match (try open(settings, user_id, was)) {
+            .Ok(secret) => {
+                let kept = seal(settings, user_id, secret.view_of())?
+                let _ = tx.exec(sql"UPDATE oath_twofactor_secrets SET key_id = ${kept.key_id}, nonce = ${kept.nonce}, sealed = ${kept.sealed} WHERE user_id = $user_id AND sealed = ${was.sealed}")?
+            },
+            .Err(_) => (),
+        }
+    }
+    true
+}
+
+/// Whether `answer` is right for this user, who has two-factor on. A right one is used up here. A
+/// wrong one writes nothing.
+priv fn use_answer(mut tx: sql.Tx, settings: Settings, user_id: str, row: SecretRow, answer: oath.Answer, now: i64) -> bool
+    needs { sql.Db, std.sys.Random } fails { oath.StepError, sql.Error }
+{
+    match answer.kind {
+        .Code => use_code(mut tx, settings, user_id, row, answer.text, now)?
+        .Recovery => use_recovery_code(mut tx, settings, user_id, row, answer.text)?
+        .Passkey => false
+    }
+}
+
+/// Replaces the user's recovery codes with these.
+priv fn keep_codes(mut tx: sql.Tx, user_id: str, codes: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM oath_twofactor_codes WHERE user_id = $user_id")?
+    for code in codes {
+        let plain = normalize(code) ?? ""
+        let _ = tx.exec(sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES($user_id, ${hash_hex(plain, user_id)})")?
+    }
+}
+
+@derive(sql.Row)
+priv struct IdRow { id: str }
+
+/// Locks the user's row until the transaction ends, as the core does, and then looks whether the
+/// session is still there: a change or reset of the password may have ended it on the way here.
+priv fn hold(mut tx: sql.Tx, who: oath.Current, postgres: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if postgres { let _ = tx.query_opt<IdRow>(sql"SELECT id FROM oath_users WHERE id = ${who.user.id} FOR UPDATE")? }
+    let open = tx.scalar<i64>(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = ${who.session.id}")?
+    open == 1
+}

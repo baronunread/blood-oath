@@ -1,0 +1,13 @@
+namespace proofs
+
+test "two-factor is turned on once, for the secret that was typed, by a session that still is" {
+    check_all<TurnOn, TurnOnState, TurnOnMove>(TurnOn { find_and_write_at_once: true, same_secret: true, look_at_session_again: true }).assert_proved()
+}
+
+test "the checker catches each rule of turning two-factor on being broken" {
+    verify.assert_all_break([
+        verify.breaks("found off, written later", check_all<TurnOn, TurnOnState, TurnOnMove>(TurnOn { find_and_write_at_once: false, same_secret: true, look_at_session_again: true }), op: .Some("rule")),
+        verify.breaks("the secret not asked for", check_all<TurnOn, TurnOnState, TurnOnMove>(TurnOn { find_and_write_at_once: true, same_secret: false, look_at_session_again: true }), op: .Some("rule")),
+        verify.breaks("the session not looked at again", check_all<TurnOn, TurnOnState, TurnOnMove>(TurnOn { find_and_write_at_once: true, same_secret: true, look_at_session_again: false }), op: .Some("rule")),
+    ])
+}

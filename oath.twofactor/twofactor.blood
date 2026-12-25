@@ -1,0 +1,260 @@
+/// Two-factor sign-in with an authenticator app and recovery codes. Where two requests can meet, the
+/// order of steps follows `proofs/two_factor.blood`.
+///
+/// Put it in two layers, because `oath.Auth` needs the first and the second needs `oath.Auth`:
+/// `provide { oath.SecondStep.None, oath.twofactor.Step(settings), oath.Auth.With(config),
+/// oath.twofactor.TwoFactor.With(settings) }`.
+///
+/// Whatever goes wrong while reading, a user who has two-factor on is never treated as one who hasn't.
+namespace oath.twofactor
+
+/// How long what [[TwoFactor]]'s `start` made waits for its first code.
+priv const PENDING_MS: i64 = 600_000
+/// Codes tried at turning on, and at turning off or new recovery codes, each counted by user.
+priv const GUESS_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 5, first_wait_ms: 1_000, longest_wait_ms: 300_000, forget_ms: 3_600_000 }
+
+/// Why a call was refused. A wrong or used code is `oath.Error.InvalidAnswer`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    AlreadyOn,
+    NotOn,
+    /// Nothing was started, or it was started more than 10 minutes ago.
+    NotStarted,
+}
+
+pub struct Status {
+    /// Unix milliseconds, or nothing when two-factor is off.
+    pub on_since: Option<i64>
+    pub recovery_codes_left: u64
+}
+
+/// What the person's authenticator app needs. Show it once and never log it.
+pub struct Started {
+    /// The `otpauth://` address, for a QR code.
+    pub address: std.Redacted<str>
+    /// The same secret as text, for somebody who types it in.
+    pub secret: std.Redacted<str>
+}
+
+/// Every call takes the session token.
+pub service TwoFactor {
+    fn status(token: str) -> Status fails { oath.Error, sql.Error }
+    /// Makes a secret. It counts for nothing until [[turn_on]], and calling this again replaces it.
+    /// Needs a sign-in from the last 15 minutes, a second step as recent from whoever has one, and the
+    /// password from whoever has one: a stolen cookie must not be enough to lock the owner out.
+    fn start(token: str, password: Option<str>) -> Started fails { oath.Error, Error, sql.Error }
+    /// Takes the first code of the authenticator app and answers ten recovery codes, the only time
+    /// they are seen. Needs what [[start]] needs, but not the password: only whoever started knows the
+    /// secret. The code can't be used again.
+    fn turn_on(token: str, code: str) -> Vec<std.Redacted<str>> fails { oath.Error, Error, sql.Error }
+    /// Removes the secret and the recovery codes. Needs a sign-in from the last 15 minutes and a code
+    /// or a recovery code.
+    fn turn_off(token: str, answer: oath.Answer) -> () fails { oath.Error, Error, sql.Error }
+    /// Ten new recovery codes. The old ones stop working. Needs what [[turn_off]] needs.
+    fn new_recovery_codes(token: str, answer: oath.Answer) -> Vec<std.Redacted<str>> fails { oath.Error, Error, sql.Error }
+}
+
+priv fn checked(settings: Settings) -> Settings fails { SettingsError } {
+    settings.check()?
+    settings.clone()
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn add_kind(mut kinds: Vec<oath.StepKind>, kind: oath.StepKind) {
+    for k in kinds {
+        if k == kind { return }
+    }
+    kinds.push(kind)
+}
+
+/// The second step of sign-in. It adds its kinds to those of the `oath.SecondStep` under it, and
+/// passes on what isn't a code of a user who has two-factor on.
+pub layer Step(settings: Settings): oath.SecondStep
+    needs { oath.SecondStep, sql.Db, std.sys.Clock, std.sys.Random }
+    fails { SettingsError }
+{
+    let rules: Settings = checked(settings)?
+
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
+        let all = oath.SecondStep.kinds(user_id)?
+        let .Some(on) = on_row(user_id)? else { return all }
+        add_kind(mut all, .Code)
+        if on.codes > 0 { add_kind(mut all, .Recovery) }
+        all
+    }
+
+    fn check(mut tx: sql.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } {
+        let found = read_row(mut tx, user_id)?
+        if answer.kind != .Passkey && found is .Some(row) && row.turned_on_at is .Some(_) {
+            return use_answer(mut tx, rules, user_id, row, answer, now_ms())?
+        }
+        oath.SecondStep.check(mut tx, user_id, answer)?
+    }
+}
+
+/// Why a transaction changed nothing. It is returned rather than failed, so that the transaction
+/// doesn't roll back. See `oath.Auth`'s `refuse` and https://github.com/anomalyco/blood/issues/3785
+priv enum No { Core(oath.Error), Ours(Error) }
+
+priv fn settle<T>(move result: Result<T, No>) -> T fails { oath.Error, Error } {
+    match move result {
+        .Ok(value) => move value
+        .Err(no) => turn_down(no)?
+    }
+}
+
+// Apart from `settle`, which Blood 0.0.22 refuses to compile with these two arms in it.
+priv fn turn_down<T>(no: No) -> T fails { oath.Error, Error } {
+    match no {
+        .Core(e) => fail e
+        .Ours(e) => fail e
+    }
+}
+
+/// What turning on takes: a recent sign-in, and a recent second step from whoever has one already.
+/// Without that a stolen cookie could add an authenticator next to another kind of second step.
+priv fn may_add(token: str) -> oath.Current needs { oath.Auth } fails { oath.Error, sql.Error } {
+    let me = oath.Auth.signed_in_recently(token)?
+    let _ = oath.Auth.signed_in_with_second_step(token)?
+    me
+}
+
+priv fn recovery_codes() -> Vec<str> needs { std.sys.Random } fails { oath.Error } {
+    try { new_codes()? } catch { _ => fail oath.Error.Internal }
+}
+
+priv fn hidden(codes: Vec<str>) -> Vec<std.Redacted<str>> {
+    let out: Vec<std.Redacted<str>> = []
+    for code in codes { out.push(std.Redacted.new(code.clone())) }
+    out
+}
+
+/// Tells the owner. A failure changes nothing: the app's mailer reports its own.
+priv fn tell(email: str, subject: str, text: str) -> () needs { oath.Mailer } {
+    let letter = oath.Letter.App { subject: subject.clone(), text: std.Redacted.new(text.clone()) }
+    try { oath.Mailer.send(oath.Mail { to: email.clone(), letter })? } catch { oath.MailError.Refused => () }
+}
+
+priv const IF_NOT_YOU: str = "If this was not you, reset your password, then look at the open sessions of your account and remove what is not yours.\n"
+
+priv fn with_what(answer: oath.Answer) -> str {
+    if answer.kind == .Recovery { "A recovery code was used to do it. " } else { "" }
+}
+
+/// Checks `answer` of a user who has two-factor on, under the locks, and then does `change`.
+priv fn answered(mut tx: sql.Tx, settings: Settings, who: oath.Current, answer: oath.Answer, now: i64, postgres: bool) -> Result<(), No>
+    needs { sql.Db, std.sys.Random } fails { oath.Error, sql.Error }
+{
+    if !hold(mut tx, who, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+    let found = read_row(mut tx, who.user.id)?
+    let .Some(row) = found else { return .Err(.Ours(Error.NotOn)) }
+    if row.turned_on_at is .None { return .Err(.Ours(Error.NotOn)) }
+    let right = try { use_answer(mut tx, settings, who.user.id, row, answer, now)? } catch { oath.StepError.Failed => fail oath.Error.Internal, _ => ? }
+    if !right { return .Err(.Core(oath.Error.InvalidAnswer)) }
+    .Ok(())
+}
+
+priv fn turn_on_now(mut tx: sql.Tx, settings: Settings, who: oath.Current, code: str, codes: Vec<str>, now: i64, postgres: bool) -> Result<(), No>
+    needs { sql.Db, std.sys.Random } fails { oath.Error, sql.Error }
+{
+    if !hold(mut tx, who, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+    let user = who.user.id
+    let found = read_row(mut tx, user)?
+    let .Some(row) = found else { return .Err(.Ours(Error.NotStarted)) }
+    if row.turned_on_at is .Some(_) { return .Err(.Ours(Error.AlreadyOn)) }
+    if row.expires_at <= now { return .Err(.Ours(Error.NotStarted)) }
+    let was = sealed_of(row)
+    let secret = try { open(settings, user, was)? } catch { oath.StepError.Failed => fail oath.Error.Internal }
+    let .Some(step) = accepted_step(secret.view_of(), code, now, .None) else { return .Err(.Core(oath.Error.InvalidAnswer)) }
+    let kept = try { under_current_key(settings, user, was, secret.view_of())? } catch { oath.StepError.Failed => fail oath.Error.Internal }
+    // The row count decides: of two requests only one gets to show its recovery codes, and it turns on
+    // the secret its code was checked against.
+    let turned = tx.exec(sql"UPDATE oath_twofactor_secrets SET turned_on_at = $now, last_step = $step, key_id = ${kept.key_id}, nonce = ${kept.nonce}, sealed = ${kept.sealed} WHERE user_id = $user AND turned_on_at IS NULL AND sealed = ${was.sealed}")?
+    if turned != 1 { return .Err(.Ours(Error.AlreadyOn)) }
+    keep_codes(mut tx, user, codes)?
+    .Ok(())
+}
+
+pub layer TwoFactor.With(settings: Settings): TwoFactor
+    needs { oath.Auth, oath.Mailer, sql.Db, std.sys.Clock, std.sys.Random }
+    fails { SettingsError }
+{
+    let rules: Settings = checked(settings)?
+
+    fn status(token: str) -> Status fails { oath.Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        match on_row(me.user.id)? {
+            .Some(on) => Status { on_since: .Some(on.turned_on_at), recovery_codes_left: on.codes.to_u64() }
+            .None => Status { on_since: .None, recovery_codes_left: 0 }
+        }
+    }
+
+    fn start(token: str, password: Option<str>) -> Started fails { oath.Error, Error, sql.Error } {
+        let me = may_add(token)?
+        let _ = oath.Auth.signed_in_with_password(token, password)?
+        let secret = try { new_secret()? } catch { _ => fail oath.Error.Internal }
+        let what = try { seal(rules, me.user.id, secret.view_of())? } catch { oath.StepError.Failed => fail oath.Error.Internal }
+        let expires = now_ms() + PENDING_MS
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            if !hold(mut tx, me, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+            // Writes nothing over a secret that is on.
+            let written = tx.exec(sql"INSERT INTO oath_twofactor_secrets(user_id, key_id, nonce, sealed, expires_at) VALUES(${me.user.id}, ${what.key_id}, ${what.nonce}, ${what.sealed}, $expires) ON CONFLICT(user_id) DO UPDATE SET key_id = excluded.key_id, nonce = excluded.nonce, sealed = excluded.sealed, expires_at = excluded.expires_at WHERE oath_twofactor_secrets.turned_on_at IS NULL")?
+            if written != 1 { return .Err(.Ours(Error.AlreadyOn)) }
+            .Ok(())
+        })?)?
+        Started {
+            address: std.Redacted.new(address(secret.view_of(), rules.issuer, me.user.email))
+            secret: std.Redacted.new(std.enc.base32_str(secret.view_of(), std.enc.Base32.StandardNoPad))
+        }
+    }
+
+    fn turn_on(token: str, code: str) -> Vec<std.Redacted<str>> fails { oath.Error, Error, sql.Error } {
+        let me = may_add(token)?
+        let now = now_ms()
+        oath.limits.count(GUESS_LIMIT, "twofactor turn on", me.user.id, now)?
+        let codes = recovery_codes()?
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            turn_on_now(mut tx, rules, me, code, codes, now, postgres)?
+        })?)?
+        tell(me.user.email, "Two-factor sign-in was turned on", "Signing in to your account now asks for a code from an authenticator app. If this was not you, tell the people who run the app at once: a new password does not turn it off.\n")
+        hidden(codes)
+    }
+
+    fn turn_off(token: str, answer: oath.Answer) -> () fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in_recently(token)?
+        let now = now_ms()
+        oath.limits.count(GUESS_LIMIT, "twofactor answer", me.user.id, now)?
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            match answered(mut tx, rules, me, answer, now, postgres)? {
+                .Ok(_) => (),
+                .Err(no) => return .Err(no),
+            }
+            // The recovery codes go with it.
+            let _ = tx.exec(sql"DELETE FROM oath_twofactor_secrets WHERE user_id = ${me.user.id}")?
+            .Ok(())
+        })?)?
+        tell(me.user.email, "Two-factor sign-in was turned off", "Signing in to your account no longer asks for a code. ${with_what(answer)}$IF_NOT_YOU")
+    }
+
+    fn new_recovery_codes(token: str, answer: oath.Answer) -> Vec<std.Redacted<str>> fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in_recently(token)?
+        let now = now_ms()
+        oath.limits.count(GUESS_LIMIT, "twofactor answer", me.user.id, now)?
+        let codes = recovery_codes()?
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            match answered(mut tx, rules, me, answer, now, postgres)? {
+                .Ok(_) => (),
+                .Err(no) => return .Err(no),
+            }
+            keep_codes(mut tx, me.user.id, codes)?
+            .Ok(())
+        })?)?
+        tell(me.user.email, "Your recovery codes were replaced", "New recovery codes were made for your account, and the old ones stopped working. ${with_what(answer)}$IF_NOT_YOU")
+        hidden(codes)
+    }
+}

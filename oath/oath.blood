@@ -193,8 +193,10 @@ pub enum Letter {
     /// Someone signed up with an address that has an account already.
     AlreadyRegistered,
     ResetPassword { link: std.Redacted<str> },
-    /// The next three tell the owner about something they may not have done.
+    /// These tell the owner about something they may not have done.
     PasswordChanged,
+    /// Used as the second step, to sign in or in a session that is open.
+    RecoveryCodeUsed,
     SignInAdded { provider: Provider },
     SignInRemoved { provider: Provider },
     AccountDeleted,
@@ -213,6 +215,7 @@ pub fn Mail.subject(m: Mail) -> str {
         .AlreadyRegistered => "You already have an account",
         .ResetPassword { .. } => "Reset your password",
         .PasswordChanged => "Your password was changed",
+        .RecoveryCodeUsed => "A recovery code was used",
         .SignInAdded { .. } => "A new way to sign in was added",
         .SignInRemoved { .. } => "A way to sign in was removed",
         .AccountDeleted => "Your account was deleted",
@@ -233,6 +236,7 @@ pub fn Mail.text(m: Mail) -> str {
         .AlreadyRegistered => "Someone tried to sign up with this address, which already has an account. If it was you, sign in or reset your password.\n",
         .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If someone else asked for it, nothing has changed, and you can ignore this message. If you can't sign in because someone keeps guessing your password, this link lets you in.\n",
         .PasswordChanged => "The password of your account was changed. $WARNING",
+        .RecoveryCodeUsed => "One of your recovery codes was used instead of your usual second step. It can't be used again. If this was not you, reset your password now, which ends every session. Then sign in and replace your recovery codes.\n",
         .SignInAdded { provider } => "You can now sign in with ${provider.title()}. $WARNING",
         .SignInRemoved { provider } => "You can no longer sign in with ${provider.title()}. $WARNING",
         .AccountDeleted => "Your account was deleted. If this was not you, tell the people who run the app, and change your password wherever else you used it.\n",
@@ -278,6 +282,11 @@ pub service Auth {
     /// step and this session hasn't passed it in the last 15 minutes. It doesn't ask for a recent
     /// sign-in.
     fn signed_in_with_second_step(token: str) -> Current fails { Error, sql.Error }
+    /// [[signed_in_recently]] for what a stolen cookie must not be enough for: whoever has a password
+    /// also gives it here, and a missing or wrong one fails with `InvalidCredentials`. Somebody who
+    /// signs in only with GitHub has none to give and passes. Wrong ones are counted together with
+    /// those at [[change_password]].
+    fn signed_in_with_password(token: str, password: Option<str>) -> Current fails { Error, sql.Error }
 
     /// The same answer whether or not the address has an account. `address` is as in [[sign_up]].
     fn forgot_password(email: str, browser: str, address: str) -> () fails { Error, sql.Error }

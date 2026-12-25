@@ -1,0 +1,134 @@
+---
+title: Two-factor sign-in
+description: Ask for a code from an authenticator app after the password, with recovery codes for a lost phone.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import source from "../../../../guide/two_factor.blood?raw"
+
+export const part = (name) =>
+  source.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+`oath.twofactor` adds a [second step](/reference/options/#oathsecondstep): after the password or GitHub, a person who turned it on also gives the six digits of their authenticator app. If they lose the phone, a recovery code works instead. `oath.twofactor.http` adds the routes for turning it on and off.
+
+## Add it to your app
+
+<Steps>
+
+1. Add the two packages to `deps` in `package.blood`, then run `blood pkg lock`.
+
+   ```blood
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   ```
+
+2. Make a key. It encrypts each person's secret in your database.
+
+   ```sh
+   openssl rand -hex 32
+   ```
+
+   Put it in the environment of the server, as `TWO_FACTOR_KEY`. **Keep it out of the database and out of your repository**: someone with a copy of the database and the key can make anybody's codes. Keep a copy somewhere safe too. Without the key no code from an authenticator app works.
+
+3. Read it. `issuer` is the name the authenticator app shows. The first argument, `2026-12`, names this key, so that you can change it later.
+
+   <Code code={part("key")} lang="blood" />
+
+4. Make the two tables, where `main` in [Protect a page](/guides/protect/) migrates:
+
+   <Code code={part("migrate")} lang="blood" />
+
+5. Serve with both layers. This takes the place of the inner `provide` in `main`. The order matters: `oath.twofactor.Step` goes under `oath.Auth.With`, which asks it at sign-in, and `oath.twofactor.TwoFactor.With` goes on top. If you use GitHub, keep your GitHub layers where `oath.Github.None` is.
+
+   <Code code={part("serve")} lang="blood" />
+
+   In `main`, call `serve_with_two_factor(config, two_factor()?)?`, and add `oath.twofactor.SettingsError` to what it fails with. A key that is missing or is not 32 bytes stops the server at the start.
+
+</Steps>
+
+## Turn it on
+
+This is a page of yours, for somebody who is signed in. It needs a client newer than 0.0.1, which is not on npm yet.
+
+```ts
+import { TwoFactor } from "blood-oath/two-factor"
+import { Effect, Redacted } from "effect"
+
+const turnOn = (password: string) =>
+  TwoFactor.use((twoFactor) =>
+    Effect.gen(function*() {
+      const started = yield* twoFactor.start({ password: Redacted.make(password) })
+      // A QR code of the address, and the secret for those who type it in.
+      const code = yield* askForFirstCode(Redacted.value(started.address), Redacted.value(started.secret))
+      const recoveryCodes = yield* twoFactor.turnOn({ code: Redacted.make(code) })
+      showOnce(recoveryCodes.map(Redacted.value))
+    })
+  )
+```
+
+Provide `TwoFactor.layer()` next to `Auth.layer()`. It takes the same `basePath`.
+
+**Draw the QR code in the browser**, with a library that is part of your page. Never send the address to a QR code service: whoever has it can make the codes.
+
+- `start` takes the person's password, so that a stolen cookie is not enough to lock them out. A wrong one fails with `InvalidCredentials`. Somebody who signs in only with GitHub has none: leave it out. `auth.accounts.list` says who has one.
+- Nothing is on until `turnOn` took a right code. After 10 minutes, start again.
+- `turnOn` answers ten recovery codes. **This is the only time anybody sees them**, so ask the person to save them before they leave the page.
+- Both calls need a sign-in from the last 15 minutes. After an older one they fail with `FreshSignInRequired`: ask them to sign in again.
+- The session that turned it on has not given a code as a second step. Deleting the account and the like fail with `SecondStepRequired` until it does, as in [Second step](/guides/pages/#second-step).
+
+`twoFactor.status` says since when it is on, and how many recovery codes are left.
+
+## Signing in
+
+This is the [second step](/guides/pages/#second-step) of the core, with `kind` `code` or `recovery`:
+
+```ts
+auth.secondStep.finish({ kind: "code", answer: Redacted.make(code) })
+```
+
+A code works once. After turning it on, the next sign-in needs the next code, which is up to 30 seconds later.
+
+## Recovery codes and turning it off
+
+Both take a code or a recovery code as proof, and a sign-in from the last 15 minutes:
+
+```ts
+// Ten new recovery codes. The old ones stop working.
+twoFactor.newRecoveryCodes({ kind: "code", answer: Redacted.make(code) })
+
+twoFactor.turnOff({ kind: "recovery", answer: Redacted.make(recoveryCode) })
+```
+
+A wrong or used one fails with `InvalidAnswer`. Each recovery code works once. Every call, its errors and its limits are in the [contract](https://github.com/baronunread/blood-oath/blob/main/oath.twofactor.http/CONTRACT.md).
+
+## A forgotten password
+
+A password reset changes the password and ends every session. **It leaves two-factor on.** The next sign-in still asks for a code, so somebody who reads a person's mail can't get past it.
+
+## Somebody lost everything
+
+No phone and no recovery codes means no way in. There is no call for this yet. Your support can remove the rows:
+
+<Code code={part("support")} lang="blood" />
+
+This is the way around two-factor, so **make sure it is really them** first. If somebody else may have been in the account, let the owner reset their password before you do it, which ends every session.
+
+## Change the key
+
+Give the new key a new name, and keep the old one in `old_keys`:
+
+<Code code={part("rotate")} lang="blood" />
+
+A person's secret moves to the new key the next time they use a code or a recovery code. Keep the old key until none is left:
+
+<Code code={part("left")} lang="blood" />
+
+Somebody who never signs in again stays on the old key.
+
+- **With several servers**, first give all of them the new key in `old_keys`. Make it `key` after that. A server without the key of a row can't read it.
+- **If the key and the database may have leaked**, a new key does not help: the secrets are known. Ask people to turn two-factor off and on again.
+
+## What to know
+
+- The owner gets a letter when two-factor is turned on or off, when the recovery codes are replaced and when one of them is used.
+- **Somebody who signs in only with GitHub has no password to ask for.** A thief with their session cookie, less than 15 minutes old, can turn two-factor on with an app of their own and lock them out. The owner gets a letter. A password reset doesn't undo it, your support does, as above.
+- If the key is lost, recovery codes still work. With one, a person can turn two-factor off with another and set it up again.

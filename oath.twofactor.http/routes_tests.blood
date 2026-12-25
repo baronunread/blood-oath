@@ -1,0 +1,367 @@
+/// The routes, through Blood's own HTTP parser and writer but without a socket. The rules themselves
+/// are tested in `oath.twofactor`.
+namespace oath.twofactor.http
+
+const SESSION: str = "__Host-blood_oath_session"
+const STEP: str = "__Host-blood_oath_step"
+
+fn settings() -> oath.twofactor.Settings {
+    let secret: Vec<u8> = []
+    for _ in 0..32 { secret.push(1) }
+    oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "k1", secret: std.Redacted.new(secret) } }
+}
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS oath_twofactor_codes; DROP TABLE IF EXISTS oath_twofactor_secrets; DROP TABLE IF EXISTS oath_twofactor_migrations")?
+    checks.fresh_tables()?
+    let _ = oath.twofactor.migrate()?
+}
+
+/// An app with no page of its own.
+layer Pages: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+shareable service Logged {
+    /// Every line that was logged, with its fields.
+    fn all() -> str
+}
+
+layer Captured: std.Log, Logged {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for field in fields {
+            match field {
+                .Str(k, v) => line.push(" $k=$v"),
+                _ => line.push(" ${field.key()}"),
+            }
+        }
+        std.sync.Shared.with_mutex(lines, { mut all => all.push(line.clone()) })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn all() -> str { std.sync.Shared.with_mutex(lines, { all => std.text.join(all.clone(), "\n") }) }
+}
+
+fn post(path: str, body: str, cookie: str = "", origin: str = checks.HOME, kind: str = "application/json") -> http.TestReq {
+    let r = http.TestReq.post("/api/auth$path").body_text(body)
+    if kind != "" { r = r.header("Content-Type", kind) }
+    if origin != "" { r = r.header("Origin", origin) }
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+fn get(path: str, cookie: str = "") -> http.TestReq {
+    let r = http.TestReq.get("/api/auth$path")
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+/// `status _tag`, or only the status when there is no error body.
+fn said(r: http.TestRes) -> str {
+    let tag = try { std.json.Cursor.new(r.body).opt_str("_tag")? ?? "" } catch { _ => "" }
+    if tag == "" { "${r.status}" } else { "${r.status} $tag" }
+}
+
+fn text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+fn field(r: http.TestRes, name: str) -> str {
+    try { std.json.Cursor.new(r.body).opt_str(name)? ?? "" } catch { _ => "" }
+}
+
+fn codes_in(r: http.TestRes) -> Vec<str> {
+    try { std.json.decode_bytes<RecoveryCodes>(r.body)?.recovery_codes } catch { _ => [] }
+}
+
+/// The cookie of that name as a browser would send it back, or an empty string.
+fn sent_back(r: http.TestRes, name: str) -> str {
+    for line in r.headers_all("Set-Cookie") {
+        if line.starts_with("$name=") { return line[..line.find(";") ?? line.len()].clone() }
+    }
+    ""
+}
+
+fn step_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 30_000_000_000 }
+
+/// What the authenticator app shows now.
+fn code_of(secret: str) -> str needs { std.sys.Clock } {
+    let bytes: Vec<u8> = try { std.enc.base32_decode_vec(secret, std.enc.Base32.StandardNoPad)? } catch { _ => [] }
+    oath.twofactor.code(bytes.view_of(), step_now())
+}
+
+fn next_step() -> () needs { std.sys.Clock.TestControl } { std.sys.Clock.TestControl.advance(std.time.millis(30_000)) }
+
+const BEGIN: str = "{\"password\":\"${checks.PASSWORD}\"}"
+
+fn answer(kind: str, text: str) -> str { "{\"kind\":\"$kind\",\"answer\":\"$text\"}" }
+fn first_code(code: str) -> str { "{\"code\":\"$code\"}" }
+
+/// The cookie of a new account.
+fn account(email: str) -> str needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+    "$SESSION=${checks.key(checks.account(email)?)}"
+}
+
+/// Turns two-factor on over HTTP, and answers the secret and the recovery codes.
+fn enrol(cookie: str) -> (str, Vec<str>) needs { http.Exchange, std.sys.Clock } {
+    let secret = field(http.call_exchange(post("/two-factor/start", BEGIN, cookie)), "secret")
+    let codes = codes_in(http.call_exchange(post("/two-factor/turn-on", first_code(code_of(secret)), cookie)))
+    (secret, codes)
+}
+
+/// The cookie of the step a sign-in leaves open.
+fn step_of(email: str) -> str needs { http.Exchange, sql.Db } fails { sql.Error } {
+    checks.no_limits()?
+    let right = "{\"email\":\"$email\",\"password\":\"${checks.PASSWORD}\"}"
+    sent_back(http.call_exchange(post("/sign-in/email", right)), STEP)
+}
+
+fn every_route() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let cookie = account("ada@example.com")?
+
+    let off = http.call_exchange(get("/two-factor", cookie))
+    assert off.status == 200 && text(off) == "{\"onSince\":null,\"recoveryCodesLeft\":0}"
+    assert off.header("Cache-Control") == .Some("no-store")
+
+    // The cookie alone is not enough.
+    assert said(http.call_exchange(post("/two-factor/start", "{}", cookie))) == "401 InvalidCredentials"
+    assert said(http.call_exchange(post("/two-factor/start", "{\"password\":\"wrong password\"}", cookie))) == "401 InvalidCredentials"
+    let started = http.call_exchange(post("/two-factor/start", BEGIN, cookie))
+    assert started.status == 200 && started.header("Cache-Control") == .Some("no-store")
+    let secret = field(started, "secret")
+    assert secret.len() == 32
+    assert text(started) == "{\"address\":\"otpauth://totp/Notes:ada%40example.com?secret=$secret&issuer=Notes\",\"secret\":\"$secret\"}"
+
+    let turned = http.call_exchange(post("/two-factor/turn-on", first_code(code_of(secret)), cookie))
+    assert turned.status == 200 && turned.header("Cache-Control") == .Some("no-store")
+    let codes = codes_in(turned)
+    assert codes.len() == 10 && text(turned).starts_with("{\"recoveryCodes\":[\"${codes[0]}\"")
+    let on = http.call_exchange(get("/two-factor", cookie))
+    assert text(on) == "{\"onSince\":${std.sys.Clock.wall().ns / 1_000_000},\"recoveryCodesLeft\":10}"
+
+    // The sign-in is the core's own.
+    next_step()
+    let first = http.call_exchange(post("/sign-in/email", "{\"email\":\"ada@example.com\",\"password\":\"${checks.PASSWORD}\"}"))
+    assert first.status == 202 && text(first) == "{\"secondStep\":{\"kinds\":[\"code\",\"recovery\"]}}"
+    assert sent_back(first, SESSION) == ""
+    let done = http.call_exchange(post("/second-step", answer("code", code_of(secret)), sent_back(first, STEP)))
+    assert done.status == 200
+    let session = sent_back(done, SESSION)
+    let done = http.call_exchange(post("/second-step", answer("recovery", codes[0]), step_of("ada@example.com")?))
+    assert done.status == 200
+
+    next_step()
+    checks.no_limits()?
+    let replaced = http.call_exchange(post("/two-factor/recovery-codes", answer("code", code_of(secret)), session))
+    assert replaced.status == 200 && replaced.header("Cache-Control") == .Some("no-store")
+    let newer = codes_in(replaced)
+    assert newer.len() == 10 && newer[0] != codes[1]
+    let replaced = http.call_exchange(post("/two-factor/recovery-codes", answer("recovery", newer[0]), session))
+    let newest = codes_in(replaced)
+    assert newest.len() == 10
+
+    let turned_off = http.call_exchange(post("/two-factor/turn-off", answer("recovery", newest[0]), session))
+    assert turned_off.status == 204 && text(turned_off) == ""
+    assert text(http.call_exchange(get("/two-factor", session))) == "{\"onSince\":null,\"recoveryCodesLeft\":0}"
+
+    // And with the app's code.
+    let (secret, _) = enrol(session)
+    next_step()
+    checks.no_limits()?
+    assert http.call_exchange(post("/two-factor/turn-off", answer("code", code_of(secret)), session)).status == 204
+}
+
+fn refusals() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let cookie = account("ada@example.com")?
+
+    // The package's own.
+    let none = http.call_exchange(post("/two-factor/turn-on", first_code("000000"), cookie))
+    assert said(none) == "409 TwoFactorNotStarted" && none.header("Cache-Control") == .Some("no-store")
+    assert said(http.call_exchange(post("/two-factor/turn-off", answer("code", "000000"), cookie))) == "409 TwoFactorNotOn"
+    assert said(http.call_exchange(post("/two-factor/recovery-codes", answer("code", "000000"), cookie))) == "409 TwoFactorNotOn"
+    let secret = field(http.call_exchange(post("/two-factor/start", BEGIN, cookie)), "secret")
+    checks.no_limits()?
+    assert said(http.call_exchange(post("/two-factor/turn-on", first_code("12345"), cookie))) == "401 InvalidAnswer"
+    assert http.call_exchange(post("/two-factor/turn-on", first_code(code_of(secret)), cookie)).status == 200
+    // On: starting over asks for the second step, and then says it is on.
+    assert said(http.call_exchange(post("/two-factor/start", BEGIN, cookie))) == "403 SecondStepRequired"
+    next_step()
+    assert http.call_exchange(post("/second-step/again", answer("code", code_of(secret)), cookie)).status == 200
+    checks.no_limits()?
+    let again = http.call_exchange(post("/two-factor/start", BEGIN, cookie))
+    assert said(again) == "409 TwoFactorAlreadyOn" && !text(again).contains(secret)
+    assert said(http.call_exchange(post("/two-factor/turn-on", first_code("000000"), cookie))) == "409 TwoFactorAlreadyOn"
+
+    // Bodies that are not what the route expects.
+    for (path, body) in [
+        ("/two-factor/start", ""),
+        ("/two-factor/start", "[]"),
+        ("/two-factor/start", "{\"password\":1}"),
+        ("/two-factor/turn-on", "{}"),
+        ("/two-factor/turn-on", "{\"code\":123456}"),
+        ("/two-factor/turn-off", "{\"kind\":\"code\"}"),
+        ("/two-factor/turn-off", "{\"kind\":\"other\",\"answer\":\"000000\"}"),
+        ("/two-factor/recovery-codes", "{\"answer\":\"000000\"}"),
+        ("/two-factor/recovery-codes", "not json"),
+    ] {
+        assert said(http.call_exchange(post(path, body, cookie))) == "400 InvalidRequest"
+    }
+    for path in ["/two-factor/turn-off", "/two-factor/recovery-codes"] {
+        assert said(http.call_exchange(post(path, answer("passkey", "000000"), cookie))) == "401 InvalidAnswer"
+    }
+
+    // Too many guesses, with the time to wait. Two were counted just above.
+    for _ in 0..4 { assert said(http.call_exchange(post("/two-factor/turn-off", answer("recovery", "no"), cookie))) == "401 InvalidAnswer" }
+    let waiting = http.call_exchange(post("/two-factor/turn-off", answer("recovery", "no"), cookie))
+    assert said(waiting) == "429 RateLimited" && waiting.header("Retry-After") == .Some("1") && text(waiting).contains("\"retryAfterSeconds\":1")
+
+    // A sign-in from 15 minutes ago reads the state and changes nothing.
+    checks.no_limits()?
+    checks.forward(15)
+    std.sys.Clock.TestControl.advance(std.time.millis(1))
+    assert http.call_exchange(get("/two-factor", cookie)).status == 200
+    for (path, body) in [("/two-factor/start", BEGIN), ("/two-factor/turn-on", first_code("000000")), ("/two-factor/turn-off", answer("code", code_of(secret))), ("/two-factor/recovery-codes", answer("code", code_of(secret)))] {
+        let stale = http.call_exchange(post(path, body, cookie))
+        assert said(stale) == "403 FreshSignInRequired" && !text(stale).contains(secret)
+    }
+}
+
+fn strangers() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = account("ada@example.com")?
+    let (secret, codes) = enrol(ada)
+    assert codes.len() == 10
+    next_step()
+    let posts = [
+        ("/two-factor/start", BEGIN),
+        ("/two-factor/turn-on", first_code(code_of(secret))),
+        ("/two-factor/turn-off", answer("code", code_of(secret))),
+        ("/two-factor/recovery-codes", answer("recovery", codes[0])),
+    ]
+
+    // Nobody signed in.
+    for cookie in ["", "$SESSION=made up"] {
+        assert said(http.call_exchange(get("/two-factor", cookie))) == "401 Unauthorized"
+        for (path, body) in posts { assert said(http.call_exchange(post(path, body, cookie))) == "401 Unauthorized" }
+    }
+    // Her cookie, sent by another site.
+    let before = sql"SELECT sealed FROM oath_twofactor_secrets".scalar<str>()?
+    for (path, body) in posts {
+        for origin in ["", "https://evil.example", "http://app.example"] {
+            assert said(http.call_exchange(post(path, body, ada, origin))) == "403 OriginNotAllowed"
+        }
+        assert said(http.call_exchange(post(path, body, ada, checks.HOME, "text/plain"))) == "403 OriginNotAllowed"
+        assert said(http.call_exchange(post(path, body, ada).header("Sec-Fetch-Site", "cross-site"))) == "403 OriginNotAllowed"
+        assert http.call_exchange(get(path, ada)).status == 405
+    }
+    assert sql"SELECT sealed FROM oath_twofactor_secrets".scalar<str>()? == before
+    assert checks.rows("oath_twofactor_codes")? == 10
+
+    // Somebody else sees their own state, and nothing of hers.
+    let bob = account("bob@example.com")?
+    assert text(http.call_exchange(get("/two-factor", bob))) == "{\"onSince\":null,\"recoveryCodesLeft\":0}"
+    assert said(http.call_exchange(post("/two-factor/turn-off", answer("code", code_of(secret)), bob))) == "409 TwoFactorNotOn"
+}
+
+/// With the key gone the answer is a 500 that says nothing, and the log says nothing secret.
+fn lost_key(secret: str, codes: Vec<str>) -> ()
+    needs { http.Exchange, checks.Outbox, Logged, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { sql.Error }
+{
+    let step = step_of("ada@example.com")?
+    let code = code_of(secret)
+    let failed = http.call_exchange(post("/second-step", answer("code", code), step))
+    assert said(failed) == "500 ServerError"
+    assert text(failed) == "{\"_tag\":\"ServerError\",\"message\":\"Something went wrong\"}"
+    let log = Logged.all()
+    assert log.contains("oath: request failed") && !log.contains(secret) && !log.contains(code)
+    for c in codes { assert !log.contains(c) }
+    assert !checks.Outbox.last().contains(secret)
+}
+
+/// What the lost-key test needs again under another key.
+struct Enrolled { secret: str, codes: Vec<str> }
+
+fn enrolled() -> Enrolled needs { http.Exchange, oath.Auth, checks.Outbox, std.sys.Clock, std.sys.Clock.TestControl } fails { oath.Error, sql.Error } {
+    let (secret, codes) = enrol(account("ada@example.com")?)
+    next_step()
+    Enrolled { secret, codes }
+}
+
+test "HTTP: every route" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
+        }
+    }
+}
+
+test "HTTP: every refusal" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { refusals()? } }
+        }
+    }
+}
+
+test "HTTP: nobody signed in, another site and another user" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { strangers()? } }
+        }
+    }
+}
+
+test "HTTP: nothing secret in an error or a log" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        checks.forward(1_000)
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+            provide { Pages, Captured, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                let kept = enrolled()?
+                let another = settings()
+                another.key.id = "k2"
+                provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(another.clone()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(another) } {
+                    provide { Pages, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { lost_key(kept.secret, kept.codes)? } }
+                }
+            } }
+        }
+    }
+}
+
+test "PostgreSQL: every route" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        // Its own schema, so this test can run beside the other PostgreSQL checks.
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_twofactor_http")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_twofactor_http".exec()?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
+            }
+        }
+    }
+}
