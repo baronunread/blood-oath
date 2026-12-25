@@ -483,7 +483,17 @@ Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` de
 
 ### Passkeys
 
-`ericfode/blood-passkey` if its code passes our review, otherwise nothing yet. A passkey with user verification counts as sign-in and second step in one.
+With `ericfode/blood-passkey` (MIT), pinned to `eb1194db63c35273033510c5f1fd85fe0213f97f`. A passkey with user verification counts as sign-in and second step in one.
+
+A reviewer who hadn't written it read all of it on 2026-12-25 and attacked it: look-alike addresses, swapped passkeys and keys, cleared flags, cut-off data, 20,000 rounds of random input. Nothing forged or replayed got through, and its own tests pass on Blood 0.0.22. It is young, has one maintainer and rests on Blood's unaudited P-256, Ed25519 and RSA. What it leaves to us:
+
+- **Access:** it needs `.Fs`, because Blood's `tls` does. So passkeys are the one rules package that can reach more than the clock and random numbers.
+- **Challenge:** 32 random bytes, in `oath_challenges`' manner: only the hash is stored, it expires, and it is deleted before the answer is checked. The row says whether it was for adding or signing in, and for adding it is bound to the user, the session and `credential_version`. The library's own store is in memory only, so we use `check_registration` and `check_sign_in`, not `finish_*`.
+- **Who it is:** credential ids are unique in the database. The row found by `credential_id()` says who signs in, never the answer itself. The list of allowed passkeys isn't checked by the library: as a second step we check that the passkey is the expected user's.
+- **Update:** the counter and the backup flag change in the transaction that opens the session, and only if they are still what was read. Synced passkeys always count 0, so there only the single-use challenge stops a replay.
+- **Site:** the id, the name and the addresses come from `Config`, written exactly as browsers send them, always with user verification. An address outside the site id can't use the same passkeys.
+- **User ids** have to be 1 to 64 bytes, or the library stops the program.
+- One refusal for every reason, a limit on passkeys for each user, and the browser's JSON passed on unchanged.
 
 ### Moving from Better Auth
 
