@@ -10,6 +10,15 @@ Lock {
       caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
+      name: "cbor"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:4390ed7f586f859ac7b0603594836c8f26a1682d705c5c5450e5005079e175b5"
+      path: "pkg/cbor"
+    }
+    LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -29,6 +38,16 @@ Lock {
       hash: "blake3:47920a4ab76fc8713ce51a747bd8d65b5ee8ea0b4627be97a7538aaae741ea76"
       path: "pkg/log"
       caps: [.Clock, .Env, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "passkey"
+      url: "https://github.com/ericfode/blood-passkey.git"
+      version: "0.1.0"
+      commit: "eb1194db63c35273033510c5f1fd85fe0213f97f"
+      hash: "blake3:827bf8cbba4e495b33ac5c1a0109b637150ae936819cddaf79febc235a63bb9b"
+      path: "pkg/passkey"
+      deps: ["cbor", "tls"]
+      caps: [.Fs]
     }
     LockedDep {
       name: "pg"
@@ -93,6 +112,7 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
       commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:db457f8da8459849adaf68b9cf0b01a1ccba421094795c0dd6b8e22b614e0be9"
       path: "pkg/tls"

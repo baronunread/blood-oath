@@ -1,0 +1,40 @@
+/// Signing in somebody whom another package has recognized, such as `oath.passkeys`.
+namespace oath
+
+/// Opens a session for this user. **Nothing here asks who it is**: the caller has made sure, with
+/// something worth as much as a password and a second step together, because the session counts as
+/// having passed both. Fails with `InvalidCredentials` when `use_up` doesn't change its row.
+///
+/// `use_up` marks what the caller checked as used. It runs in the transaction that makes the session,
+/// after the user's row is locked, and has to change exactly one row. Write it so that it changes
+/// none when that has been used, changed or removed since the caller read it. Then there is no
+/// session without it, and never two from one answer.
+///
+/// `browser` and `user_agent` are as for [[Auth]].
+pub fn sign_in_as(user_id: str, how: Provider, use_up: sql.Query, browser: str, user_agent: Option<str>) -> NewSession
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks } fails { Error, sql.Error }
+{
+    let now = now_ms()
+    let .Some(user) = user_by_id(user_id)? else { fail Error.InvalidCredentials }
+    let made = new_session(user, user_agent, .Some(now), now)?
+    let token_hash = oath.token.hash_hex(made.token.expose())
+    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+    refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+        lock_user(mut tx, user.id, postgres)?
+        // A change or reset of the password makes everybody start over, also who was on the way here.
+        // The user may be gone too.
+        let version = tx.scalar_opt<i64>(sql"SELECT credential_version FROM oath_users WHERE id = ${user.id}")?
+        if version != .Some(user.credential_version) { return .Some(Error.InvalidCredentials) }
+        let used = tx.exec(use_up)?
+        if used == 0 { return .Some(Error.InvalidCredentials) }
+        // More than one is a mistake of the caller. This one has to roll back.
+        if used != 1 { fail Error.Internal }
+        let _ = tx.exec(session_insert(made.current.session, token_hash, user.credential_version))?
+        .None
+    })?)?
+    trim_sessions(user.id, made.current.session.id)?
+    let (_, ours, _) = step_limited_by(user.id, browser, now)?
+    made.browser = .Some(remember_browser(user.id, user.credential_version, if ours { Option.Some(browser.clone()) } else { .None }, true, now)?)
+    Hooks.signed_in(made.current, how)
+    made
+}

@@ -1,0 +1,98 @@
+/// Signing in somebody whom another package has recognized. What proves it here is a row in a table,
+/// used up by deleting it.
+namespace checks
+
+fn proof_table() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS check_proofs; CREATE TABLE check_proofs(user_id TEXT NOT NULL, code TEXT NOT NULL)")?
+}
+
+fn give_proof(user_id: str, code: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO check_proofs(user_id, code) VALUES($user_id, $code)".exec()?
+}
+
+fn spend(code: str) -> sql.Query { sql"DELETE FROM check_proofs WHERE code = $code" }
+
+/// `ok`, or the name of the refusal.
+fn let_in(user_id: str, code: str) -> str needs { oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } {
+    try { let _ = oath.sign_in_as(user_id, .Passkey, spend(code), "", .None)?; "ok" } catch {
+        oath.Error.InvalidCredentials => "InvalidCredentials"
+        oath.Error.Internal => "Internal"
+        _ => "other"
+    }
+}
+
+pub fn signing_in_as() -> ()
+    needs { oath.Auth, oath.Hooks, Rules, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    proof_table()?
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    let id = ada.current.user.id.clone()
+    let ben = account("ben@example.com")?
+    let _ = Rules.heard()
+
+    // A session like any other, which has also passed a second step.
+    give_proof(id, "one")?
+    let made = oath.sign_in_as(id, .Passkey, spend("one"), "", .Some("Firefox"))?
+    assert opens(key(made))? && made.current.user.email == "ada@example.com"
+    assert made.current.session.second_step_at == .Some(made.current.session.signed_in_at)
+    assert made.current.session.user_agent == .Some("Firefox")
+    assert oath.Auth.signed_in_recently(key(made))?.session.second_step_at.is_some()
+    assert Rules.heard() == "signed_in passkey ada@example.com\n"
+
+    // The browser is remembered, and keeps its value the next time. Another user's gets a new one.
+    let browser = browser_of(made)
+    assert browser != ""
+    give_proof(id, "two")?
+    assert browser_of(oath.sign_in_as(id, .Passkey, spend("two"), browser, .None)?) == browser
+    give_proof(id, "three")?
+    assert browser_of(oath.sign_in_as(id, .Passkey, spend("three"), browser_of(ben), .None)?) != browser_of(ben)
+
+    // Nothing without the proof, or with one that is used.
+    let sessions = rows("oath_sessions")?
+    let browsers = rows("oath_browsers")?
+    let _ = Rules.heard()
+    assert let_in(id, "one") == "InvalidCredentials" && let_in(id, "never") == "InvalidCredentials"
+    // More than one row is the caller's mistake, and uses nothing up.
+    give_proof(id, "both")?
+    give_proof(id, "both")?
+    assert let_in(id, "both") == "Internal" && rows("check_proofs")? == 2
+    // Nobody.
+    assert let_in("nobody", "both") == "InvalidCredentials" && rows("check_proofs")? == 2
+    assert rows("oath_sessions")? == sessions && rows("oath_browsers")? == browsers && Rules.heard() == ""
+
+    // A reset ends these sessions as it ends others.
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    let _ = oath.Auth.reset_password(mailed_token(), "a new password")?
+    assert !opens(key(made))?
+    give_proof(id, "after")?
+    assert let_in(id, "after") == "ok"
+}
+
+fn known_once(user_id: str, code: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let said = provide { oath.Hooks.None } { let_in(user_id, code) }
+    if said == "ok" { 1 } else if said == "InvalidCredentials" { 0 } else { 1_000 }
+}
+
+/// Twelve requests with one proof make one session.
+pub fn sign_in_as_races() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    proof_table()?
+    let ada = account("ada@example.com")?
+    let id = ada.current.user.id.clone()
+    for round in 0..5 {
+        let code = "round $round"
+        give_proof(id, code)?
+        let before = rows("oath_sessions")?
+        let through: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { known_once(id, code) }) }
+            for task in move tasks { through += task.join_ok() }
+        }
+        assert through == 1 && rows("oath_sessions")? == before + 1
+    }
+}

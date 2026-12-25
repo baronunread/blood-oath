@@ -491,12 +491,20 @@ With `ericfode/blood-passkey` (MIT), pinned to `eb1194db63c35273033510c5f1fd85fe
 A reviewer who hadn't written it read all of it on 2026-12-25 and attacked it: look-alike addresses, swapped passkeys and keys, cleared flags, cut-off data, 20,000 rounds of random input. Nothing forged or replayed got through, and its own tests pass on Blood 0.0.22. It is young, has one maintainer and rests on Blood's unaudited P-256, Ed25519 and RSA. What it leaves to us:
 
 - **Access:** it needs `.Fs`, because Blood's `tls` does. So passkeys are the one rules package that can reach more than the clock and random numbers.
-- **Challenge:** 32 random bytes, in `oath_challenges`' manner: only the hash is stored, it expires, and it is deleted before the answer is checked. The row says whether it was for adding or signing in, and for adding it is bound to the user, the session and `credential_version`. The library's own store is in memory only, so we use `check_registration` and `check_sign_in`, not `finish_*`.
-- **Who it is:** credential ids are unique in the database. The row found by `credential_id()` says who signs in, never the answer itself. The list of allowed passkeys isn't checked by the library: as a second step we check that the passkey is the expected user's.
+- **Site:** `Settings { name, site }`. The site is a domain, by default the host of `Config.origin`. Passkeys work on each of the app's addresses that is on it, and on no other. Always with user verification: the person unlocks the passkey with a finger, a face or a PIN.
+- **Challenge:** 32 random bytes, 5 minutes, in a table of our own. Only the hash is stored. The row says what it is for: adding, signing in, or a second step. For adding it is bound to the session, for a second step to the user. It is deleted, and that committed, before an answer to it is checked. As a second step both happen in the core's transaction. The library's own store is in memory only, so we use `check_registration` and `check_sign_in`, not `finish_*`.
+- **Which challenge:** we read it from the answer's `clientDataJSON` only to find the row, then hand it to the library, which reads the answer itself and compares. So our reading can't be tricked into more than a refusal.
+- **Who it is:** credential ids are unique in the database. The row found by `credential_id()` says who signs in, never the answer itself. As a second step the row also has to be the expected user's.
 - **Update:** the counter and the backup flag change in the transaction that opens the session, and only if they are still what was read. Synced passkeys always count 0, so there only the single-use challenge stops a replay.
-- **Site:** the id, the name and the addresses come from `Config`, written exactly as browsers send them, always with user verification. An address outside the site id can't use the same passkeys.
-- **User ids** have to be 1 to 64 bytes, or the library stops the program.
-- One refusal for every reason, a limit on passkeys for each user, and the browser's JSON passed on unchanged.
+- One refusal for every reason, and at most 25 passkeys for each user.
+
+**In the core,** `oath.sign_in_as(user, how, use_up, ...)` opens a session for somebody whom another package recognized. `use_up` is one SQL statement that has to change exactly one row in the transaction that makes the session.
+
+**What a passkey means:**
+
+- Adding one needs a recent sign-in, a recent second step from whoever has one, and the password from whoever has one. A passkey survives a password reset, so a stolen cookie must not be enough. Removing one needs the first two. Both send a letter.
+- A passkey is an extra way to sign in, next to a password or GitHub. The last of those two can't be removed, so losing every passkey never locks anybody out.
+- It never turns on a second step by itself. With two-factor on, it is one more way to pass it, also in a session that is open. So nobody is asked for a passkey they have lost without having recovery codes.
 
 ### Routes of the packages
 

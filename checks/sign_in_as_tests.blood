@@ -1,0 +1,44 @@
+namespace checks
+
+test "SQLite: signing in as somebody another package recognized" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        app_tables()?
+        provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { signing_in_as()? }
+    }
+}
+
+test "PostgreSQL: signing in as somebody another package recognized" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_as")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_as CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_as".exec()?
+            fresh_tables()?
+            app_tables()?
+            provide { std.sys.Clock.Test } {
+                provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { signing_in_as()? }
+            }
+            sql.exec_script("DROP TABLE app_profiles")?
+            fresh_tables()?
+            provide { std.tasks.PoolTasks } {
+                provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { sign_in_as_races()? }
+            }
+        }
+    }
+}
+
+test "SQLite: one proof opens one session under twelve threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-as")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { sign_in_as_races()? }
+        }
+    }
+}

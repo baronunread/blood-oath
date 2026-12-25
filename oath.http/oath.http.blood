@@ -100,6 +100,10 @@ pub fn session(req: http.Request) -> Option<oath.Current> needs { oath.Auth } fa
 /// handler that changes something, check [[from_our_pages]] first.
 pub fn session_token(req: http.Request) -> str needs { oath.Auth } { cookie(req, SESSION_COOKIE) }
 
+/// What this browser keeps from an earlier sign-in, or an empty string, for the `browser` of calls
+/// such as `oath.sign_in_as`.
+pub fn browser_token(req: http.Request) -> str needs { oath.Auth } { cookie(req, BROWSER_COOKIE) }
+
 /// The handle of the sign-in that waits for its second step, or an empty string, for
 /// `oath.Auth.open_step`.
 pub fn step_handle(req: http.Request) -> str needs { oath.Auth } { cookie(req, STEP_COOKIE) }
@@ -337,7 +341,9 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
     }
 }
 
-priv fn signed_in(made: oath.NewSession) -> http.Response needs { oath.Auth } {
+/// Answers a sign-in with who it is and the cookies, as our own routes do. For a package or a page of
+/// the app that signs people in its own way.
+pub fn signed_in(made: oath.NewSession) -> http.Response needs { oath.Auth } {
     let cookies: Vec<str> = [bake(SESSION_COOKIE, made.token.expose().to_owned(), SESSION_SECONDS)]
     if made.browser is .Some(b) { cookies.push(browser_cookie(b)) }
     with_cookies(http.Response.json(200, made.current), cookies)

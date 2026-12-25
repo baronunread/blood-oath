@@ -1,0 +1,42 @@
+/// Our tables, the same on SQLite and PostgreSQL. Times are Unix milliseconds.
+namespace oath.passkeys
+
+/// Creates our tables or brings them up to date, and answers how many steps that took. Call it at
+/// every start, after `oath.migrate` and before `sql.migrate`.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    oath.migrate_package("passkeys", [TABLES.clone()])?
+}
+
+/// Step 1. Never change a step that is on `main`: add another one.
+///
+/// `credential_id` and `public_key` (COSE) are base64url without padding. `user_handle` is what the
+/// authenticator says the user is called, in base64url: missing for passkeys from another system that
+/// didn't keep it. `backup` is `unknown`, `device`, `eligible` or `backed_up`.
+///
+/// A challenge is kept as a hash. `kind` is `add`, `sign_in` or `step`. One for adding belongs to a
+/// session, one for a second step to a user, and one for signing in to nobody.
+priv const TABLES: str = r#"
+CREATE TABLE oath_passkeys(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    credential_id TEXT NOT NULL UNIQUE,
+    user_handle TEXT,
+    public_key TEXT NOT NULL,
+    sign_count BIGINT NOT NULL,
+    backup TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT
+);
+CREATE INDEX oath_passkeys_user ON oath_passkeys(user_id);
+CREATE TABLE oath_passkeys_challenges(
+    challenge_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    user_id TEXT REFERENCES oath_users(id) ON DELETE CASCADE,
+    session_id TEXT REFERENCES oath_sessions(id) ON DELETE CASCADE,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_passkeys_challenges_user ON oath_passkeys_challenges(user_id);
+CREATE INDEX oath_passkeys_challenges_session ON oath_passkeys_challenges(session_id);
+CREATE INDEX oath_passkeys_challenges_expiry ON oath_passkeys_challenges(expires_at)
+"#

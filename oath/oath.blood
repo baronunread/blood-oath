@@ -137,10 +137,16 @@ pub struct NewSession {
 }
 
 @derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
-pub enum Provider { Password, Github }
+pub enum Provider {
+    Password,
+    Github,
+    /// A way to sign in, but never an [[Account]]: `oath.passkeys` keeps its own list, and a user
+    /// always has a password or GitHub besides.
+    Passkey,
+}
 
 pub fn Provider.text(p: Provider) -> str {
-    match p { .Password => "password", .Github => "github" }
+    match p { .Password => "password", .Github => "github", .Passkey => "passkey" }
 }
 
 @derive(std.Json) @std.Json(rename_all: "camelCase")
@@ -229,7 +235,7 @@ pub fn Mail.subject(m: Mail) -> str {
 priv const WARNING: str = "If this was not you, reset your password, then look at the ways to sign in and the open sessions of your account and remove what is not yours.\n"
 
 priv fn Provider.title(p: Provider) -> str {
-    match p { .Password => "a password", .Github => "GitHub" }
+    match p { .Password => "a password", .Github => "GitHub", .Passkey => "a passkey" }
 }
 
 /// Plain text. It may contain the link, so never log it.
