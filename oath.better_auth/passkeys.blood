@@ -10,7 +10,7 @@ namespace oath.better_auth
 priv struct OldPasskey {
     id: str
     user_id: Option<str>
-    name: Option<str>
+    name: Option<Chosen>
     public_key: Option<str>
     credential_id: Option<str>
     counter: Option<str>
@@ -35,7 +35,7 @@ priv fn passkey_times(t: PasskeyTable, last: Option<str>) -> Vec<OldPasskeyTime>
 
 priv fn passkeys_with(t: PasskeyTable, ids: Vec<str>) -> Vec<OldPasskey> needs { sql.Db } fails { sql.Error } {
     let d = sql.Db.dialect()
-    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, CAST(t.${sql.ident(t.user_id)} AS TEXT) AS user_id, ${text_of(t.name, d)} AS name, ${text_of(t.public_key, d)} AS public_key, ${text_of(t.credential_id, d)} AS credential_id, ${text_of(t.counter, d)} AS counter, ${text_of(t.device_type, d)} AS device_type, ${text_of(t.backed_up, d)} AS backed_up, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE t.${sql.ident(t.id)} IN ${sql.list(ids.view_of())}".query_as<OldPasskey>()?
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, CAST(t.${sql.ident(t.user_id)} AS TEXT) AS user_id, ${chosen_of(t.name, d)} AS name, ${text_of(t.public_key, d)} AS public_key, ${text_of(t.credential_id, d)} AS credential_id, ${text_of(t.counter, d)} AS counter, ${text_of(t.device_type, d)} AS device_type, ${text_of(t.backed_up, d)} AS backed_up, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE t.${sql.ident(t.id)} IN ${sql.list(ids.view_of())}".query_as<OldPasskey>()?
 }
 
 /// Every row, the oldest first. Better Auth lets two rows have one credential id, and whoever
@@ -77,7 +77,7 @@ priv fn moved_passkey(row: OldPasskey) -> oath.passkeys.MovedPasskey {
         sign_count: number(row.counter ?? "") ?? -1
         multi_device: multi_device(row.device_type) ?? false
         backed_up: flag(row.backed_up ?? "") ?? false
-        name: row.name.clone() ?? ""
+        name: chosen(row.name) ?? ""
         created_at: time_of(row.created) ?? 0
     }
 }

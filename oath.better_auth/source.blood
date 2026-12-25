@@ -187,6 +187,8 @@ pub struct Source {
 pub enum Error {
     NoTable { table: str },
     NoColumn { table: str, column: str },
+    /// The ids of this SQLite table are blobs. Only text and numbers can be moved.
+    BlobId { table: str },
     /// `organization` and `member` go together, `invitation` needs them, and `apikey` needs
     /// `key_settings` with a shape in `moved`. `two_factor` needs what its own comment says.
     Incomplete,

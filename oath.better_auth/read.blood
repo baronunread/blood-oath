@@ -23,6 +23,52 @@ priv fn text_of(column: str, dialect: sql.Dialect) -> sql.Query {
     if dialect == sql.Dialect.Postgres { sql"(to_json(t.${sql.ident(column)}) #>> '{}')" } else { sql"CAST(t.${sql.ident(column)} AS TEXT)" }
 }
 
+/// Text that a user chose, such as a name. `bun:sqlite` stores half of a surrogate pair as it is, and
+/// that isn't UTF-8: read as text, one such name would stop the move for everybody.
+priv struct Chosen { text: str }
+
+impl sql.FromVal for Chosen {
+    fn from_val(v: sql.Val) -> Chosen fails { sql.Error } {
+        match v {
+            .Text(text) => Chosen { text: text.clone() },
+            .Bytes(bytes) => Chosen { text: readable(bytes.view_of()) },
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+priv fn chosen_of(column: str, dialect: sql.Dialect) -> sql.Query {
+    if dialect == sql.Dialect.Postgres { text_of(column, dialect) } else { sql"CAST(${text_of(column, dialect)} AS BLOB)" }
+}
+
+priv fn chosen(value: Option<Chosen>) -> Option<str> {
+    match value { .Some(one) => .Some(one.text.clone()), .None => .None }
+}
+
+/// The text, with `U+FFFD` for each byte that isn't UTF-8.
+priv fn readable(bytes: [u8]) -> str {
+    if (try std.bytes.to_str(bytes)) is .Ok(text) { return text }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let size: u64 = 0
+        for one in 1u64..std.num.min(4u64, bytes.len() - at) + 1 {
+            if (try std.bytes.to_str(bytes[at..at + one])) is .Ok(_) {
+                size = one
+                break
+            }
+        }
+        if size == 0 {
+            out.push_bytes([0xEFu8, 0xBF, 0xBD])
+            at += 1
+            continue
+        }
+        out.push_bytes(bytes[at..at + size])
+        at += size
+    }
+    match (try std.bytes.to_str(std.bytes.Bytes.into_vec(move out).view_of())) { .Ok(text) => text, .Err(_) => "" }
+}
+
 priv fn optional(column: Option<str>, dialect: sql.Dialect) -> sql.Query {
     match column { .Some(name) => text_of(name, dialect), .None => sql.frag("NULL") }
 }
@@ -51,11 +97,16 @@ priv fn has_column(table: str, column: str) -> bool needs { sql.Db } fails { sql
     runs(sql"SELECT t.${sql.ident(column)} FROM ${sql.ident(table)} AS t LIMIT 0")?
 }
 
-/// Fails unless the table and all its columns are there.
+/// Fails unless the table and all its columns are there. The first column is the id.
 priv fn look_for(table: str, columns: Vec<str>) -> () needs { sql.Db } fails { Error, sql.Error } {
     if !runs(sql"SELECT 1 FROM ${sql.ident(table)} AS t LIMIT 0")? { fail Error.NoTable { table: table.clone() } }
     for column in columns {
         if !has_column(table, column)? { fail Error.NoColumn { table: table.clone(), column: column.clone() } }
+    }
+    // A blob comes after every text, so the page after it would be the same page for ever.
+    if sql.Db.dialect() == sql.Dialect.Sqlite {
+        let blob = sql"SELECT 1 FROM ${sql.ident(table)} AS t WHERE typeof(t.${sql.ident(columns[0])}) = 'blob' LIMIT 1".scalar_opt<i64>()?
+        if blob is .Some(_) { fail Error.BlobId { table: table.clone() } }
     }
 }
 

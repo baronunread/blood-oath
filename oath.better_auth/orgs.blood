@@ -2,7 +2,7 @@
 namespace oath.better_auth
 
 @derive(sql.Row)
-priv struct OldOrganization { id: str, name: Option<str>, slug: Option<str>, created: Option<str> }
+priv struct OldOrganization { id: str, name: Option<Chosen>, slug: Option<Chosen>, created: Option<str> }
 
 @derive(sql.Row)
 priv struct OldMember { id: str, user_id: Option<str>, role: Option<str>, created: Option<str> }
@@ -28,7 +28,7 @@ priv struct Joining {
 
 priv fn organizations_after(t: OrganizationTable, last: Option<str>) -> Vec<OldOrganization> needs { sql.Db } fails { sql.Error } {
     let d = sql.Db.dialect()
-    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.name, d)} AS name, ${text_of(t.slug, d)} AS slug, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldOrganization>()?
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${chosen_of(t.name, d)} AS name, ${chosen_of(t.slug, d)} AS slug, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldOrganization>()?
 }
 
 priv fn members_of(t: MemberTable, organization: str) -> Vec<OldMember> needs { sql.Db } fails { sql.Error } {
@@ -122,7 +122,7 @@ priv fn move_organization(mut run: Run, from: Source, row: OldOrganization, memb
     }
     let created = time_of(row.created)
     let organization = oath.orgs.Organization {
-        id: row.id.clone(), slug: row.slug.clone() ?? "", name: row.name.clone() ?? "", created_at: created ?? 0, updated_at: created ?? 0
+        id: row.id.clone(), slug: chosen(row.slug) ?? "", name: chosen(row.name) ?? "", created_at: created ?? 0, updated_at: created ?? 0
     }
     let settings = from.organization_settings
     let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> oath.Move<oath.orgs.MoveProblem> {

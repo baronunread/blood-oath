@@ -14,7 +14,7 @@ priv const MAKER: str = "better-auth"
 priv struct OldKey {
     id: str
     config_id: Option<str>
-    name: Option<str>
+    name: Option<Chosen>
     start: Option<str>
     reference_id: Option<str>
     stored_key: Option<str>
@@ -35,7 +35,7 @@ priv struct OldKey {
 
 priv fn keys_after(t: ApiKeyTable, last: Option<str>) -> Vec<OldKey> needs { sql.Db } fails { sql.Error } {
     let d = sql.Db.dialect()
-    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.config_id, d)} AS config_id, ${text_of(t.name, d)} AS name, ${text_of(t.start, d)} AS start, CAST(t.${sql.ident(t.reference_id)} AS TEXT) AS reference_id, ${text_of(t.key, d)} AS stored_key, ${text_of(t.enabled, d)} AS enabled, ${text_of(t.expires_at, d)} AS expires, ${text_of(t.remaining, d)} AS remaining, ${text_of(t.refill_interval, d)} AS refill_interval, ${text_of(t.refill_amount, d)} AS refill_amount, ${text_of(t.rate_limit_enabled, d)} AS limited, ${text_of(t.rate_limit_time_window, d)} AS window_ms, ${text_of(t.rate_limit_max, d)} AS most, ${text_of(t.permissions, d)} AS permissions, ${text_of(t.metadata, d)} AS metadata, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${text_of(t.last_request, d)} AS used FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldKey>()?
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.config_id, d)} AS config_id, ${chosen_of(t.name, d)} AS name, ${text_of(t.start, d)} AS start, CAST(t.${sql.ident(t.reference_id)} AS TEXT) AS reference_id, ${text_of(t.key, d)} AS stored_key, ${text_of(t.enabled, d)} AS enabled, ${text_of(t.expires_at, d)} AS expires, ${text_of(t.remaining, d)} AS remaining, ${text_of(t.refill_interval, d)} AS refill_interval, ${text_of(t.refill_amount, d)} AS refill_amount, ${text_of(t.rate_limit_enabled, d)} AS limited, ${text_of(t.rate_limit_time_window, d)} AS window_ms, ${text_of(t.rate_limit_max, d)} AS most, ${text_of(t.permissions, d)} AS permissions, ${text_of(t.metadata, d)} AS metadata, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${text_of(t.last_request, d)} AS used FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldKey>()?
 }
 
 /// Our hex for Better Auth's base64url of a SHA-256.
@@ -107,7 +107,7 @@ priv fn moved_key(from: Source, row: OldKey) -> oath.keys.MovedKey {
     oath.keys.MovedKey {
         id: row.id.clone()
         owner: oath.keys.Owner { kind: if users { "user" } else { "organization" }, id: owner.clone() }
-        name: row.name.clone() ?? ""
+        name: chosen(row.name) ?? ""
         hash: hex_of(row.stored_key.clone() ?? "") ?? ""
         start: row.start.clone() ?? ""
         permissions: permissions_of(row.permissions) ?? []

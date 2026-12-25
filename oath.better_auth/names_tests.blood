@@ -1,0 +1,74 @@
+/// Names that aren't UTF-8, which only SQLite keeps, and ids that aren't text.
+namespace oath.better_auth
+
+/// What `bun:sqlite` stores for the name `"é\ud800!"`, which anybody can send in JSON.
+priv fn spoil(table: str, column: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE ${sql.ident(table)} SET ${sql.ident(column)} = CAST(X'C3A9EDA08021' AS TEXT)".exec()?
+}
+
+priv const READ: str = "é\u{FFFD}\u{FFFD}\u{FFFD}!"
+
+test "names that are not UTF-8 stop nobody" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        person("ada")?
+        old_password("ada")?
+        old_user("mallory", "mallory@x.example", false)?
+        old_organization("org-good", "good")?
+        old_member("m-good", "org-good", "ada", "owner")?
+        old_key(Old { id: "k-ada", key: LETTERS.clone() })?
+        old_passkey(Finger { id: "pk-ada", name: .Some("phone") })?
+        for column in ["name", "image"] { spoil("user", column)? }
+        spoil("organization", "name")?
+        spoil("apikey", "name")?
+        spoil("passkey", "name")?
+        let from = everything_of()
+        from.passkeys = .Some(PasskeyTable {})
+        let would = check(from)?
+        let did = run(from)?
+        assert would == did
+        assert did.users.moved == 1 && did.organizations.moved == 1 && did.keys.moved == 1 && did.passkeys.moved == 1
+        for table in ["oath_users", "oath_orgs", "oath_keys", "oath_passkeys"] {
+            assert sql"SELECT name FROM ${sql.ident(table)}".scalar<str>()? == READ
+        }
+        assert sql"SELECT image FROM oath_users".scalar_opt<str>()? is .None
+    }
+}
+
+test "a slug that is not UTF-8 leaves only its organization behind" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        person("ada")?
+        old_password("ada")?
+        old_organization("org-bad", "bad")?
+        old_member("m-bad", "org-bad", "ada", "owner")?
+        spoil("organization", "slug")?
+        old_organization("org-good", "good")?
+        old_member("m-good", "org-good", "ada", "owner")?
+        let did = run(everything_of())?
+        assert did.organizations.moved == 1
+        assert sql"SELECT id FROM oath_orgs".scalar<str>()? == "org-good"
+    }
+}
+
+test "text is read to its last byte" {
+    assert readable([]) == ""
+    assert readable([0x61, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0xA9, 0xB8]) == "a€🩸"
+    // Anybody can send a long one. This takes minutes when each letter copies what came before.
+    let long: Vec<u8> = Vec.filled(2_000_000, 0x61u8)
+    long.push(0xFF)
+    assert readable(long.view_of()).len() == 2_000_003
+    assert readable([0xFF, 0x61, 0xE2, 0x82]) == "\u{FFFD}a\u{FFFD}\u{FFFD}"
+}
+
+test "ids that are blobs are refused before anything is written" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        person("ada")?
+        old_passkey(Finger { id: "pk-ada" })?
+        let _ = sql"UPDATE \"passkey\" SET \"id\" = X'706B'".exec()?
+        let refused = try { let _ = run(with_passkeys())?; "" } catch { Error.BlobId { table } => table, _ => "other" }
+        assert refused == "passkey"
+        assert checks.rows("oath_users")? == 0
+    }
+}

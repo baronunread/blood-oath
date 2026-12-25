@@ -6,10 +6,10 @@ namespace oath.better_auth
 @derive(sql.Row)
 priv struct OldUser {
     id: str
-    name: Option<str>
+    name: Option<Chosen>
     email: Option<str>
     verified: Option<str>
-    image: Option<str>
+    image: Option<Chosen>
     created: Option<str>
     updated: Option<str>
     second_step: Option<str>
@@ -39,7 +39,7 @@ priv struct Claim {
 
 priv fn users_after(t: UserTable, last: Option<str>) -> Vec<OldUser> needs { sql.Db } fails { sql.Error } {
     let d = sql.Db.dialect()
-    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.name, d)} AS name, ${text_of(t.email, d)} AS email, ${text_of(t.email_verified, d)} AS verified, ${text_of(t.image, d)} AS image, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${optional(t.two_factor_enabled, d)} AS second_step, ${optional(t.banned, d)} AS banned, ${optional(t.ban_expires, d)} AS ban_expires FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldUser>()?
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${chosen_of(t.name, d)} AS name, ${text_of(t.email, d)} AS email, ${text_of(t.email_verified, d)} AS verified, ${chosen_of(t.image, d)} AS image, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${optional(t.two_factor_enabled, d)} AS second_step, ${optional(t.banned, d)} AS banned, ${optional(t.ban_expires, d)} AS ban_expires FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldUser>()?
 }
 
 /// The rows of one provider, a page of them.
@@ -90,7 +90,7 @@ priv fn banned(user: OldUser, t: UserTable, now: i64) -> bool {
 /// The user without their accounts, for a look at whether they can be added.
 priv fn moved_user(user: OldUser) -> oath.MovedUser {
     oath.MovedUser {
-        id: user.id.clone(), email: user.email.clone() ?? "", name: user.name.clone(), image: user.image.clone()
+        id: user.id.clone(), email: user.email.clone() ?? "", name: chosen(user.name), image: chosen(user.image)
         created_at: time_of(user.created) ?? 0, updated_at: time_of(user.updated) ?? 0
         password: .None, github: .None
     }

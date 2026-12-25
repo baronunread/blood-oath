@@ -200,6 +200,7 @@ oath.keys.Keys.With(moved_key_settings())
 - New keys have our shape.
 - **Name each `configId` in `key_configs`**, and whether its keys belong to users or organizations. Keys of one you didn't name are left. Only `default` can be missing, and its keys then belong to users.
 - `{"posts": ["read"]}` becomes the permission `posts:read`, and `metadata` becomes `data`.
+- **Don't trust moved `data`.** With us only your server writes it. In Better Auth the owner of a key can write its `metadata` from the browser, once `enableMetadata` is on. So don't let it decide what a key may do, such as `data.plan`.
 - A key keeps its own request limit when we take it, and else gets your `default_limit`.
 
 ## Your own columns
