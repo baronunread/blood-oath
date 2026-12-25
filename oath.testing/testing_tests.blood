@@ -1,0 +1,192 @@
+/// Each helper on both databases.
+namespace oath.testing
+
+const ADA: str = "ada@example.com"
+
+/// Lets nobody in.
+layer Closed: oath.Hooks {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } { fail .Refused }
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
+    fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
+}
+
+/// A second step that everybody has.
+layer Always: oath.SecondStep {
+    fn kinds(_user_id: str) -> Vec<oath.StepKind> fails { sql.Error } { [.Code] }
+    fn check(mut _tx: sql.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } { false }
+}
+
+/// `ok` or the name of the refusal.
+fn refusal(email: str) -> str needs { oath.Auth, Inbox } {
+    try { let _ = signed_in(email)?; "ok" } catch {
+        oath.Error.NotAllowed => "NotAllowed"
+        oath.Error.InvalidCredentials => "InvalidCredentials"
+        oath.Error.SecondStepRequired => "SecondStepRequired"
+        _ => "other"
+    }
+}
+
+fn whole() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.ConfigError, oath.Error, sql.Error }
+{
+    let _ = oath.migrate()?
+    provide { Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        assert Inbox.count() == 0
+        assert Inbox.newest_to(ADA) is .None
+        assert token_for(ADA) is .None
+
+        let who = signed_in(" Ada@Example.com ")?
+        assert who.user.email == ADA
+        assert who.cookie == "blood_oath_session=${who.token}"
+        assert oath.Auth.signed_in(who.token)?.user.id == who.user.id
+        let confirm = Inbox.letters_to("ADA@example.com")
+        assert confirm.len() == 1
+        assert confirm[0].to == ADA
+        assert confirm[0].subject == "Confirm your address"
+        let link = confirm[0].link ?? ""
+        assert link.starts_with("http://localhost:3000/confirm#token=")
+        assert confirm[0].text.contains(link)
+        assert token_for(ADA) == .Some(link["http://localhost:3000/confirm#token=".len()..].clone())
+
+        // Often, without time passing: neither the letters nor the passwords are refused as too many.
+        for _ in 0..20 {
+            let again = signed_in(ADA)?
+            assert again.user.id == who.user.id
+            assert again.token != who.token
+        }
+        assert Inbox.count() == 1
+
+        oath.Auth.forgot_password(ADA, "", "http://localhost:3000")?
+        let reset = token_for(ADA) ?? ""
+        let _ = oath.Auth.reset_password(reset, "a password of her own")?
+        let letters = Inbox.letters_to(ADA)
+        assert letters.len() == 3
+        assert letters[0].subject == "Confirm your address"
+        assert letters[1].subject == "Reset your password"
+        assert letters[2].subject == "Your password was changed"
+        assert letters[2].link is .None
+        assert (Inbox.newest_to(ADA) ?? copied(letters[0])).subject == "Your password was changed"
+        // A letter without a link leaves the newest link as it is.
+        assert token_for(ADA) == .Some(reset)
+        assert refusal(ADA) == "InvalidCredentials"
+        assert token_for("ben@example.com") is .None
+
+        // Another person has letters of their own.
+        let ben = signed_in("ben@example.com")?
+        assert ben.user.id != who.user.id
+        assert Inbox.letters_to("ben@example.com").len() == 1
+
+        // The link of a package's or an app's letter is in its text.
+        try { oath.Mailer.send(oath.Mail { to: ADA.clone(), letter: .App { subject: "Come", text: std.Redacted.new("Open this link:\n\nhttps://app.example/invite#id=7\n\nSoon.\n") } })? } catch { _ => fail oath.Error.Internal }
+        assert (Inbox.newest_to(ADA) ?? copied(letters[0])).link == .Some("https://app.example/invite#id=7")
+        assert token_for(ADA) is .None
+    }
+}
+
+/// Over HTTPS the cookie has another name, and `page` sends what the app's pages send.
+fn over_https() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.ConfigError, oath.Error, sql.Error }
+{
+    let _ = oath.migrate()?
+    provide { Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config("https://app.example")), std.Log.Null } {
+        let who = signed_in(ADA)?
+        assert who.cookie == "__Host-blood_oath_session=${who.token}"
+        provide { oath.http.Routes.None, Nothing } { provide { oath.http.Mount.At("/api/auth") } {
+            let session = http.call_exchange(page(http.TestReq.get("/api/auth/session"), who))
+            assert session.status == 200
+            // Signing out changes something, so it needs the `Origin` and `Content-Type` too.
+            assert http.call_exchange(page(http.TestReq.post("/api/auth/sign-out").body_text("{}"), who)).status == 204
+            assert http.call_exchange(page(http.TestReq.get("/api/auth/session"), who)).status == 401
+        } }
+    }
+}
+
+layer Nothing: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+fn refused() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.ConfigError, oath.Error, sql.Error } {
+    let _ = oath.migrate()?
+    provide { Letters, oath.Github.None } {
+        provide { Closed, oath.SecondStep.None, oath.Auth.With(config()) } {
+            assert refusal(ADA) == "NotAllowed"
+            assert Inbox.count() == 0
+        }
+        provide { oath.Hooks.None } {
+            provide { oath.SecondStep.None, oath.Auth.With(config()) } { assert refusal(ADA) == "ok" }
+            // An account that is there already needs no `may_sign_up`.
+            provide { Closed, oath.SecondStep.None, oath.Auth.With(config()) } { assert refusal(ADA) == "ok" }
+            provide { Always, oath.Auth.With(config()) } { assert refusal(ADA) == "SecondStepRequired" }
+        }
+    }
+}
+
+/// A schema for each test, so they can run side by side with the others.
+fn address(schema: str) -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("PG_URL") ?? ""
+    let sep: str = if url.contains("?") { "&" } else { "?" }
+    "${url}${sep}options=-c%20search_path%3D$schema"
+}
+
+test "SQLite: a signed-in user and the letters" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { whole()? }
+}
+
+test "PostgreSQL: a signed-in user and the letters" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_testing_whole"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_testing_whole CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_testing_whole".exec()?
+            whole()?
+        }
+    }
+}
+
+test "SQLite: a request from the app's pages, over HTTPS" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { over_https()? }
+}
+
+test "PostgreSQL: a request from the app's pages, over HTTPS" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_testing_https"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_testing_https CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_testing_https".exec()?
+            over_https()?
+        }
+    }
+}
+
+test "SQLite: sign-ups that are refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { refused()? }
+}
+
+test "PostgreSQL: sign-ups that are refused" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_testing_refused"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_testing_refused CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_testing_refused".exec()?
+            refused()?
+        }
+    }
+}
+
+test "the configuration is as cheap as Argon2 allows" {
+    let hash = config().hash
+    assert hash.memory_kib == oath.phc.MIN_MEMORY_KIB && hash.iterations == 1 && hash.parallelism == 1
+    config().check()?
+    config("https://app.example").check()?
+}

@@ -1,0 +1,180 @@
+/// Helpers for the tests of an app. **For tests only**: [[config]] makes passwords cheap to guess, and
+/// [[Letters]] keeps every link that would sign somebody in.
+namespace oath.testing
+
+/// The password of every account that [[signed_in]] makes.
+pub const PASSWORD: str = "only for tests: the password of every account made by oath.testing"
+
+/// **For tests only. Never use it in a running app.** Passwords are hashed as cheaply as Argon2
+/// allows, so tests are fast, and whoever gets such a hash can guess the password fast too.
+/// `origin` is as in `oath.Config`.
+pub fn config(origin: str = "http://localhost:3000") -> oath.Config {
+    oath.Config { origin: origin.clone(), hash: oath.phc.Params { memory_kib: 8, iterations: 1, parallelism: 1 }, hashes_at_once: 4 }
+}
+
+/// A letter that [[Letters]] kept.
+pub struct Kept {
+    pub to: str
+    pub subject: str
+    pub text: str
+    /// The whole link, when the letter has one.
+    pub link: Option<str>
+}
+
+/// What [[Letters]] was given. Addresses may be written as the person typed them.
+pub shareable service Inbox {
+    /// How many letters there are, to everybody.
+    fn count() -> u64
+    /// The letters to this address, the oldest first.
+    fn letters_to(address: str) -> Vec<Kept>
+    fn newest_to(address: str) -> Option<Kept>
+    /// For [[signed_in]]: keeps what a browser keeps after a sign-in.
+    fn remember_browser(address: str, browser: str)
+    /// The one last kept for this address, or an empty string.
+    fn browser_of(address: str) -> str
+}
+
+priv struct Browser { address: str, token: str }
+
+/// The form in which `oath` writes an address.
+priv fn normal(address: str) -> str { oath.email.normalize(address) ?? address.clone() }
+
+/// A mailer that sends nothing and keeps every letter. Provide it where the app has its own.
+pub layer Letters: oath.Mailer, Inbox {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<Kept>>> = std.sync.Shared.new_mutex<Vec<Kept>>([])
+    let browsers: std.sync.Shared<std.sync.Mutex<Vec<Browser>>> = std.sync.Shared.new_mutex<Vec<Browser>>([])
+
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        let one = Kept { to: mail.to.clone(), subject: mail.subject(), text: mail.text(), link: link_of(mail) }
+        std.sync.Shared.with_mutex(kept, { mut all => all.push(one) })
+    }
+
+    fn count() -> u64 { std.sync.Shared.with_mutex(kept, { all => all.len() }) }
+
+    fn letters_to(address: str) -> Vec<Kept> {
+        let wanted = normal(address)
+        std.sync.Shared.with_mutex(kept, { all =>
+            let found: Vec<Kept> = []
+            for one in all { if one.to == wanted { found.push(copied(one)) } }
+            found
+        })
+    }
+
+    fn newest_to(address: str) -> Option<Kept> {
+        let wanted = normal(address)
+        std.sync.Shared.with_mutex(kept, { all =>
+            let found: Option<Kept> = .None
+            for one in all { if one.to == wanted { found = .Some(copied(one)) } }
+            found
+        })
+    }
+
+    fn remember_browser(address: str, browser: str) {
+        let one = Browser { address: normal(address), token: browser.clone() }
+        std.sync.Shared.with_mutex(browsers, { mut all => all.push(one) })
+    }
+
+    fn browser_of(address: str) -> str {
+        let wanted = normal(address)
+        std.sync.Shared.with_mutex(browsers, { all =>
+            let found = ""
+            for one in all { if one.address == wanted { found = one.token.clone() } }
+            found
+        })
+    }
+}
+
+priv fn copied(k: Kept) -> Kept {
+    Kept { to: k.to.clone(), subject: k.subject.clone(), text: k.text.clone(), link: k.link.clone() }
+}
+
+/// Every kind is named, so a new one with a link is not forgotten here.
+priv fn link_of(mail: oath.Mail) -> Option<str> {
+    match mail.letter {
+        .ConfirmSignUp { link } => .Some(link.expose().to_owned())
+        .ResetPassword { link } => .Some(link.expose().to_owned())
+        .ConfirmEmail { link } => .Some(link.expose().to_owned())
+        // Packages and apps write their link into the text.
+        .App { text, .. } => first_link(text.expose().to_owned())
+        .AlreadyRegistered | .EmailInUse | .PasswordChanged | .EmailChanging | .EmailChanged | .RecoveryCodeUsed |
+        .WrongCodes | .SignInAdded { .. } | .SignInRemoved { .. } | .AccountDeleted => .None
+    }
+}
+
+/// The first word of the text that is a web address.
+priv fn first_link(text: str) -> Option<str> {
+    for start in 0..text.len() {
+        if !text[start..].starts_with("https://") && !text[start..].starts_with("http://") { continue }
+        let end = start
+        while end < text.len() && text.byte(end) > 32 { end += 1 }
+        return .Some(text[start..end].clone())
+    }
+    .None
+}
+
+/// The token in the newest link to this address, for calls such as `oath.Auth.reset_password`.
+/// Nothing when no letter to it has a link, or the newest link has no token, as an invitation has.
+pub fn token_for(address: str) -> Option<str> needs { Inbox } {
+    let newest: Option<str> = .None
+    for one in Inbox.letters_to(address) { if one.link is .Some(link) { newest = .Some(link.clone()) } }
+    let .Some(link) = newest else { return .None }
+    let mark = link.find("#token=") ?? return .None
+    .Some(link[mark + 7..].clone())
+}
+
+/// A user with an open session.
+pub struct SignedIn {
+    pub user: oath.User
+    /// For calls such as `oath.Auth.signed_in`.
+    pub token: str
+    /// The value for the `Cookie` header of a request.
+    pub cookie: str
+}
+
+/// Makes an account for this address and confirms it, as a person would: through `sign_up`, the
+/// letter and `confirm`. So the app's `oath.Hooks` have their say, and an app whose `may_sign_up`
+/// refuses gets `oath.Error.NotAllowed`. For an address that has an account already, it signs in,
+/// with [[PASSWORD]]. Every call opens a new session.
+///
+/// Needs [[Letters]] as the mailer. Fails with `InvalidCredentials` when the account has another
+/// password, and with `SecondStepRequired` when the user has a second step. Sign-up letters are
+/// limited by mailbox, so of `ada+1@`, `ada+2@` and so on only three can be new at once.
+pub fn signed_in(email: str) -> SignedIn needs { oath.Auth, Inbox } fails { oath.Error, sql.Error } {
+    // Signing in first: asking again for a sign-up letter would soon be refused as too often.
+    let made = match existing(email)? {
+        .Some(session) => session
+        .None => signed_up(email)?
+    }
+    // The next sign-in then counts for this browser, and is not refused as one guess too many.
+    if made.browser is .Some(browser) { Inbox.remember_browser(email, browser.expose().to_owned()) }
+    let token = made.token.expose().to_owned()
+    SignedIn { user: made.current.user, cookie: oath.http.session_cookie(token), token }
+}
+
+/// A session, or nothing when there is no account with [[PASSWORD]].
+priv fn existing(email: str) -> Option<oath.NewSession> needs { oath.Auth, Inbox } fails { oath.Error, sql.Error } {
+    try {
+        match oath.Auth.sign_in(email, PASSWORD, Inbox.browser_of(email), .None)? {
+            .Session(session) => .Some(session)
+            .SecondStep(_) => fail oath.Error.SecondStepRequired
+        }
+    } catch {
+        oath.Error.InvalidCredentials => .None
+        e => fail e
+    }
+}
+
+priv fn signed_up(email: str) -> oath.NewSession needs { oath.Auth, Inbox } fails { oath.Error, sql.Error } {
+    oath.Auth.sign_up(email, PASSWORD, .None, oath.Auth.config().origin)?
+    let .Some(letter) = Inbox.newest_to(email) else { fail oath.Error.Internal }
+    // The address has an account after all, with another password: that letter has no link.
+    if letter.link is .None { fail oath.Error.InvalidCredentials }
+    let .Some(token) = token_for(email) else { fail oath.Error.Internal }
+    oath.Auth.confirm(token, PASSWORD, .None)?
+}
+
+/// A request as one of the app's own pages sends it for this user: with the cookie, and with the
+/// `Origin` and `Content-Type` that `oath.http.from_our_pages` asks for.
+pub fn page(move req: http.TestReq, who: SignedIn) -> http.TestReq needs { oath.Auth } {
+    req.header("Cookie", who.cookie).header("Origin", oath.Auth.config().origin).header("Content-Type", "application/json")
+}

@@ -8,6 +8,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 
 - Sign up with e-mail and password, confirm the address, sign in, sign out.
 - Forgot, reset and change password.
+- Changing the address of an account, with a link to the new one.
 - See where you are signed in. End one session, or all the others.
 - GitHub sign-in, and adding or removing it. It never joins accounts by e-mail address.
 - Several addresses, such as `www` and the bare name. Links and GitHub lead back to the one the person used.
@@ -19,7 +20,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - Organizations, with roles and permissions of your own, and invitations. [How to add them](https://oath.bloodpkgs.org/guides/organizations/).
 - API keys for people and organizations, with permissions, an end and a request limit. [How to add them](https://oath.bloodpkgs.org/guides/api-keys/).
 - Device login: a command line tool shows a code, and its user approves it in the browser. [How to add it](https://oath.bloodpkgs.org/guides/device-login/).
-- Hooks for your app when an account is made, used or deleted, and it can refuse.
+- Hooks for your app when an account is made, moved, used or deleted, and it can refuse.
 - SQLite and PostgreSQL, next to your own tables.
 - An [Effect client](client/README.md) for the browser.
 
@@ -42,6 +43,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.device.http` | Its routes | What the server needs |
 | `client` | The browser client, `blood-oath` on npm | |
 | `oath.better_auth` | Moves users, second steps, organizations, API keys and passkeys over from Better Auth. [How](https://oath.bloodpkgs.org/guides/better-auth/) | Clock, random numbers, and files because `oath.passkeys` asks for them |
+| `oath.testing` | Helpers for the [tests of your app](https://oath.bloodpkgs.org/guides/testing/): a signed-in user, the letters and cheap hashing | What `oath.http` can. Name it in `test_deps` |
 | `example` | A whole small app | |
 | `checks` | Tests against both databases and over HTTP | |
 | `proofs` | [Models of the rules](proofs/README.md), checked in every order of events | |
@@ -169,7 +171,7 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 For server code that has the session token, `oath.Auth.signed_in(token)` answers the same, and `oath.Auth.signed_in_recently(token)` also asks for a sign-in from the last 15 minutes. `signed_in_with_second_step(token)` asks whoever has a second step to have passed it that recently, and `signed_in_with_password(token, password)` asks for the password again. `oath.http.session_token(req)` reads the token from the cookie.
 
 - In a handler that changes something, check `oath.http.from_our_pages(req)` too. Without it another site could send the request for your user.
-- Your page needs routes for `/confirm`, `/reset`, and errors from GitHub (`/?error=...`). `oath.Config` can change all three.
+- Your page needs routes for `/confirm`, `/reset`, `/new-email`, and errors from GitHub (`/?error=...`). `oath.Config` can change all four.
 - Route ids from `0x4F41_0000` up are ours. Blood refuses to start on a clash.
 - `oath.http.serve` runs the auth routes on threads of their own, so hashing doesn't hold up your pages. `serve_with` is for apps that already use worker routes, event streams or a ticker.
 - [example/package.blood](example/package.blood) and [workspace.blood](workspace.blood) show the access each package has to be given.
@@ -185,7 +187,6 @@ For server code that has the session token, `oath.Auth.signed_in(token)` answers
 - **A user has at most 100 sessions.** A new one ends the one unused for longest.
 - **SQLite can forget the last moment.** After a power cut, a session ended just before may be back.
 - **GitHub sign-in was tried with one real account.** Adding GitHub to an account that has a password, and removing it, ran only against a stand-in.
-- No e-mail change yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
 - [client/CONTRACT.md](client/CONTRACT.md) has every route, cookie and error.
 
 ## Tests

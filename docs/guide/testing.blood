@@ -1,0 +1,12 @@
+/// The code of the guide "Test your app" that is not a test: something risky in the app of
+/// `guide.blood`.
+namespace guide
+
+// #region risky
+/// Throws the note away. This asks for a sign-in from the last 15 minutes, so an older stolen cookie
+/// is not enough. Call it from a handler that has checked `oath.http.from_our_pages`.
+fn throw_away_note(token: str) -> () needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    let now = oath.Auth.signed_in_recently(token)?
+    let _ = sql"DELETE FROM notes WHERE user_id = ${now.user.id}".exec()?
+}
+// #endregion

@@ -1,0 +1,84 @@
+---
+title: Test your app
+description: Write tests of your own pages with a signed-in user, and read the letters your app sends.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import app from "../../../../guide/testing.blood?raw"
+import tests from "../../../../guide/testing_tests.blood?raw"
+
+export const part = (source, name) =>
+  source.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+`oath.testing` helps with the `test` blocks of your app. It has a mailer that keeps the letters, a configuration with cheap password hashes, and a signed-in user in one line.
+
+The tests here are for the note app of [Protect a page](/guides/protect/). Change `Pages` and `tables()` to yours.
+
+## Add it to your app
+
+<Steps>
+
+1. Add these to `test_deps` in `package.blood`, not to `deps`.
+
+   ```blood
+   test_deps: [
+       Dep { name: "oath.testing", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.testing" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+       Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+   ]
+   ```
+
+   `sql.sqlite` is for a database in memory, new for each test. To test on PostgreSQL, provide your pool there instead.
+
+2. SQLite needs a grant. Add this line to `grants` in the same file:
+
+   ```blood
+   Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+   ```
+
+3. Run `blood pkg lock`.
+
+4. Put the tests in a file that ends in `_tests.blood`, and run `blood test`.
+
+</Steps>
+
+In a test, `oath.testing.Letters` takes the place of your mailer, and `oath.testing.config()` the place of your `oath.Config`.
+
+:::caution
+**`oath.testing` is for tests only.** `oath.testing.config()` hashes passwords so cheaply that they are easy to guess, and `oath.testing.Letters` keeps every link that signs somebody in.
+:::
+
+## A page that needs a signed-in user
+
+<Code code={part(tests, "signed-in")} lang="blood" />
+
+`signed_in` makes the account as a person would: it signs up, reads the letter and confirms. It answers `user`, `token` and `cookie`. Call it again with the same address to sign in once more.
+
+`page` adds what a browser sends from one of your pages: the `Cookie`, `Origin` and `Content-Type` headers. A handler that calls `oath.http.from_our_pages` needs the last two.
+
+- Every account it makes has the password `oath.testing.PASSWORD`.
+- Your `oath.Hooks` are asked, so provide yours if you want them tested. If `may_sign_up` refuses the address, `signed_in` fails with `oath.Error.NotAllowed`.
+- It fails with `SecondStepRequired` for a user who has turned on a second step.
+- If your app is served over HTTPS, pass its address, as in `oath.testing.config("https://app.example.com")`. The cookie then has another name, and `signed_in` uses that one.
+
+## Nobody gets in without the cookie
+
+Test this too. A page that forgets to check still passes the test above.
+
+<Code code={part(tests, "nobody")} lang="blood" />
+
+## Read a letter
+
+`oath.testing.Inbox` has the letters: `count()`, `letters_to(address)` with the oldest first, and `newest_to(address)`. A letter has `to`, `subject`, `text` and `link`. `token_for(address)` is the token in the newest link to an address.
+
+<Code code={part(tests, "letter")} lang="blood" />
+
+## Move the clock
+
+The tests provide `std.sys.Clock.Test`. Its time stands still until you move it with `std.sys.Clock.TestControl.advance`.
+
+Say your app asks for a recent sign-in before it throws something away:
+
+<Code code={part(app, "risky")} lang="blood" />
+
+Move the clock by 16 minutes, and the sign-in is too old:
+
+<Code code={part(tests, "clock")} lang="blood" />

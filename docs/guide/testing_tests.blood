@@ -1,0 +1,92 @@
+namespace guide
+
+// #region signed-in
+test "a signed-in user writes a note and reads it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = oath.migrate()?
+        let _ = sql.migrate(tables())?
+        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages } {
+            let ada = oath.testing.signed_in("ada@example.com")?
+
+            let write = http.TestReq.post("/note").body_text("{\"text\":\"mine\"}")
+            assert http.call_exchange(oath.testing.page(write, ada)).status == 204
+
+            let read = http.call_exchange(oath.testing.page(http.TestReq.get("/note"), ada))
+            assert read.status == 200
+            assert read.body_text()? == "mine"
+        }
+    }
+}
+// #endregion
+
+// #region nobody
+test "nobody gets to a note without the cookie" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = oath.migrate()?
+        let _ = sql.migrate(tables())?
+        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages } {
+            assert http.call_exchange(http.TestReq.get("/note")).status == 401
+
+            // Everything a page of yours would send, but no cookie.
+            let write = http.TestReq.post("/note")
+                .header("Origin", "http://localhost:3000")
+                .header("Content-Type", "application/json")
+                .body_text("{\"text\":\"theirs\"}")
+            assert http.call_exchange(write).status == 401
+
+            // Another site's page, in the browser of somebody who is signed in.
+            let ada = oath.testing.signed_in("ada@example.com")?
+            let forged = http.TestReq.post("/note")
+                .header("Origin", "https://elsewhere.example")
+                .header("Content-Type", "application/json")
+                .header("Cookie", ada.cookie)
+                .body_text("{\"text\":\"theirs\"}")
+            assert http.call_exchange(forged).status == 403
+        }
+    }
+}
+// #endregion
+
+// #region letter
+test "a forgotten password, by letter" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = oath.migrate()?
+        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
+            let ada = oath.testing.signed_in("ada@example.com")?
+            oath.Auth.forgot_password("ada@example.com", "", "http://localhost:3000")?
+
+            // The first letter confirmed the address.
+            let letters = oath.testing.Inbox.letters_to("ada@example.com")
+            assert letters.len() == 2
+            assert letters[1].subject == "Reset your password"
+            assert (letters[1].link ?? "").starts_with("http://localhost:3000/reset#token=")
+
+            let token = oath.testing.token_for("ada@example.com") ?? ""
+            let _ = oath.Auth.reset_password(token, "a new password")?
+            // The reset ended her session.
+            assert oath.Auth.current(ada.token)? is .None
+        }
+    }
+}
+// #endregion
+
+// #region clock
+test "throwing a note away asks for a recent sign-in" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = oath.migrate()?
+        let _ = sql.migrate(tables())?
+        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
+            let ada = oath.testing.signed_in("ada@example.com")?
+            throw_away_note(ada.token)?
+
+            std.sys.Clock.TestControl.advance(std.time.millis(16 * 60 * 1000))
+            let refused = try { throw_away_note(ada.token)?; false } catch { oath.Error.FreshSignInRequired => true, _ => false }
+            assert refused
+
+            // Signing in again is enough.
+            let again = oath.testing.signed_in("ada@example.com")?
+            throw_away_note(again.token)?
+        }
+    }
+}
+// #endregion

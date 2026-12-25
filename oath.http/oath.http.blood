@@ -104,6 +104,10 @@ pub fn session(req: http.Request) -> Option<oath.Current> needs { oath.Auth } fa
 /// handler that changes something, check [[from_our_pages]] first.
 pub fn session_token(req: http.Request) -> str needs { oath.Auth } { cookie(req, SESSION_COOKIE) }
 
+/// The `name=value` a browser sends for this session token, for the `Cookie` header of a request, as
+/// in tests.
+pub fn session_cookie(token: str) -> str needs { oath.Auth } { "${prefix(oath.Auth.config())}$SESSION_COOKIE=$token" }
+
 /// What this browser keeps from an earlier sign-in, or an empty string, for the `browser` of calls
 /// such as `oath.sign_in_as`.
 pub fn browser_token(req: http.Request) -> str needs { oath.Auth } { cookie(req, BROWSER_COOKIE) }

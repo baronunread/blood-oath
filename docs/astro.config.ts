@@ -33,7 +33,7 @@ export default defineConfig({
         { label: "Start", items: [{ slug: "index", label: "What it is" }, "start", "before"] },
         {
           label: "Do one thing",
-          items: ["guides/protect", "guides/pages", "guides/account", "guides/letters", "guides/email", "guides/github", "guides/postgres", "guides/proxy"],
+          items: ["guides/protect", "guides/pages", "guides/account", "guides/letters", "guides/email", "guides/github", "guides/postgres", "guides/proxy", "guides/testing"],
         },
         { label: "Add a feature", items: ["guides/two-factor", "guides/passkeys", "guides/organizations", "guides/api-keys", "guides/device-login"] },
         { label: "Switch", items: ["guides/better-auth"] },
