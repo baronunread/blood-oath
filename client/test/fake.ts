@@ -1,5 +1,5 @@
 import { Clock, DateTime, Deferred, Effect, Layer, Option, PubSub, Redacted, Stream } from "effect"
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http"
+import { FetchHttpClient, HttpClient, HttpRouter, HttpServer } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { Account, Auth, Browser, Current, OathApi, Session, User } from "../src/index.ts"
 import * as Errors from "../src/Errors.ts"
@@ -7,7 +7,7 @@ import * as Errors from "../src/Errors.ts"
 export const password = Redacted.make("correct horse")
 export const email = "ada@example.com"
 
-const at = DateTime.makeUnsafe(1_800_000_000_000)
+export const at = DateTime.makeUnsafe(1_800_000_000_000)
 export const current = new Current({
   user: new User({ id: "u1", email, name: "Ada", image: null, createdAt: at, updatedAt: at }),
   session: new Session({
@@ -191,3 +191,53 @@ export const make = Effect.gen(function*() {
 
 export const settle = Effect.sleep("15 millis")
 export const now = Clock.currentTimeMillis
+
+export type Sent = {
+  readonly method: string
+  readonly path: string
+  readonly query: string
+  readonly body: string
+  readonly type: string | null
+}
+
+export type Reply = (request: Sent) => Response | Promise<Response>
+
+/** A fake server for the feature routes. Set `reply` to answer each request. */
+export const makeServer = Effect.gen(function*() {
+  const world = {
+    offline: false,
+    garbage: false,
+    requests: [] as Array<Sent>,
+    reply: (() => new Response("not found", { status: 404 })) as Reply,
+  }
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const request = new Request(input, init)
+    const url = new URL(request.url)
+    const sent: Sent = {
+      method: request.method,
+      path: url.pathname,
+      query: url.search,
+      body: await request.clone().text(),
+      type: request.headers.get("content-type"),
+    }
+    world.requests.push(sent)
+    if (world.offline) throw new TypeError("offline")
+    if (world.garbage) return new Response("<h1>proxy error</h1>", { status: 502 })
+    return world.reply(sent)
+  }) as typeof fetch
+  return { world, fetch: fakeFetch }
+})
+
+export const withFetch = <A, E>(layer: Layer.Layer<A, E, HttpClient.HttpClient>, fetchImpl: typeof fetch) =>
+  layer.pipe(
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetchImpl)),
+  )
+
+export const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
+
+export const noContent = () => new Response(null, { status: 204 })
+
+export const refusal = (tag: string, status: number, extra: Record<string, unknown> = {}) =>
+  json({ _tag: tag, message: "refused", ...extra }, status)

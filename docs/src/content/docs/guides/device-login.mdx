@@ -121,3 +121,31 @@ A stranger can start a login themselves, send your user the code or the link, an
 - Say plainly: **go on only if you started this yourself, just now, on your own device.**
 - Show `deviceName` as what the device claims to be, not as a fact. Anybody can write anything there.
 - Never approve by itself, also when the code came in the link.
+
+## From the browser
+
+This needs a client newer than 0.0.1, which is not on npm yet. Import it from `blood-oath/device`:
+
+```ts
+import { DeviceLogin } from "blood-oath/device"
+import { Effect } from "effect"
+
+const page = DeviceLogin.use((device) =>
+  Effect.gen(function*() {
+    const userCode = new URLSearchParams(location.search).get("user_code") ?? (yield* askForCode)
+    const asking = yield* device.look({ userCode })
+    const yes = yield* askWhetherTheyStartedThis(asking)
+    yield* yes ? device.approve({ userCode }) : device.deny({ userCode })
+  }),
+)
+```
+
+Provide `DeviceLogin.layer()` next to `Auth.layer()`. It takes the same `basePath` and holds no state. `approve` also takes `data`, a text for your `Grants`, such as the team they chose.
+
+Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSeconds`), `ServerError`, and `RequestFailed` when no usable answer came. The type of each call lists the rest. The ones to show people:
+
+| Error | When |
+|---|---|
+| `UnknownCode` | The code is wrong, expired or decided already |
+| `FreshSignInRequired` | `approve` and `deny`: ask them to sign in again, then make the call again |
+| `SecondStepRequired` | `approve`: ask for a code with `auth.secondStep.again`, then make the call again |

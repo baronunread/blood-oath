@@ -119,3 +119,39 @@ All are under your auth path, `/api/auth` by default. Every POST takes a JSON bo
 - Somebody who isn't a member gets `OrganizationNotFound`, the same as for an organization that doesn't exist. Members can see the other members' addresses.
 
 Every error `_tag`, status and body is in [the contract](https://github.com/baronunread/blood-oath/blob/main/oath.orgs.http/CONTRACT.md).
+
+## From the browser
+
+This needs a client newer than 0.0.1, which is not on npm yet. Import it from `blood-oath/orgs`:
+
+```ts
+import { Orgs } from "blood-oath/orgs"
+import { Effect } from "effect"
+
+const page = Orgs.use((orgs) =>
+  Effect.gen(function*() {
+    const organizations = yield* orgs.list
+    const active = yield* orgs.active.get
+    const members = active === null
+      ? []
+      : yield* orgs.members.list({ organization: active.organization.id })
+    return { organizations, members }
+  }),
+)
+```
+
+Provide `Orgs.layer()` next to `Auth.layer()`. It takes the same `basePath` and holds no state, so read again when `auth.changes` says that somebody else signed in.
+
+- `orgs.active.set({ organization: id })` picks the active organization and answers the membership. With `null` it clears it and answers `null`. Creating or joining one doesn't make it active.
+- `orgs.access({ organization })` says what the person may do, to hide buttons they can't use. The server checks again.
+
+Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSeconds`), `ServerError`, and `RequestFailed` when no usable answer came. The type of each call lists the rest. The ones to show people:
+
+| Error | When |
+|---|---|
+| `NotAllowed` | Their role doesn't allow it, or your app refused |
+| `SlugTaken`, `TooManyOrganizations` | `create` |
+| `LastOwner` | `leave`, `members.remove`, `members.changeRole`: somebody else has to become an owner first |
+| `AlreadyMember`, `TooManyMembers`, `TooManyInvitations` | `invitations.create` |
+| `InvitationNotFound` | `invitations.accept`: used, expired, cancelled, or for another address |
+| `FreshSignInRequired`, `SecondStepRequired` | `delete`: ask them to sign in again, or for a code with `auth.secondStep.again`, then make the call again |

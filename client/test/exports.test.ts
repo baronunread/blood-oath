@@ -1,0 +1,67 @@
+import { beforeAll, expect, test } from "bun:test"
+import { existsSync, readFileSync, statSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
+
+const root = join(import.meta.dir, "..")
+const dist = join(root, "dist")
+const sources = [
+  "Api.ts",
+  "ApiKeys.ts",
+  "Auth.ts",
+  "Browser.ts",
+  "DeviceLogin.ts",
+  "Errors.ts",
+  "Orgs.ts",
+  "Request.ts",
+  "index.ts",
+]
+
+const newestSource = () => Math.max(...sources.map((name) => statSync(join(root, "src", name)).mtimeMs))
+
+beforeAll(() => {
+  const built = join(dist, "index.js")
+  if (!existsSync(built) || statSync(built).mtimeMs < newestSource()) {
+    const result = Bun.spawnSync(["bun", "run", "build"], { cwd: root, stdout: "inherit", stderr: "inherit" })
+    if (result.exitCode !== 0) throw new Error("build failed")
+  }
+})
+
+test("the feature entry points import from the built dist and the main entry does not export them", async () => {
+  expect(import.meta.resolve("blood-oath/orgs")).toEndWith("/dist/Orgs.js")
+  expect(import.meta.resolve("blood-oath/keys")).toEndWith("/dist/ApiKeys.js")
+  expect(import.meta.resolve("blood-oath/device")).toEndWith("/dist/DeviceLogin.js")
+  expect(import.meta.resolve("blood-oath")).toEndWith("/dist/index.js")
+
+  const orgs = await import("blood-oath/orgs")
+  const keys = await import("blood-oath/keys")
+  const device = await import("blood-oath/device")
+  expect(typeof orgs.Orgs).toBe("function")
+  expect(typeof keys.ApiKeys).toBe("function")
+  expect(typeof device.DeviceLogin).toBe("function")
+
+  const main = await import("blood-oath")
+  expect("Orgs" in main).toBe(false)
+  expect("ApiKeys" in main).toBe(false)
+  expect("DeviceLogin" in main).toBe(false)
+
+  const index = readFileSync(join(dist, "index.js"), "utf8")
+  expect(index).not.toContain("Orgs")
+  expect(index).not.toContain("ApiKeys")
+  expect(index).not.toContain("DeviceLogin")
+
+  const reached = new Set<string>()
+  const visit = (file: string) => {
+    if (reached.has(file)) return
+    reached.add(file)
+    const text = readFileSync(file, "utf8")
+    for (const match of text.matchAll(/from "(\.[^"]+)"/g)) {
+      visit(join(dirname(file), match[1]!))
+    }
+  }
+  visit(join(dist, "index.js"))
+  const files = [...reached].map((file) => basename(file))
+  expect(files).toContain("Auth.js")
+  expect(files).not.toContain("Orgs.js")
+  expect(files).not.toContain("ApiKeys.js")
+  expect(files).not.toContain("DeviceLogin.js")
+})

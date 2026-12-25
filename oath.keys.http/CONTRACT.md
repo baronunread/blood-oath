@@ -98,7 +98,7 @@ Success: `200`
 - `Managers.may(current, owner, Read)` answers `None`: `404 KeyNotFound`.
 - The rules package's `InvalidRequest`: `400 InvalidRequest`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 KeyNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 KeyNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/api-key/create`
 
@@ -124,7 +124,7 @@ Success: `200`
 - The key is made with `most_allowed` from `Managers.may`. If `Managers.may` then answers `None` or lacks a permission in `info.permissions`, the key is deleted and the answer is `404 KeyNotFound`, as if `may` had refused before it was made.
 - `Managers.may(current, owner, Change)` answers `None`: `404 KeyNotFound`. A requested permission outside `most_allowed`: `403 NotAllowed`. An owner already at its key limit: `409 TooManyKeys`. A bad name, permission, `endsAt` or `data`: `400 InvalidRequest`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 KeyNotFound`, `409 TooManyKeys`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 KeyNotFound`, `409 TooManyKeys`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/api-key/update`
 
@@ -149,7 +149,7 @@ Success: `200` with the updated `Key`.
 - A requested permission outside `most_allowed` from `Managers.may(current, owner, Change)`: `403 NotAllowed`.
 - A bad name, permission, `endsAt` or `data`, or a past `endsAt`: `400 InvalidRequest`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 KeyNotFound`, `409 KeyExpired`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 KeyNotFound`, `409 KeyExpired`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/api-key/delete`
 
@@ -168,7 +168,7 @@ Success: `204` with no body. Expired keys can be deleted.
 
 - `id` not a key of this owner, or `Managers.may(current, owner, Change)` answered `None`: `404 KeyNotFound`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 KeyNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 KeyNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ## `_tag` and status
 

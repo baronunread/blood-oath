@@ -1,7 +1,10 @@
 // Checked by `tsc`, never run.
-import type { Effect } from "effect"
+import type { DateTime, Effect, Redacted } from "effect"
+import type * as ApiKeysModule from "../src/ApiKeys.ts"
+import type * as DeviceModule from "../src/DeviceLogin.ts"
 import type * as Errors from "../src/Errors.ts"
 import type { Auth, Current, Kind, SignIn } from "../src/index.ts"
+import type * as OrgsModule from "../src/Orgs.ts"
 
 type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
 type Service = Auth["Service"]
@@ -62,3 +65,214 @@ export const unlink: Same<
   Effect.Error<ReturnType<Service["accounts"]["unlink"]>>,
   Post | Risky | Errors.AccountNotFound | Errors.LastSignInMethod
 > = true
+
+type OrgsService = OrgsModule.Orgs["Service"]
+type KeysService = ApiKeysModule.ApiKeys["Service"]
+type DeviceService = DeviceModule.DeviceLogin["Service"]
+
+type FeaturePost = Errors.InvalidRequest | Errors.Unauthorized | Errors.OriginNotAllowed | Errors.ServerError | Errors.RequestFailed
+
+type OrgsRead = Errors.Unauthorized | Errors.RateLimited | Errors.ServerError | Errors.RequestFailed
+type OrgsPost = OrgsRead | Errors.InvalidRequest | Errors.OriginNotAllowed
+
+export const orgsList: Same<
+  Effect.Error<OrgsService["list"]>,
+  OrgsRead
+> = true
+export const orgsListValue: Same<Effect.Success<OrgsService["list"]>, ReadonlyArray<OrgsModule.Membership>> = true
+export const orgsGet: Same<
+  Effect.Error<ReturnType<OrgsService["get"]>>,
+  OrgsRead | Errors.InvalidRequest | OrgsModule.OrganizationNotFound
+> = true
+export const orgsGetValue: Same<Effect.Success<ReturnType<OrgsService["get"]>>, OrgsModule.Organization> = true
+export const orgsGetInput: Same<
+  Parameters<OrgsService["get"]>[0],
+  { readonly id: string } | { readonly slug: string }
+> = true
+export const orgsAccess: Same<
+  Effect.Error<ReturnType<OrgsService["access"]>>,
+  OrgsRead | Errors.InvalidRequest | OrgsModule.OrganizationNotFound
+> = true
+export const orgsAccessValue: Same<Effect.Success<ReturnType<OrgsService["access"]>>, OrgsModule.Access> = true
+export const orgsCreate: Same<
+  Effect.Error<ReturnType<OrgsService["create"]>>,
+  OrgsPost | Errors.NotAllowed | OrgsModule.SlugTaken | OrgsModule.TooManyOrganizations
+> = true
+export const orgsCreateValue: Same<Effect.Success<ReturnType<OrgsService["create"]>>, OrgsModule.Organization> = true
+export const orgsUpdate: Same<
+  Effect.Error<ReturnType<OrgsService["update"]>>,
+  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound
+> = true
+export const orgsDelete: Same<
+  Effect.Error<ReturnType<OrgsService["delete"]>>,
+  OrgsPost | Errors.FreshSignInRequired | Errors.SecondStepRequired | Errors.NotAllowed
+    | OrgsModule.OrganizationNotFound
+> = true
+export const orgsDeleteValue: Same<Effect.Success<ReturnType<OrgsService["delete"]>>, void> = true
+export const orgsUpdateValue: Same<Effect.Success<ReturnType<OrgsService["update"]>>, OrgsModule.Organization> = true
+export const orgsLeaveValue: Same<Effect.Success<ReturnType<OrgsService["leave"]>>, void> = true
+export const orgsChangeRoleValue: Same<Effect.Success<ReturnType<OrgsService["members"]["changeRole"]>>, void> = true
+export const orgsRemoveValue: Same<Effect.Success<ReturnType<OrgsService["members"]["remove"]>>, void> = true
+export const orgsCancelValue: Same<Effect.Success<ReturnType<OrgsService["invitations"]["cancel"]>>, void> = true
+export const orgsRejectValue: Same<Effect.Success<ReturnType<OrgsService["invitations"]["reject"]>>, void> = true
+export const orgsLeave: Same<
+  Effect.Error<ReturnType<OrgsService["leave"]>>,
+  OrgsPost | OrgsModule.OrganizationNotFound | OrgsModule.LastOwner
+> = true
+export const orgsActiveGet: Same<
+  Effect.Error<OrgsService["active"]["get"]>,
+  OrgsRead
+> = true
+export const orgsActiveGetValue: Same<
+  Effect.Success<OrgsService["active"]["get"]>,
+  OrgsModule.Membership | null
+> = true
+export const orgsActiveSet: Same<
+  Effect.Error<ReturnType<OrgsService["active"]["set"]>>,
+  OrgsPost | OrgsModule.OrganizationNotFound
+> = true
+export const orgsActiveSetValue: Same<
+  Effect.Success<ReturnType<OrgsService["active"]["set"]>>,
+  OrgsModule.Membership | null
+> = true
+export const orgsActiveSetInput: Same<
+  Parameters<OrgsService["active"]["set"]>[0],
+  { readonly organization?: string | null }
+> = true
+export const orgsMembersList: Same<
+  Effect.Error<ReturnType<OrgsService["members"]["list"]>>,
+  OrgsRead | Errors.InvalidRequest | OrgsModule.OrganizationNotFound
+> = true
+export const orgsMembersListValue: Same<
+  Effect.Success<ReturnType<OrgsService["members"]["list"]>>,
+  ReadonlyArray<OrgsModule.Member>
+> = true
+export const orgsChangeRole: Same<
+  Effect.Error<ReturnType<OrgsService["members"]["changeRole"]>>,
+  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound | OrgsModule.MemberNotFound
+    | OrgsModule.LastOwner | OrgsModule.TooManyOrganizations
+> = true
+export const orgsRemoveMember: Same<
+  Effect.Error<ReturnType<OrgsService["members"]["remove"]>>,
+  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound | OrgsModule.MemberNotFound
+    | OrgsModule.LastOwner
+> = true
+export const orgsInvitationsList: Same<
+  Effect.Error<ReturnType<OrgsService["invitations"]["list"]>>,
+  OrgsRead | Errors.InvalidRequest | Errors.NotAllowed | OrgsModule.OrganizationNotFound
+> = true
+export const orgsInvitationsListValue: Same<
+  Effect.Success<ReturnType<OrgsService["invitations"]["list"]>>,
+  ReadonlyArray<OrgsModule.Invitation>
+> = true
+export const orgsInvite: Same<
+  Effect.Error<ReturnType<OrgsService["invitations"]["create"]>>,
+  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound | OrgsModule.AlreadyMember
+    | OrgsModule.TooManyMembers | OrgsModule.TooManyInvitations
+> = true
+export const orgsInviteValue: Same<
+  Effect.Success<ReturnType<OrgsService["invitations"]["create"]>>,
+  OrgsModule.Invitation
+> = true
+export const orgsCancel: Same<
+  Effect.Error<ReturnType<OrgsService["invitations"]["cancel"]>>,
+  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound | OrgsModule.InvitationNotFound
+> = true
+export const orgsReceived: Same<
+  Effect.Error<OrgsService["invitations"]["received"]>,
+  OrgsRead
+> = true
+export const orgsReceivedValue: Same<
+  Effect.Success<OrgsService["invitations"]["received"]>,
+  ReadonlyArray<OrgsModule.ReceivedInvitation>
+> = true
+export const orgsInvitation: Same<
+  Effect.Error<ReturnType<OrgsService["invitations"]["get"]>>,
+  OrgsRead | Errors.InvalidRequest | OrgsModule.InvitationNotFound
+> = true
+export const orgsInvitationValue: Same<
+  Effect.Success<ReturnType<OrgsService["invitations"]["get"]>>,
+  OrgsModule.ReceivedInvitation
+> = true
+export const orgsAccept: Same<
+  Effect.Error<ReturnType<OrgsService["invitations"]["accept"]>>,
+  OrgsPost | OrgsModule.InvitationNotFound | OrgsModule.TooManyMembers | OrgsModule.TooManyOrganizations
+> = true
+export const orgsAcceptValue: Same<
+  Effect.Success<ReturnType<OrgsService["invitations"]["accept"]>>,
+  OrgsModule.Membership
+> = true
+export const orgsReject: Same<
+  Effect.Error<ReturnType<OrgsService["invitations"]["reject"]>>,
+  OrgsPost | OrgsModule.InvitationNotFound
+> = true
+export const orgsServices: Same<Effect.Services<ReturnType<OrgsService["get"]>>, never> = true
+
+export const keysList: Same<
+  Effect.Error<ReturnType<KeysService["list"]>>,
+  Errors.InvalidRequest | Errors.Unauthorized | ApiKeysModule.KeyNotFound | Errors.RateLimited
+    | Errors.ServerError | Errors.RequestFailed
+> = true
+export const keysListValue: Same<
+  Effect.Success<ReturnType<KeysService["list"]>>,
+  ReadonlyArray<ApiKeysModule.Key>
+> = true
+export const keysCreate: Same<
+  Effect.Error<ReturnType<KeysService["create"]>>,
+  FeaturePost | Errors.FreshSignInRequired | Errors.SecondStepRequired | Errors.NotAllowed
+    | ApiKeysModule.KeyNotFound | ApiKeysModule.TooManyKeys | Errors.RateLimited
+> = true
+export const keysCreateValue: Same<
+  Effect.Success<ReturnType<KeysService["create"]>>,
+  ApiKeysModule.CreatedKey
+> = true
+export const keysSecret: Same<ApiKeysModule.CreatedKey["key"], Redacted.Redacted<string>> = true
+export const keysUpdate: Same<
+  Effect.Error<ReturnType<KeysService["update"]>>,
+  FeaturePost | Errors.NotAllowed | ApiKeysModule.KeyNotFound | ApiKeysModule.KeyExpired
+    | Errors.RateLimited
+> = true
+export const keysUpdateValue: Same<
+  Effect.Success<ReturnType<KeysService["update"]>>,
+  ApiKeysModule.Key
+> = true
+export const keysDelete: Same<
+  Effect.Error<ReturnType<KeysService["delete"]>>,
+  FeaturePost | ApiKeysModule.KeyNotFound | Errors.RateLimited
+> = true
+export const keysDeleteValue: Same<Effect.Success<ReturnType<KeysService["delete"]>>, void> = true
+export const keysUpdateInput: Same<
+  Parameters<KeysService["update"]>[0],
+  {
+    readonly owner?: ApiKeysModule.Owner | null
+    readonly id: string
+    readonly name?: string | null
+    readonly permissions?: ReadonlyArray<string> | null
+    readonly endsAt?: DateTime.Utc | null
+    readonly data?: string | null
+  }
+> = true
+export const keysServices: Same<Effect.Services<ReturnType<KeysService["update"]>>, never> = true
+
+type DeviceAsking = DeviceModule.Asking
+
+export const deviceLook: Same<
+  Effect.Error<ReturnType<DeviceService["look"]>>,
+  FeaturePost | DeviceModule.UnknownCode | Errors.RateLimited
+> = true
+export const deviceLookValue: Same<
+  Effect.Success<ReturnType<DeviceService["look"]>>,
+  DeviceAsking
+> = true
+export const deviceApprove: Same<
+  Effect.Error<ReturnType<DeviceService["approve"]>>,
+  FeaturePost | Errors.FreshSignInRequired | Errors.SecondStepRequired | DeviceModule.InvalidData
+    | DeviceModule.UnknownCode | Errors.RateLimited
+> = true
+export const deviceApproveValue: Same<Effect.Success<ReturnType<DeviceService["approve"]>>, void> = true
+export const deviceDeny: Same<
+  Effect.Error<ReturnType<DeviceService["deny"]>>,
+  FeaturePost | Errors.FreshSignInRequired | DeviceModule.UnknownCode | Errors.RateLimited
+> = true
+export const deviceDenyValue: Same<Effect.Success<ReturnType<DeviceService["deny"]>>, void> = true
+export const deviceServices: Same<Effect.Services<ReturnType<DeviceService["look"]>>, never> = true

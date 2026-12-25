@@ -43,7 +43,7 @@ These come from the core and `oath.http` around the package:
 | `FreshSignInRequired` | 403 | `Sign in again first` | Signed in, but `session.signedInAt` is older than 15 minutes. |
 | `SecondStepRequired` | 403 | `Pass your second step again first` | The user has a second step and `session.secondStepAt` is null or older than 15 minutes. |
 | `NotAllowed` | 403 | `This is not allowed` | The caller's role lacks the package permission, or the app's `oath.orgs.Hooks` refused. |
-| `RateLimited` | 429 | `Too many attempts` | Too many create, delete or invite attempts, or too many invitations to one mailbox. Has `retryAfterSeconds` and `Retry-After`. |
+| `RateLimited` | 429 | `Too many attempts` | Too many requests from this client address, on any route, when the app sets `oath.http.Options.client_header`. Too many create, delete or invite attempts, or too many invitations to one mailbox. Has `retryAfterSeconds` and `Retry-After`. |
 | `ServerError` | 500 | `Something went wrong` | A database or mailer failure, another unexpected fault, or a failed app hook. Details stay in the server log. |
 
 A `405` is returned for the wrong method on a path. `403 OriginNotAllowed` is checked before the body, query or session on every POST.
@@ -146,7 +146,7 @@ Success: `200`
 
 - The caller's memberships, oldest first. At most 1000.
 
-Errors: `401 Unauthorized`, `500 ServerError`.
+Errors: `401 Unauthorized`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org`
 
@@ -163,7 +163,7 @@ Success: `200`
 - Neither `id` nor `slug`, or both: `400 InvalidRequest`.
 - Unknown id, unknown slug, or not a member: `404 OrganizationNotFound`. No answer says whether the organization exists for someone else.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 OrganizationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 OrganizationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/access`
 
@@ -177,7 +177,7 @@ Success: `200`
 { "role": "string", "may": ["resource:action"] }
 ```
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 OrganizationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 OrganizationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/active`
 
@@ -185,7 +185,7 @@ Auth: valid session.
 
 Success: `200` with a `Membership`, or `200` with JSON `null` when this session has no active organization, or the caller is no longer a member of it.
 
-Errors: `401 Unauthorized`, `500 ServerError`.
+Errors: `401 Unauthorized`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/active`
 
@@ -207,7 +207,7 @@ Success when `organization` is `null` or absent: `204` with no body. The active 
 
 - Only this session's active organization changes. Creating or accepting an organization does not set it.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 OrganizationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 OrganizationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/create`
 
@@ -246,7 +246,7 @@ Success: `200` with the updated `Organization`. `slug` and `createdAt` stay; `up
 - `name` follows the same rule as for create. An empty name is `400 InvalidRequest`.
 - The app's hooks may refuse with `403 NotAllowed`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/delete`
 
@@ -280,7 +280,7 @@ Success: `204` with no body. The caller's membership goes.
 
 - The last owner cannot leave: `409 LastOwner`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 OrganizationNotFound`, `409 LastOwner`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 OrganizationNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/members`
 
@@ -296,7 +296,7 @@ Success: `200`
 
 - Members, longest there first, at most 1000. Includes each member's address.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 OrganizationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 OrganizationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/members/role`
 
@@ -316,7 +316,7 @@ Success: `204` with no body.
 - The last owner cannot lose the owner's role: `409 LastOwner`.
 - Giving the owner's role when the user already owns as many as `Settings.owned` allows: `409 TooManyOrganizations`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `409 TooManyOrganizations`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/members/remove`
 
@@ -334,7 +334,7 @@ Success: `204` with no body.
 - Nobody touches a member who has more than they do, and only an owner removes an owner: `403 NotAllowed`.
 - The last owner cannot be removed: `409 LastOwner`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/invitations`
 
@@ -350,7 +350,7 @@ Success: `200`
 
 - Open invitations only, the latest first, at most 1000.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 NotAllowed`, `404 OrganizationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 NotAllowed`, `404 OrganizationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/invitations/create`
 
@@ -393,7 +393,7 @@ Success: `204` with no body. The invitation is removed.
 - An invitation of another organization, an expired one, or an unknown id: `404 InvitationNotFound`.
 - A caller who may not give the offered role: `403 NotAllowed`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 InvitationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 InvitationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/invitations/received`
 
@@ -407,7 +407,7 @@ Success: `200`
 
 - Standing invitations to the caller's address, the latest first, at most 100. Expired invitations and those whose inviter may no longer send the offered role are left out.
 
-Errors: `401 Unauthorized`, `500 ServerError`.
+Errors: `401 Unauthorized`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/invitation`
 
@@ -423,7 +423,7 @@ Success: `200`
 
 - Only an invitation to the caller's address that still stands. Anything else, including another user's invitation, is `404 InvitationNotFound`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 InvitationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 InvitationNotFound`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/invitations/accept`
 
@@ -445,7 +445,7 @@ Success: `200` with the `Membership`. The invitation is used up and the caller j
 - The organization is full: `409 TooManyMembers`. The user is in or owns as many organizations as the settings allow: `409 TooManyOrganizations`.
 - Accepting does not make the organization active.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 InvitationNotFound`, `409 TooManyMembers`, `409 TooManyOrganizations`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 InvitationNotFound`, `409 TooManyMembers`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/invitations/reject`
 
@@ -461,4 +461,4 @@ Success: `204` with no body. The invitation is removed.
 
 - Unknown, expired, used, already rejected or another user's invitation: `404 InvitationNotFound`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 InvitationNotFound`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 InvitationNotFound`, `429 RateLimited`, `500 ServerError`.

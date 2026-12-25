@@ -7,7 +7,10 @@
   "homepage": "https://blood-oath.dev",
   "repository": { "type": "git", "url": "git+https://github.com/baronunread/blood-oath.git", "directory": "client" },
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./orgs": { "types": "./dist/Orgs.d.ts", "default": "./dist/Orgs.js" },
+    "./keys": { "types": "./dist/ApiKeys.d.ts", "default": "./dist/ApiKeys.js" },
+    "./device": { "types": "./dist/DeviceLogin.d.ts", "default": "./dist/DeviceLogin.js" }
   },
   "sideEffects": false,
   "files": ["dist"],

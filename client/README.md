@@ -61,6 +61,30 @@ const enter = (code: string) =>
 - `InvalidAnswer` means try again. `InvalidState` means the step is over, so sign in again.
 - A risky call can fail with `SecondStepRequired`. Ask for a code, run `auth.secondStep.again`, then make the call again.
 
+## Features
+
+Organizations, API keys and device login are separate entry points. An app that imports none of them doesn't ship them. 0.0.1 doesn't have them yet.
+
+```ts
+import { Orgs } from "blood-oath/orgs"
+import { ApiKeys } from "blood-oath/keys"
+import { DeviceLogin } from "blood-oath/device"
+```
+
+Each has a `layer({ basePath })` and a `layerWith({ basePath })` like `Auth`, and holds no state. So read again when somebody signs in or out:
+
+```ts
+const follow = Effect.gen(function*() {
+  const auth = yield* Auth
+  const orgs = yield* Orgs
+  yield* Stream.runForEach(auth.changes, (state) =>
+    state._tag === "SignedIn"
+      ? Effect.flatMap(orgs.list, (mine) => Effect.sync(() => render(mine)))
+      : Effect.void
+  )
+})
+```
+
 ## What is in it
 
 - `Auth.layer({ basePath })` for a web page. `basePath` defaults to `/api/auth`.

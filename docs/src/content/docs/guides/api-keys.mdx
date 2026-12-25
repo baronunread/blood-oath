@@ -112,3 +112,36 @@ A key comes only from `Authorization: Bearer <key>`. `from_authorization` takes 
 - Request limits are counted in memory by each server. A restart forgets the counts, and several servers count for themselves.
 - An expired key stays in the list and can't be changed: updating it answers `409 KeyExpired`. Call `oath.keys.Keys.clean_up()` now and then to delete those that ended 30 days ago.
 - A key belongs to its owner's kind and id. Use `data` for anything of your own, up to 4096 bytes.
+
+## From the browser
+
+This needs a client newer than 0.0.1, which is not on npm yet. Import it from `blood-oath/keys`:
+
+```ts
+import { ApiKeys } from "blood-oath/keys"
+import { Effect, Redacted } from "effect"
+
+const makeKey = ApiKeys.use((keys) =>
+  Effect.gen(function*() {
+    const made = yield* keys.create({ name: "deploy", permissions: ["posts:read"] })
+    showOnce(Redacted.value(made.key))
+    return yield* keys.list()
+  }),
+)
+```
+
+Provide `ApiKeys.layer()` next to `Auth.layer()`. It takes the same `basePath` and holds no state.
+
+- `made.key` is `Redacted`, so it doesn't end up in a log by accident. Nobody can read it again later.
+- `keys.list({ kind: "organization", id })` lists the keys of another owner, and the other calls take an `owner`.
+- `keys.update({ id, name })` leaves everything else as it is. `endsAt: null` takes the end away and `data: null` the data.
+
+Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSeconds`), `ServerError`, and `RequestFailed` when no usable answer came. The type of each call lists the rest. The ones to show people:
+
+| Error | When |
+|---|---|
+| `KeyNotFound` | The key is gone, or this person may not manage this owner's keys |
+| `NotAllowed` | They asked for a permission they can't give |
+| `TooManyKeys` | `create` |
+| `KeyExpired` | `update`: make a new key instead |
+| `FreshSignInRequired`, `SecondStepRequired` | `create`: ask them to sign in again, or for a code with `auth.secondStep.again`, then make the call again |

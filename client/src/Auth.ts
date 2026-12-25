@@ -1,12 +1,12 @@
-import { Context, Data, Effect, Fiber, Layer, Schema, Scope, Semaphore, Stream, SubscriptionRef } from "effect"
-import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http"
+import { Context, Data, Effect, Fiber, Layer, Scope, Semaphore, Stream, SubscriptionRef } from "effect"
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import {
   type AccountApi, type AccountsApi, type Current, OathApi, type PasswordApi, type SecondStepApi, type SessionsApi,
   type SignInApi, type SignUpApi,
 } from "./Api.ts"
 import { Browser } from "./Browser.ts"
-import { RequestFailed } from "./Errors.ts"
+import { type Failure, type Method, type Read, tidy } from "./Request.ts"
 
 /** Who is signed in, as far as this tab knows. */
 export type State = Data.TaggedEnum<{
@@ -36,24 +36,7 @@ type Groups = {
   readonly accounts: typeof AccountsApi["endpoints"]
   readonly account: typeof AccountApi["endpoints"]
 }
-type Endpoint = {
-  readonly "~Payload": { readonly Type: unknown }
-  readonly "~Success": { readonly Type: unknown }
-  readonly "~Error": { readonly Type: unknown }
-}
-type Failure<E extends Endpoint> = E["~Error"]["Type"] | RequestFailed
-type Read<E extends Endpoint, A = E["~Success"]["Type"]> = Effect.Effect<A, Failure<E>>
-type Method<E extends Endpoint, A = E["~Success"]["Type"]> = (payload: E["~Payload"]["Type"]) => Read<E, A>
-
 export type ReadError = Failure<Groups["sessions"]["current"]>
-
-const failed = (error: unknown): error is HttpClientError.HttpClientError | Schema.SchemaError =>
-  HttpClientError.isHttpClientError(error) || Schema.isSchemaError(error)
-
-const tidy = <A, E>(
-  effect: Effect.Effect<A, E>,
-): Effect.Effect<A, Exclude<E, HttpClientError.HttpClientError | Schema.SchemaError> | RequestFailed> =>
-  Effect.mapError(effect, (error) => failed(error) ? new RequestFailed({ cause: error }) : error) as any
 
 export class Auth extends Context.Service<Auth, {
   readonly signUp: {
