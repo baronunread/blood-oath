@@ -1,0 +1,69 @@
+/// What the app decides about device login, checked once at the start.
+namespace oath.device
+
+/// Something that may ask to be signed in, such as your command line tool.
+pub struct Client {
+    pub id: str
+    /// Shown to the person who is asked to approve.
+    pub name: str
+}
+
+pub struct Settings {
+    /// Only these may ask. A client id is public: anybody can send it.
+    pub clients: Vec<Client>
+    /// How long a code lasts, from 60 to 1800 seconds.
+    pub lifetime_seconds: i64 = 600
+    /// The least time between two polls, from 1 to 60 seconds.
+    pub interval_seconds: i64 = 5
+    /// The app's page where people type the code.
+    pub page_path: str = "/device"
+    /// Requests that may be waiting at once, from 1 to 10000.
+    pub most_open: i64 = 1_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    /// None, more than 100, an id twice, or an id or a name that is empty, too long or has control
+    /// characters. An id is visible ASCII.
+    Clients,
+    Lifetime,
+    Interval,
+    /// Must be a local path without `?` or `#`.
+    PagePath,
+    MostOpen,
+}
+
+priv const MOST_CLIENTS: u64 = 100
+priv const ID_BYTES: u64 = 100
+
+priv fn visible_ascii(text: str) -> bool {
+    if text.is_empty() || text.len() > ID_BYTES { return false }
+    for i in 0..text.len() {
+        if text.byte(i) <= 32 || text.byte(i) >= 127 { return false }
+    }
+    true
+}
+
+pub fn Settings.check(s: Settings) fails { ConfigError } {
+    if s.clients.is_empty() || s.clients.len() > MOST_CLIENTS { fail .Clients }
+    for i in 0..s.clients.len() {
+        if !visible_ascii(s.clients[i].id) { fail .Clients }
+        // A name that cleaning would change has something in it that people can't see.
+        if clean(.Some(s.clients[i].name.clone())) != .Some(s.clients[i].name.clone()) { fail .Clients }
+        for j in 0..i {
+            if s.clients[j].id == s.clients[i].id { fail .Clients }
+        }
+    }
+    if s.lifetime_seconds < 60 || s.lifetime_seconds > 1_800 { fail .Lifetime }
+    if s.interval_seconds < 1 || s.interval_seconds > 60 || s.interval_seconds >= s.lifetime_seconds { fail .Interval }
+    if oath.redirect.local(s.page_path) is .None || s.page_path.contains("?") || s.page_path.contains("#") { fail .PagePath }
+    if s.most_open < 1 || s.most_open > 10_000 { fail .MostOpen }
+}
+
+/// The name of a client that may ask.
+priv fn client_name(s: Settings, id: str) -> Option<str> {
+    for c in s.clients {
+        if c.id == id { return .Some(c.name.clone()) }
+    }
+    .None
+}

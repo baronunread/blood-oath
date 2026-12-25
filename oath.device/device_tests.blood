@@ -1,0 +1,602 @@
+/// Device login on SQLite and on a real PostgreSQL (`PG_URL`).
+namespace oath.device
+
+fn settings() -> Settings {
+    Settings { clients: [Client { id: "cli", name: "The command line" }, Client { id: "tv", name: "The television" }] }
+}
+
+fn forward_ms(ms: i64) -> () needs { std.sys.Clock.TestControl } { std.sys.Clock.TestControl.advance(std.time.millis(ms)) }
+
+/// What a device is told, in one line.
+fn told(p: Poll) -> str {
+    match p {
+        .Pending { interval } => "pending $interval",
+        .SlowDown { interval } => "slow_down $interval",
+        .Denied => "denied",
+        .Expired => "expired",
+        .Approved { user, data } => "approved ${user.email} ${data ?? "-"}",
+        .Unknown => "unknown",
+        .UnknownClient => "unknown_client",
+    }
+}
+
+fn poll(client: str, code: str) -> str needs { Devices } fails { sql.Error } { told(Devices.poll(client, code)?) }
+
+fn polled(s: Started) -> str needs { Devices } fails { sql.Error } { poll("cli", s.device_code.expose().to_owned())? }
+
+fn start() -> Started needs { Devices } fails { Error, sql.Error } { Devices.ask("cli", .Some("laptop"))? }
+
+/// What a person does with a user code.
+enum Act {
+    Look,
+    Approve { data: Option<str> },
+    Deny,
+}
+
+fn run(session: str, code: str, act: Act) -> () needs { Devices } fails { oath.Error, Error, sql.Error } {
+    match act {
+        .Look => { let _ = Devices.look(session, code)? },
+        .Approve { data } => Devices.approve(session, code, data.clone())?,
+        .Deny => Devices.deny(session, code)?,
+    }
+}
+
+/// `ok`, or the name of the refusal.
+fn tried(session: str, code: str, act: Act) -> str needs { Devices } {
+    try { run(session, code, act)?; "ok" } catch {
+        oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.RateLimited { .. } => "RateLimited"
+        Error.UnknownCode => "UnknownCode"
+        Error.InvalidData => "InvalidData"
+        _ => "other"
+    }
+}
+
+fn approving() -> Act { .Approve { data: .None } }
+
+fn asked(client: str) -> str needs { Devices } {
+    try { let _ = Devices.ask(client, .None)?; "ok" } catch {
+        Error.InvalidClient => "InvalidClient"
+        Error.TooMany => "TooMany"
+        _ => "other"
+    }
+}
+
+fn open_requests() -> i64 needs { sql.Db } fails { sql.Error } { checks.rows("oath_device_requests")? }
+
+fn flows() -> ()
+    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    forward_ms(60_000_000)
+    let ada = checks.account("ada@example.com")?
+    let me = checks.key(ada)
+
+    let asked_at = std.sys.Clock.wall().ns / 1_000_000
+    let started = Devices.ask("cli", .Some("  Ada's\n laptop\u{202E} "))?
+    let code = started.user_code.clone()
+    let device = started.device_code.expose().to_owned()
+    assert oath.token.parse(device).is_some()
+    assert code.len() == 9 && code[4..5] == "-" && typed(code) is .Some
+    assert started.verification_uri == "https://app.example/device"
+    assert started.verification_uri_complete == "https://app.example/device?user_code=$code"
+    assert started.expires_in == 600 && started.interval == 5
+
+    // Only hashes are stored.
+    let plain: str = "${code[0..4]}${code[5..9]}"
+    let user_hash = oath.token.hash_hex(plain)
+    let device_hash = oath.token.hash_hex(device)
+    assert sql"SELECT count(*) FROM oath_device_requests WHERE user_code_hash = $user_hash AND device_code_hash = $device_hash".scalar<i64>()? == 1
+
+    let seen = Devices.look(me, code)?
+    assert seen.client_id == "cli" && seen.client_name == "The command line"
+    assert seen.device_name == .Some("Ada's laptop")
+    assert seen.asked_at == asked_at && seen.expires_at == asked_at + 600_000
+
+    // Another client learns nothing about it, and doesn't count as a poll.
+    assert poll("tv", device)? == "unknown"
+
+    // Polling: on time at once and exactly an interval later, and each early poll adds five seconds.
+    assert poll("cli", device)? == "pending 5"
+    forward_ms(5_000)
+    assert poll("cli", device)? == "pending 5"
+    forward_ms(4_999)
+    assert poll("cli", device)? == "slow_down 10"
+    forward_ms(9_999)
+    assert poll("cli", device)? == "slow_down 15"
+    forward_ms(15_000)
+    assert poll("cli", device)? == "pending 15"
+
+    // Typed in small letters, with spaces and without the dash.
+    let small: str = "bcdfghjklmnpqrstvwxz"
+    let sloppy = " "
+    for i in 0..plain.len() {
+        for j in 0..ALPHABET.len() {
+            if ALPHABET.byte(j) == plain.byte(i) { sloppy.push(small[j..j + 1]) }
+        }
+        sloppy.push(" ")
+    }
+    assert tried(me, sloppy, .Approve { data: .Some("team-7") }) == "ok"
+    // Who approved is kept until the approval is taken.
+    let user = ada.current.user.id.clone()
+    assert sql"SELECT count(*) FROM oath_device_requests WHERE user_id = $user AND app_data = 'team-7'".scalar<i64>()? == 1
+    // Decided once: nothing changes it.
+    assert tried(me, code, approving()) == "UnknownCode"
+    assert tried(me, code, .Deny) == "UnknownCode"
+    assert tried(me, code, .Look) == "UnknownCode"
+    // Another client can't take it, and its try spoils nothing.
+    assert poll("tv", device)? == "unknown"
+    // The answer doesn't wait for the interval, and it comes once.
+    assert poll("cli", device)? == "approved ada@example.com team-7"
+    assert open_requests()? == 0
+    assert poll("cli", device)? == "unknown"
+    assert poll("cli", oath.token.hash_hex("never made")[0..43].clone())? == "unknown"
+
+    // Denied, and it stays denied.
+    let second = start()?
+    assert tried(me, second.user_code, .Deny) == "ok"
+    assert tried(me, second.user_code, approving()) == "UnknownCode"
+    assert tried(me, second.user_code, .Deny) == "UnknownCode"
+    assert polled(second)? == "denied"
+    assert polled(second)? == "denied"
+
+    // Without a device name, and with an empty one.
+    for name in [Option<str>.None, .Some(" \n ")] {
+        let quiet = Devices.ask("tv", name)?
+        let seen = Devices.look(me, quiet.user_code)?
+        assert seen.device_name == .None && seen.client_name == "The television"
+    }
+}
+
+/// The lifetime, to the millisecond.
+fn lifetime() -> ()
+    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    forward_ms(60_000_000)
+    let me = checks.key(checks.account("ada@example.com")?)
+    let first = start()?
+    let second = start()?
+    let third = start()?
+    let fourth = start()?
+    forward_ms(599_999)
+    assert tried(me, first.user_code, .Look) == "ok"
+    assert tried(me, first.user_code, approving()) == "ok"
+    assert tried(me, second.user_code, approving()) == "ok"
+    assert polled(second)? == "approved ada@example.com -"
+    assert tried(me, third.user_code, .Deny) == "ok"
+    assert polled(fourth)? == "pending 5"
+    forward_ms(1)
+    // Too late to decide, and too late to take what was decided in time.
+    assert tried(me, fourth.user_code, .Look) == "UnknownCode"
+    assert tried(me, fourth.user_code, approving()) == "UnknownCode"
+    assert tried(me, fourth.user_code, .Deny) == "UnknownCode"
+    assert polled(first)? == "expired"
+    assert polled(third)? == "expired"
+    assert polled(fourth)? == "expired"
+
+    // Kept for another lifetime, so a late poll still hears why. Asking cleans up too.
+    forward_ms(599_999)
+    assert !Devices.clean_up()?
+    assert open_requests()? == 3 && polled(fourth)? == "expired"
+    forward_ms(1)
+    assert !Devices.clean_up()?
+    assert open_requests()? == 0 && polled(fourth)? == "unknown"
+
+    // In steps of 201, by `clean_up` and by `ask`.
+    for i in 0..450 {
+        let hash = "old$i"
+        let _ = sql"INSERT INTO oath_device_requests(device_code_hash, user_code_hash, client_id, status, interval_ms, created_at, expires_at) VALUES($hash, $hash, 'cli', 'pending', 5000, 0, ${i.to_i64()})".exec()?
+    }
+    assert Devices.clean_up()?
+    assert open_requests()? == 249
+    let _ = start()?
+    assert open_requests()? == 48 + 1
+    assert !Devices.clean_up()?
+    assert open_requests()? == 1
+}
+
+fn refusals() -> ()
+    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, ConfigError, Error, sql.Error }
+{
+    forward_ms(60_000_000)
+    let ada = checks.account("ada@example.com")?
+    let me = checks.key(ada)
+    let started = start()?
+    let code = started.user_code.clone()
+
+    for client in ["", "CLI", "web", "cli\u{0}"] {
+        assert asked(client) == "InvalidClient"
+        assert poll(client, started.device_code.expose().to_owned())? == "unknown_client"
+    }
+    for device in ["", "x", code.clone(), "a\u{0}b"] { assert poll("cli", device)? == "unknown" }
+    assert open_requests()? == 1
+
+    // Nothing without a session.
+    for session in ["", "x", oath.token.hash_hex("x")[0..43].clone()] {
+        assert tried(session, code, .Look) == "Unauthorized"
+        assert tried(session, code, approving()) == "Unauthorized"
+        assert tried(session, code, .Deny) == "Unauthorized"
+    }
+    assert polled(started)? == "pending 5"
+
+    // The app's string.
+    let long = ""
+    for _ in 0..1_000 { long.push("x") }
+    assert tried(me, code, .Approve { data: .Some("${long}x") }) == "InvalidData"
+    assert tried(me, code, .Approve { data: .Some("a\u{0}b") }) == "InvalidData"
+    assert tried(me, code, .Approve { data: .Some(long.clone()) }) == "ok"
+    assert polled(started)? == "approved ada@example.com $long"
+
+    // Deciding needs a recent sign-in, looking doesn't.
+    forward_ms(900_001)
+    let later = start()?
+    assert tried(me, later.user_code, .Look) == "ok"
+    assert tried(me, later.user_code, approving()) == "FreshSignInRequired"
+    assert tried(me, later.user_code, .Deny) == "FreshSignInRequired"
+    assert polled(later)? == "pending 5"
+
+    // A password changed after approving makes the approval void, and one changed before doesn't.
+    let fresh = checks.key(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)
+    assert tried(fresh, later.user_code, approving()) == "ok"
+    let changed = checks.key(oath.Auth.change_password(fresh, checks.PASSWORD, "a new password")?)
+    assert polled(later)? == "unknown"
+    assert open_requests()? == 0
+    assert tried(fresh, code, .Look) == "Unauthorized"
+    let again = start()?
+    assert tried(changed, again.user_code, approving()) == "ok"
+    assert polled(again)? == "approved ada@example.com -"
+
+    // The same for a reset.
+    let before = start()?
+    assert tried(changed, before.user_code, approving()) == "ok"
+    oath.Auth.forgot_password("ada@example.com", "")?
+    let _ = oath.Auth.reset_password(checks.mailed_token(), checks.PASSWORD)?
+    assert polled(before)? == "unknown"
+
+    // A deleted user leaves no approval, and no denial.
+    let last = checks.key(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)
+    let kept = start()?
+    let refused = start()?
+    assert tried(last, kept.user_code, approving()) == "ok"
+    assert tried(last, refused.user_code, .Deny) == "ok"
+    oath.Auth.delete_account(last)?
+    assert polled(kept)? == "unknown"
+    assert polled(refused)? == "unknown"
+
+    // A client that the app has since removed can't be approved or polled.
+    let gone = Devices.ask("tv", .None)?
+    let bob = checks.key(checks.account("bob@example.com")?)
+    provide { Devices.With(Settings { clients: [Client { id: "cli", name: "The command line" }] }) } {
+        assert tried(bob, gone.user_code, .Look) == "UnknownCode"
+        assert poll("tv", gone.device_code.expose().to_owned())? == "unknown_client"
+    }
+}
+
+/// Wrong codes are counted for the person who types them.
+fn guessing() -> ()
+    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    forward_ms(60_000_000)
+    let me = checks.key(checks.account("ada@example.com")?)
+    let other = checks.key(checks.account("bob@example.com")?)
+    let started = start()?
+    let code = started.user_code.clone()
+    // Looking, approving and denying share one count. What isn't a code counts too.
+    for _ in 0..6 {
+        assert tried(me, "BBBB-BBBB", .Look) == "UnknownCode"
+        assert tried(me, "BBBB-BBBB", approving()) == "UnknownCode"
+        assert tried(me, "nonsense", .Deny) == "UnknownCode"
+    }
+    for _ in 0..3 { assert tried(me, "", .Look) == "UnknownCode" }
+    // Now not even the right code.
+    assert tried(me, code, .Look) == "RateLimited"
+    assert tried(me, code, approving()) == "RateLimited"
+    assert tried(me, code, .Deny) == "RateLimited"
+    assert polled(started)? == "pending 5"
+    // It is the person who waits, in this session and any other.
+    let second = checks.key(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)
+    assert tried(second, code, .Look) == "RateLimited"
+    assert tried(other, code, .Look) == "ok"
+    forward_ms(60_000)
+    assert tried(me, code, .Look) == "ok"
+    assert tried(me, code, .Look) == "RateLimited"
+}
+
+fn bounded() -> ()
+    needs { oath.Auth, Devices, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { ConfigError, Error, sql.Error }
+{
+    forward_ms(60_000_000)
+    provide { Devices.With(Settings { clients: settings().clients, most_open: 3 }) } {
+        for _ in 0..3 { assert asked("cli") == "ok" }
+        assert asked("cli") == "TooMany"
+        assert asked("tv") == "TooMany"
+        assert open_requests()? == 3
+        // Expired ones make room, even while they are still kept.
+        forward_ms(600_000)
+        assert asked("cli") == "ok"
+        assert open_requests()? == 4
+    }
+}
+
+/// Everything above, each on empty tables.
+fn every_check() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error }
+{
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+        provide { Devices.With(settings()) } { flows()? }
+    }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+        provide { Devices.With(settings()) } { lifetime()? }
+    }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+        provide { Devices.With(settings()) } { refusals()? }
+    }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+        provide { Devices.With(settings()) } { guessing()? }
+    }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+        provide { Devices.With(settings()) } { bounded()? }
+    }
+}
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DROP TABLE IF EXISTS oath_device_requests".exec()?
+    let _ = sql"DROP TABLE IF EXISTS oath_device_migrations".exec()?
+    checks.fresh_tables()?
+    assert migrate()? == 1
+    assert migrate()? == 0
+}
+
+const THREADS: u64 = 12
+
+/// What a thread does, with services of its own, as separate servers on one database would have.
+enum Job {
+    Ask { most_open: i64 },
+    Decide { session: str, code: str, act: Act },
+    Poll { device: str },
+}
+
+fn done(job: Job) -> str needs { Devices } fails { sql.Error } {
+    match job {
+        .Ask { .. } => asked("cli"),
+        .Decide { session, code, act } => tried(session, code, act),
+        .Poll { device } => poll("cli", device)?,
+    }
+}
+
+fn alone(job: Job) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let settings = settings()
+    if job is .Ask { most_open } { settings.most_open = most_open }
+    try {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+            provide { Devices.With(settings) } { done(job)? }
+        }
+    } catch { _ => "setup" }
+}
+
+/// What all of them were told.
+fn crowd(jobs: Vec<Job>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let said: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..jobs.len() { tasks.push_linear(fork { alone(jobs[i]) }) }
+        for task in move tasks { said.push(task.join_ok()) }
+    }
+    said
+}
+
+fn how_many(said: [str], what: str) -> u64 {
+    let n: u64 = 0
+    for one in said {
+        if one.starts_with(what) { n += 1 }
+    }
+    n
+}
+
+fn races() -> ()
+    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = checks.key(checks.account("ada@example.com")?)
+    let bob = checks.key(checks.account("bob@example.com")?)
+    for round in 0..5 {
+        checks.no_limits()?
+        let _ = sql"DELETE FROM oath_device_requests".exec()?
+
+        // Twelve ask for five places.
+        let asks: Vec<Job> = []
+        for _ in 0..THREADS { asks.push(.Ask { most_open: 5 }) }
+        let said = crowd(asks)
+        assert how_many(said, "ok") == 5 && how_many(said, "TooMany") == 7
+        assert open_requests()? == 5
+
+        // Twelve approve and deny one request, as two people.
+        let started = start()?
+        let decisions: Vec<Job> = []
+        for i in 0..THREADS {
+            let session = if i < 6 { ada.clone() } else { bob.clone() }
+            let act: Act = if i % 2 == 0 { .Approve { data: .Some("$i") } } else { .Deny }
+            decisions.push(.Decide { session, code: started.user_code.clone(), act })
+        }
+        let said = crowd(decisions)
+        assert how_many(said, "ok") == 1 && how_many(said, "UnknownCode") == 11
+
+        // Twelve polls of an open request: one is on time.
+        let waiting = start()?
+        let polls: Vec<Job> = []
+        for _ in 0..THREADS { polls.push(.Poll { device: waiting.device_code.expose().to_owned() }) }
+        let said = crowd(polls)
+        assert how_many(said, "pending") == 1 && how_many(said, "slow_down") == 11
+
+        // Twelve polls of an approved one: one gets it.
+        assert tried(ada, waiting.user_code, approving()) == "ok"
+        let polls: Vec<Job> = []
+        for _ in 0..THREADS { polls.push(.Poll { device: waiting.device_code.expose().to_owned() }) }
+        let said = crowd(polls)
+        assert how_many(said, "approved") == 1 && how_many(said, "unknown") == 11
+
+        // Polls that arrive while it is being approved: at most one gets it, and if none did it is
+        // still there.
+        let late = start()?
+        let jobs: Vec<Job> = []
+        for i in 0..THREADS {
+            if i == round * 2 { jobs.push(.Decide { session: ada.clone(), code: late.user_code.clone(), act: approving() }) }
+            jobs.push(.Poll { device: late.device_code.expose().to_owned() })
+        }
+        let said = crowd(jobs)
+        assert how_many(said, "ok") == 1
+        let got = how_many(said, "approved")
+        assert got <= 1
+        assert got + how_many(said, "pending") + how_many(said, "slow_down") + how_many(said, "unknown") == THREADS
+        assert how_many([polled(late)?], "approved") == 1 - got
+    }
+}
+
+fn with_races() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error }
+{
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+        provide { Devices.With(settings()) } { races()? }
+    }
+}
+
+test "SQLite: device login" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { every_check()? }
+}
+
+test "SQLite: device login under twelve threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-device")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { with_races()? }
+    }
+}
+
+test "PostgreSQL: device login" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        // Its own schema, so this test can run beside the other PostgreSQL checks.
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_device")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_device CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_device".exec()?
+            with_races()?
+            provide { std.sys.Clock.Test } { every_check()? }
+        }
+    }
+}
+
+test "every letter of a user code is as likely as any other" {
+    let counts = std.Map.new<str, u64>()
+    for b in 0..256 {
+        let code = ""
+        let byte: [u8] = [b.to_u8()]
+        add_letters(mut code, byte)
+        // Every byte below 240 gives one letter, the rest none.
+        assert code.len() == if b < 240 { 1u64 } else { 0 }
+        if code.len() == 1 { counts.insert(code.clone(), (counts.get(code) ?? 0) + 1) }
+    }
+    assert counts.len() == 20
+    for i in 0..ALPHABET.len() { assert (counts.get(ALPHABET[i..i + 1].clone()) ?? 0) == 12 }
+    // Thrown away bytes are replaced by the next ones, and a full code takes no more.
+    let code = ""
+    let bytes: [u8] = [255, 0, 240, 1, 2, 3, 4, 5, 6, 7, 8]
+    add_letters(mut code, bytes)
+    assert code == "BCDFGHJK" && shown(code) == "BCDF-GHJK"
+}
+
+test "new user codes are eight letters of the alphabet" {
+    provide { std.sys.Random.Live } {
+        let seen = std.Set.new<str>()
+        for _ in 0..200 {
+            let code = new_user_code()?
+            assert typed(code) == .Some(code.clone())
+            seen.insert(code)
+        }
+        assert seen.len() == 200
+    }
+}
+
+test "what people type comes to one form" {
+    for text in ["BCDF-GHJK", "bcdfghjk", " bcdf ghjk ", "B.C.D.F.G.H.J.K", "BCDF-GHJKA"] {
+        assert typed(text) == .Some("BCDFGHJK")
+    }
+    let long = "BCDFGHJK"
+    for _ in 0..57 { long.push(" ") }
+    for text in ["", "BCDF", "BCDF-GHJ", "BCDF-GHJKL", "AAAA-AAAA", "BCDF-GHJ1", long.clone()] { assert typed(text) == .None }
+}
+
+test "a device's name is cut and has nothing hidden in it" {
+    assert clean(.None) == .None
+    assert clean(.Some("")) == .None
+    assert clean(.Some(" \t\u{0} ")) == .None
+    assert clean(.Some("a\u{0}b\nc\u{7F}d\u{85}e\u{200B}f\u{202E}g\u{2066}h\u{2029}i")) == .Some("abcdefghi")
+    // Letters, signs and spaces from other scripts stay.
+    let fine = "Zoë's Büro · 東京 \u{2019}"
+    assert clean(.Some(fine.clone())) == .Some(fine.clone())
+    let long = ""
+    for _ in 0..100 { long.push("é") }
+    let cut = clean(.Some(long)) ?? ""
+    assert cut.len() == 128
+}
+
+/// Why these settings are refused, if they are.
+fn refused(s: Settings) -> Option<ConfigError> { try { s.check()?; .None } catch { e => .Some(e) } }
+
+fn of(move clients: Vec<Client>) -> Settings { Settings { clients } }
+
+fn one(id: str, name: str) -> Settings { of([Client { id: id.clone(), name: name.clone() }]) }
+
+fn timed(lifetime_seconds: i64, interval_seconds: i64) -> Settings {
+    Settings { clients: settings().clients, lifetime_seconds, interval_seconds }
+}
+
+test "settings are checked at the start" {
+    assert refused(settings()) == .None
+    assert refused(of([])) == .Some(.Clients)
+    assert refused(of([Client { id: "a", name: "A" }, Client { id: "a", name: "B" }])) == .Some(.Clients)
+    let long = ""
+    for _ in 0..101 { long.push("a") }
+    for id in ["", "a b", "a\n", "é", long.clone()] { assert refused(one(id, "A")) == .Some(.Clients) }
+    for name in ["", " A", "A\u{202E}", long.clone()] { assert refused(one("a", name)) == .Some(.Clients) }
+    let many: Vec<Client> = []
+    for i in 0..101 { many.push(Client { id: "$i", name: "A" }) }
+    assert refused(of(move many)) == .Some(.Clients)
+    for n in [0i64, 59, 1_801] { assert refused(timed(n, 5)) == .Some(.Lifetime) }
+    for n in [60i64, 1_800] { assert refused(timed(n, 5)) == .None }
+    for n in [0i64, 61] { assert refused(timed(600, n)) == .Some(.Interval) }
+    assert refused(timed(60, 60)) == .Some(.Interval)
+    assert refused(timed(61, 60)) == .None
+    for path in ["", "device", "//evil.example", "/device?x=1", "/device#x", "https://evil.example"] {
+        assert refused(Settings { clients: settings().clients, page_path: path.clone() }) == .Some(.PagePath)
+    }
+    for n in [0i64, 10_001] { assert refused(Settings { clients: settings().clients, most_open: n }) == .Some(.MostOpen) }
+    for n in [1i64, 10_000] { assert refused(Settings { clients: settings().clients, most_open: n }) == .None }
+}
+
+test "outcomes have the RFC's names" {
+    let user = oath.User { id: "1", email: "a@b", name: .None, image: .None, created_at: 0, updated_at: 0 }
+    assert Poll.Pending { interval: 5 }.error_name() == .Some("authorization_pending")
+    assert Poll.SlowDown { interval: 10 }.error_name() == .Some("slow_down")
+    assert Poll.Denied.error_name() == .Some("access_denied")
+    assert Poll.Expired.error_name() == .Some("expired_token")
+    assert Poll.Unknown.error_name() == .Some("invalid_grant")
+    assert Poll.UnknownClient.error_name() == .Some("invalid_client")
+    assert Poll.Approved { user, data: .None }.error_name() == .None
+}

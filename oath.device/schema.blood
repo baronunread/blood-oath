@@ -1,0 +1,29 @@
+/// One table, the same on SQLite and PostgreSQL. Times are Unix milliseconds.
+namespace oath.device
+
+/// Creates our table or brings it up to date, and answers how many steps that took. Call it at every
+/// start, after `oath.migrate`.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    let steps: Vec<str> = [TABLES.clone()]
+    oath.migrate_package("device", steps)?
+}
+
+/// Step 1. Never change a step that is on main: add another one.
+priv const TABLES: str = r#"
+CREATE TABLE oath_device_requests(
+    device_code_hash TEXT PRIMARY KEY,
+    user_code_hash TEXT NOT NULL UNIQUE,
+    client_id TEXT NOT NULL,
+    device_name TEXT,
+    status TEXT NOT NULL,
+    user_id TEXT REFERENCES oath_users(id) ON DELETE CASCADE,
+    credential_version BIGINT,
+    app_data TEXT,
+    interval_ms BIGINT NOT NULL,
+    polled_at BIGINT,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_device_requests_user ON oath_device_requests(user_id);
+CREATE INDEX oath_device_requests_expiry ON oath_device_requests(expires_at)
+"#

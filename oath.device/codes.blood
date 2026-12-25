@@ -1,0 +1,83 @@
+/// The code people type, and the text a device says about itself.
+namespace oath.device
+
+/// RFC 8628 section 6.1: capitals without vowels, so no words come out, and without digits, so
+/// nothing looks like something else.
+priv const ALPHABET: str = "BCDFGHJKLMNPQRSTVWXZ"
+priv const CODE_CHARS: u64 = 8
+/// The largest multiple of 20 in a byte. Bytes from here up are thrown away, or the first letters
+/// would come up more often than the last.
+priv const FAIR_BYTES: u8 = 240
+/// More than anybody types for eight letters, spaces and dashes included.
+priv const TYPED_BYTES: u64 = 64
+priv const NAME_CHARS: u64 = 64
+
+/// Adds a letter for each usable byte until the code is full.
+priv fn add_letters(mut code: str, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        if code.len() == CODE_CHARS { return }
+        if bytes[i] >= FAIR_BYTES { continue }
+        let at = (bytes[i] % 20).to_u64()
+        code.push(ALPHABET[at..at + 1])
+    }
+}
+
+/// Eight letters, each as likely as any other: 20^8 = 25,600,000,000 codes.
+priv fn new_user_code() -> str needs { std.sys.Random } fails { Error } {
+    let code = ""
+    while code.len() < CODE_CHARS {
+        let bytes = try { std.sys.Random.bytes(16)? } catch { _ => fail .Internal }
+        add_letters(mut code, bytes.view_of())
+    }
+    code
+}
+
+/// `BCDFGHJK` as people read it: `BCDF-GHJK`.
+priv fn shown(code: str) -> str { "${code[0..4]}-${code[4..8]}" }
+
+/// What someone typed, in the one form that is hashed: capitals, and only letters of the alphabet,
+/// as the RFC advises. `None` when that isn't eight of them.
+priv fn typed(text: str) -> Option<str> {
+    if text.len() > TYPED_BYTES { return .None }
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let upper = if b >= 97 && b <= 122 { b - 32 } else { b }
+        for j in 0..ALPHABET.len() {
+            if ALPHABET.byte(j) == upper { out.push(ALPHABET[j..j + 1]) }
+        }
+    }
+    if out.len() == CODE_CHARS { .Some(out) } else { .None }
+}
+
+/// Characters that show nothing or change the order of what is around them: the control characters,
+/// and the marks that turn text around or join it, which could make one name read like another.
+priv fn hidden(one: str) -> bool {
+    let first = one.byte(0)
+    if first < 32 || first == 127 { return true }
+    // U+0080 to U+009F.
+    if one.len() == 2 { return first == 0xC2 && one.byte(1) < 0xA0 }
+    if one.len() != 3 || first != 0xE2 { return false }
+    let second = one.byte(1)
+    let third = one.byte(2)
+    // U+200B to U+200F, U+2028 to U+202E, and U+2060 to U+2069.
+    (second == 0x80 && ((third >= 0x8B && third <= 0x8F) || (third >= 0xA8 && third <= 0xAE)))
+        || (second == 0x81 && third >= 0xA0 && third <= 0xA9)
+}
+
+/// At most 64 characters, without the hidden ones and without spaces at the ends.
+priv fn clean(text: Option<str>) -> Option<str> {
+    let .Some(all) = text else { return .None }
+    let out = ""
+    let n: u64 = 0
+    for c in all.chars() {
+        if n == NAME_CHARS { break }
+        let one = ""
+        one.push_char(c)
+        if hidden(one) || (n == 0 && one == " ") { continue }
+        out.push(one)
+        n += 1
+    }
+    let trimmed = std.text.trim(out).clone()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}

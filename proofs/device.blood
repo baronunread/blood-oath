@@ -1,0 +1,67 @@
+namespace proofs
+
+/// A device polls twice at once while the person approves.
+///
+/// The rule: a poll gets the approval only if its own delete removed the request
+/// (`DELETE ... RETURNING`). Broken, it trusts the look it took before.
+@derive(Copy)
+struct DeviceLogin { trust_the_delete: bool }
+
+@derive(Copy, Eq, Hash)
+enum LoginRequest { Waiting, Approved, Gone }
+
+@derive(Copy, Eq, Hash)
+enum LoginPoll { Sent, SawApproval, GotApproval, Refused }
+
+@derive(Copy, Eq, Hash)
+struct DeviceLoginState { code: LoginRequest, polls: [LoginPoll; 2] }
+
+@derive(Copy, Eq, Hash)
+enum DeviceLoginStep { Approve, Look { by: u64 }, Take { by: u64 } }
+
+impl verify.Model<DeviceLoginState, DeviceLoginStep> for DeviceLogin {
+    fn init(_m: Self, mut out: Vec<DeviceLoginState>) {
+        out.push(DeviceLoginState { code: .Waiting, polls: [.Sent, .Sent] })
+    }
+
+    fn actions(_m: Self, s: DeviceLoginState, mut out: Vec<DeviceLoginStep>) {
+        if s.code == LoginRequest.Waiting { out.push(.Approve) }
+        for by in 0..2 {
+            if s.polls[by] == LoginPoll.Sent { out.push(.Look { by }) }
+            if s.polls[by] == LoginPoll.SawApproval { out.push(.Take { by }) }
+        }
+    }
+
+    fn step(m: Self, s: DeviceLoginState, a: DeviceLoginStep) -> Option<DeviceLoginState> {
+        let next = s
+        match a {
+            .Approve => next.code = .Approved,
+            .Look { by } => {
+                // While it waits the answer is `pending`, and the device asks again.
+                next.polls[by] = match s.code { .Waiting => .Sent, .Approved => .SawApproval, .Gone => .Refused }
+            },
+            .Take { by } => {
+                let removed = s.code == LoginRequest.Approved
+                next.code = .Gone
+                next.polls[by] = if removed || !m.trust_the_delete { .GotApproval } else { .Refused }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: DeviceLoginState, mut broken: Vec<verify.FailureId>) {
+        if s.polls[0] == LoginPoll.GotApproval && s.polls[1] == LoginPoll.GotApproval {
+            broken.push(rule("one approval was handed out twice"))
+        }
+    }
+}
+
+impl verify.Named<DeviceLoginStep> for DeviceLogin {
+    fn action_name(_m: Self, a: DeviceLoginStep) -> str {
+        match a {
+            .Approve => "The person approves",
+            .Look { by } => "Poll ${by + 1} looks up the request",
+            .Take { by } => "Poll ${by + 1} takes the approval",
+        }
+    }
+}

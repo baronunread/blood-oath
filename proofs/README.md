@@ -9,6 +9,7 @@ Our sign-in rules as small models, checked by Blood's own checker (`pkg/verify`)
 | `unlink.blood` | Lock the user's row before counting sign-in methods | Two tabs remove both, and nobody can sign in |
 | `confirm.blood` | The confirmation link works only with the password chosen at sign-up | A thief gets into an account with your address |
 | `github.blood` | The returned state must match a cookie in the same browser | You end up inside the thief's account |
+| `device.blood` | A device gets an approval only if its own delete removed the request | One approval signs in two devices |
 
 Each model has a switch that removes its rule. The tests need both answers: proved with the rule, and broken without it.
 

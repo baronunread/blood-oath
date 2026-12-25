@@ -1,0 +1,11 @@
+namespace proofs
+
+test "device login: one approval is handed out, in every order" {
+    check_all<DeviceLogin, DeviceLoginState, DeviceLoginStep>(DeviceLogin { trust_the_delete: true }).assert_proved()
+}
+
+test "device login: the checker catches the rule being broken" {
+    verify.assert_all_break([
+        verify.breaks("device", check_all<DeviceLogin, DeviceLoginState, DeviceLoginStep>(DeviceLogin { trust_the_delete: false }), op: .Some("rule")),
+    ])
+}
