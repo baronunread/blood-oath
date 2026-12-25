@@ -1,11 +1,11 @@
 import { Auth, Browser, type Kind, SignIn, type State } from "blood-oath"
 import { Effect, Layer, ManagedRuntime, Option, Redacted, Stream } from "effect"
+import { type Failure, type Fields, layer, type Services, setUp } from "./features"
 
-const runtime = ManagedRuntime.make(Layer.merge(Auth.layer(), Browser.layer))
+const runtime = ManagedRuntime.make(Layer.mergeAll(Auth.layer(), Browser.layer, layer))
 const at = <E extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as E
 const say = (text: string) => { at("said").textContent = text }
 
-type Failure = { readonly _tag: string; readonly retryAfterSeconds?: number }
 const explain = (error: Failure) => {
   switch (error._tag) {
     case "InvalidCredentials": return "Wrong e-mail or password."
@@ -18,27 +18,42 @@ const explain = (error: Failure) => {
     case "AccountTaken": return "That GitHub account, or yours here, is already linked to another."
     case "InvalidState": return "That sign-in was used, expired or started in another browser."
     case "InvalidAnswer": return "That code is wrong or already used."
-    case "SecondStepRequired": return "Sign in again, with your code."
+    case "SecondStepRequired": return "Answer your second step again, then retry."
     case "FreshSignInRequired": return "Sign in again first."
     case "RateLimited": return `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`
+    case "InvalidRequest": return "Check what you typed."
+    case "NotAllowed": return "You are not allowed to do that."
+    case "SlugTaken": return "That URL name is taken."
+    case "AlreadyMember": return "That address is already a member."
+    case "LastOwner": return "An organization needs an owner."
+    case "InvitationNotFound": return "This invitation is not for you, or is used or expired."
+    case "KeyNotFound": return "There is no such key, or you may not touch it."
+    case "UnknownCode": return "That code is wrong, expired or decided already."
     default: return `That didn't work (${error._tag}).`
   }
 }
 
-const run = (effect: Effect.Effect<string, Failure, Auth | Browser>) =>
-  runtime.runPromise(Effect.match(effect, { onSuccess: say, onFailure: (error) => say(explain(error)) }))
+const run = (effect: Effect.Effect<string, Failure, Services>) =>
+  runtime.runPromise(Effect.match(effect, {
+    onSuccess: say,
+    onFailure: (error) => {
+      if (error._tag === "SecondStepRequired") features.askAgain()
+      say(explain(error))
+    },
+  }))
 
-type Fields = { readonly text: (name: string) => string; readonly secret: (name: string) => Redacted.Redacted<string> }
-const onSubmit = (id: string, act: (fields: Fields) => Effect.Effect<string, Failure, Auth | Browser>) =>
+const onSubmit = (id: string, act: (fields: Fields) => Effect.Effect<string, Failure, Services>) =>
   at<HTMLFormElement>(id).addEventListener("submit", (event) => {
     event.preventDefault()
     const form = event.target as HTMLFormElement
     const data = new FormData(form)
     const text = (name: string) => String(data.get(name) ?? "")
-    run(act({ text, secret: (name) => Redacted.make(text(name)) }).pipe(Effect.tap(() => Effect.sync(() => form.reset()))))
+    const button = (event.submitter as HTMLButtonElement | null)?.value ?? ""
+    run(act({ text, secret: (name) => Redacted.make(text(name)), button }).pipe(Effect.tap(() => Effect.sync(() => form.reset()))))
   })
+const features = setUp({ at, run, onSubmit })
 
-// The open second step, and where to go after it. The example server has none yet, see `SecondStep.None`.
+// The open second step of a sign-in, and where to go after it.
 let step: { readonly redirectTo: string | null } | undefined
 const labels = [["code", "Code from your app"], ["recovery", "Recovery code"]] as const
 const ask = (kinds: ReadonlyArray<string>, redirectTo: string | null) => {
@@ -133,6 +148,7 @@ const showSessions = () =>
 let latest: State | undefined
 const render = (state: State) => {
   latest = state
+  features.show(state, (effect) => void runtime.runPromise(effect))
   const page = Option.isSome(link) && (location.pathname === "/confirm" || location.pathname === "/reset") ? location.pathname.slice(1) : ""
   at("confirm").hidden = page !== "confirm"
   at("reset").hidden = page !== "reset"

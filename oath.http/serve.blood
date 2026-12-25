@@ -80,6 +80,17 @@ fn tidy(stop: std.sync.Channel<u64>) needs { oath.Auth, std.Log } {
     }
 }
 
+/// The `threads` that answer, and the one that tidies. Each starts the next: with a loop that keeps
+/// them in a list, Blood 0.0.22 can't build an app that provides many layers.
+fn serve_answers(threads: u64, jobs: std.sync.Channel<Job>, stop: std.sync.Channel<u64>, path: str) needs { oath.Auth, Routes, std.Log, std.tasks.Tasks } {
+    if threads == 0 { return tidy(stop) }
+    scope {
+        let one = fork { work(jobs, path) }
+        serve_answers(threads - 1, jobs, stop, path)
+        one.join_ok()
+    }
+}
+
 /// [[serve]] has checked the routes by now, so only the network can fail.
 fn run_server(port: u16, options: http.ServeOptions) -> ()
     needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Clock, std.sys.Net, std.sys.Poll }
@@ -133,9 +144,7 @@ pub fn serve_with(port: u16, options: Options = Options {}) -> ()
     defer gate.release_mutex()
     provide { HandOver(sink, client_header, gate) } {
         scope {
-            let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..threads { crew.push_linear(fork { work(jobs, path) }) }
-            crew.push_linear(fork { tidy(stop) })
+            let crew = fork { serve_answers(threads, jobs, stop, path) }
             let workers = fork { pool.run() }
             let served = provide { Mount.At(path), http.WorkerLane.FromPool(pool) } { try run_server(port, options.http) }
             // The workers get their last answers before the threads that give them end.
@@ -143,7 +152,7 @@ pub fn serve_with(port: u16, options: Options = Options {}) -> ()
             workers.join_ok()
             jobs.close()
             stop.close()
-            for t in move crew { t.join_ok() }
+            crew.join_ok()
             served?
         }
     }

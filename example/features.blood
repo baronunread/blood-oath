@@ -1,0 +1,140 @@
+/// Two-factor, organizations, API keys and device login, put together as the guides have it.
+/// `example.blood` serves them.
+namespace example
+
+/// What every API key of this app starts with.
+const KEY_PREFIX: str = "example"
+/// The permission that `/api/hello` asks of a key.
+const HELLO: str = "hello:read"
+/// The two-factor key when `TWO_FACTOR_KEY` is not set, beside `example.db`.
+const KEY_FILE: str = "example.key"
+/// How long the key of an approved device works.
+const DEVICE_KEY_SECONDS: i64 = 2_592_000
+
+/// Two-factor secrets are encrypted with 32 bytes, given as 64 hex characters in `TWO_FACTOR_KEY`.
+/// Without it they are made once and kept in `file`, because a new key at each start would lock out
+/// everybody who has two-factor on. A real app keeps the key out of its folder, in the secret store
+/// of its host.
+fn two_factor_settings(given: Option<str>, file: str) -> oath.twofactor.Settings
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    let bytes = match given {
+        .Some(hex) => std.enc.hex_decode_vec(hex)?
+        .None => {
+            // Only the owner of the server can read a file that `write` makes.
+            if !std.sys.Fs.exists(file)? { std.sys.Fs.write(file, std.sys.Random.bytes(32)?)? }
+            std.sys.Fs.read(file)?
+        }
+    }
+    oath.twofactor.Settings {
+        issuer: "Blood Oath example"
+        key: oath.twofactor.Key { id: "example", secret: std.Redacted.new(bytes) }
+    }
+}
+
+/// The package's roles, with who may see and change an organization's keys, and what those keys may
+/// open.
+fn org_settings() -> oath.orgs.Settings {
+    let roles = oath.orgs.default_roles()
+    for i in 0..roles.len() {
+        roles[i].may.push("key:read".clone())
+        roles[i].may.push(HELLO.clone())
+        if roles[i].name != "member" { roles[i].may.push("key:change".clone()) }
+    }
+    oath.orgs.Settings { roles, invitation_path: "/accept-invitation" }
+}
+
+fn key_settings() -> oath.keys.Settings { oath.keys.Settings { prefix: KEY_PREFIX } }
+
+fn device_settings() -> oath.device.Settings {
+    oath.device.Settings { clients: [oath.device.Client { id: "example-cli", name: "Example command line" }] }
+}
+
+fn migrate_features() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = oath.twofactor.migrate()?
+    let _ = oath.orgs.migrate()?
+    let _ = oath.keys.migrate()?
+    let _ = oath.device.migrate()?
+}
+
+/// An organization's keys go with it.
+layer OrganizationHooks: oath.orgs.Hooks needs { oath.keys.Keys } {
+    fn may_create(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
+    fn created(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn after_create(_organization: oath.orgs.Organization, _owner: oath.User) {}
+    fn may_update(_actor: oath.User, _organization: oath.orgs.Organization, _name: str) -> () fails { oath.HookError } {}
+    fn may_delete(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
+    fn deleted(mut tx: sql.Tx, organization: oath.orgs.Organization) -> () fails { oath.HookError, sql.Error } {
+        let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "organization", id: organization.id.clone() })?
+    }
+}
+
+/// A person's keys and organizations go with their account.
+layer AccountHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks, oath.keys.Keys } {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
+        oath.orgs.user_deleted(mut tx, user, org_settings())?
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) {}
+}
+
+/// People manage their own keys. Those of an organization are listed with `key:read` and changed with
+/// `key:change`, and a member puts into them only what their role may do.
+layer KeyManagers: oath.keys.http.Managers needs { oath.orgs.Orgs } {
+    fn may(current: oath.Current, owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { sql.Error } {
+        if owner.kind == "user" {
+            if owner.id == current.user.id { return .Some([HELLO.clone()]) } else { return .None }
+        }
+        if owner.kind != "organization" { return .None }
+        let .Some(access) = oath.orgs.Orgs.access_of(current.user.id, owner.id.clone())? else { return .None }
+        let needed = if deed is .Read { "key:read" } else { "key:change" }
+        if access.may.contains(needed) { .Some(access.may) } else { .None }
+    }
+}
+
+/// An approved device gets an API key of the person who approved it.
+layer DeviceKeys: oath.device.http.Grants needs { oath.keys.Keys, sql.Db, std.sys.Clock } {
+    fn grant(client_id: str, user: oath.User, _data: Option<str>) -> oath.device.http.Granted fails { oath.Error, sql.Error } {
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        try {
+            let made = oath.keys.Keys.create(oath.keys.New {
+                owner: oath.keys.Owner { kind: "user", id: user.id.clone() }
+                name: client_id.clone()
+                permissions: [HELLO.clone()]
+                most_allowed: [HELLO.clone()]
+                ends_at: .Some(now + DEVICE_KEY_SECONDS * 1_000)
+                created_by: user.id.clone()
+            })?
+            // They may have deleted their account just now. A key must not outlive its owner.
+            if sql"SELECT id FROM oath_users WHERE id = ${user.id}".scalar_opt<str>()? is .None {
+                oath.keys.Keys.delete(made.info.owner, made.info.id) ?? ()
+                fail oath.Error.NotAllowed
+            }
+            oath.device.http.Granted { access_token: made.key, expires_in: .Some(DEVICE_KEY_SECONDS), scope: .Some(HELLO.clone()) }
+        } catch {
+            // The person has as many keys as they may have.
+            oath.keys.Error.TooManyKeys => fail oath.Error.NotAllowed
+            oath.keys.Error.InvalidRequest | oath.keys.Error.NotAllowed | oath.keys.Error.NotFound | oath.keys.Error.Expired | oath.keys.Error.Internal => fail oath.Error.Internal
+            _ => ?
+        }
+    }
+}
+
+@derive(std.Json)
+struct Whose { owner: oath.keys.Owner, name: str }
+
+/// `GET /api/hello`, for programs. It takes an API key and never reads a cookie.
+fn hello(req: http.Request) -> http.Response needs { oath.keys.Keys } {
+    let .Some(sent) = oath.keys.from_authorization(req.header("authorization") ?? "", KEY_PREFIX) else { return http.Response.status(401) }
+    try {
+        let key = oath.keys.Keys.check(sent.expose().to_owned())?
+        if !key.permissions.contains(HELLO) { return http.Response.status(403) }
+        http.Response.json(200, Whose { owner: key.owner, name: key.name }).with_header("Cache-Control", "no-store")
+    } catch {
+        oath.keys.Refusal.RateLimited { retry_after_seconds } => http.Response.status(429).with_header("Retry-After", "$retry_after_seconds")
+        oath.keys.Refusal.Unknown | oath.keys.Refusal.Expired => http.Response.status(401)
+        _ => http.Response.status(500)
+    }
+}

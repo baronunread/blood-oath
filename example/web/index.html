@@ -11,10 +11,12 @@
   input, select { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .5rem }
   button { font: inherit; padding: .5rem 1rem; min-height: 2.75rem }
   li { margin: 0 0 .5rem }
+  code { overflow-wrap: anywhere }
   [hidden] { display: none }
 </style>
 <h1>Blood Oath example</h1>
 <p id="said" role="status">Loading</p>
+<p id="why"></p>
 
 <main id="signed-out" hidden>
   <form id="sign-in">
@@ -59,6 +61,13 @@
 
 <main id="signed-in" hidden>
   <p id="note"></p>
+  <div id="invitation" hidden></div>
+  <form id="again" hidden>
+    <h2>Your second step, once more</h2>
+    <label>With <select name="kind"><option value="code">Code from your app</option><option value="recovery">Recovery code</option></select></label>
+    <label>Code <input name="answer" autocomplete="one-time-code" required></label>
+    <button>Continue</button>
+  </form>
   <section>
     <h2>Where you are signed in</h2>
     <ul id="sessions"></ul>
@@ -70,6 +79,79 @@
     <label>New password <input name="newPassword" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
     <button>Change</button>
   </form>
+  <section>
+    <h2>Two-factor sign-in</h2>
+    <p id="two-factor-status"></p>
+    <form id="two-factor-start">
+      <label>Your password, unless you only use GitHub <input name="password" type="password" autocomplete="current-password"></label>
+      <button>Turn on</button>
+    </form>
+    <div id="two-factor-secret" hidden>
+      <p>Put this secret in your authenticator app: <code id="totp-secret"></code></p>
+      <p>A real app draws a QR code from this address, so nobody has to type: <code id="totp-address"></code></p>
+      <form id="two-factor-turn-on">
+        <label>The first code of the app <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+        <button>Confirm</button>
+      </form>
+    </div>
+    <div id="recovery" hidden>
+      <p>Your recovery codes, for when the app is gone. Keep them somewhere safe: they are shown once.</p>
+      <ul id="recovery-codes"></ul>
+    </div>
+    <form id="two-factor-manage" hidden>
+      <label>With <select name="kind"><option value="code">Code from your app</option><option value="recovery">Recovery code</option></select></label>
+      <label>Code <input name="answer" autocomplete="one-time-code" required></label>
+      <button value="codes">New recovery codes</button>
+      <button value="off">Turn off</button>
+    </form>
+  </section>
+  <section>
+    <h2>Organizations</h2>
+    <ul id="organizations"></ul>
+    <ul id="received" aria-label="Invitations to you"></ul>
+    <form id="organization-create">
+      <label>Name <input name="name" required></label>
+      <label>URL name: 3 to 48 small letters, digits and - <input name="slug" required></label>
+      <button>Create</button>
+    </form>
+    <div id="active" hidden>
+      <h3>Active: <span id="active-name"></span></h3>
+      <ul id="members"></ul>
+      <form id="invite">
+        <label>E-mail to invite <input name="email" type="email" required></label>
+        <label>As <select name="role"></select></label>
+        <button>Invite</button>
+      </form>
+      <p><button id="organization-delete">Delete this organization</button></p>
+    </div>
+  </section>
+  <section>
+    <h2>API keys</h2>
+    <p>A program sends one as <code>Authorization: Bearer …</code> to <code>/api/hello</code>.</p>
+    <form id="key-create">
+      <label>Name <input name="name" required maxlength="64"></label>
+      <label>For <select name="for"><option value="user">Me</option><option value="organization">The active organization</option></select></label>
+      <button>Create a key</button>
+    </form>
+    <p id="new-key-box" hidden>Your new key: <code id="new-key"></code></p>
+    <h3>Mine</h3>
+    <ul id="my-keys"></ul>
+    <h3>Of the active organization</h3>
+    <ul id="organization-keys"></ul>
+  </section>
+  <section>
+    <h2>Sign in a device</h2>
+    <form id="device-look">
+      <label>The code your device shows <input name="userCode" autocomplete="off" required></label>
+      <button>Look</button>
+    </form>
+    <div id="device-asking" hidden>
+      <p id="device-who"></p>
+      <p>Its name is only what it says about itself. Approve only a request that you started just now.</p>
+      <button id="device-approve">Approve</button>
+      <button id="device-deny">Deny</button>
+    </div>
+  </section>
   <p><button id="add-github">Add GitHub</button></p>
   <button id="sign-out">Sign out</button>
 </main>

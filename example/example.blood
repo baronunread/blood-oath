@@ -1,4 +1,5 @@
-/// A whole app: a few pages, one private note per user, and `oath` for everything else.
+/// A whole app: a few pages, one private note per user, and `oath` for everything else. The rest of
+/// what `oath` offers is put together in `features.blood`.
 namespace example
 
 const PORT: u16 = 3000
@@ -17,8 +18,8 @@ layer Terminal: oath.Mailer needs { std.sys.Stdio } {
     }
 }
 
-/// The pages. `/`, `/confirm`, `/reset` and `/second-step` are the same file; its script looks at the address.
-layer Pages(html: str, script: str): http.Exchange needs { oath.Auth, sql.Db } {
+/// The pages. All but `/app.js`, `/note` and `/api/hello` are the same file; its script looks at the address.
+layer Pages(html: str, script: str): http.Exchange needs { oath.Auth, oath.keys.Keys, sql.Db } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1)?
         b.add(.Get, "/confirm", 2)?
@@ -26,13 +27,18 @@ layer Pages(html: str, script: str): http.Exchange needs { oath.Auth, sql.Db } {
         b.add(.Get, "/app.js", 4)?
         b.add(.Get, "/note", 5)?
         b.add(.Get, "/second-step", 6)?
+        // Where the codes of devices and the links of invitations lead.
+        b.add(.Get, "/device", 7)?
+        b.add(.Get, "/accept-invitation", 8)?
+        b.add(.Get, "/api/hello", 9)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(match meta.route_id {
-            1 | 2 | 3 | 6 => http.Response.text(200, html.clone()).with_content_type("text/html; charset=utf-8")
+            1 | 2 | 3 | 6 | 7 | 8 => http.Response.text(200, html.clone()).with_content_type("text/html; charset=utf-8")
             4 => http.Response.text(200, script.clone()).with_content_type("text/javascript; charset=utf-8")
             5 => note(req)
+            9 => hello(req)
             _ => http.unmatched_response(req) ?? http.Response.status(404)
         })
     }
@@ -61,17 +67,31 @@ fn tables() -> Vec<sql.Migration> {
     [sql.Migration { version: 1, name: "visits", up: "CREATE TABLE visits(user_id TEXT PRIMARY KEY, count BIGINT NOT NULL)" }]
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded } {
+pub fn main() fails {
+    std.sys.IoError, std.Malformed, std.os.Errno, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
+    oath.twofactor.SettingsError, oath.orgs.SettingsError, oath.keys.SettingsError, oath.keys.Error, oath.device.ConfigError
+} {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("example.db", sql.sqlite.OpenOptions {}), http.DnsLookup } {
         let html = std.sys.Fs.read_text("example/web/index.html")?
         let script = std.sys.Fs.read_text("example/web/dist/app.js")?
         let _ = oath.migrate()?
+        migrate_features()?
         let _ = sql.migrate(tables())?
-        provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()), oath.http.Routes.None, Pages(html, script) } {
+        let two_factor = two_factor_settings(std.sys.Env.var("TWO_FACTOR_KEY"), KEY_FILE)?
+        // Behind a proxy, name the header it writes the client's address in.
+        let client_header = std.sys.Env.var("CLIENT_HEADER")
+        provide {
+            log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github())
+            // Each of these needs only those above it. `Step` goes under `oath.Auth`, `TwoFactor` on top.
+            oath.keys.Keys.With(key_settings()), OrganizationHooks, AccountHooks
+            oath.SecondStep.None, oath.twofactor.Step(two_factor.clone()), oath.Auth.With(config()), oath.twofactor.TwoFactor.With(two_factor)
+            oath.orgs.Orgs.With(org_settings()), oath.device.Devices.With(device_settings()), KeyManagers, DeviceKeys
+            oath.http.Routes.None, oath.twofactor.http.Routes, oath.orgs.http.Routes, oath.keys.http.Routes
+            oath.device.http.Routes.With(oath.device.http.Options { client_header: client_header.clone() })
+            Pages(html, script)
+        } {
             std.sys.Stdio.eprintln("http://localhost:$PORT")
-            // Behind a proxy, name the header it writes the client's address in.
-            let options = oath.http.Options { client_header: std.sys.Env.var("CLIENT_HEADER") }
-            oath.http.serve(PORT, options)?
+            oath.http.serve(PORT, oath.http.Options { client_header: client_header.clone() })?
         }
     }
 }

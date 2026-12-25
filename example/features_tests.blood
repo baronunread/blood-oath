@@ -1,0 +1,223 @@
+/// What `features.blood` adds: what goes with an account or an organization, who may manage keys,
+/// `/api/hello`, the key of an approved device and the two-factor key. The browser check in
+/// `web/features.e2e.ts` covers the pages.
+namespace example
+
+struct Person { token: str, user: oath.User }
+
+fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+    let session = checks.account(email)?
+    Person { token: checks.key(session), user: session.current.user.clone() }
+}
+
+fn owned_by(who: Person) -> oath.keys.Owner { oath.keys.Owner { kind: "user", id: who.user.id.clone() } }
+fn organization_owner(id: str) -> oath.keys.Owner { oath.keys.Owner { kind: "organization", id: id.clone() } }
+
+fn key_of(move owner: oath.keys.Owner, by: Person, permissions: Vec<str>, ends_at: Option<i64> = .None, limit: Option<oath.keys.Limit> = .None) -> str
+    needs { oath.keys.Keys } fails { oath.keys.Error, sql.Error }
+{
+    let made = oath.keys.Keys.create(oath.keys.New {
+        owner: owner, name: "program", permissions: permissions.clone(), most_allowed: permissions.clone()
+        ends_at: ends_at, limit: limit, created_by: by.user.id.clone()
+    })?
+    made.key.expose().to_owned()
+}
+
+fn keys_kept(owner: oath.keys.Owner) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id}".scalar<i64>()?
+}
+
+fn asked(move r: http.TestReq) -> http.TestRes needs { http.Exchange } { http.call_exchange(r) }
+
+fn with_key(key: str) -> http.TestReq { http.TestReq.get("/api/hello").header("Authorization", "Bearer $key") }
+
+fn goes_together() -> ()
+    needs { oath.Auth, oath.orgs.Orgs, oath.keys.Keys, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, oath.orgs.Error, oath.keys.Error, sql.Error }
+{
+    checks.no_limits()?
+    let ada = person("ada@example.com")?
+    let ben = person("ben@example.com")?
+    let acme = oath.orgs.Orgs.create(ada.token, "Acme", "acme")?
+    let zinc = oath.orgs.Orgs.create(ada.token, "Zinc", "zinc")?
+    let _ = key_of(owned_by(ada), ada, [HELLO.clone()])?
+    let _ = key_of(organization_owner(acme.id), ada, [HELLO.clone()])?
+    let _ = key_of(organization_owner(zinc.id), ada, [HELLO.clone()])?
+    let _ = key_of(owned_by(ben), ben, [HELLO.clone()])?
+
+    // An organization's keys go with it, and no others.
+    oath.orgs.Orgs.delete(ada.token, zinc.id)?
+    assert keys_kept(organization_owner(zinc.id))? == 0
+    assert keys_kept(organization_owner(acme.id))? == 1 && keys_kept(owned_by(ada))? == 1
+
+    // The only owner of an organization with other people stays, and so do the keys.
+    let invitation = oath.orgs.Orgs.invite(ada.token, acme.id, ben.user.email, "member")?
+    let _ = oath.orgs.Orgs.accept(ben.token, invitation.id)?
+    assert try { oath.Auth.delete_account(ada.token)?; false } catch { _ => true }
+    assert keys_kept(owned_by(ada))? == 1 && keys_kept(organization_owner(acme.id))? == 1
+
+    // With nobody else in it, the organization goes with the account, and both lose their keys.
+    oath.orgs.Orgs.leave(ben.token, acme.id)?
+    oath.Auth.delete_account(ada.token)?
+    assert keys_kept(owned_by(ada))? == 0 && keys_kept(organization_owner(acme.id))? == 0
+    assert sql"SELECT count(*) FROM oath_orgs".scalar<i64>()? == 0
+    assert keys_kept(owned_by(ben))? == 1
+}
+
+fn may_of(who: Person, move owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>>
+    needs { oath.Auth, oath.keys.http.Managers } fails { oath.Error, sql.Error }
+{
+    let .Some(current) = oath.Auth.current(who.token)? else { fail oath.Error.Unauthorized }
+    oath.keys.http.Managers.may(current, owner, deed)?
+}
+
+fn gives_hello(who: Person, organization: str, deed: oath.keys.http.Deed) -> bool
+    needs { oath.Auth, oath.keys.http.Managers } fails { oath.Error, sql.Error }
+{
+    let .Some(most) = may_of(who, organization_owner(organization), deed)? else { return false }
+    most.contains(HELLO)
+}
+
+fn join(owner: Person, organization: str, who: Person, role: str) -> ()
+    needs { oath.orgs.Orgs, sql.Db } fails { oath.Error, oath.orgs.Error, sql.Error }
+{
+    checks.no_limits()?
+    let invitation = oath.orgs.Orgs.invite(owner.token, organization, who.user.email, role)?
+    let _ = oath.orgs.Orgs.accept(who.token, invitation.id)?
+}
+
+fn who_manages() -> ()
+    needs { oath.Auth, oath.orgs.Orgs, oath.keys.http.Managers, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, oath.orgs.Error, sql.Error }
+{
+    checks.no_limits()?
+    let olga = person("olga@example.com")?
+    let amir = person("amir@example.com")?
+    let mina = person("mina@example.com")?
+    let eve = person("eve@example.com")?
+    let club = oath.orgs.Orgs.create(olga.token, "Club", "club")?
+    join(olga, club.id, amir, "admin")?
+    join(olga, club.id, mina, "member")?
+
+    // People manage their own keys and nobody else's.
+    for deed in [oath.keys.http.Deed.Read, .Change] {
+        assert may_of(olga, owned_by(olga), deed)? is .Some(_)
+        assert may_of(olga, owned_by(amir), deed)? is .None
+        // A kind of owner this app doesn't have, even with the id of an organization.
+        assert may_of(olga, oath.keys.Owner { kind: "team", id: club.id.clone() }, deed)? is .None
+        assert may_of(eve, organization_owner(club.id), deed)? is .None
+        // The owner and an admin may put `hello:read` into the organization's keys.
+        assert gives_hello(olga, club.id, deed)?
+        assert gives_hello(amir, club.id, deed)?
+    }
+
+    // A member sees an organization's keys and changes none.
+    assert may_of(mina, organization_owner(club.id), .Read)? is .Some(_)
+    assert may_of(mina, organization_owner(club.id), .Change)? is .None
+}
+
+fn programs_ask() -> ()
+    needs { oath.Auth, oath.keys.Keys, http.Exchange, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, oath.keys.Error, sql.Error }
+{
+    checks.no_limits()?
+    let pia = person("pia@example.com")?
+
+    let right = key_of(owned_by(pia), pia, [HELLO.clone()])?
+    let answer = asked(with_key(right))
+    assert answer.status == 200
+    assert answer.header("Cache-Control") == .Some("no-store")
+    let body = try { answer.body_text()? } catch { _ => "" }
+    assert body.contains(pia.user.id) && body.contains("program")
+
+    assert asked(http.TestReq.get("/api/hello")).status == 401
+    assert asked(with_key("example_not-a-key-of-ours")).status == 401
+    // A browser's session is not a key.
+    assert asked(http.TestReq.get("/api/hello").header("Cookie", "__Host-blood_oath_session=${pia.token}")).status == 401
+    assert asked(with_key(key_of(owned_by(pia), pia, [])?)).status == 403
+
+    let limited = key_of(owned_by(pia), pia, [HELLO.clone()], .None, .Some(oath.keys.Limit { requests: 1, window_ms: 60_000 }))?
+    assert asked(with_key(limited)).status == 200
+    let slowed = asked(with_key(limited))
+    assert slowed.status == 429 && slowed.header("Retry-After") is .Some(_)
+
+    let short = key_of(owned_by(pia), pia, [HELLO.clone()], .Some(std.sys.Clock.wall().ns / 1_000_000 + 1_000))?
+    assert asked(with_key(short)).status == 200
+    std.sys.Clock.TestControl.advance(std.time.seconds(2))
+    assert asked(with_key(short)).status == 401
+}
+
+fn granted(user: oath.User) -> str needs { oath.device.http.Grants } {
+    try {
+        let _ = oath.device.http.Grants.grant("example-cli", user, .None)?
+        "granted"
+    } catch {
+        oath.Error.NotAllowed => "NotAllowed"
+        _ => "something else"
+    }
+}
+
+fn devices() -> ()
+    needs { oath.Auth, oath.keys.Keys, oath.device.http.Grants, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.no_limits()?
+    let dev = person("dev@example.com")?
+    assert granted(dev.user) == "granted"
+    assert keys_kept(owned_by(dev))? == 1
+
+    // They deleted their account between approving and the tool asking.
+    oath.Auth.delete_account(dev.token)?
+    assert granted(dev.user) == "NotAllowed"
+    assert keys_kept(owned_by(dev))? == 0
+}
+
+test "features: keys, organizations, /api/hello and devices" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        let _ = oath.migrate()?
+        migrate_features()?
+        provide {
+            checks.Memory, checks.FakeGithub, oath.keys.Keys.With(key_settings()), OrganizationHooks, AccountHooks
+            oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings()), KeyManagers, DeviceKeys
+        } {
+            goes_together()?
+            who_manages()?
+            devices()?
+            provide { Pages("page", "script") } { programs_ask()? }
+        }
+    }
+}
+
+test "features: a person with all the keys they may have gets none for a device" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        let _ = oath.migrate()?
+        migrate_features()?
+        provide {
+            checks.Memory, checks.FakeGithub, oath.keys.Keys.With(oath.keys.Settings { prefix: KEY_PREFIX, keys_per_owner: 1 })
+            oath.orgs.Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), DeviceKeys
+        } {
+            let max = person("max@example.com")?
+            assert granted(max.user) == "granted"
+            assert granted(max.user) == "NotAllowed"
+            assert keys_kept(owned_by(max))? == 1
+        }
+    }
+}
+
+test "features: the two-factor key is made once and kept" {
+    provide { std.sys.MemFs(), std.sys.Random.Live } {
+        let first = two_factor_settings(.None, "example.key")?
+        let again = two_factor_settings(.None, "example.key")?
+        assert first.key.secret.expose().len() == 32
+        assert first.key.secret.expose() == again.key.secret.expose()
+
+        let other = two_factor_settings(.None, "other.key")?
+        assert first.key.secret.expose() != other.key.secret.expose()
+
+        // A given key is used as it is, and no file is made for it.
+        let given = two_factor_settings(.Some("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "unused.key")?
+        assert given.key.secret.expose()[31] == 31
+        assert !std.sys.Fs.exists("unused.key")?
+        assert try { let _ = two_factor_settings(.Some("not hex at all"), "unused.key")?; false } catch { _ => true }
+    }
+}

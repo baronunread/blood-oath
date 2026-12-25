@@ -9,3 +9,4 @@ bench/**/package.lock
 bench/**/package-lock.json
 bench/blood/server
 bench/hash/hash
+example.key

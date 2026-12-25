@@ -130,11 +130,13 @@ blood build example -o example-app && ./example-app
 
 Open http://localhost:3000. Letters are printed in the terminal instead of sent.
 
+The app has two-factor, organizations, API keys and device login too, put together in [example/features.blood](example/features.blood). A program sends a key to `GET /api/hello` as `Authorization: Bearer example_…`, and can get one with the device login client `example-cli`. The two-factor key is read from `TWO_FACTOR_KEY` (64 hex characters). Without it, one is made and kept in `example.key`.
+
 For GitHub sign-in, make an OAuth app under [github.com/settings/developers](https://github.com/settings/developers) with the callback address `http://localhost:3000/api/auth/callback/github` (GitHub takes up to 10, one for each address of your app), and set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
 
 ## Set it up
 
-This is the setup block of [example/example.blood](example/example.blood), which also has GitHub and pages of its own:
+This is the setup of an app with passwords, GitHub and pages of its own. [example/example.blood](example/example.blood) has the rest of it, and two-factor, organizations, API keys and device login too:
 
 ```blood
 provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()), oath.http.Routes.None, Pages(html, script) } {
