@@ -1,0 +1,50 @@
+/// Where the app has its say about accounts.
+namespace oath
+
+/// Someone who is about to get an account.
+pub struct Newcomer {
+    pub email: str
+    pub name: Option<str>
+    pub how: Provider
+}
+
+@derive(Copy, Eq, Show)
+pub enum HookError { Refused }
+
+/// The app writes it, or provides `oath.Hooks.None`. A refusal reaches the caller as `NotAllowed`.
+pub service Hooks {
+    /// At sign-up, before the database is asked about the address, so a refusal says nothing about
+    /// who has an account. Again when the account is made, at confirmation or by GitHub.
+    fn may_sign_up(who: Newcomer) -> () fails { HookError }
+    /// Inside the transaction that makes the user. Refusing or failing leaves no user behind.
+    ///
+    /// Read and write through `tx` only: another query would wait for this transaction. Don't wait for
+    /// anything outside the database. Refuse in `may_sign_up` what you can tell there, because a
+    /// rollback can be slow on a big SQLite file.
+    fn user_created(mut tx: sql.Tx, user: User) -> () fails { HookError, sql.Error }
+    /// Inside the transaction that deletes the user, before the user's row goes. The same rules apply.
+    fn user_deleted(mut tx: sql.Tx, user: User) -> () fails { HookError, sql.Error }
+    /// After a session is made. It can't refuse.
+    fn signed_in(current: Current, how: Provider) -> ()
+}
+
+pub layer Hooks.None: Hooks {
+    fn may_sign_up(_who: Newcomer) -> () fails { HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: User) -> () fails { HookError, sql.Error } {}
+    fn user_deleted(mut _tx: sql.Tx, _user: User) -> () fails { HookError, sql.Error } {}
+    fn signed_in(_current: Current, _how: Provider) -> () {}
+}
+
+priv fn ask_to_sign_up(email: str, name: Option<str>, how: Provider) -> () needs { Hooks } fails { Error } {
+    try { Hooks.may_sign_up(Newcomer { email: email.clone(), name: name.clone(), how })? } catch { HookError.Refused => fail Error.NotAllowed }
+}
+
+/// A refusal here has to fail the transaction, not leave it as [[refuse]] does: the user's row is
+/// already written.
+priv fn user_created(mut tx: sql.Tx, user: User) -> () needs { Hooks, sql.Db } fails { Error, sql.Error } {
+    try { Hooks.user_created(mut tx, user)? } catch { HookError.Refused => fail Error.NotAllowed, _ => ? }
+}
+
+priv fn user_deleted(mut tx: sql.Tx, user: User) -> () needs { Hooks, sql.Db } fails { Error, sql.Error } {
+    try { Hooks.user_deleted(mut tx, user)? } catch { HookError.Refused => fail Error.NotAllowed, _ => ? }
+}

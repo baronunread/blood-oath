@@ -15,6 +15,23 @@ Goes into `oath.Auth.With(config)`. Only `origin` is required.
 | `error_path` | `/` | Gets `?error=...` when GitHub sign-in fails |
 | `hash` | 19 MiB, 2 rounds | How hard a password is to guess from a stolen database (Argon2id). After you raise it, each password is hashed again when its owner signs in |
 | `hashes_at_once` | 2 | Each takes the memory in `hash` |
+| `shortest_password` | 8 | The fewest characters of a new password, from 8 to 128. Older, shorter ones still sign in |
+
+## `oath.Hooks`
+
+A service your app provides next to `oath.Auth.With`. `oath.Hooks.None` does nothing.
+
+| Function | When | It can refuse |
+|---|---|---|
+| `may_sign_up(who)` | At sign-up, and again when the account is made, also by GitHub. `who` has `email`, `name` and `how` | Yes |
+| `user_created(tx, user)` | In the transaction that makes the user | Yes, and no user is made |
+| `user_deleted(tx, user)` | In the transaction that deletes the user, before the user goes | Yes, and nothing is deleted |
+| `signed_in(current, how)` | After a sign-in | No |
+
+- A refusal reaches the person as `NotAllowed`.
+- At sign-up `may_sign_up` runs before the database is asked about the address, so a refusal says nothing about who has an account.
+- Make your own rows about a user in `user_created` and remove them in `user_deleted`, through `tx` only. Don't wait for anything outside the database there.
+- Refuse in `may_sign_up` what you can tell there. A refusal in the other two rolls back, which can be slow on a big SQLite file.
 
 ## `oath.http.Options`
 
@@ -35,4 +52,4 @@ Goes into `oath.github.Live(config)`. It has `client_id` and `client_secret`. An
 
 ## `oath.Auth`
 
-The routes use this service, and so can your own code. For example, `oath.Auth.current(token)` for something that isn't HTTP. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).
+The routes use this service, and so can your own code. For example, `oath.Auth.current(token)` for something that isn't HTTP, `signed_in_recently(token)` before something risky, or `delete_account(token)` behind a route of your own. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).

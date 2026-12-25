@@ -123,6 +123,14 @@ priv fn cut(text: Option<str>, most: u64) -> Option<str> {
     if out.is_empty() { .None } else { .Some(out) }
 }
 
+priv fn public_user(u: UserRow) -> User {
+    User { id: u.id.clone(), email: u.email.clone(), name: u.name.clone(), image: u.image.clone(), created_at: u.created_at, updated_at: u.updated_at }
+}
+
+priv fn long_enough(password: str, config: Config) -> bool {
+    oath.phc.password_ok(password) && oath.phc.password_chars(password) >= config.shortest_password
+}
+
 priv fn start_session(user: UserRow, user_agent: Option<str>, now: i64) -> NewSession
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
 {
@@ -146,7 +154,7 @@ priv fn start_session(user: UserRow, user_agent: Option<str>, now: i64) -> NewSe
         token: std.Redacted.new(token)
         browser: .None
         current: Current {
-            user: User { id: user.id.clone(), email: user.email.clone(), name: user.name.clone(), image: user.image.clone(), created_at: user.created_at, updated_at: user.updated_at }
+            user: public_user(user)
             session
         }
     }
@@ -158,13 +166,13 @@ priv fn read_session(token: str, now: i64) -> Option<SessionUser> needs { sql.Db
     sql"SELECT s.id, s.user_id, s.user_agent, s.created_at, s.signed_in_at, s.last_seen_at, s.idle_expires_at, s.expires_at, u.email, u.name, u.image, u.created_at AS user_created_at, u.updated_at AS user_updated_at, u.credential_version FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.token_hash = ${oath.token.hash_hex(token)} AND s.idle_expires_at > $now AND s.expires_at > $now".query_opt<SessionUser>()?
 }
 
-priv fn signed_in(token: str, now: i64) -> SessionUser needs { sql.Db } fails { Error, sql.Error } {
+priv fn open_session(token: str, now: i64) -> SessionUser needs { sql.Db } fails { Error, sql.Error } {
     let .Some(found) = read_session(token, now)? else { fail Error.Unauthorized }
     found
 }
 
-priv fn signed_in_recently(token: str, now: i64) -> SessionUser needs { sql.Db } fails { Error, sql.Error } {
-    let found = signed_in(token, now)?
+priv fn fresh_session(token: str, now: i64) -> SessionUser needs { sql.Db } fails { Error, sql.Error } {
+    let found = open_session(token, now)?
     if now - found.signed_in_at > FRESH_MS { fail Error.FreshSignInRequired }
     found
 }
@@ -215,7 +223,7 @@ priv fn still_open(mut tx: sql.Tx, session_id: str) -> bool needs { sql.Db } fai
 }
 
 pub layer Auth.With(config: Config): Auth
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Mailer, Github }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Mailer, Github, Hooks }
     fails { ConfigError, Error }
 {
     let turns: std.sync.Semaphore = hashing_turns(config)?
@@ -226,7 +234,10 @@ pub layer Auth.With(config: Config): Auth
 
     fn sign_up(email: str, password: str, name: Option<str>) -> () fails { Error, sql.Error } {
         let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }
-        if !oath.phc.password_ok(password) { fail Error.WeakPassword }
+        if !long_enough(password, config) { fail Error.WeakPassword }
+        let name = cut(name, NAME_CHARS)
+        // Before anything that depends on whether the address has an account.
+        ask_to_sign_up(email, name, .Password)?
         let now = now_ms()
         count_attempt(MAIL_LIMIT, limit_key("sign_up", oath.email.mailbox(email)), now)?
         // The same work for a known address: hash, write, mail.
@@ -234,7 +245,7 @@ pub layer Auth.With(config: Config): Auth
         let token = new_token()?
         let known = user_with_password(email)?.is_some()
         let kind = if known { "nothing" } else { "sign_up" }
-        let _ = sql"INSERT INTO oath_challenges(token_hash, kind, email, name, password_hash, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(token)}, $kind, $email, ${cut(name, NAME_CHARS)}, $hash, 0, $now, ${now + LINK_MS})".exec()?
+        let _ = sql"INSERT INTO oath_challenges(token_hash, kind, email, name, password_hash, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(token)}, $kind, $email, $name, $hash, 0, $now, ${now + LINK_MS})".exec()?
         let link = std.Redacted.new("${config.origin}${config.confirm_path}#token=$token")
         send(Mail { to: email, letter: if known { .AlreadyRegistered } else { .ConfirmSignUp { link } } })?
     }
@@ -248,6 +259,7 @@ pub layer Auth.With(config: Config): Auth
         let .Some(waiting) = waiting else { fail Error.InvalidToken }
         // Whoever opens the link must know the password chosen at sign-up. See proofs/confirm.blood.
         if !password_matches(turns, password, waiting.password_hash)? { fail Error.InvalidCredentials }
+        ask_to_sign_up(waiting.email, waiting.name, .Password)?
         let user = UserRow {
             id: new_id()?, email: waiting.email, name: waiting.name, image: .None, credential_version: 1
             created_at: now, updated_at: now, password_hash: .Some(waiting.password_hash)
@@ -260,10 +272,12 @@ pub layer Auth.With(config: Config): Auth
             let added = tx.exec(sql"INSERT INTO oath_users(id, email, name, credential_version, created_at, updated_at) VALUES(${user.id}, ${user.email}, ${user.name}, 1, $now, $now) ON CONFLICT(email) DO NOTHING")?
             if added == 0 { return .Some(Error.EmailTaken) }
             let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account, ${user.id}, 'password', ${user.id}, ${user.password_hash}, $now, $now)")?
+            user_created(mut tx, public_user(user))?
             .None
         })?)?
         let session = start_session(user, user_agent, now)?
         session.browser = .Some(remember_browser(user.id, .None, now)?)
+        Hooks.signed_in(session.current, .Password)
         session
     }
 
@@ -288,6 +302,7 @@ pub layer Auth.With(config: Config): Auth
         }
         let session = start_session(user, user_agent, now)?
         session.browser = .Some(remember_browser(user.id, if known { Option.Some(browser.clone()) } else { .None }, now)?)
+        Hooks.signed_in(session.current, .Password)
         session
     }
 
@@ -305,6 +320,14 @@ pub layer Auth.With(config: Config): Auth
             let _ = sql"UPDATE oath_sessions SET last_seen_at = $now, idle_expires_at = ${found.idle_expires_at} WHERE id = ${found.id}".exec()?
         }
         .Some(found.current())
+    }
+
+    fn signed_in(token: str) -> Current fails { Error, sql.Error } {
+        open_session(token, now_ms())?.current()
+    }
+
+    fn signed_in_recently(token: str) -> Current fails { Error, sql.Error } {
+        fresh_session(token, now_ms())?.current()
     }
 
     fn forgot_password(email: str, browser: str) -> () fails { Error, sql.Error } {
@@ -328,7 +351,7 @@ pub layer Auth.With(config: Config): Auth
     }
 
     fn reset_password(token: str, password: str) -> std.Redacted<str> fails { Error, sql.Error } {
-        if !oath.phc.password_ok(password) { fail Error.WeakPassword }
+        if !long_enough(password, config) { fail Error.WeakPassword }
         if oath.token.parse(token) is .None { fail Error.InvalidToken }
         let now = now_ms()
         let hashed = oath.token.hash_hex(token)
@@ -361,8 +384,8 @@ pub layer Auth.With(config: Config): Auth
 
     fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error } {
         let now = now_ms()
-        let me = signed_in_recently(token, now)?
-        if !oath.phc.password_ok(new) { fail Error.WeakPassword }
+        let me = fresh_session(token, now)?
+        if !long_enough(new, config) { fail Error.WeakPassword }
         // One count for all of the user's sessions. Only someone signed in can add to it.
         let limit = limit_key("change", me.user_id)
         count_attempt(PASSWORD_LIMIT, limit, now)?
@@ -396,7 +419,7 @@ pub layer Auth.With(config: Config): Auth
 
     fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error } {
         let now = now_ms()
-        let me = signed_in(token, now)?
+        let me = open_session(token, now)?
         let rows = sql"SELECT id, user_id, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at FROM oath_sessions WHERE user_id = ${me.user_id} AND credential_version = ${me.credential_version} AND idle_expires_at > $now AND expires_at > $now ORDER BY last_seen_at DESC, id LIMIT $MOST_PER_USER".query_as<SessionRow>()?
         let out: Vec<Session> = []
         for r in move rows {
@@ -409,7 +432,7 @@ pub layer Auth.With(config: Config): Auth
     }
 
     fn end_session(token: str, id: str) -> bool fails { Error, sql.Error } {
-        let me = signed_in(token, now_ms())?
+        let me = open_session(token, now_ms())?
         // PostgreSQL would call a zero a broken query.
         if id.contains("\u{0}") { fail Error.SessionNotFound }
         let ended = sql"DELETE FROM oath_sessions WHERE id = $id AND user_id = ${me.user_id}".exec()?
@@ -418,12 +441,12 @@ pub layer Auth.With(config: Config): Auth
     }
 
     fn end_other_sessions(token: str) -> u64 fails { Error, sql.Error } {
-        let me = signed_in(token, now_ms())?
+        let me = open_session(token, now_ms())?
         sql"DELETE FROM oath_sessions WHERE user_id = ${me.user_id} AND id <> ${me.id}".exec()?.to_u64()
     }
 
     fn accounts(token: str) -> Vec<Account> fails { Error, sql.Error } {
-        let me = signed_in(token, now_ms())?
+        let me = open_session(token, now_ms())?
         let rows = sql"SELECT id, provider, created_at, updated_at FROM oath_accounts WHERE user_id = ${me.user_id} ORDER BY created_at, id".query_as<AccountRow>()?
         let out: Vec<Account> = []
         for r in move rows {
@@ -433,7 +456,7 @@ pub layer Auth.With(config: Config): Auth
     }
 
     fn unlink(token: str, provider: Provider) -> () fails { Error, sql.Error } {
-        let me = signed_in_recently(token, now_ms())?
+        let me = fresh_session(token, now_ms())?
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             // Without the lock two of these could each count two methods.
@@ -449,12 +472,34 @@ pub layer Auth.With(config: Config): Auth
         tell(me.email, .SignInRemoved { provider })
     }
 
+    fn delete_account(token: str) -> () fails { Error, sql.Error } {
+        let now = now_ms()
+        let me = fresh_session(token, now)?
+        // The app may refuse below, which takes a rollback. See [[refuse]] for why those are rationed.
+        count_attempt(PASSWORD_LIMIT, limit_key("delete", me.user_id), now)?
+        let session_id = me.id.clone()
+        let user = me.current().user
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+            lock_user(mut tx, user.id, postgres)?
+            if !still_open(mut tx, session_id)? { return .Some(Error.Unauthorized) }
+            user_deleted(mut tx, user)?
+            // A sign-up link for the address would make the account again. They go before the user: a
+            // confirmation that holds one must not have to wait for us while we wait for it.
+            let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE email = ${user.email}")?
+            // Accounts, sessions, browsers and reset links go with it, by ON DELETE CASCADE.
+            let _ = tx.exec(sql"DELETE FROM oath_users WHERE id = ${user.id}")?
+            .None
+        })?)?
+        tell(user.email, .AccountDeleted)
+    }
+
     fn github_sign_in(redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error } {
         leave_for_github(.None, redirect_to, callback)?
     }
 
     fn github_link(token: str, redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error } {
-        let me = signed_in_recently(token, now_ms())?
+        let me = fresh_session(token, now_ms())?
         leave_for_github(.Some(me.user_id), redirect_to, callback)?
     }
 

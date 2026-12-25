@@ -18,7 +18,7 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 - Unknown extra fields in a response object are ignored. Listed fields are required with the listed types.
 - All times are Unix epoch milliseconds as JSON numbers.
 - POST request bodies are JSON objects. Malformed JSON, a non-object body, a missing required field or a field with the wrong type returns `400 InvalidRequest`. Unknown extra fields in a request body are ignored. A request body larger than 16384 bytes returns `413` without a JSON body. When too many requests wait for a thread, the answer is `503` without a JSON body. The client reports both as `RequestFailed`.
-- Passwords are 8 to 128 characters inclusive. The server checks length before hashing. New or changed passwords outside the range return `400 WeakPassword`.
+- Passwords are 8 to 128 characters inclusive, and an app can ask for more than 8 in new ones (`oath.Config.shortest_password`). The server checks length before hashing. New or changed passwords outside the range return `400 WeakPassword`. Signing in accepts older, shorter ones down to 8.
 - Link tokens and session tokens are 256-bit random values encoded as base64url. The server stores only their SHA-256. Link tokens are single-use and are removed atomically (`DELETE ... RETURNING`) so two concurrent uses cannot both succeed.
 
 ## Error codes
@@ -26,13 +26,14 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 | `_tag` | Status | Meaning |
 |---|---|---|
 | `InvalidRequest` | 400 | Malformed JSON, wrong fields, disallowed `redirectTo`, missing GitHub code/state |
-| `WeakPassword` | 400 | Password outside 8 to 128 characters |
+| `WeakPassword` | 400 | Password shorter than 8 characters, or than the app asks of new ones, or longer than 128 |
 | `InvalidToken` | 400 | Confirm or reset token unknown, expired, already used, or of the wrong kind |
 | `InvalidState` | 400 | GitHub OAuth state unknown, expired, already used, or does not match the state cookie |
 | `InvalidCredentials` | 401 | Wrong email or password; also wrong password on confirm or password change |
 | `Unauthorized` | 401 | No valid session cookie, or a link callback whose user is no longer signed in |
 | `OriginNotAllowed` | 403 | Failed the Origin, Content-Type or Sec-Fetch-Site check on a POST |
 | `FreshSignInRequired` | 403 | Session is valid but `session.signedInAt` is older than 15 minutes |
+| `NotAllowed` | 403 | The app's `oath.Hooks`, or a package, refused |
 | `SessionNotFound` | 404 | Session id does not exist for this user, including already revoked ids |
 | `AccountNotFound` | 404 | The user has no account for that provider |
 | `EmailTaken` | 409 | GitHub sign-in found an existing user with the same email; confirm found the email already registered |
@@ -89,7 +90,7 @@ The server never sends `token_hash`, `credential_version`, password hashes, GitH
 
 - **Session cookie name:** `__Host-blood_oath_session` when the configured origin is HTTPS. When the configured origin is `http://localhost` or `http://localhost:<port>`, the name is `blood_oath_session` without the `__Host-` prefix and without `Secure`. Any other plain-HTTP origin is refused by server configuration.
 - **Session cookie attributes:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`. HTTPS cookies use `Secure` and the `__Host-` name. `Max-Age=2592000` (30 days) when issued. The value is the random session token; the database stores only its SHA-256.
-- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change`, and the sign-in branch of `GET /callback/github`. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
+- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change`, and the sign-in branch of `GET /callback/github`. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, `POST /account/delete`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
 - **OAuth state cookie:** `__Host-blood_oath_oauth` on HTTPS or `blood_oath_oauth` on localhost, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS, `Max-Age=600`. Its value is an opaque random handle of a `github` challenge in `oath_challenges`; the challenge holds the hash of the GitHub `state`, the PKCE verifier, the user id when GitHub is being added to an account, and the validated `redirectTo`. It is set by `POST /sign-in/github` and `POST /accounts/link/github`, checked and cleared by `GET /callback/github`.
 - **Browser cookie:** `__Host-blood_oath_browser` on HTTPS or `blood_oath_browser` on localhost, same attributes, `Max-Age=15552000` (180 days). Set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change` and `POST /password/reset`, and never cleared. A change or reset makes all earlier values worthless. It opens nothing. It means this browser has proved that it belongs to the user, so its attempts at that user's password and reset letters are counted apart from everybody else's. The database stores only its SHA-256.
 - The browser client never reads cookies and never writes tokens to JavaScript storage, the URL, or cookies. Session state comes only from JSON responses.
@@ -107,7 +108,7 @@ The rejection body is the standard error body with status `403`. The server send
 
 ## Freshness
 
-A session is fresh when `session.signedInAt` is within 15 minutes (900000 ms) of the server clock. `POST /password/change`, `POST /accounts/link/github` and `POST /accounts/unlink` require a valid session and a fresh one; otherwise they return `401 Unauthorized` or `403 FreshSignInRequired`. Other authenticated routes accept any valid, unexpired session.
+A session is fresh when `session.signedInAt` is within 15 minutes (900000 ms) of the server clock. `POST /password/change`, `POST /accounts/link/github`, `POST /accounts/unlink` and `POST /account/delete` require a valid session and a fresh one; otherwise they return `401 Unauthorized` or `403 FreshSignInRequired`. Other authenticated routes accept any valid, unexpired session.
 
 ## Routes
 
@@ -122,10 +123,11 @@ Request body:
 Success: `204`
 
 - The answer is identical in status, body and similar timing whether the address is new or already registered.
+- The app is asked first (`may_sign_up`). Its refusal is `403 NotAllowed`, for known and unknown addresses alike, and nothing is stored or sent.
 - For a new address: create a `sign_up` challenge (expires in 30 minutes) holding the normalized email, the password hash and the optional name. Queue a mail whose link goes to the app's confirm page with `#token=<token>` in the fragment.
 - For an already registered address: queue a mail to it saying an account already exists. Never create or modify a user.
 
-Errors: `400 InvalidRequest`, `400 WeakPassword`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `400 WeakPassword`, `403 OriginNotAllowed`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/sign-up/confirm`
 
@@ -146,8 +148,9 @@ Success: `200` plus `Set-Cookie` session cookie
 - Verify the supplied password against the hash stored with the challenge (`401 InvalidCredentials` on mismatch; the challenge stays, so the person can retry). Attempts are counted per challenge, and it stops working after 10.
 - In one transaction, take the challenge (`DELETE ... RETURNING`; no row means `400 InvalidToken`), then create the user, the `password` account and a new session. If the email was confirmed by a competing request in the meantime: `409 EmailTaken`.
 - The session has a new random token; the client learns only the session id and fields in `Session`.
+- The app can refuse here too (`403 NotAllowed`). No user is made, and the link keeps working.
 
-Errors: `400 InvalidRequest`, `400 WeakPassword`, `400 InvalidToken`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `409 EmailTaken`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `400 WeakPassword`, `400 InvalidToken`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `403 NotAllowed`, `409 EmailTaken`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/sign-in/email`
 
@@ -367,6 +370,20 @@ Success: `204`
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `404 AccountNotFound`, `409 LastSignInMethod`, `500 ServerError`.
 
+### POST `/account/delete`
+
+Request body: `{}`
+
+Auth: valid session and fresh sign-in.
+
+Success: `204` plus a cookie-clearing `Set-Cookie`
+
+- Deletes the user, their sign-in methods, sessions, remembered browsers and outstanding challenges, and any sign-up challenge for their address. The app removes its own rows in the same transaction and can refuse (`403 NotAllowed`), which leaves everything as it was.
+- The owner gets a last letter.
+- Because a refusal has to roll back, attempts are counted for each user like passwords: 5 free, then growing waits.
+
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`.
+
 ### GET `/callback/github`
 
 Not called by JavaScript. This is the browser's top-level navigation target from GitHub (`redirect_uri`).
@@ -384,7 +401,7 @@ Behavior:
 3. A challenge without a user id, from `/sign-in/github`:
    - If a `github` account with that numeric id exists, create a session for its user, set the session cookie, and redirect.
    - Otherwise require a primary verified email (`409 GithubEmailUnverified` if absent). If a user with that email already exists, refuse with `409 EmailTaken`; the person must sign in first and link. Never link by email automatically.
-   - Otherwise create the user (email, optional name and image), the `github` account and a session in one transaction, set the session cookie, and redirect.
+   - Otherwise create the user (email, optional name and image), the `github` account and a session in one transaction, set the session cookie, and redirect. The app can refuse the new user (`403 NotAllowed`); it is asked before the address is looked up.
 4. A challenge with a user id, from `/accounts/link/github`: the current session must exist and its user id must equal the challenge's, both before and after asking GitHub (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user, or this user has another GitHub account: `409 AccountTaken`. Its primary verified email must be the user's own (`409 GithubEmailUnverified` if absent, `409 GithubEmailMismatch` if different), so someone with a stolen session can't add a GitHub account of theirs. Otherwise add the `github` account to the current user, send the owner a letter and redirect. The current session stays valid and no session cookie is required.
 
-Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 GithubEmailMismatch`, `409 AccountTaken`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.
+Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 GithubEmailMismatch`, `409 AccountTaken`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.

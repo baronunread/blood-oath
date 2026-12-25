@@ -58,6 +58,7 @@ pub enum Try {
     EndOthers { token: str },
     Accounts { token: str },
     Unlink { token: str, provider: oath.Provider },
+    DeleteAccount { token: str },
     /// To GitHub and back. `who` is `<id>~<address>`.
     WithGithub { who: str },
     LinkGithub { token: str, who: str },
@@ -79,6 +80,7 @@ priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
         .EndOthers { token } => { let _ = oath.Auth.end_other_sessions(token)? },
         .Accounts { token } => { let _ = oath.Auth.accounts(token)? },
         .Unlink { token, provider } => oath.Auth.unlink(token, provider)?,
+        .DeleteAccount { token } => oath.Auth.delete_account(token)?,
         .WithGithub { who } => { let _ = enter_with_github(who)? },
         .LinkGithub { token, who } => { link_github(token, who)? },
         .Leave { redirect_to } => { let _ = oath.Auth.github_sign_in(.Some(redirect_to.clone()), CALLBACK)? },
@@ -95,6 +97,7 @@ pub fn attempt(t: Try) -> str needs { oath.Auth } {
         oath.Error.InvalidCredentials => "InvalidCredentials"
         oath.Error.Unauthorized => "Unauthorized"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.NotAllowed => "NotAllowed"
         oath.Error.SessionNotFound => "SessionNotFound"
         oath.Error.AccountNotFound => "AccountNotFound"
         oath.Error.EmailTaken => "EmailTaken"

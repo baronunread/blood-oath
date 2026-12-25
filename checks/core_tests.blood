@@ -1,0 +1,80 @@
+namespace checks
+
+test "SQLite: hooks" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        app_tables()?
+        provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } { hooks()? }
+    }
+}
+
+test "SQLite: deleting an account" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        app_tables()?
+        provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } { deletion()? }
+    }
+}
+
+test "SQLite: for other packages" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { for_packages()? }
+        other_limits()?
+        package_tables()?
+        fresh_tables()?
+        shortest_password()?
+    }
+}
+
+test "SQLite: deleting and starting under twelve threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-deletion")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            first_package_starts()?
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { deletion_races()? }
+        }
+    }
+}
+
+test "HTTP: delete an account, and what hooks refuse" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        app_tables()?
+        provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+                forward(1_000)
+                let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
+                assert said(http.call_exchange(post("/account/delete", "{}"))) == "401 Unauthorized"
+
+                Rules.refuse("user_deleted")
+                let refused = http.call_exchange(post("/account/delete", "{}", cookie))
+                assert said(refused) == "403 NotAllowed" && set_cookie(refused) == ""
+                Rules.refuse("may_sign_up")
+                assert said(http.call_exchange(post("/sign-up/email", "{\"email\":\"eve@example.com\",\"password\":\"correct horse\"}"))) == "403 NotAllowed"
+                let left = http.call_exchange(post("/sign-in/github", "{}"))
+                assert went_to(http.call_exchange(get(way_back(left, "7~octo%40example.com"), cookie_of(left)))) == "302 https://app.example/?error=NotAllowed"
+
+                Rules.refuse("")
+                let gone = http.call_exchange(post("/account/delete", "{}", cookie))
+                assert gone.status == 204 && set_cookie(gone) == "__Host-blood_oath_session=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly"
+                assert said(http.call_exchange(get("/api/auth/session", cookie))) == "401 Unauthorized"
+                assert rows("oath_users")? == 0
+
+                let old = "__Host-blood_oath_session=${key(account("bob@example.com")?)}"
+                forward(16)
+                assert said(http.call_exchange(post("/account/delete", "{}", old))) == "403 FreshSignInRequired"
+            } }
+        }
+        let strict = config()
+        strict.shortest_password = 12
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(strict) } {
+            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+                let weak = http.call_exchange(post("/sign-up/email", "{\"email\":\"a@b\",\"password\":\"eleven char\"}"))
+                assert said(weak) == "400 WeakPassword" && text(weak).contains("Use 12 to 128 characters")
+            } }
+        }
+    }
+}

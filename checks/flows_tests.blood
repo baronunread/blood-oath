@@ -7,21 +7,21 @@ test "SQLite: our tables next to the app's" {
 test "SQLite: every flow" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Auth.With(config()) } { flows()? }
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { flows()? }
     }
 }
 
 test "SQLite: every refusal" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Auth.With(config()) } { refusals()? }
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { refusals()? }
     }
 }
 
 test "SQLite: a stranger can't keep someone out" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Auth.With(config()) } { siege()? }
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { siege()? }
         fresh_tables()?
         new_cost()?
     }
@@ -30,7 +30,7 @@ test "SQLite: a stranger can't keep someone out" {
 test "SQLite: GitHub" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Auth.With(config()) } { github()? }
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { github()? }
     }
 }
 
@@ -41,7 +41,7 @@ test "SQLite: twelve threads at once" {
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
             first_starts()?
             fresh_tables()?
-            provide { Memory, FakeGithub, oath.Auth.With(config()) } { races()? }
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { races()? }
         }
     }
 }
@@ -56,20 +56,35 @@ test "PostgreSQL: every flow, every refusal, twelve threads at once" {
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
             tables()?
             fresh_tables()?
-            provide { Memory, FakeGithub, oath.Auth.With(config()) } { flows()? }
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { flows()? }
             fresh_tables()?
-            provide { Memory, FakeGithub, oath.Auth.With(config()) } { refusals()? }
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { refusals()? }
             fresh_tables()?
-            provide { Memory, FakeGithub, oath.Auth.With(config()) } { github()? }
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { github()? }
             fresh_tables()?
-            provide { Memory, FakeGithub, oath.Auth.With(config()) } { siege()? }
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { siege()? }
             fresh_tables()?
             new_cost()?
+            fresh_tables()?
+            app_tables()?
+            provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } { hooks()? }
+            fresh_tables()?
+            app_tables()?
+            provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } { deletion()? }
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { for_packages()? }
+            other_limits()?
+            package_tables()?
+            fresh_tables()?
+            shortest_password()?
         }
         provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
             first_starts()?
             fresh_tables()?
-            provide { Memory, FakeGithub, oath.Auth.With(config()) } { races()? }
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { races()? }
+            first_package_starts()?
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { deletion_races()? }
         }
     }
 }

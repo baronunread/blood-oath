@@ -29,6 +29,10 @@ It needs a sign-in from the last 15 minutes. It ends all other sessions, and the
 - Open sessions stay when a way to sign in is removed.
 - `addGithub` leaves the page, and comes back to `redirectTo`.
 
+## Delete the account
+
+Send `POST /api/auth/account/delete` with `{}`, as for [any change](/reference/routes/#rules-for-every-post). The client has no call for it yet. It needs a sign-in from the last 15 minutes, removes the user and their sessions, and sends a last letter. There is no way back.
+
 ## When the sign-in is too old
 
 These calls then fail with `FreshSignInRequired`. Ask for the password, call `signIn.email`, and try again. For somebody without a password, `signIn.github` does the same.

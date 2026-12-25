@@ -64,7 +64,7 @@ priv fn leave_for_github(user_id: Option<str>, redirect_to: Option<str>, callbac
 }
 
 priv fn return_from_github(handle: str, state: str, code: str, callback: str, token: str, user_agent: Option<str>) -> Arrival
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Github, Mailer } fails { Error, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Github, Mailer, Hooks } fails { Error, sql.Error }
 {
     let now = now_ms()
     // The cookie and the address must belong together, and only one request gets the row.
@@ -78,12 +78,14 @@ priv fn return_from_github(handle: str, state: str, code: str, callback: str, to
         return Arrival { redirect_to: flow.redirect_to, made: .None }
     }
     let user = github_user(person, now)?
-    Arrival { redirect_to: flow.redirect_to, made: .Some(start_session(user, user_agent, now)?) }
+    let session = start_session(user, user_agent, now)?
+    Hooks.signed_in(session.current, .Github)
+    Arrival { redirect_to: flow.redirect_to, made: .Some(session) }
 }
 
 /// The session, if it is still open and belongs to the user who left for GitHub.
 priv fn same_user(token: str, user_id: str) -> SessionUser needs { sql.Db, std.sys.Clock } fails { Error, sql.Error } {
-    let me = signed_in(token, now_ms())?
+    let me = open_session(token, now_ms())?
     if me.user_id != user_id { fail Error.Unauthorized }
     me
 }
@@ -131,13 +133,16 @@ priv fn github_owner(subject: str) -> Option<UserRow> needs { sql.Db } fails { s
 
 /// The user of this GitHub account, made now if there is none.
 priv fn github_user(person: GithubUser, now: i64) -> UserRow
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks } fails { Error, sql.Error }
 {
     let subject = "${person.id}"
     if github_owner(subject)? is .Some(known) { return known }
     let .Some(email) = verified_email(person) else { fail Error.GithubEmailUnverified }
+    let name = cut(person.name, NAME_CHARS)
+    // Before we look whether the address has an account.
+    ask_to_sign_up(email, name, .Github)?
     let user = UserRow {
-        id: new_id()?, email, name: cut(person.name, NAME_CHARS), image: person.image.clone(), credential_version: 1
+        id: new_id()?, email, name, image: person.image.clone(), credential_version: 1
         created_at: now, updated_at: now, password_hash: .None
     }
     let account = new_id()?
@@ -145,6 +150,7 @@ priv fn github_user(person: GithubUser, now: i64) -> UserRow
         let added = tx.exec(sql"INSERT INTO oath_users(id, email, name, image, credential_version, created_at, updated_at) VALUES(${user.id}, ${user.email}, ${user.name}, ${user.image}, 1, $now, $now) ON CONFLICT(email) DO NOTHING")?
         if added == 1 {
             let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, ${user.id}, 'github', $subject, $now, $now)")?
+            user_created(mut tx, public_user(user))?
         }
         added == 1
     })?

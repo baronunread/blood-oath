@@ -1,0 +1,408 @@
+/// What other packages and apps build on: hooks, account deletion, the shortest password, limits and
+/// tables of their own.
+namespace checks
+
+/// Hooks with a table of their own, `app_profiles`, which note what they were asked and refuse what
+/// they were told to.
+pub service Rules {
+    /// The name of the one hook to refuse from now on, or an empty string.
+    fn refuse(what: str)
+    /// Everything asked since the last time, one line each.
+    fn heard() -> str
+}
+
+struct Book { refusing: str, heard: str }
+
+/// Writes the line down and answers whether to refuse.
+fn note(book: view std.sync.Shared<std.sync.Mutex<Book>>, hook: str, line: str) -> bool {
+    std.sync.Shared.with_mutex(book, { mut b =>
+        b.heard.push(hook)
+        b.heard.push(" ")
+        b.heard.push(line)
+        b.heard.push("\n")
+        b.refusing == hook
+    })
+}
+
+pub layer Strict: oath.Hooks, Rules needs { sql.Db } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book { refusing: "", heard: "" })
+
+    fn refuse(what: str) { std.sync.Shared.with_mutex(book, { mut b => b.refusing = what.clone() }) }
+    fn heard() -> str { std.sync.Shared.with_mutex(book, { mut b => std.mem.replace(mut b.heard, "") }) }
+
+    fn may_sign_up(who: oath.Newcomer) -> () fails { oath.HookError } {
+        if note(book, "may_sign_up", "${who.how.text()} ${who.email} ${who.name ?? "-"}") { fail .Refused }
+    }
+    // Both write before they refuse, so that a rollback has something of the app's to undo.
+    fn user_created(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = tx.exec(sql"INSERT INTO app_profiles(user_id) VALUES(${user.id})")?
+        if note(book, "user_created", user.email) { fail oath.HookError.Refused }
+    }
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = tx.exec(sql"DELETE FROM app_profiles WHERE user_id = ${user.id}")?
+        if note(book, "user_deleted", user.email) { fail oath.HookError.Refused }
+    }
+    fn signed_in(current: oath.Current, how: oath.Provider) -> () {
+        let _ = note(book, "signed_in", "${how.text()} ${current.user.email}")
+    }
+}
+
+/// No ON DELETE CASCADE, so deleting a user works only if `user_deleted` runs first.
+pub fn app_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE app_profiles(user_id TEXT PRIMARY KEY REFERENCES oath_users(id))")?
+}
+
+pub fn hooks() -> ()
+    needs { oath.Auth, Rules, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    // Asked at sign-up and again when the account is made. `signed_in` comes last.
+    let ada = account("ada@example.com")?
+    assert Rules.heard() == "may_sign_up password ada@example.com Ada\nmay_sign_up password ada@example.com Ada\nuser_created ada@example.com\nsigned_in password ada@example.com\n"
+    assert rows("app_profiles")? == 1
+
+    // A refusal at sign-up comes before anything is read, written, hashed or sent, so it is the same
+    // for an address with an account and one without.
+    no_limits()?
+    Rules.refuse("may_sign_up")
+    let letters = Outbox.count()
+    let waiting = rows("oath_challenges")?
+    for who in ["ada@example.com", "new@example.com"] {
+        assert attempt(.SignUp { email: who.clone(), password: PASSWORD }) == "NotAllowed"
+    }
+    assert Outbox.count() == letters && rows("oath_challenges")? == waiting && rows("oath_limits")? == 0
+
+    // Refused when the link is used: no user, and the link still works afterwards.
+    Rules.refuse("")
+    oath.Auth.sign_up("bob@example.com", PASSWORD, .None)?
+    let link = mailed_token()
+    for hook in ["may_sign_up", "user_created"] {
+        Rules.refuse(hook)
+        assert attempt(.Confirm { token: link.clone(), password: PASSWORD }) == "NotAllowed"
+        assert rows("oath_users")? == 1 && rows("oath_accounts")? == 1 && rows("oath_sessions")? == 1 && rows("app_profiles")? == 1
+    }
+    Rules.refuse("")
+    let _ = Rules.heard()
+    assert attempt(.Confirm { token: link.clone(), password: PASSWORD }) == "ok"
+    assert Rules.heard() == "may_sign_up password bob@example.com -\nuser_created bob@example.com\nsigned_in password bob@example.com\n"
+
+    // Every sign-in, and nothing for a wrong password or a new password.
+    let back = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    assert Rules.heard() == "signed_in password ada@example.com\n"
+    assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
+    assert attempt(.Change { token: key(back), old: PASSWORD, new: "a new password" }) == "ok"
+    assert Rules.heard() == ""
+
+    // GitHub making a user. The refusal comes before we look at whether the address has an account.
+    let users = rows("oath_users")?
+    let sessions = rows("oath_sessions")?
+    Rules.refuse("may_sign_up")
+    for who in ["5~new@example.com", "5~ada@example.com"] { assert attempt(.WithGithub { who: who.clone() }) == "NotAllowed" }
+    Rules.refuse("user_created")
+    assert attempt(.WithGithub { who: "5~new@example.com" }) == "NotAllowed"
+    assert rows("oath_users")? == users && rows("oath_accounts")? == users && rows("oath_sessions")? == sessions && rows("app_profiles")? == users
+    Rules.refuse("")
+    let _ = Rules.heard()
+    assert attempt(.WithGithub { who: "5~new@example.com" }) == "ok"
+    assert Rules.heard() == "may_sign_up github new@example.com Octo\nuser_created new@example.com\nsigned_in github new@example.com\n"
+    // Coming back is no sign-up, and adding GitHub is neither a sign-up nor a sign-in.
+    Rules.refuse("may_sign_up")
+    assert attempt(.WithGithub { who: "5~new@example.com" }) == "ok"
+    assert Rules.heard() == "signed_in github new@example.com\n"
+    let again = oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?
+    let _ = Rules.heard()
+    assert attempt(.LinkGithub { token: key(again), who: "6~bob@example.com" }) == "ok"
+    assert Rules.heard() == ""
+}
+
+pub fn deletion() -> ()
+    needs { oath.Auth, Rules, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    // Two sign-up links for one address. One makes the account and the other is left over.
+    oath.Auth.sign_up("eve@example.com", PASSWORD, .None)?
+    let hers = mailed_token()
+    oath.Auth.sign_up("eve@example.com", PASSWORD, .None)?
+    let spare = mailed_token()
+    let eve = oath.Auth.confirm(hers, PASSWORD, .None)?
+    let other = oath.Auth.sign_in("eve@example.com", PASSWORD, "", .None)?
+    // And a sign-up for an address that is taken, a reset link and a trip to GitHub on the way.
+    assert attempt(.SignUp { email: "eve@example.com", password: PASSWORD }) == "ok"
+    oath.Auth.forgot_password("eve@example.com", "")?
+    let reset = mailed_token()
+    let _ = oath.Auth.github_link(key(eve), .None, CALLBACK)?
+    let id = eve.current.user.id.clone()
+    let address = "eve@example.com"
+    assert sql"SELECT count(*) FROM oath_challenges WHERE email = $address".scalar<i64>()? == 2
+    assert sql"SELECT count(*) FROM oath_challenges WHERE user_id = $id".scalar<i64>()? == 2
+
+    // The app can say no, and then nothing has happened.
+    Rules.refuse("user_deleted")
+    let letters = Outbox.count()
+    let waiting = rows("oath_challenges")?
+    assert attempt(.DeleteAccount { token: key(eve) }) == "NotAllowed"
+    assert opens(key(eve))? && rows("oath_users")? == 2 && rows("oath_accounts")? == 2 && rows("app_profiles")? == 2
+    assert rows("oath_challenges")? == waiting && Outbox.count() == letters
+    assert attempt(.DeleteAccount { token: "" }) == "Unauthorized"
+
+    Rules.refuse("")
+    let _ = Rules.heard()
+    oath.Auth.delete_account(key(eve))?
+    assert Rules.heard() == "user_deleted eve@example.com\n"
+    assert Outbox.last_to() == "eve@example.com" && Outbox.last_subject() == "Your account was deleted"
+    assert !opens(key(eve))? && !opens(key(other))? && opens(key(ada))?
+    assert rows("oath_users")? == 1 && rows("app_profiles")? == 1
+    // SQLite deletes these only when foreign keys are on.
+    for table in ["oath_accounts", "oath_sessions", "oath_browsers", "oath_challenges"] {
+        assert sql"SELECT count(*) FROM ${sql.ident(table)} WHERE user_id = $id".scalar<i64>()? == 0
+    }
+    assert sql"SELECT count(*) FROM oath_challenges WHERE email = $address".scalar<i64>()? == 0
+    assert attempt(.Confirm { token: spare.clone(), password: PASSWORD }) == "InvalidToken"
+    assert attempt(.Reset { token: reset.clone(), password: PASSWORD }) == "InvalidToken"
+    assert attempt(.SignIn { email: "eve@example.com", password: PASSWORD }) == "InvalidCredentials"
+    assert attempt(.DeleteAccount { token: key(eve) }) == "Unauthorized"
+    // The address is free again.
+    no_limits()?
+    let _ = account("eve@example.com")?
+
+    // It needs a sign-in from the last 15 minutes.
+    forward(16)
+    assert attempt(.DeleteAccount { token: key(ada) }) == "FreshSignInRequired"
+
+    // A refusal rolls back, so it can't be asked for over and over.
+    let again = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    Rules.refuse("user_deleted")
+    for _ in 0..6 { assert attempt(.DeleteAccount { token: key(again) }) == "NotAllowed" }
+    assert attempt(.DeleteAccount { token: key(again) }) == "RateLimited"
+}
+
+/// The address, or the name of the refusal.
+fn who_is(token: str, recent: bool) -> str needs { oath.Auth } {
+    try {
+        let now = if recent { oath.Auth.signed_in_recently(token)? } else { oath.Auth.signed_in(token)? }
+        now.user.email
+    } catch {
+        oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        _ => "other"
+    }
+}
+
+/// What other packages use: who is signed in, and a letter of their own.
+pub fn for_packages() -> ()
+    needs { oath.Auth, oath.Mailer, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    assert oath.Auth.signed_in_recently(key(ada))?.session.id == ada.current.session.id
+    forward(15)
+    assert who_is(key(ada), true) == "ada@example.com"
+    std.sys.Clock.TestControl.advance(std.time.millis(1))
+    assert who_is(key(ada), true) == "FreshSignInRequired"
+    assert who_is(key(ada), false) == "ada@example.com"
+    oath.Auth.sign_out(key(ada))?
+    for token in ["", "x", key(ada)] {
+        assert who_is(token, false) == "Unauthorized"
+        assert who_is(token, true) == "Unauthorized"
+    }
+
+    let text = std.Redacted.new("Join: https://app.example/join#token=secret\n")
+    try { oath.Mailer.send(oath.Mail { to: "bob@example.com", letter: .App { subject: "Join us", text } })? } catch { oath.MailError.Refused => () }
+    assert Outbox.last_to() == "bob@example.com" && Outbox.last_subject() == "Join us"
+    assert Outbox.last() == "Join: https://app.example/join#token=secret\n"
+}
+
+/// The app asks for twelve characters after people have chosen eight.
+pub fn shortest_password() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, sql.Error }
+{
+    let strict = config()
+    for bad in [0u64, 7, 129] {
+        strict.shortest_password = bad
+        assert try { strict.check()?; false } catch { oath.ConfigError.ShortestPassword => true, _ => false }
+    }
+    for fine in [8u64, 128, 12] {
+        strict.shortest_password = fine
+        assert try { strict.check()?; true } catch { _ => false }
+    }
+
+    let short = "8 chars!"
+    let waiting = ""
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } {
+        oath.Auth.sign_up("old@example.com", short, .None)?
+        let _ = oath.Auth.confirm(mailed_token(), short, .None)?
+        oath.Auth.sign_up("between@example.com", short, .None)?
+        waiting = mailed_token()
+    }
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(strict) } {
+        let owner = oath.Auth.sign_in("old@example.com", short, "", .None)?
+        // Confirming repeats a password, it doesn't choose one.
+        assert attempt(.Confirm { token: waiting.clone(), password: short.clone() }) == "ok"
+
+        assert attempt(.SignUp { email: "new@example.com", password: "eleven char" }) == "WeakPassword"
+        assert attempt(.SignUp { email: "new@example.com", password: "twelve chars" }) == "ok"
+        assert attempt(.Change { token: key(owner), old: short.clone(), new: "eleven char" }) == "WeakPassword"
+        assert attempt(.Change { token: key(owner), old: short.clone(), new: "twelve chars" }) == "ok"
+        oath.Auth.forgot_password("old@example.com", "")?
+        let link = mailed_token()
+        assert attempt(.Reset { token: link.clone(), password: "eleven char" }) == "WeakPassword"
+        assert attempt(.Reset { token: link.clone(), password: "twelve again" }) == "ok"
+    }
+}
+
+/// How many seconds another package has to wait, or 0 when it may go on.
+fn wait_for(limit: oath.limits.Limit, what: str, who: str, now: i64) -> u64 needs { sql.Db } {
+    try { oath.limits.count(limit, what, who, now)?; 0 } catch {
+        oath.Error.RateLimited { retry_after_seconds } => retry_after_seconds
+        _ => 999
+    }
+}
+
+pub fn other_limits() -> () needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let limit = oath.limits.Limit { free: 2, first_wait_ms: 1_000, longest_wait_ms: 4_000, forget_ms: 60_000 }
+    let start: i64 = 1_000_000
+    for _ in 0..3 { assert wait_for(limit, "check code", "ada", start) == 0 }
+    assert wait_for(limit, "check code", "ada", start) == 1
+    assert wait_for(limit, "check code", "bob", start) == 0
+    assert wait_for(limit, "check other", "ada", start) == 0
+    // The waits double up to the longest.
+    assert wait_for(limit, "check code", "ada", start + 1_000) == 0
+    assert wait_for(limit, "check code", "ada", start + 1_000) == 2
+    assert wait_for(limit, "check code", "ada", start + 3_000) == 0
+    assert wait_for(limit, "check code", "ada", start + 3_000) == 4
+    assert wait_for(limit, "check code", "ada", start + 7_000) == 0
+    assert wait_for(limit, "check code", "ada", start + 7_000) == 4
+    // Quiet for long enough, it starts over.
+    for _ in 0..3 { assert wait_for(limit, "check code", "ada", start + 80_000) == 0 }
+
+    // Also the first wait is never longer than the longest.
+    let odd = oath.limits.Limit { free: 0, first_wait_ms: 10_000, longest_wait_ms: 2_000, forget_ms: 60_000 }
+    assert wait_for(odd, "check odd", "ada", start) == 0
+    assert wait_for(odd, "check odd", "ada", start) == 2
+
+    // Another package can't add to our counts, whatever it calls its own.
+    assert wait_for(limit, "password", "ada@example.com", start) == 0
+    let ours = oath.token.hash_hex("password:ada@example.com")
+    assert sql"SELECT count(*) FROM oath_limits WHERE key = $ours".scalar<i64>()? == 0
+}
+
+/// A table of a package, which refers to ours, and an index.
+const THINGS: str = "CREATE TABLE check_things(user_id TEXT REFERENCES oath_users(id) ON DELETE CASCADE); CREATE INDEX check_things_user ON check_things(user_id)"
+
+fn migrating(name: str) -> str needs { sql.Db } {
+    let none: Vec<str> = []
+    try { let _ = oath.migrate_package(name, none)?; "ok" } catch {
+        sql.Error.Usage => "refused"
+        _ => "database"
+    }
+}
+
+pub fn package_tables() -> () needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    fresh_tables()?
+    let steps: Vec<str> = [THINGS.clone()]
+    assert oath.migrate_package("check", steps)? == 1
+    assert oath.migrate_package("check", steps)? == 0
+    steps.push("CREATE TABLE check_more(id BIGINT)")
+    assert oath.migrate_package("check", steps)? == 1
+    assert rows("check_things")? == 0 && rows("check_more")? == 0
+    assert sql"SELECT max(version) FROM oath_check_migrations".scalar<i64>()? == 2
+    // Each counts for itself, and ours stays as it was.
+    let others: Vec<str> = ["CREATE TABLE check_other(id BIGINT)"]
+    assert oath.migrate_package("other", others)? == 1
+    assert oath.migrate()? == 0 && rows("oath_migrations")? == 1
+    for name in ["", "Check", "check_a", "check2", "a b", "a\"b"] { assert migrating(name) == "refused" }
+}
+
+/// What one server does at its start, and how many package steps it applied.
+fn start_up() -> u64 needs { sql.Db } {
+    let _ = oath.migrate() ?? return 1_000
+    let steps: Vec<str> = [THINGS.clone()]
+    oath.migrate_package("check", steps) ?? 1_000
+}
+
+/// Twelve servers with a package start on an empty database. One makes its table and none fails.
+pub fn first_package_starts() -> () needs { sql.Db, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    for _ in 0..5 {
+        drop_everything()?
+        let steps: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { start_up() }) }
+            for task in move tasks { steps += task.join_ok() }
+        }
+        assert steps == 1
+    }
+}
+
+/// Writes a row for each deletion.
+layer Audit: oath.Hooks needs { sql.Db } {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = tx.exec(sql"INSERT INTO app_audit(user_id) VALUES(${user.id})")?
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
+}
+
+/// Like `once`, with [[Audit]].
+fn delete_once(token: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let said = try { provide { Memory, FakeGithub, Audit, oath.Auth.With(config()) } { attempt(.DeleteAccount { token: token.clone() }) } } catch { _ => "setup" }
+    if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
+}
+
+pub fn deletion_races() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    sql.exec_script("CREATE TABLE app_audit(user_id TEXT NOT NULL)")?
+    for round in 0..5 {
+        let email = "gone$round@example.com"
+        oath.Auth.sign_up(email, PASSWORD, .None)?
+        let hers = mailed_token()
+        oath.Auth.sign_up(email, PASSWORD, .None)?
+        let spare = mailed_token()
+        let me = oath.Auth.confirm(hers, PASSWORD, .None)?
+        let token = key(me)
+        let user = me.current.user.id.clone()
+        // Twelve requests to delete one account, while its other sign-up link is used.
+        let total: u64 = 0
+        let said = ""
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { delete_once(token) }) }
+            let confirming = fork { alone(.Confirm { token: spare.clone(), password: PASSWORD }) }
+            said = confirming.join_ok()
+            for task in move tasks { total += task.join_ok() }
+        }
+        assert total == 1
+        assert said == "EmailTaken" || said == "InvalidToken"
+        assert sql"SELECT count(*) FROM app_audit WHERE user_id = $user".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM oath_users WHERE email = $email".scalar<i64>()? == 0
+
+        // Sign-ins that are on their way when the account goes leave nothing behind.
+        let busy = "busy$round@example.com"
+        oath.Auth.sign_up(busy, PASSWORD, .None)?
+        let owner = oath.Auth.confirm(mailed_token(), PASSWORD, .None)?
+        let owners = key(owner)
+        let id = owner.current.user.id.clone()
+        let late: Vec<str> = []
+        let gone: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for _ in 0..4 { tasks.push_linear(fork { enter(busy, PASSWORD) }) }
+            let deleting = fork { delete_once(owners) }
+            gone = deleting.join_ok()
+            for task in move tasks { late.push(task.join_ok()) }
+        }
+        assert gone == 1
+        for t in late { assert !opens(t)? }
+        for table in ["oath_accounts", "oath_sessions", "oath_browsers"] {
+            assert sql"SELECT count(*) FROM ${sql.ident(table)} WHERE user_id = $id".scalar<i64>()? == 0
+        }
+    }
+}

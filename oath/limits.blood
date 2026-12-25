@@ -6,20 +6,33 @@
 ///
 /// A right password counts too. If it didn't, a stranger could read from the waiting times that the
 /// owner has just signed in.
-namespace oath
+///
+/// Other packages get the same growing waits through `oath.limits`.
+namespace oath.limits
 
 @derive(Copy)
-priv struct Limit {
+pub struct Limit {
     /// Attempts without a wait.
-    free: i64
-    first_wait_ms: i64
-    longest_wait_ms: i64
+    pub free: i64
+    /// The wait after the first attempt that isn't free. Each further one doubles it.
+    pub first_wait_ms: i64
+    pub longest_wait_ms: i64
     /// Quiet time after which the count starts over.
-    forget_ms: i64
+    pub forget_ms: i64
 }
 
-priv const PASSWORD_LIMIT: Limit = Limit { free: 5, first_wait_ms: 1_000, longest_wait_ms: 300_000, forget_ms: 3_600_000 }
-priv const MAIL_LIMIT: Limit = Limit { free: 3, first_wait_ms: 60_000, longest_wait_ms: 3_600_000, forget_ms: 86_400_000 }
+/// Counts an attempt at `what` by or on `who`, and fails with `RateLimited` when it comes too soon.
+/// `now` is Unix milliseconds. Call it before the work it guards and outside a transaction: it has
+/// one of its own. Start `what` with the name of your package. `who` is stored only as part of a hash.
+/// These counts are apart from the ones for passwords and letters.
+pub fn count(limit: Limit, what: str, who: str, now: i64) -> () needs { sql.Db } fails { oath.Error, sql.Error } {
+    oath.count_attempt(limit, oath.limit_key("package $what", who), now)?
+}
+
+namespace oath
+
+priv const PASSWORD_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 5, first_wait_ms: 1_000, longest_wait_ms: 300_000, forget_ms: 3_600_000 }
+priv const MAIL_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 3, first_wait_ms: 60_000, longest_wait_ms: 3_600_000, forget_ms: 86_400_000 }
 
 @derive(sql.Row)
 priv struct LimitRow { count: i64 }
@@ -27,23 +40,23 @@ priv struct LimitRow { count: i64 }
 /// Who or what is limited, hashed so the table holds no addresses.
 priv fn limit_key(what: str, who: str) -> str { oath.token.hash_hex("$what:$who") }
 
-priv fn Limit.wait_ms(l: Limit, count: i64) -> i64 {
+priv fn wait_ms(l: oath.limits.Limit, count: i64) -> i64 {
     if count <= l.free { return 0 }
     let wait = l.first_wait_ms
     for _ in l.free + 1..count {
         wait = wait * 2
-        if wait >= l.longest_wait_ms { return l.longest_wait_ms }
+        if wait >= l.longest_wait_ms { break }
     }
-    wait
+    std.num.min(wait, l.longest_wait_ms)
 }
 
 /// Counts an attempt before the work it guards, so attempts made at the same time can't slip past.
 /// A refused attempt is not counted. It also doesn't roll back: see [[refuse]].
-priv fn count_attempt(l: Limit, key: str, now: i64) -> () needs { sql.Db } fails { Error, sql.Error } {
+priv fn count_attempt(l: oath.limits.Limit, key: str, now: i64) -> () needs { sql.Db } fails { Error, sql.Error } {
     let blocked_until = sql.tx_write(|mut tx: sql.Tx| -> i64 {
         let row = tx.returning_opt<LimitRow>(sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($key, 1, 0, ${now + l.forget_ms}) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN oath_limits.expires_at <= $now THEN 1 ELSE oath_limits.count + 1 END WHERE oath_limits.blocked_until <= $now RETURNING count")?
         if row is .Some(r) {
-            let wait = l.wait_ms(r.count)
+            let wait = wait_ms(l, r.count)
             // Free attempts leave no time behind. A request that read the clock a moment earlier and
             // got here later would be refused by it.
             let until = if wait == 0 { 0 } else { now + wait }

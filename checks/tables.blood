@@ -2,7 +2,7 @@
 namespace checks
 
 fn drop_everything() -> () needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("DROP TABLE IF EXISTS app_notes; DROP TABLE IF EXISTS app_tags; DROP TABLE IF EXISTS oath_limits; DROP TABLE IF EXISTS oath_challenges; DROP TABLE IF EXISTS oath_sessions; DROP TABLE IF EXISTS oath_browsers; DROP TABLE IF EXISTS oath_accounts; DROP TABLE IF EXISTS oath_users; DROP TABLE IF EXISTS oath_migrations; DROP TABLE IF EXISTS schema_migrations")?
+    sql.exec_script("DROP TABLE IF EXISTS app_notes; DROP TABLE IF EXISTS app_tags; DROP TABLE IF EXISTS app_profiles; DROP TABLE IF EXISTS app_audit; DROP TABLE IF EXISTS check_things; DROP TABLE IF EXISTS check_more; DROP TABLE IF EXISTS check_other; DROP TABLE IF EXISTS oath_check_migrations; DROP TABLE IF EXISTS oath_other_migrations; DROP TABLE IF EXISTS oath_limits; DROP TABLE IF EXISTS oath_challenges; DROP TABLE IF EXISTS oath_sessions; DROP TABLE IF EXISTS oath_browsers; DROP TABLE IF EXISTS oath_accounts; DROP TABLE IF EXISTS oath_users; DROP TABLE IF EXISTS oath_migrations; DROP TABLE IF EXISTS schema_migrations")?
 }
 
 /// Starts every check from empty tables.

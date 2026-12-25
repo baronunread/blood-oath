@@ -26,6 +26,7 @@ All are under `/api/auth`. Change that with `oath.http.Options.path`.
 | `GET /accounts` | | A list of ways to sign in |
 | `POST /accounts/link/github` (fresh) | `redirectTo?` | A `url` to send the person to |
 | `POST /accounts/unlink` (fresh) | `provider`: `password` or `github` | 204 |
+| `POST /account/delete` (fresh) | | 204. The account is gone |
 | `GET /callback/github` | | For GitHub only |
 
 "Fresh" means a sign-in from the last 15 minutes. Errors are on [their own page](/reference/errors/).

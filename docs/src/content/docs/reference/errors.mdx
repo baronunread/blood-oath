@@ -16,7 +16,7 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 | Error | What happened | What to do |
 |---|---|---|
 | `InvalidCredentials` (401) | The address or the password is wrong. We never say which | Let them try again, and offer a reset |
-| `WeakPassword` (400) | It is shorter than 8 or longer than 128 characters | Ask for another. There are no other rules |
+| `WeakPassword` (400) | It is shorter than 8 characters, or than your `shortest_password`, or longer than 128 | Ask for another. There are no other rules |
 | `InvalidToken` (400) | The link is used, older than 30 minutes, or not complete | Let them sign up or ask for a reset again |
 | `RateLimited` (429) | Too many tries | Wait `retryAfterSeconds`. [How long](#how-long-people-wait) |
 | `FreshSignInRequired` (403) | They signed in more than 15 minutes ago | Ask for their password, sign in, and try the call again |
@@ -25,6 +25,7 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 | `SessionNotFound` (404) | That session has already ended | Load the list again |
 | `AccountNotFound` (404) | That way to sign in is not there | Load the list again |
 | `Unauthorized` (401) | Nobody is signed in | Show the sign-in form |
+| `NotAllowed` (403) | Your `oath.Hooks`, or a package, said no | You know why, so say it on your page |
 
 ## From GitHub
 
@@ -40,7 +41,7 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 | `GithubError` | GitHub said no or didn't answer | Try again. If it stays, check the id, the secret and the callback address |
 | `InvalidRequest` | They pressed "Cancel" at GitHub | Nothing |
 
-`Unauthorized`, `RateLimited`, `GithubNotConfigured` and `ServerError` can come this way too.
+`Unauthorized`, `NotAllowed`, `RateLimited`, `GithubNotConfigured` and `ServerError` can come this way too.
 
 ## Fix your setup
 
@@ -59,6 +60,7 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 | `ConfigError.Origin` | Use `https://host`, or `http://localhost` with a port, and nothing after it. No slash at the end |
 | `ConfigError.Path` | `confirm_path`, `reset_path` and `error_path` have to start with one `/` |
 | `ConfigError.Hash` | The password hash settings are out of range, or `hashes_at_once` is 0 |
+| `ConfigError.ShortestPassword` | `shortest_password` is below 8 or above 128 |
 | `http.RouteConflict` | A route or a route id of yours is one of ours. Ours start at `0x4F41_0000` |
 
 ## How long people wait
@@ -68,6 +70,7 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 | Passwords for one address | 5 tries | 1 second, doubled each time, up to 5 minutes. Forgotten after a quiet hour |
 | Letters to one address | 3 letters | 1 minute, doubled each time, up to an hour. Forgotten after a quiet day |
 | Requests from one client address | 60 at once | 1 each second. Needs [`client_header`](/guides/proxy/) |
+| Deleting one account | 5 tries | As for passwords |
 | One sign-up link | 10 passwords | It stops working |
 
 A browser that has signed in since the last password change has a count of its own. So a stranger who keeps guessing doesn't keep the owner out.

@@ -11,7 +11,7 @@ test "one note for each user, and letters that wait in a table" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
-        provide { Queue, oath.Github.None, oath.Auth.With(oath.Config { origin: HOME }), std.Log.Null } {
+        provide { Queue, oath.Github.None, oath.Hooks.None, oath.Auth.With(oath.Config { origin: HOME }), std.Log.Null } {
             provide { Pages } { provide { oath.http.Mount.At("/api/auth") } {
                 assert http.call_exchange(http.TestReq.get("/note")).status == 401
                 assert ask(http.TestReq.post("/note").body_text("{\"text\":\"mine\"}"), "").status == 401

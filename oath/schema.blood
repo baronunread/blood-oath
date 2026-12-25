@@ -7,18 +7,32 @@ namespace oath
 /// The steps are counted in a table of our own. `sql.migrate` has one list of numbers for everybody
 /// and refuses one below the highest it has seen, so ours and the app's would get in each other's way.
 pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
-    let steps: Vec<str> = [TABLES.clone()]
+    apply("oath_migrations", [TABLES.clone()])?
+}
+
+/// [[migrate]] for the tables of one of our packages, counted in `oath_<name>_migrations`. `steps[0]`
+/// is step 1, and a step is SQL statements with a `;` between them and nowhere else. Call it after
+/// [[migrate]]. `name` is `a` to `z`.
+pub fn migrate_package(name: str, steps: [str]) -> u64 needs { sql.Db } fails { sql.Error } {
+    if name.is_empty() { fail sql.Error.Usage }
+    for i in 0..name.len() {
+        if name.byte(i) < 97 || name.byte(i) > 122 { fail sql.Error.Usage }
+    }
+    apply("oath_${name}_migrations", steps)?
+}
+
+priv fn apply(table: str, steps: [str]) -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> u64 {
         // Servers that start together take turns. On SQLite a write transaction already sees to that.
         if sql.Db.dialect() is .Postgres { let _ = tx.exec(sql"SELECT pg_advisory_xact_lock(1329681480)")? }
-        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS oath_migrations(version BIGINT PRIMARY KEY)")?
-        let done = tx.scalar<i64>(sql"SELECT coalesce(max(version), 0) FROM oath_migrations")?.to_u64()
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS ${sql.ident(table)}(version BIGINT PRIMARY KEY)")?
+        let done = tx.scalar<i64>(sql"SELECT coalesce(max(version), 0) FROM ${sql.ident(table)}")?.to_u64()
         let applied = 0u64
         for i in done..steps.len() {
             for statement in std.text.split(steps[i], ";") {
                 if std.text.trim(statement) != "" { let _ = tx.exec(sql.frag(statement))? }
             }
-            let _ = tx.exec(sql"INSERT INTO oath_migrations(version) VALUES(${i.to_i64() + 1})")?
+            let _ = tx.exec(sql"INSERT INTO ${sql.ident(table)}(version) VALUES(${i.to_i64() + 1})")?
             applied += 1
         }
         applied

@@ -37,6 +37,8 @@ fetch("/note", {
 
 Call `oath.migrate()` first, then `sql.migrate(tables())`. Then your tables can refer to `oath_users`. Blood Oath keeps a list of its own, so number yours as you like.
 
+With `ON DELETE CASCADE`, as here, a user's note goes when their account is deleted. For rows that need more than that, or to make rows for each new user, write [`oath.Hooks`](/reference/options/#oathhooks).
+
 Your app now uses `sql` itself. In `package.blood`, add the first line to `deps` and take the second out of `grants`:
 
 ```blood

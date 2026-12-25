@@ -314,10 +314,10 @@ pub fn siege() -> ()
 
 /// Raising the cost of a hash reaches old accounts the next time their owners sign in.
 pub fn new_cost() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.Error, oath.ConfigError, sql.Error } {
-    provide { Memory, FakeGithub, oath.Auth.With(config()) } { let _ = account("ada@example.com")? }
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { let _ = account("ada@example.com")? }
     let costly = config()
     costly.hash = oath.phc.Params { memory_kib: 128, iterations: 2, parallelism: 1 }
-    provide { Memory, FakeGithub, oath.Auth.With(costly) } {
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(costly) } {
         assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
         assert sql"SELECT count(*) FROM oath_accounts WHERE password_hash LIKE '%m=64,t=1%'".scalar<i64>()? == 1
         assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"
