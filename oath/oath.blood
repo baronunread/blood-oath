@@ -197,6 +197,8 @@ pub enum Letter {
     PasswordChanged,
     /// Used as the second step, to sign in or in a session that is open.
     RecoveryCodeUsed,
+    /// Ten wrong answers to the second step in a row, by somebody who got past the first.
+    WrongCodes,
     SignInAdded { provider: Provider },
     SignInRemoved { provider: Provider },
     AccountDeleted,
@@ -216,6 +218,7 @@ pub fn Mail.subject(m: Mail) -> str {
         .ResetPassword { .. } => "Reset your password",
         .PasswordChanged => "Your password was changed",
         .RecoveryCodeUsed => "A recovery code was used",
+        .WrongCodes => "Somebody is trying to get into your account",
         .SignInAdded { .. } => "A new way to sign in was added",
         .SignInRemoved { .. } => "A way to sign in was removed",
         .AccountDeleted => "Your account was deleted",
@@ -236,6 +239,7 @@ pub fn Mail.text(m: Mail) -> str {
         .AlreadyRegistered => "Someone tried to sign up with this address, which already has an account. If it was you, sign in or reset your password.\n",
         .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If someone else asked for it, nothing has changed, and you can ignore this message. If you can't sign in because someone keeps guessing your password, this link lets you in.\n",
         .PasswordChanged => "The password of your account was changed. $WARNING",
+        .WrongCodes => "Somebody got as far as your second step and then gave ten wrong codes. They did not get in, but they know your password or have your account open somewhere. If this was not you, choose a new password. That also ends every session.\n",
         .RecoveryCodeUsed => "One of your recovery codes was used instead of your usual second step. It can't be used again. If this was not you, reset your password now, which ends every session. Then sign in and replace your recovery codes.\n",
         .SignInAdded { provider } => "You can now sign in with ${provider.title()}. $WARNING",
         .SignInRemoved { provider } => "You can no longer sign in with ${provider.title()}. $WARNING",
@@ -304,7 +308,9 @@ pub service Auth {
 
     fn accounts(token: str) -> Vec<Account> fails { Error, sql.Error }
     /// Needs what [[change_password]] needs. The last way to sign in stays, and so do open sessions.
-    fn unlink(token: str, provider: Provider) -> () fails { Error, sql.Error }
+    /// Removing the password takes the password, like [[signed_in_with_password]]: without it nothing
+    /// would tell the owner from somebody with their cookie.
+    fn unlink(token: str, provider: Provider, password: Option<str>) -> () fails { Error, sql.Error }
 
     /// Removes the user and all we keep about them, runs [[Hooks]]'s `user_deleted` in the same
     /// transaction and sends a last letter. Needs what [[change_password]] needs.

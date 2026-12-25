@@ -71,6 +71,13 @@ priv const SCRYPT: str = "$$scrypt$$ln=14,r=16,p=1$$"
 priv const SCRYPT_SALT_BYTES: u64 = 32u64
 priv const SCRYPT_HASH_BYTES: u64 = 64u64
 
+/// A hash like the ones [[from_better_auth]] makes, that no password is known for. It stands in where
+/// checking a password must take as long as for a moved one.
+pub const MOVED_DECOY: str = "$$scrypt$$ln=14,r=16,p=1$$YWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWI$$zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3NzQ"
+
+/// Whether a stored hash came from Better Auth.
+pub fn moved(hash: str) -> bool { hash.starts_with(SCRYPT) }
+
 /// Number of Unicode scalar values in `password` (not bytes).
 pub fn password_chars(password: str) -> u64 {
     let n: u64 = 0u64

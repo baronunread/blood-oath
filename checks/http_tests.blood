@@ -108,7 +108,8 @@ test "HTTP: sign up, confirm, use the session, sign out" {
                 assert other.status == 200 && cookie_of(other) != cookie
                 assert text(http.call_exchange(post("/sessions/revoke-others", "{}", cookie))) == "{\"revoked\":1}"
                 assert said(http.call_exchange(get("/api/auth/session", cookie_of(other)))) == "401 Unauthorized"
-                assert said(http.call_exchange(post("/accounts/unlink", "{\"provider\":\"password\"}", cookie))) == "409 LastSignInMethod"
+                assert said(http.call_exchange(post("/accounts/unlink", "{\"provider\":\"password\"}", cookie))) == "401 InvalidCredentials"
+                assert said(http.call_exchange(post("/accounts/unlink", "{\"provider\":\"password\",\"password\":\"correct horse\"}", cookie))) == "409 LastSignInMethod"
                 assert said(http.call_exchange(post("/accounts/unlink", "{\"provider\":\"github\"}", cookie))) == "404 AccountNotFound"
                 assert said(http.call_exchange(post("/accounts/unlink", "{\"provider\":\"other\"}", cookie))) == "400 InvalidRequest"
 

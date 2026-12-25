@@ -438,7 +438,7 @@ Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 F
 Request body:
 
 ```json
-{ "provider": "password or github" }
+{ "provider": "password or github", "password": "string, optional" }
 ```
 
 Auth: valid session and fresh sign-in.
@@ -446,10 +446,11 @@ Auth: valid session and fresh sign-in.
 Success: `204`
 
 - Removes the named account row from the signed-in user. If the user has no such account: `404 AccountNotFound`.
+- To remove `password`, give it. A missing or wrong one is `401 InvalidCredentials`. It counts with `POST /password/change`. Otherwise a stolen cookie could take the password away, and with it what other calls ask for.
 - If removing it would leave the user with no sign-in method: `409 LastSignInMethod`. The transaction locks the user's row before it counts (`SELECT ... FOR UPDATE` in PostgreSQL, `BEGIN IMMEDIATE` in SQLite). A plain transaction is not enough: in PostgreSQL's default mode two of them can both count two methods and both delete one. See `proofs/unlink.blood`.
 - Open sessions stay. The owner gets a letter.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `404 AccountNotFound`, `409 LastSignInMethod`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `401 InvalidCredentials`, `404 AccountNotFound`, `409 LastSignInMethod`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/account/delete`
 
@@ -473,7 +474,7 @@ Query parameters from GitHub: `code` and `state`, or `error` (and optional `erro
 
 Success: `302` with `Location: <validated redirectTo>`, a path, so the person stays on the address they are on, and `Set-Cookie` clearing the OAuth state cookie. The sign-in branch also sets the session cookie. When that user has a second step it sets the step cookie instead, and `Location` is `second_step_path` (default `/second-step`).
 
-This is a page the person sees, so failures redirect too: `302` to the path `error_path` (default `/`) with `?error=<code>`, clearing the OAuth state cookie. The statuses below name the error, they are not sent. An error is never sent to the `redirectTo` of a challenge that failed its checks.
+This is a page the person sees, so failures redirect too: `302` to the path `error_path` (default `/`) with `?error=<code>`, clearing the OAuth state cookie. The statuses below name the error, they are not sent. Only `429 RateLimited` for a client address with too many requests, and `503` from a server with too much to do, are sent as they are. An error is never sent to the `redirectTo` of a challenge that failed its checks.
 
 Behavior:
 

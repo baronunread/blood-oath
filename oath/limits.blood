@@ -99,14 +99,23 @@ priv fn step_limited_by(user_id: str, browser: str, now: i64) -> (str, bool, boo
 
 /// Lets this browser count for itself from now on, at the second step too when `stepped` says it
 /// has passed one. Answers the value for its cookie.
-priv fn remember_browser(user_id: str, known: Option<str>, stepped: bool, now: i64) -> std.Redacted<str>
+///
+/// `version` is the one read together with the password hash. If the password has changed since, the
+/// browser is not remembered: a change or reset makes everybody start over. It is looked at under the
+/// lock those take, or a sign-in on its way could write its row after they deleted them all.
+priv fn remember_browser(user_id: str, version: i64, known: Option<str>, stepped: bool, now: i64) -> std.Redacted<str>
     needs { sql.Db, std.sys.Random } fails { Error, sql.Error }
 {
     let token = match known { .Some(t) => t.clone(), .None => new_token()? }
     let hashed = oath.token.hash_hex(token)
     let until = now + BROWSER_MS
     let second_step_at: Option<i64> = if stepped { .Some(now) } else { .None }
-    let _ = sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at, second_step_at) VALUES($hashed, $user_id, $until, $second_step_at) ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at, second_step_at = COALESCE(excluded.second_step_at, oath_browsers.second_step_at)".exec()?
+    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        lock_user(mut tx, user_id, postgres)?
+        if tx.scalar_opt<i64>(sql"SELECT credential_version FROM oath_users WHERE id = $user_id")? != .Some(version) { return }
+        let _ = tx.exec(sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at, second_step_at) VALUES($hashed, $user_id, $until, $second_step_at) ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at, second_step_at = COALESCE(excluded.second_step_at, oath_browsers.second_step_at)")?
+    })?
     if known is .None {
         let old = sql"SELECT token_hash AS id FROM oath_browsers WHERE user_id = $user_id AND token_hash <> $hashed ORDER BY expires_at DESC, token_hash LIMIT 100 OFFSET ${MOST_PER_USER - 1}".query_as<IdRow>()?
         for o in old { let _ = sql"DELETE FROM oath_browsers WHERE token_hash = ${o.id}".exec()? }

@@ -64,7 +64,7 @@ export const linkGithub: Same<
 > = true
 export const unlink: Same<
   Effect.Error<ReturnType<Service["accounts"]["unlink"]>>,
-  Post | Risky | Errors.AccountNotFound | Errors.LastSignInMethod
+  Post | Risky | Errors.InvalidCredentials | Errors.AccountNotFound | Errors.LastSignInMethod
 > = true
 
 type OrgsService = OrgsModule.Orgs["Service"]

@@ -138,7 +138,7 @@ priv struct NewPassword { current_password: str, new_password: str }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct SessionId { session_id: str }
 @derive(std.Json)
-priv struct Method { provider: oath.Provider }
+priv struct Method { provider: oath.Provider, password: Option<str> }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct Target { redirect_to: Option<str> }
 @derive(std.Json)
@@ -321,7 +321,8 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
             without_session(http.Response.no_content())
         }
         UNLINK => {
-            oath.Auth.unlink(session_token(req), body<Method>(req)?.provider)?
+            let b = body<Method>(req)?
+            oath.Auth.unlink(session_token(req), b.provider, b.password)?
             http.Response.no_content()
         }
         GITHUB_SIGN_IN => departing(oath.Auth.github_sign_in(body<Target>(req)?.redirect_to, callback)?)

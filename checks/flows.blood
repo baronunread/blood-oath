@@ -126,14 +126,24 @@ pub fn flows() -> ()
     let owner = opened(oath.Auth.sign_in("ada@example.com", "one more password", "", .None)?)?
     let token = key(owner)
     assert attempt(.Unlink { token: token.clone(), provider: .Github }) == "AccountNotFound"
-    assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "LastSignInMethod"
+    assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "InvalidCredentials"
+    assert unlinking(token, "one more password") == "LastSignInMethod"
     let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES('g1', ${owner.current.user.id}, 'github', '42', 0, 0)".exec()?
     assert oath.Auth.accounts(token)?.len() == 2
-    assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "ok"
+    assert unlinking(token, "one more password") == "ok"
     assert Outbox.last_subject() == "A way to sign in was removed" && Outbox.last().contains("sign in with a password")
     assert attempt(.Unlink { token: token.clone(), provider: .Github }) == "LastSignInMethod"
     // Without a password there is nothing to guess.
     assert attempt(.SignIn { email: "ada@example.com", password: "one more password" }) == "InvalidCredentials"
+}
+
+/// Removing the password by giving it.
+priv fn unlinking(token: str, password: str) -> str needs { oath.Auth } {
+    try { oath.Auth.unlink(token, .Password, .Some(password.clone()))?; "ok" } catch {
+        oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.InvalidCredentials => "InvalidCredentials"
+        _ => "something else"
+    }
 }
 
 pub fn refusals() -> ()

@@ -77,6 +77,7 @@ export class Auth extends Context.Service<Auth, {
     readonly list: Read<Groups["accounts"]["list"]>
     /** Leaves the page for GitHub. */
     readonly linkGithub: Method<Groups["accounts"]["linkGithub"], void>
+    /** Removing `password` takes the password. */
     readonly unlink: Method<Groups["accounts"]["unlink"]>
   }
   readonly account: {

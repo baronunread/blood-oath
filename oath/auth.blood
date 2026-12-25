@@ -108,6 +108,33 @@ priv fn password_matches(turns: view std.sync.Semaphore, password: str, stored: 
     try { oath.phc.verify(password, stored)? } catch { _ => fail .Internal }
 }
 
+/// Whether there are passwords from Better Auth that nobody has used since the move.
+priv fn moved_passwords() -> bool needs { sql.Db } fails { Error } {
+    let like = "$$scrypt$$%"
+    match (try sql"SELECT count(*) FROM (SELECT 1 FROM oath_accounts WHERE password_hash LIKE $like LIMIT 1) AS one".scalar<i64>()) {
+        .Ok(found) => found > 0,
+        .Err(e) => match e {
+            .Busy => fail .Internal,
+            .Connection => fail .Internal,
+            .Timeout => fail .Internal,
+            // The tables are not made yet.
+            _ => false,
+        },
+    }
+}
+
+/// Asks for the password again from whoever has one. It counts with [[Auth.change_password]]: it is
+/// the same password, and there must not be two sets of guesses.
+priv fn password_again(turns: view std.sync.Semaphore, user_id: str, password: Option<str>, now: i64) -> ()
+    needs { sql.Db } fails { Error, sql.Error }
+{
+    let .Some(user) = user_by_id(user_id)? else { fail Error.Unauthorized }
+    let .Some(stored) = user.password_hash.clone() else { return }
+    let .Some(password) = password else { fail Error.InvalidCredentials }
+    count_attempt(PASSWORD_LIMIT, limit_key("change", user_id), now)?
+    if !password_matches(turns, password, stored)? { fail Error.InvalidCredentials }
+}
+
 /// At most `most` characters, without control characters.
 priv fn cut(text: Option<str>, most: u64) -> Option<str> {
     let .Some(all) = text else { return .None }
@@ -259,6 +286,9 @@ pub layer Auth.With(config: Config): Auth
     let turns: std.sync.Semaphore = hashing_turns(config)?
     /// Checked when an address has no password, so that takes as long as a wrong one.
     let decoy: str = decoy_hash(turns, config)?
+    /// Better Auth's hashes take longer than ours, which would tell a stranger who was moved over. So
+    /// while there are any, each sign-in does the work of both.
+    let moved: bool = moved_passwords()?
 
     fn config() -> Config { config.clone() }
 
@@ -307,7 +337,7 @@ pub layer Auth.With(config: Config): Auth
             .None
         })?)?
         let session = start_session(user, user_agent, now)?
-        session.browser = .Some(remember_browser(user.id, .None, false, now)?)
+        session.browser = .Some(remember_browser(user.id, user.credential_version, .None, false, now)?)
         Hooks.signed_in(session.current, .Password)
         session
     }
@@ -320,6 +350,7 @@ pub layer Auth.With(config: Config): Auth
         let user = user_with_password(email)?
         let stored = match user { .Some(u) => u.password_hash.clone() ?? decoy.clone(), .None => decoy.clone() }
         let right = password_matches(turns, password, stored)?
+        if moved { let _ = password_matches(turns, password, if oath.phc.moved(stored) { decoy } else { oath.phc.MOVED_DECOY })? }
         let .Some(user) = user else { fail Error.InvalidCredentials }
         if !right || user.password_hash is .None { fail Error.InvalidCredentials }
         // Only this browser sees its own count. The shared one stays as it is. See limits.blood.
@@ -336,7 +367,7 @@ pub layer Auth.With(config: Config): Auth
         // own, also at the second step.
         if !kinds.is_empty() { return .SecondStep(leave_open(user, kinds, .Password, .None, now)?) }
         let session = start_session(user, user_agent, now)?
-        session.browser = .Some(remember_browser(user.id, if known { Option.Some(browser.clone()) } else { .None }, false, now)?)
+        session.browser = .Some(remember_browser(user.id, user.credential_version, if known { Option.Some(browser.clone()) } else { .None }, false, now)?)
         Hooks.signed_in(session.current, .Password)
         .Session(session)
     }
@@ -388,12 +419,7 @@ pub layer Auth.With(config: Config): Auth
     fn signed_in_with_password(token: str, password: Option<str>) -> Current fails { Error, sql.Error } {
         let now = now_ms()
         let me = fresh_session(token, now)?
-        let .Some(user) = user_by_id(me.user_id)? else { fail Error.Unauthorized }
-        let .Some(stored) = user.password_hash.clone() else { return me.current() }
-        let .Some(password) = password else { fail Error.InvalidCredentials }
-        // The same password as there, so the same count.
-        count_attempt(PASSWORD_LIMIT, limit_key("change", me.user_id), now)?
-        if !password_matches(turns, password, stored)? { fail Error.InvalidCredentials }
+        password_again(turns, me.user_id, password, now)?
         me.current()
     }
 
@@ -447,7 +473,7 @@ pub layer Auth.With(config: Config): Auth
         })?
         let .Some(email) = email else { fail Error.InvalidToken }
         tell(email, .PasswordChanged)
-        remember_browser(waiting.user_id, .None, false, now)?
+        remember_browser(waiting.user_id, waiting.credential_version + 1, .None, false, now)?
     }
 
     fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error } {
@@ -481,7 +507,7 @@ pub layer Auth.With(config: Config): Auth
         // The count stays, so nobody can bury a letter that matters under a hundred of these.
         tell(user.email, .PasswordChanged)
         me.user_updated_at = now
-        let browser = remember_browser(user.id, .None, me.second_step_at.is_some(), now)?
+        let browser = remember_browser(user.id, user.credential_version + 1, .None, me.second_step_at.is_some(), now)?
         NewSession { token: std.Redacted.new(fresh), browser: .Some(browser), current: me.current() }
     }
 
@@ -523,8 +549,12 @@ pub layer Auth.With(config: Config): Auth
         out
     }
 
-    fn unlink(token: str, provider: Provider) -> () fails { Error, sql.Error } {
-        let me = sensitive_session(token, now_ms())?
+    fn unlink(token: str, provider: Provider, password: Option<str>) -> () fails { Error, sql.Error } {
+        let now = now_ms()
+        let me = sensitive_session(token, now)?
+        // Without it, whoever has the cookie could take the password away, and with it what the other
+        // calls ask for.
+        if provider == .Password { password_again(turns, me.user_id, password, now)? }
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             // Without the lock two of these could each count two methods.

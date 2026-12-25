@@ -94,7 +94,7 @@ priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
         .EndSession { token, id } => { let _ = oath.Auth.end_session(token, id)? },
         .EndOthers { token } => { let _ = oath.Auth.end_other_sessions(token)? },
         .Accounts { token } => { let _ = oath.Auth.accounts(token)? },
-        .Unlink { token, provider } => oath.Auth.unlink(token, provider)?,
+        .Unlink { token, provider } => oath.Auth.unlink(token, provider, .Some(PASSWORD))?,
         .DeleteAccount { token } => oath.Auth.delete_account(token)?,
         .WithGithub { who } => { let _ = enter_with_github(who)? },
         .LinkGithub { token, who } => { link_github(token, who)? },

@@ -114,6 +114,7 @@ The limits on members, invitations and organizations for each person don't apply
 - **They sign in again**, with the same password or the same GitHub account.
 - Somebody whose only way in was another provider uses **Forgot password**: the letter lets them set a password.
 - A password with unusual characters, such as full-width letters or accents typed as two characters, may be refused: Better Auth rewrote such text before hashing it, and Blood can't yet. Forgot password fixes it.
+- While there are passwords that nobody has used since the move, **every sign-in takes longer**. Better Auth's hashes are slower than ours, and a stranger could tell from the time who has an account. The server looks for such passwords when it starts.
 - Those who had a second step have none until they [set one up](/guides/two-factor/) again. Ask them to.
 - GitHub's callback address is the same as Better Auth's default, `/api/auth/callback/github`, so your GitHub OAuth app needs no change.
 

@@ -157,9 +157,9 @@ export class AccountsApi extends HttpApiGroup.make("accounts")
       error: [...post, ...fresh, Errors.GithubNotConfigured],
     }),
     HttpApiEndpoint.post("unlink", "/accounts/unlink", {
-      payload: Schema.Struct({ provider: Provider }),
+      payload: Schema.Struct({ provider: Provider, password: Schema.optionalKey(Secret) }),
       success: Done,
-      error: [...post, ...fresh, Errors.AccountNotFound, Errors.LastSignInMethod],
+      error: [...post, ...fresh, Errors.InvalidCredentials, Errors.AccountNotFound, Errors.LastSignInMethod],
     }),
   )
 {}

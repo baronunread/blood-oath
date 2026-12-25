@@ -1,0 +1,96 @@
+/// A password reset while a sign-in with the old password is on its way, and how long a wrong
+/// password takes once accounts were moved from Better Auth.
+namespace checks
+
+/// Nobody has a second step. But when a row says so, looking resets the password: that is after
+/// `sign_in` has checked the old one, and before it writes anything.
+layer Meanwhile: oath.SecondStep needs { Outbox, oath.Mailer, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn kinds(_user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
+        if sql"DELETE FROM check_armed".exec()? > 0 {
+            let token = mailed_token()
+            provide { oath.Github.None, oath.Hooks.None, oath.SecondStep.None } {
+                let done = try {
+                    provide { oath.Auth.With(config()) } { attempt(.Reset { token, password: "the owner's new one" }) }
+                } catch { _ => "no" }
+                if done == "ok" { let _ = sql"INSERT INTO check_done VALUES(1)".exec()? }
+            }
+        }
+        []
+    }
+    fn check(mut _tx: sql.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } { false }
+}
+
+fn browser_after_reset() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    sql.exec_script("DROP TABLE IF EXISTS check_armed; DROP TABLE IF EXISTS check_done; CREATE TABLE check_armed(x BIGINT); CREATE TABLE check_done(x BIGINT)")?
+    forward(1_000)
+    let _ = account("ada@example.com")?
+    let first = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
+    let thief = browser_of(first)
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    let _ = sql"INSERT INTO check_armed VALUES(1)".exec()?
+    let late = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, thief, .None)?)?
+    assert rows("check_done")? == 1
+    assert !opens(key(late))?
+    // Only the browser that used the reset link is remembered.
+    assert rows("oath_browsers")? == 1
+    let hashed = oath.token.hash_hex(thief)
+    assert sql"SELECT count(*) FROM oath_browsers WHERE token_hash = $hashed".scalar<i64>()? == 0
+
+    // And after one more sign-in with the new password there are two.
+    let _ = opened(oath.Auth.sign_in("ada@example.com", "the owner's new one", "", .None)?)?
+    assert rows("oath_browsers")? == 2
+}
+
+test "SQLite: a sign-in that a reset overtakes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Hooks.None, Meanwhile, oath.Auth.With(config()) } { browser_after_reset()? }
+    }
+}
+
+test "PostgreSQL: a sign-in that a reset overtakes" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_late")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_late".exec()?
+            fresh_tables()?
+            provide { Memory, FakeGithub, oath.Hooks.None, Meanwhile, oath.Auth.With(config()) } { browser_after_reset()? }
+        }
+    }
+}
+
+/// The shortest of five wrong tries, in microseconds.
+fn wrong_try(email: str) -> u64 needs { oath.Auth, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let best: u64 = 1_000_000_000
+    for _ in 0..5 {
+        no_limits()?
+        let from = std.sys.Clock.now()
+        let _ = attempt(.SignIn { email: email.clone(), password: "wrong password" })
+        best = std.num.min(best, (std.sys.Clock.now() - from) / 1_000)
+    }
+    best
+}
+
+test "a wrong password takes as long for a moved account as for none" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        fresh_tables()?
+        let stored = oath.phc.from_better_auth("${std.text.repeat("ab", 16)}:${std.text.repeat("cd", 64)}")?
+        let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES('m', 'moved@example.com', 1, 0, 0)".exec()?
+        let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES('m', 'm', 'password', 'm', $stored, 0, 0)".exec()?
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+            let moved = wrong_try("moved@example.com")?
+            let nobody = wrong_try("nobody@example.com")?
+            // Better Auth's hash takes many times as long as the cheap one of these checks, so a
+            // missing one would show, however busy the machine is.
+            assert nobody * 2 > moved
+            assert moved * 2 > nobody
+        }
+    } }
+}

@@ -8,6 +8,8 @@ namespace oath
 priv const STEP_MS: i64 = 300_000
 /// Wrong answers that one open step takes.
 priv const STEP_ATTEMPTS: i64 = 5
+/// Wrong answers in a row, over any number of steps, after which the owner gets a letter.
+priv const WRONG_ANSWERS: i64 = 10
 
 @derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
 pub enum StepKind {
@@ -108,7 +110,7 @@ priv fn answer_step(handle: str, answer: Answer, browser: str, user_agent: Optio
     let hashed = oath.token.hash_hex(handle)
     let token_hash = oath.token.hash_hex(session.token.expose())
     let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+    refuse_answer(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
         // The lock of a password change or reset. One of those since the first step ends it here.
         lock_user(mut tx, user.id, postgres)?
         let open = tx.returning_opt<TryRow>(sql"UPDATE oath_challenges SET attempts = attempts + 1 WHERE token_hash = $hashed AND kind = 'step' AND expires_at > $now AND attempts < $STEP_ATTEMPTS AND credential_version = (SELECT credential_version FROM oath_users WHERE id = ${user.id}) RETURNING attempts, credential_version")?
@@ -118,14 +120,24 @@ priv fn answer_step(handle: str, answer: Answer, browser: str, user_agent: Optio
         let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE token_hash = $hashed")?
         let _ = tx.exec(session_insert(session.current.session, token_hash, open.credential_version))?
         .None
-    })?)?
+    })?, limit, user.email)?
     if answer.kind == .Recovery { tell(user.email, .RecoveryCodeUsed) }
     // The shared count stays, as with passwords.
     if counted_apart { forget_attempts(limit)? }
     trim_sessions(user.id, session.current.session.id)?
-    session.browser = .Some(remember_browser(user.id, if ours { Option.Some(browser.clone()) } else { .None }, true, now)?)
+    session.browser = .Some(remember_browser(user.id, user.credential_version, if ours { Option.Some(browser.clone()) } else { .None }, true, now)?)
     Hooks.signed_in(session.current, if step.provider == "github" { .Github } else { .Password })
     session
+}
+
+/// Passes on what [[answer_step]] and [[answer_again]] refuse, and tells the owner at the tenth wrong
+/// answer in a row. Whoever gives those is past the first step, so the owner has something to change.
+priv fn refuse_answer(why: Option<Error>, limit: str, email: str) -> () needs { sql.Db, Mailer } fails { Error, sql.Error } {
+    if why == .Some(Error.InvalidAnswer) {
+        let count = sql"SELECT count FROM oath_limits WHERE key = $limit".scalar_opt<i64>()? ?? 0
+        if count == WRONG_ANSWERS { tell(email, .WrongCodes) }
+    }
+    refuse(why)?
 }
 
 /// The second step once more, for a session that is open already.
@@ -138,7 +150,7 @@ priv fn answer_again(token: str, answer: Answer) -> SessionUser
     let limit = limit_key("step again", me.user_id)
     count_attempt(PASSWORD_LIMIT, limit, now)?
     let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+    refuse_answer(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
         lock_user(mut tx, me.user_id, postgres)?
         if !still_open(mut tx, me.id)? { return .Some(Error.Unauthorized) }
         if !check_answer(mut tx, me.user_id, answer)? { return .Some(Error.InvalidAnswer) }
@@ -146,7 +158,7 @@ priv fn answer_again(token: str, answer: Answer) -> SessionUser
         // On PostgreSQL it can end between the look and here. Then the code is not used up.
         if kept == 0 { fail Error.Unauthorized }
         .None
-    })?)?
+    })?, limit, me.email)?
     if answer.kind == .Recovery { tell(me.email, .RecoveryCodeUsed) }
     // Only whoever holds the second step gets this far.
     forget_attempts(limit)?
