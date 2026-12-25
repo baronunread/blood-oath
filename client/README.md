@@ -61,6 +61,18 @@ const enter = (code: string) =>
 - `InvalidAnswer` means try again. `InvalidState` means the step is over, so sign in again.
 - A risky call can fail with `SecondStepRequired`. Ask for a code, run `auth.secondStep.again`, then make the call again.
 
+## Change the address
+
+```ts
+const change = (email: string, password: string) =>
+  Auth.use((auth) => auth.email.change({ email, password: Redacted.make(password) }))
+```
+
+- It sends a link to the new address. Nothing changes until that link is used, in a session of the same user.
+- On your `/new-email` page, take the token with `Browser.takeLinkToken` and give it to `auth.email.confirm({ token })`. It ends every other session.
+- `Unauthorized` from `confirm` means nobody is signed in there. Keep the token, sign in, and call it again.
+- `NoPassword` means the account only has GitHub. A reset link sets a password.
+
 ## Passkeys
 
 Signing in with a passkey is one step: it needs no password and asks for no second step. `Passkeys` needs the `Auth` the page follows, so build both in one runtime.

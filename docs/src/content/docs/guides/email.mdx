@@ -61,7 +61,7 @@ layer Mine: oath.mail.Sender {
 - **A restart loses the letters still waiting.** They are only in memory, so no link is ever written to a disk. People ask for another.
 - **Stopping sends what waits, if the server stops.** `oath.http.serve` runs until the program is killed, and killing it loses them. To stop cleanly, use `oath.http.serve_with` and an `http.Ticker` of your own that answers `.Stop`. Each waiting letter then gets one more try, for five seconds (`stop_ms`).
 - **A busy service** gets six tries over about five minutes. After that the letter is dropped.
-- **A full queue** holds 1,000 letters (`room`), and 1,000 password reset letters besides. Then sign-up answers `ServerError`, for every address. The other requests answer as always.
+- **A full queue** holds 1,000 letters (`room`), and 1,000 password reset letters besides. Then sign-up and asking for a new address answer `ServerError`, for every address. The other requests answer as always.
 - **You only hear of lost letters in the log.** `std.Log.Null`, as above, throws it away: provide a real `std.Log`, such as one from Blood's `log` package. The lines name no address and hold no link.
 
 The options are in `oath.mail.Options`:

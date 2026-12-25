@@ -17,17 +17,17 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 |---|---|---|
 | `InvalidCredentials` (401) | The address or the password is wrong. We never say which | Let them try again, and offer a reset |
 | `WeakPassword` (400) | It is shorter than 8 characters, or than your `shortest_password`, or longer than 128 | Ask for another. There are no other rules |
-| `InvalidToken` (400) | The link is used, older than 30 minutes, or not complete | Let them sign up or ask for a reset again |
+| `InvalidToken` (400) | The link is used, older than 30 minutes, or not complete. A link to a new address also when somebody else is signed in | Let them ask for a new one: sign up, reset or change the address again |
 | `RateLimited` (429) | Too many tries | Wait `retryAfterSeconds`. [How long](#how-long-people-wait) |
 | `FreshSignInRequired` (403) | They signed in more than 15 minutes ago | Ask for their password, sign in, and try the call again |
 | `SecondStepRequired` (403) | They have a second step and passed it more than 15 minutes ago | Ask for it, `POST /second-step/again`, and try the call again |
 | `InvalidAnswer` (401) | The answer to a second step is wrong or used | Let them try again. An open step takes 5 wrong answers |
 | `InvalidState` (400) | At `/second-step`: nothing is waiting. It took more than 5 minutes, had 5 wrong answers, was used, or the password changed | Let them sign in again |
 | `LastSignInMethod` (409) | They would have no way left to sign in | Let them add another one first |
-| `EmailTaken` (409) | The address already has an account | Send them to sign in. After a sign-in they can add GitHub |
+| `EmailTaken` (409) | The address already has an account | Send them to sign in. After a sign-in they can add GitHub. At `/new-email`, somebody took the address first: let them choose another |\n| `NoPassword` (409) | They asked for a new address and sign in with GitHub alone | Let them set a password with a reset link |
 | `SessionNotFound` (404) | That session has already ended | Load the list again |
 | `AccountNotFound` (404) | That way to sign in is not there | Load the list again |
-| `Unauthorized` (401) | Nobody is signed in | Show the sign-in form |
+| `Unauthorized` (401) | Nobody is signed in | Show the sign-in form. At `/new-email`, keep the token and confirm after the sign-in |
 | `NotAllowed` (403) | Your `oath.Hooks`, or a package, said no | You know why, so say it on your page |
 
 ## From passkeys
@@ -77,17 +77,21 @@ Blood 0.0.23 prints only the kind of error, such as `oath.ConfigError`, not whic
 |---|---|
 | `ConfigError.Origin` | Use `https://host`, or `http://localhost` with a port, and nothing after it. No slash at the end. The same for each in `also` |
 | `ConfigError.Schemes` | `also` mixes `https://` and `http://localhost` |
-| `ConfigError.Path` | `confirm_path`, `reset_path`, `error_path` and `second_step_path` have to start with one `/` |
+| `ConfigError.Path` | `confirm_path`, `reset_path`, `new_email_path`, `error_path` and `second_step_path` have to start with one `/` |
 | `ConfigError.Hash` | The password hash settings are out of range, or `hashes_at_once` is 0 |
 | `ConfigError.ShortestPassword` | `shortest_password` is below 8 or above 128 |
 | `http.RouteConflict` | A route or a route id of yours is one of ours, or two packages use the same one. Ours start at `0x4F41_0000` |
 
 ## How long people wait
 
+The first one after the free ones still goes through. The wait starts after it.
+
 | What | Free | Then |
 |---|---|---|
 | Passwords for one address | 5 tries | 1 second, doubled each time, up to 5 minutes. Forgotten after a quiet hour |
 | Letters to one address | 3 letters | 1 minute, doubled each time, up to an hour. Forgotten after a quiet day |
+| Letters for a new address | As for letters to one address | Counted for the user, and for the new mailbox together with sign-up |
+| Confirming a new address, for one user | 5 tries | As for passwords |
 | Requests from one client address | 60 at once | 1 each second. Needs [`client_header`](/guides/proxy/) |
 | Deleting one account | 5 tries | As for passwords |
 | Answers to a second step, for one user | 5 tries | As for passwords. Only someone with the password or their GitHub account can add to it |

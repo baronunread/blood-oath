@@ -12,9 +12,9 @@ const check = (what: string, ok: boolean) => {
   console.log(`ok  ${what}`)
 }
 /** The link in the newest letter with this subject. */
-const link = async (subject: string) => {
+const link = async (subject: string, to = email) => {
   for (let i = 0; i < 50; i++) {
-    const letter = (await Bun.file(process.env.LOG!).text()).split("--- to ").findLast((part) => part.startsWith(`${email}: ${subject}`))
+    const letter = (await Bun.file(process.env.LOG!).text()).split("--- to ").findLast((part) => part.startsWith(`${to}: ${subject}`))
     const found = letter?.match(/http\S+#token=\S+/)
     if (found) return found[0]
     await Bun.sleep(100)
@@ -114,6 +114,67 @@ try {
   check("another site's form is refused", (await evil.textContent("body"))!.includes("OriginNotAllowed"))
   await page.reload()
   await said(page, "Signed in.")
+
+  // Another address. Signed in, the link is used at once, and every other session ends.
+  const second = `second${email}`
+  await fill(page, "change-email", { email: second, password: "not my password" })
+  await said(page, "Wrong e-mail or password.")
+  await fill(page, "change-email", { email: second, password: "the third password" })
+  await said(page, "Check the new address for a link.")
+  const elsewhere = await (await browser.newContext()).newPage()
+  await elsewhere.goto(home)
+  await fill(elsewhere, "sign-in", { email, password: "the third password" })
+  await said(elsewhere, "Signed in.")
+  await page.goto(await link("Confirm your new address", second))
+  await said(page, "Your address was changed.")
+  check("the link and its page are gone from the address bar", page.url() === `${home}/`)
+  await page.waitForFunction((second) => document.getElementById("note")?.textContent?.startsWith(`Only ${second}`), second)
+  await elsewhere.reload()
+  await said(elsewhere, "Not signed in.")
+
+  // Not signed in where the link opens: sign in there first. Somebody else's sign-in doesn't use it.
+  const third = `third${email}`
+  await fill(page, "change-email", { email: third, password: "the third password" })
+  await said(page, "Check the new address for a link.")
+  const stranger = `eve${email}`
+  await fill(elsewhere, "sign-up", { name: "Eve", email: stranger, password: "correct horse" })
+  await said(elsewhere, "Check your e-mail for a link.")
+  await elsewhere.goto(await link("Confirm your address", stranger))
+  await fill(elsewhere, "confirm", { password: "correct horse" })
+  await said(elsewhere, "Welcome.")
+  await elsewhere.click("#sign-out")
+  await said(elsewhere, "Signed out.")
+  const opened = await (await browser.newContext()).newPage()
+  opened.on("pageerror", (error) => errors.push(String(error)))
+  let tries = 0
+  opened.on("request", (request) => { if (request.url().endsWith("/email/confirm")) tries++ })
+  await opened.goto(await link("Confirm your new address", third))
+  await opened.waitForSelector("#signed-out:not([hidden])")
+  check("it asks to sign in", (await opened.textContent("#why")) === "Sign in to use the new address.")
+  check("the token is gone from the address bar", !opened.url().includes("token"))
+  check("GitHub is not offered, as it would lose the link", await opened.locator("#github").isHidden())
+  await fill(opened, "sign-in", { email: stranger, password: "correct horse" })
+  await said(opened, "This link is wrong, used or expired.")
+  // Another tab makes the page read again who is signed in. That doesn't try the link again.
+  const read = opened.waitForResponse((reply) => reply.url().endsWith("/api/auth/session"))
+  await opened.evaluate(() => new BroadcastChannel("blood-oath").postMessage("changed"))
+  await read
+  await opened.waitForTimeout(500)
+  check("the link is tried once for each sign-in", tries === 1)
+  await opened.click("#sign-out")
+  await said(opened, "Signed out.")
+
+  // The session ends under the page. It asks to sign in again, and then uses the link.
+  await opened.route("**/api/auth/email/confirm", async (route) => {
+    await opened.context().clearCookies()
+    await route.fulfill({ status: 401, json: { _tag: "Unauthorized", message: "Not signed in" } })
+  }, { times: 1 })
+  await fill(opened, "sign-in", { email: second, password: "the third password" })
+  await said(opened, "Sign in first.")
+  await opened.waitForSelector("#signed-out:not([hidden])")
+  await fill(opened, "sign-in", { email: second, password: "the third password" })
+  await said(opened, "Your address was changed.")
+  await opened.waitForFunction((third) => document.getElementById("note")?.textContent?.startsWith(`Only ${third}`), third)
   check("no script errors", errors.length === 0)
   await features(browser)
   await passkeys(browser)

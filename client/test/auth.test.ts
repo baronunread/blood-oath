@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { Deferred, Effect, Fiber, Redacted, type Scope, Stream } from "effect"
 import { Auth, SignIn, State } from "../src/index.ts"
-import { code, current, email, make, passed, password, settle } from "./fake.ts"
+import { code, current, email, make, moved, newEmail, passed, password, settle } from "./fake.ts"
 
 type Fake = Effect.Success<typeof make>
 
@@ -305,4 +305,92 @@ check("a server from before the second step still signs people in", (fake, auth)
   yield* auth.signIn.email({ email, password })
   expect(yield* auth.state).toEqual(State.SignedIn({ current }))
   expect((yield* auth.sessions.list)[0]!.secondStepAt).toBeNull()
+}))
+
+const link = Redacted.make("good")
+
+check("asking for another address sends the password, and nothing changes yet", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  yield* auth.email.change({ email: newEmail, password })
+  expect(yield* auth.state).toEqual(State.SignedIn({ current }))
+  expect(fake.world.announced).toBe(1)
+  const sent = fake.world.requests.at(-1)!
+  expect(sent.path).toBe("/api/auth/email/change")
+  expect(sent.type).toContain("application/json")
+  expect(JSON.parse(sent.body)).toEqual({ email: newEmail, password: Redacted.value(password) })
+}))
+
+check("asking for another address fails with the error the server named", (fake, auth) => Effect.gen(function*() {
+  const ask = auth.email.change({ email: newEmail, password })
+  expect((yield* Effect.flip(ask))._tag).toBe("Unauthorized")
+  yield* auth.signIn.email({ email, password })
+  const wrong = yield* Effect.flip(auth.email.change({ email: newEmail, password: Redacted.make("wrong password") }))
+  expect(wrong._tag).toBe("InvalidCredentials")
+  for (const [refusal, name] of [["noPassword", "NoPassword"], ["notAllowed", "NotAllowed"], ["fresh", "FreshSignInRequired"], ["secondStep", "SecondStepRequired"]] as const) {
+    fake.world.emailRefusal = refusal
+    expect((yield* Effect.flip(ask))._tag).toBe(name)
+  }
+  fake.world.emailRefusal = "rateLimited"
+  const slow = yield* Effect.flip(ask)
+  expect(slow._tag === "RateLimited" && slow.retryAfterSeconds).toBe(30)
+  expect(yield* tag(auth)).toBe("SignedIn")
+}))
+
+check("confirming the new address updates who is signed in and tells the other tabs", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  expect(yield* auth.email.confirm({ token: link })).toEqual(moved)
+  expect(yield* auth.state).toEqual(State.SignedIn({ current: moved }))
+  expect(fake.world.announced).toBe(2)
+  const sent = fake.world.requests.at(-1)!
+  expect(sent.path).toBe("/api/auth/email/confirm")
+  expect(sent.type).toContain("application/json")
+  expect(JSON.parse(sent.body)).toEqual({ token: "good" })
+}))
+
+check("confirming the new address fails with the error the server named", (fake, auth) => Effect.gen(function*() {
+  expect((yield* Effect.flip(auth.email.confirm({ token: link })))._tag).toBe("Unauthorized")
+  yield* auth.signIn.email({ email, password })
+  expect((yield* Effect.flip(auth.email.confirm({ token: Redacted.make("bad") })))._tag).toBe("InvalidToken")
+  for (const [refusal, name] of [["taken", "EmailTaken"], ["notAllowed", "NotAllowed"]] as const) {
+    fake.world.emailRefusal = refusal
+    expect((yield* Effect.flip(auth.email.confirm({ token: link })))._tag).toBe(name)
+  }
+  expect(yield* auth.state).toEqual(State.SignedIn({ current }))
+  expect(fake.world.announced).toBe(1)
+}))
+
+check("a late answer from before the new address is ignored", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  const hold = yield* Deferred.make<void>()
+  fake.world.holdRead = hold
+  const slow = yield* Effect.forkChild(auth.refresh)
+  yield* settle
+  yield* auth.email.confirm({ token: link })
+  yield* Deferred.succeed(hold, undefined)
+  yield* Fiber.join(slow)
+  expect(yield* auth.state).toEqual(State.SignedIn({ current: moved }))
+}))
+
+check("interrupting a confirmation that reached the server asks what the session says now", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.holdAnswer = yield* Deferred.make<void>()
+  const fiber = yield* Effect.forkChild(auth.email.confirm({ token: link }))
+  yield* settle
+  yield* Fiber.interrupt(fiber)
+  yield* settle
+  expect(yield* auth.state).toEqual(State.SignedIn({ current: moved }))
+}))
+
+check("a confirmation waits for a sign-out on its way", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.holdAnswer = yield* Deferred.make<void>()
+  const confirming = yield* Effect.forkChild(auth.email.confirm({ token: link }))
+  yield* settle
+  const leaving = yield* Effect.forkChild(auth.signOut)
+  yield* settle
+  expect(fake.world.requests.at(-1)!.path).toBe("/api/auth/email/confirm")
+  yield* Deferred.succeed(fake.world.holdAnswer, undefined)
+  yield* Fiber.join(confirming)
+  yield* Fiber.join(leaving)
+  expect(yield* tag(auth)).toBe("SignedOut")
 }))

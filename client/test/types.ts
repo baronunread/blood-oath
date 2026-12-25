@@ -68,6 +68,17 @@ export const unlink: Same<
   Post | Risky | Errors.InvalidCredentials | Errors.AccountNotFound | Errors.LastSignInMethod
 > = true
 
+export const changeEmail: Same<
+  Effect.Error<ReturnType<Service["email"]["change"]>>,
+  Post | Risky | Errors.InvalidCredentials | Errors.NotAllowed | Errors.NoPassword
+> = true
+export const changeEmailValue: Same<Effect.Success<ReturnType<Service["email"]["change"]>>, void> = true
+export const confirmEmail: Same<
+  Effect.Error<ReturnType<Service["email"]["confirm"]>>,
+  Post | Errors.Unauthorized | Errors.InvalidToken | Errors.EmailTaken | Errors.NotAllowed
+> = true
+export const confirmEmailValue: Same<Effect.Success<ReturnType<Service["email"]["confirm"]>>, Current> = true
+
 type OrgsService = OrgsModule.Orgs["Service"]
 type KeysService = ApiKeysModule.ApiKeys["Service"]
 type DeviceService = DeviceModule.DeviceLogin["Service"]

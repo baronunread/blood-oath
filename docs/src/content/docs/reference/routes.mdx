@@ -23,6 +23,8 @@ All are under `/api/auth`. Change that with `oath.http.Options.path`.
 | `POST /password/forgot` | `email` | 204, and a letter |
 | `POST /password/reset` | `token`, `password` | 204. Ends every session |
 | `POST /password/change` (fresh) | `currentPassword`, `newPassword` | The user and session. Ends the others |
+| `POST /email/change` (fresh) | `email`, `password` | 204, and letters. Nothing changes yet |
+| `POST /email/confirm` | `token` | The user and session. Needs the same user signed in. Ends the others |
 | `GET /sessions` | | A list of sessions |
 | `POST /sessions/revoke` | `sessionId` | 204 |
 | `POST /sessions/revoke-others` | | How many were `revoked` |

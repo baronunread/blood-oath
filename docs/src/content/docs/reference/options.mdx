@@ -13,6 +13,7 @@ Goes into `oath.Auth.With(config)`. Only `origin` is required.
 | `also` | None | [More addresses](/guides/proxy/#more-than-one-address) of the app, written like `origin` |
 | `confirm_path` | `/confirm` | Your page for the link in the sign-up letter |
 | `reset_path` | `/reset` | Your page for the link in the reset letter |
+| `new_email_path` | `/new-email` | Your page for the link to a [new address](/guides/account/#change-the-address) |
 | `error_path` | `/` | Gets `?error=...` when GitHub sign-in fails |
 | `second_step_path` | `/second-step` | Your page where somebody back from GitHub gives their [second step](#oathsecondstep) |
 | `hash` | 19 MiB, 2 rounds | How hard a password is to guess from a stolen database (Argon2id). After you raise it, each password is hashed again when its owner signs in |
@@ -28,12 +29,14 @@ A service your app provides next to `oath.Auth.With`. `oath.Hooks.None` does not
 | `may_sign_up(who)` | At sign-up, and again when the account is made, also by GitHub. `who` has `email`, `name` and `how` | Yes |
 | `user_created(tx, user)` | In the transaction that makes the user | Yes, and no user is made |
 | `user_deleted(tx, user)` | In the transaction that deletes the user, before the user goes | Yes, and nothing is deleted |
+| `may_change_email(user, email)` | When somebody asks for another address, and again when it is confirmed. `user` still has the old one | Yes |
+| `email_changed(tx, user, old)` | In the transaction that changes the address, after it. `user` has the new one | Yes, and nothing changes |
 | `signed_in(current, how)` | After a sign-in | No |
 
 - A refusal reaches the person as `NotAllowed`.
-- At sign-up `may_sign_up` runs before the database is asked about the address, so a refusal says nothing about who has an account.
-- Make your own rows about a user in `user_created` and remove them in `user_deleted`, through `tx` only. Don't wait for anything outside the database there.
-- Refuse in `may_sign_up` what you can tell there. A refusal in the other two rolls back, which can be slow on a big SQLite file.
+- At sign-up `may_sign_up` runs before the database is asked about the address, so a refusal says nothing about who has an account. So does `may_change_email` when somebody asks for a new one.\n- If your app lets only some addresses sign up, check them in `may_change_email` too. Otherwise somebody signs up with one address and then moves to another.
+- Make your own rows about a user in `user_created` and remove them in `user_deleted`, through `tx` only. If they hold the address, change it in `email_changed`. Don't wait for anything outside the database there.
+- Refuse in `may_sign_up` and `may_change_email` what you can tell there. A refusal in a transaction rolls back, which can be slow on a big SQLite file.
 
 ## `oath.SecondStep`
 
@@ -50,7 +53,7 @@ With a second step:
 
 - `sign_in` answers `.SecondStep(open)` instead of `.Session(session)`, and so does the return from GitHub. There is no session yet. Keep `open.handle` in a short-lived cookie and give it to `finish_sign_in(handle, answer, browser, user_agent)`. The routes do this for you.
 - An open step lasts 5 minutes, takes 5 wrong answers and works once. A change or reset of the password ends it.
-- `delete_account`, `change_password`, `unlink` and `github_link` also need a second step from the last 15 minutes, and fail with `SecondStepRequired`. `pass_second_step(token, answer)` asks for it again.
+- `delete_account`, `change_password`, `change_email`, `unlink` and `github_link` also need a second step from the last 15 minutes, and fail with `SecondStepRequired`. `pass_second_step(token, answer)` asks for it again.
 - `signed_in_with_second_step(token)` asks the same before something risky of your own. `session.second_step_at` says when it was last passed.
 
 ## `oath.passkeys.Settings`
@@ -117,4 +120,4 @@ Goes into `oath.github.Live(config)`. It has `client_id` and `client_secret`. An
 
 ## `oath.Auth`
 
-The routes use this service, and so can your own code. The calls that mail a link also ask which of your addresses it should lead to: `sign_up(email, password, name, address)` and `forgot_password(email, browser, address)`. `sign_in` answers a session or an open [second step](#oathsecondstep). For example, `oath.Auth.current(token)` for something that isn't HTTP, `signed_in_recently(token)`, `signed_in_with_second_step(token)` or `signed_in_with_password(token, password)` before something risky, or `delete_account(token)` behind a route of your own. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).
+The routes use this service, and so can your own code. The calls that mail a link also ask which of your addresses it should lead to: `sign_up(email, password, name, address)`, `forgot_password(email, browser, address)` and `change_email(token, email, password, address)`. `sign_in` answers a session or an open [second step](#oathsecondstep). For example, `oath.Auth.current(token)` for something that isn't HTTP, `signed_in_recently(token)`, `signed_in_with_second_step(token)` or `signed_in_with_password(token, password)` before something risky, or `delete_account(token)` behind a route of your own. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).

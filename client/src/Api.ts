@@ -130,6 +130,21 @@ export class PasswordApi extends HttpApiGroup.make("password")
   )
 {}
 
+export class EmailApi extends HttpApiGroup.make("email")
+  .add(
+    HttpApiEndpoint.post("change", "/email/change", {
+      payload: Schema.Struct({ email: Schema.String, password: Secret }),
+      success: Done,
+      error: [...post, ...fresh, Errors.InvalidCredentials, Errors.NotAllowed, Errors.NoPassword],
+    }),
+    HttpApiEndpoint.post("confirm", "/email/confirm", {
+      payload: Schema.Struct({ token: Secret }),
+      success: Current,
+      error: [...post, Errors.Unauthorized, Errors.InvalidToken, Errors.EmailTaken, Errors.NotAllowed],
+    }),
+  )
+{}
+
 export class SessionsApi extends HttpApiGroup.make("sessions")
   .add(
     HttpApiEndpoint.get("current", "/session", { success: Current, error: [...signedIn] }),
@@ -180,6 +195,7 @@ export class OathApi extends HttpApi.make("blood-oath")
   .add(SignInApi)
   .add(SecondStepApi)
   .add(PasswordApi)
+  .add(EmailApi)
   .add(SessionsApi)
   .add(AccountsApi)
   .add(AccountApi)

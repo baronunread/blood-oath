@@ -2,8 +2,8 @@ import { Context, Data, Effect, Fiber, Layer, Schema, Scope, Semaphore, Stream, 
 import { FetchHttpClient, HttpClient, type HttpClientError, HttpClientRequest } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import {
-  type AccountApi, type AccountsApi, type Current, OathApi, type PasswordApi, type SecondStepApi, type SessionsApi,
-  type SignInApi, type SignUpApi,
+  type AccountApi, type AccountsApi, type Current, type EmailApi, OathApi, type PasswordApi, type SecondStepApi,
+  type SessionsApi, type SignInApi, type SignUpApi,
 } from "./Api.ts"
 import { Browser } from "./Browser.ts"
 import type { RequestFailed } from "./Errors.ts"
@@ -33,6 +33,7 @@ type Groups = {
   readonly signIn: typeof SignInApi["endpoints"]
   readonly secondStep: typeof SecondStepApi["endpoints"]
   readonly password: typeof PasswordApi["endpoints"]
+  readonly email: typeof EmailApi["endpoints"]
   readonly sessions: typeof SessionsApi["endpoints"]
   readonly accounts: typeof AccountsApi["endpoints"]
   readonly account: typeof AccountApi["endpoints"]
@@ -75,6 +76,12 @@ export class Auth extends Context.Service<Auth, {
     readonly reset: Method<Groups["password"]["reset"]>
     /** Ends every other session of the account. */
     readonly change: Method<Groups["password"]["change"]>
+  }
+  readonly email: {
+    /** Sends a link to the new address. It takes the password, and nothing changes yet. */
+    readonly change: Method<Groups["email"]["change"]>
+    /** Takes the token of that link, signed in as the same user. Ends every other session. */
+    readonly confirm: Method<Groups["email"]["confirm"]>
   }
   readonly sessions: {
     readonly list: Read<Groups["sessions"]["list"]>
@@ -212,6 +219,10 @@ export class Auth extends Context.Service<Auth, {
         forgot: (payload) => tidy(api.password.forgot({ payload })),
         reset: (payload) => change(api.password.reset({ payload }), signedOut),
         change: (payload) => change(api.password.change({ payload }), signedIn),
+      },
+      email: {
+        change: (payload) => tidy(api.email.change({ payload })),
+        confirm: (payload) => change(api.email.confirm({ payload }), signedIn),
       },
       sessions: {
         list: tidy(api.sessions.list({})),

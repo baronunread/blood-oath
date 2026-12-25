@@ -41,6 +41,9 @@ export class AccountNotFound extends Schema.TaggedError<AccountNotFound>()("Acco
 
 export class EmailTaken extends Schema.TaggedError<EmailTaken>()("EmailTaken", fields, { httpApiStatus: 409 }) {}
 
+/** The account signs in with GitHub alone. A reset link sets a password. */
+export class NoPassword extends Schema.TaggedError<NoPassword>()("NoPassword", fields, { httpApiStatus: 409 }) {}
+
 /** Removing this would leave the person with no way to sign in. */
 export class LastSignInMethod extends Schema.TaggedError<LastSignInMethod>()("LastSignInMethod", fields, { httpApiStatus: 409 }) {}
 

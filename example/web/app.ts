@@ -11,8 +11,10 @@ const explain = (error: Failure) => {
   switch (error._tag) {
     case "InvalidCredentials": return "Wrong e-mail or password."
     case "InvalidToken": return "This link is wrong, used or expired."
+    case "Unauthorized": return "Sign in first."
     case "WeakPassword": return "Use 8 to 128 characters."
     case "EmailTaken": return "This address already has an account."
+    case "NoPassword": return "Set a password first: sign out, then use the form for a forgotten one."
     case "GithubNotConfigured": return "GitHub sign-in is not set up here."
     case "GithubEmailUnverified": return "GitHub has no verified address for this account."
     case "GithubEmailMismatch": return "That GitHub account has a different e-mail address than yours here."
@@ -113,6 +115,9 @@ onSubmit("forgot", ({ text }) =>
 onSubmit("change", ({ secret }) =>
   Auth.use((auth) => auth.password.change({ currentPassword: secret("currentPassword"), newPassword: secret("newPassword") }))
     .pipe(Effect.as("Password changed. Your other sessions have ended.")))
+onSubmit("change-email", ({ text, secret }) =>
+  Auth.use((auth) => auth.email.change({ email: text("email"), password: secret("password") }))
+    .pipe(Effect.as("Check the new address for a link.")))
 at("sign-out").addEventListener("click", () => run(Auth.use((auth) => auth.signOut).pipe(Effect.as("Signed out."))))
 at("end-others").addEventListener("click", () =>
   run(Auth.use((auth) => auth.sessions.revokeOthers).pipe(
@@ -144,6 +149,20 @@ onSubmit("reset", ({ secret }) =>
   Auth.use((auth) => auth.password.reset({ token: token(), password: secret("password") })).pipe(
     Effect.tap(() => Effect.sync(spend)), Effect.as("Saved. Sign in with your new password.")))
 
+// The link to a new address needs a session of the same user. It is used at once when somebody is
+// signed in, and otherwise when they are. Each sign-in tries it once.
+let triedIn: string | undefined
+const takeNewAddress = (sessionId: string) => {
+  if (sessionId === triedIn) return
+  triedIn = sessionId
+  void run(Auth.use((auth) => auth.email.confirm({ token: token() }).pipe(
+    Effect.tap(() => Effect.sync(spend)),
+    Effect.as("Your address was changed."),
+    // The session ended under us. Read it again, so that the page asks for a sign-in.
+    Effect.tapError((error) => error._tag === "Unauthorized" ? Effect.ignore(auth.refresh) : Effect.void),
+  )))
+}
+
 const showSessions = () =>
   runtime.runPromise(Auth.use((auth) => Effect.all([auth.sessions.list, auth.state])).pipe(
     Effect.map(([sessions, state]) => {
@@ -168,6 +187,10 @@ const render = (state: State) => {
   latest = state
   features.show(state, (effect) => void runtime.runPromise(effect))
   const page = Option.isSome(link) && (location.pathname === "/confirm" || location.pathname === "/reset") ? location.pathname.slice(1) : ""
+  const moving = Option.isSome(link) && location.pathname === "/new-email"
+  // GitHub leaves the page, and the link would be lost.
+  at("github").hidden = moving
+  if (moving && state._tag === "SignedOut") at("why").textContent = "Sign in to use the new address."
   at("confirm").hidden = page !== "confirm"
   at("reset").hidden = page !== "reset"
   at("second-step").hidden = page !== "" || step === undefined
@@ -178,6 +201,7 @@ const render = (state: State) => {
   if (state._tag === "SignedOut" && at("said").textContent === "Loading") say("Not signed in.")
   if (state._tag !== "SignedIn") return
   if (at("said").textContent === "Loading") say("Signed in.")
+  if (moving) takeNewAddress(state.current.session.id)
   void fetch("/note").then((reply) => reply.text()).then((text) => { at("note").textContent = text })
   void showSessions()
 }

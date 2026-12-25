@@ -1,6 +1,6 @@
 ---
 title: Make a settings page
-description: Let people see their sessions, change their password, and add or remove GitHub.
+description: Let people see their sessions, change their password and address, and add or remove GitHub.
 ---
 import { Code } from "@astrojs/starlight/components"
 import { ts } from "../../../code.ts"
@@ -19,6 +19,52 @@ An ended session stops working at once. If it is the one of this page, the clien
 
 It needs a sign-in from the last 15 minutes. It ends all other sessions, and the owner gets a letter.
 
+## Change the address
+
+A reset link goes to the address, so changing it takes more than a session. It takes a sign-in from the last 15 minutes, the password, and a link that only the new mailbox gets. This needs a client newer than 0.0.1, which is not on npm yet.
+
+```ts
+const changeEmail = (email: string, password: string) =>
+  Auth.use((auth) => auth.email.change({ email, password: Redacted.make(password) })).pipe(
+    Effect.as("Check the new address for a link."),
+    Effect.catchTags({
+      InvalidCredentials: () => Effect.succeed("Wrong password."),
+      NoPassword: () => Effect.succeed("Set a password first, with a reset link."),
+      FreshSignInRequired: () => Effect.succeed("Sign in again first."),
+    }),
+  )
+```
+
+Nothing changes yet. The new address gets a link, and the old one gets a letter that says somebody asked. You get the same answer when the new address already has an account.
+
+The link opens your `/new-email` page. Take the token when the page loads, as for [`/confirm`](/guides/pages/#sign-up). Run `confirmEmail` once somebody is signed in:
+
+```ts
+const token = await runtime.runPromise(Browser.use((browser) => browser.takeLinkToken))
+
+const confirmEmail = Auth.use((auth) =>
+  auth.email.confirm({ token: Option.getOrElse(token, () => Redacted.make("")) })
+).pipe(
+  Effect.as("Your address was changed."),
+  Effect.catchTags({
+    Unauthorized: () => Effect.succeed("Sign in first."),
+    InvalidToken: () => Effect.succeed("This link is used, older than 30 minutes, or for another account."),
+    EmailTaken: () => Effect.succeed("Somebody else has that address now."),
+  }),
+)
+```
+
+- Only a session of the same user can finish. After `Unauthorized`, keep the token, let the person sign in on the same page, and run it again. [The example](https://github.com/baronunread/blood-oath/tree/main/example) does this.
+- Don't offer GitHub sign-in on that page. It leaves the page, and the token is lost.
+- All other sessions end. This one gets a new token.
+- Links on their way to the old address, such as a reset link, stop working.
+- The old address gets a last letter, and is free for somebody else.
+- Until then, a password change or reset stops the change.
+
+`NoPassword` means the account signs in with GitHub alone. A [reset link](/guides/pages/#forgot-the-password) sets a password.
+
+If your app lets only some addresses sign up, check them in `may_change_email` too. See [hooks](/reference/options/#oathhooks).
+
 ## Ways to sign in
 
 <Code code={ts("accounts")} lang="ts" />
@@ -31,7 +77,16 @@ It needs a sign-in from the last 15 minutes. It ends all other sessions, and the
 
 ## Delete the account
 
-Send `POST /api/auth/account/delete` with `{}`, as for [any change](/reference/routes/#rules-for-every-post). The client has no call for it yet. It needs a sign-in from the last 15 minutes, removes the user and their sessions, and sends a last letter. There is no way back.
+This needs a client newer than 0.0.1, which is not on npm yet.
+
+```ts
+const deleteAccount = Auth.use((auth) => auth.account.delete).pipe(
+  Effect.as("Your account is gone."),
+  Effect.catchTag("FreshSignInRequired", () => Effect.succeed("Sign in again first.")),
+)
+```
+
+It needs a sign-in from the last 15 minutes. It removes the user and their sessions, sends a last letter, and signs this tab and the other tabs out. There is no way back.
 
 ## When the sign-in is too old
 

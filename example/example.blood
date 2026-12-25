@@ -31,11 +31,13 @@ layer Pages(html: str, script: str): http.Exchange needs { oath.Auth, oath.keys.
         b.add(.Get, "/device", 7)?
         b.add(.Get, "/accept-invitation", 8)?
         b.add(.Get, "/api/hello", 9)?
+        // Where the link to a new address leads.
+        b.add(.Get, "/new-email", 10)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(match meta.route_id {
-            1 | 2 | 3 | 6 | 7 | 8 => http.Response.text(200, html.clone()).with_content_type("text/html; charset=utf-8")
+            1 | 2 | 3 | 6 | 7 | 8 | 10 => http.Response.text(200, html.clone()).with_content_type("text/html; charset=utf-8")
             4 => http.Response.text(200, script.clone()).with_content_type("text/javascript; charset=utf-8")
             5 => note(req)
             9 => hello(req)

@@ -16,6 +16,9 @@ export const current = new Current({
   }),
 })
 
+export const newEmail = "ada@new.example"
+export const moved = new Current({ user: new User({ ...current.user, email: newEmail }), session: current.session })
+
 export const code = Redacted.make("123456")
 export const passed = new Current({ user: current.user, session: new Session({ ...current.session, secondStepAt: at }) })
 
@@ -41,6 +44,10 @@ export const make = Effect.gen(function*() {
     old: false,
     /** The next account deletion fails with this error. */
     deleteRefusal: undefined as "fresh" | "secondStep" | "notAllowed" | "rateLimited" | undefined,
+    /** The next call about the address fails with this error. */
+    emailRefusal: undefined as "fresh" | "secondStep" | "notAllowed" | "noPassword" | "taken" | "rateLimited" | undefined,
+    /** The address was changed. */
+    moved: false,
   }
   const shown = yield* PubSub.unbounded<void>()
   const changed = yield* PubSub.unbounded<void>()
@@ -52,7 +59,12 @@ export const make = Effect.gen(function*() {
     Redacted.value(given) === Redacted.value(password)
       ? Effect.void
       : Effect.fail(new Errors.InvalidCredentials({ message: "no" }))
-  const session = () => world.passed ? passed : current
+  const session = () => world.moved ? moved : world.passed ? passed : current
+  const emailRefusal = () => {
+    const refusal = world.emailRefusal
+    world.emailRefusal = undefined
+    return refusal
+  }
   const answer = Effect.fnUntraced(function*(given: Redacted.Redacted<string>) {
     if (Redacted.value(given) !== Redacted.value(code)) {
       return yield* Effect.fail(new Errors.InvalidAnswer({ message: "wrong" }))
@@ -108,6 +120,31 @@ export const make = Effect.gen(function*() {
         forgot: () => Effect.fail(new Errors.RateLimited({ message: "slow down", retryAfterSeconds: 30 })),
         reset: () => Effect.sync(() => { world.signedIn = false }),
         change: ({ payload }) => need.pipe(Effect.andThen(check(payload.currentPassword)), Effect.as(current)),
+      }))),
+    HttpApiBuilder.group(OathApi, "email", (h) =>
+      Effect.succeed(h.handleAll({
+        change: Effect.fnUntraced(function*({ payload }) {
+          yield* need
+          yield* check(payload.password)
+          const refusal = emailRefusal()
+          if (refusal === "fresh") return yield* Effect.fail(new Errors.FreshSignInRequired({ message: "sign in again" }))
+          if (refusal === "secondStep") return yield* Effect.fail(new Errors.SecondStepRequired({ message: "answer again" }))
+          if (refusal === "notAllowed") return yield* Effect.fail(new Errors.NotAllowed({ message: "refused" }))
+          if (refusal === "noPassword") return yield* Effect.fail(new Errors.NoPassword({ message: "set one first" }))
+          if (refusal === "rateLimited") return yield* Effect.fail(new Errors.RateLimited({ message: "slow down", retryAfterSeconds: 30 }))
+        }),
+        confirm: Effect.fnUntraced(function*({ payload }) {
+          yield* need
+          if (Redacted.value(payload.token) !== "good") {
+            return yield* Effect.fail(new Errors.InvalidToken({ message: "used" }))
+          }
+          const refusal = emailRefusal()
+          if (refusal === "taken") return yield* Effect.fail(new Errors.EmailTaken({ message: "taken" }))
+          if (refusal === "notAllowed") return yield* Effect.fail(new Errors.NotAllowed({ message: "refused" }))
+          world.moved = true
+          if (world.holdAnswer) yield* Deferred.await(world.holdAnswer)
+          return moved
+        }),
       }))),
     HttpApiBuilder.group(OathApi, "sessions", (h) =>
       Effect.succeed(h.handleAll({

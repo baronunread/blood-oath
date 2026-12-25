@@ -21,7 +21,7 @@ Something else then reads the table, sends each letter and deletes its row: a sm
 
 - **Delete the row** once the letter is sent. It has a link that works for 30 minutes, and the only copy of it: in Blood Oath's own tables there is just a hash.
 - **Never log `mail.text()`**, for the same reason.
-- If `send` fails, sign-up answers `ServerError`. The other letters are dropped without telling the person, so log it yourself.
+- If `send` fails, sign-up and asking for a new address answer `ServerError`. The other letters are dropped without telling the person, so log it yourself.
 
 ## The letters
 
@@ -31,6 +31,10 @@ Something else then reads the table, sends each letter and deletes its row: a sm
 | `AlreadyRegistered` | Somebody signed up with an address that has an account |
 | `ResetPassword` | Somebody forgot their password. Has a link |
 | `PasswordChanged` | After a change or a reset |
+| `ConfirmEmail` | To the new address, when somebody asks for one. Has a link |
+| `EmailInUse` | Instead of `ConfirmEmail`, when the new address has an account |
+| `EmailChanging` | To the old address, when a new one is asked for |
+| `EmailChanged` | To the old address, after the change |
 | `RecoveryCodeUsed` | A recovery code was the second step |
 | `WrongCodes` | Somebody gave the right password, and then ten wrong codes |
 | `SignInAdded`, `SignInRemoved` | GitHub or a password was added or removed |
