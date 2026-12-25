@@ -272,7 +272,8 @@ pub service Orgs {
     fn mine(token: str) -> Vec<Membership> fails { oath.Error, sql.Error }
     /// With a session token. Needs [[RENAME]]. The URL name stays.
     fn rename(token: str, organization: str, name: str) -> Organization fails { oath.Error, Error, sql.Error }
-    /// With a session token. Needs [[DELETE]] and a sign-in from the last 15 minutes.
+    /// With a session token. Needs [[DELETE]] and a sign-in from the last 15 minutes, and a second
+    /// step as recent from whoever has one.
     fn delete(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error }
 
     /// With a session token. For members, who see each other's addresses.

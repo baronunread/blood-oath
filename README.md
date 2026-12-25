@@ -15,6 +15,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - Deleting an account, with a last letter.
 - A second step after the password or GitHub, for a package to build on. Two-factor itself is not done yet.
 - A letter to the owner when their password or a way to sign in changes.
+- Organizations, with roles and permissions of your own, and invitations. [How to add them](https://oath.bloodpkgs.org/guides/organizations/).
 - Hooks for your app when an account is made, used or deleted, and it can refuse.
 - SQLite and PostgreSQL, next to your own tables.
 - An [Effect client](client/README.md) for the browser.
@@ -26,6 +27,8 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.github` | The three requests to GitHub | Network |
 | `oath.mail` | Sends letters from a queue in memory, and tries again | Clock, random numbers, threads |
 | `oath.mail.cloudflare` | The request to Cloudflare Email Sending | Network |
+| `oath.orgs` | Organizations: members, roles, invitations | Clock, random numbers |
+| `oath.orgs.http` | Their routes | What the server needs |
 | `client` | The browser client, `blood-oath` on npm | |
 | `example` | A whole small app | |
 | `checks` | Tests against both databases and over HTTP | |

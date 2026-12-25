@@ -240,6 +240,7 @@ pub layer Orgs.With(settings: Settings): Orgs
 
     fn delete(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error } {
         let me = oath.Auth.signed_in_recently(token)?
+        let _ = oath.Auth.signed_in_with_second_step(token)?
         let found = permitted(rules, me.user.id, organization, DELETE)?
         // `deleted` may refuse, which takes a rollback.
         oath.limits.count(CHANGE_LIMIT, "orgs delete", me.user.id, now_ms())?

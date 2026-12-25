@@ -1,0 +1,190 @@
+/// Organizations over HTTP: the routes of `oath.orgs`. Each one reads the body or query, makes one
+/// call of [[oath.orgs.Orgs]] and writes its answer.
+namespace oath.orgs.http
+
+priv const ID_LIST: u32 = 0x4F42_0001
+priv const ID_GET: u32 = 0x4F42_0002
+priv const ID_ACCESS: u32 = 0x4F42_0003
+priv const ID_ACTIVE: u32 = 0x4F42_0004
+priv const ID_SET_ACTIVE: u32 = 0x4F42_0005
+priv const ID_CREATE: u32 = 0x4F42_0006
+priv const ID_UPDATE: u32 = 0x4F42_0007
+priv const ID_DELETE: u32 = 0x4F42_0008
+priv const ID_LEAVE: u32 = 0x4F42_0009
+priv const ID_MEMBERS: u32 = 0x4F42_000A
+priv const ID_CHANGE_ROLE: u32 = 0x4F42_000B
+priv const ID_REMOVE: u32 = 0x4F42_000C
+priv const ID_INVITATIONS: u32 = 0x4F42_000D
+priv const ID_INVITE: u32 = 0x4F42_000E
+priv const ID_CANCEL: u32 = 0x4F42_000F
+priv const ID_RECEIVED: u32 = 0x4F42_0010
+priv const ID_INVITATION: u32 = 0x4F42_0011
+priv const ID_ACCEPT: u32 = 0x4F42_0012
+priv const ID_REJECT: u32 = 0x4F42_0013
+
+@derive(std.Json)
+priv struct NewOrganization { name: str, slug: str }
+
+@derive(std.Json)
+priv struct OrganizationName { organization: str, name: str }
+
+@derive(std.Json)
+priv struct OrganizationId { organization: str }
+
+@derive(std.Json)
+priv struct ActiveChoice { organization: Option<str> }
+
+@derive(std.Json)
+priv struct MemberRole { organization: str, user: str, role: str }
+
+@derive(std.Json)
+priv struct MemberId { organization: str, user: str }
+
+@derive(std.Json)
+priv struct NewInvitation { organization: str, email: str, role: str }
+
+@derive(std.Json)
+priv struct InvitationInOrganization { organization: str, invitation: str }
+
+@derive(std.Json)
+priv struct InvitationId { invitation: str }
+
+/// What the rules refused, as the client reads it. No answer says who has an account or repeats
+/// something the caller sent.
+priv fn refusal(why: oath.orgs.Error) -> oath.http.Refusal {
+    match why {
+        oath.orgs.Error.OrganizationNotFound => oath.http.Refusal { status: 404, tag: "OrganizationNotFound", message: "No such organization" },
+        oath.orgs.Error.MemberNotFound => oath.http.Refusal { status: 404, tag: "MemberNotFound", message: "No such member" },
+        oath.orgs.Error.InvitationNotFound => oath.http.Refusal { status: 404, tag: "InvitationNotFound", message: "No such invitation" },
+        oath.orgs.Error.SlugTaken => oath.http.Refusal { status: 409, tag: "SlugTaken", message: "That URL name is taken" },
+        oath.orgs.Error.LastOwner => oath.http.Refusal { status: 409, tag: "LastOwner", message: "An organization needs an owner" },
+        oath.orgs.Error.AlreadyMember => oath.http.Refusal { status: 409, tag: "AlreadyMember", message: "That address is already a member" },
+        oath.orgs.Error.TooManyOrganizations => oath.http.Refusal { status: 409, tag: "TooManyOrganizations", message: "Too many organizations" },
+        oath.orgs.Error.TooManyMembers => oath.http.Refusal { status: 409, tag: "TooManyMembers", message: "Too many members" },
+        oath.orgs.Error.TooManyInvitations => oath.http.Refusal { status: 409, tag: "TooManyInvitations", message: "Too many invitations" },
+    }
+}
+
+/// One required query parameter.
+priv fn asked(req: http.Request, name: str) -> str fails { oath.Error } {
+    let .Some(value) = oath.http.query(req, name) else { fail oath.Error.InvalidRequest }
+    value
+}
+
+pub layer Routes: oath.http.Routes needs { oath.http.Routes, oath.orgs.Orgs, oath.Auth } {
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.get("/org/list", ID_LIST))
+        all.push(oath.http.Route.get("/org", ID_GET))
+        all.push(oath.http.Route.get("/org/access", ID_ACCESS))
+        all.push(oath.http.Route.get("/org/active", ID_ACTIVE))
+        all.push(oath.http.Route.post("/org/active", ID_SET_ACTIVE))
+        all.push(oath.http.Route.post("/org/create", ID_CREATE))
+        all.push(oath.http.Route.post("/org/update", ID_UPDATE))
+        all.push(oath.http.Route.post("/org/delete", ID_DELETE))
+        all.push(oath.http.Route.post("/org/leave", ID_LEAVE))
+        all.push(oath.http.Route.get("/org/members", ID_MEMBERS))
+        all.push(oath.http.Route.post("/org/members/role", ID_CHANGE_ROLE))
+        all.push(oath.http.Route.post("/org/members/remove", ID_REMOVE))
+        all.push(oath.http.Route.get("/org/invitations", ID_INVITATIONS))
+        all.push(oath.http.Route.post("/org/invitations/create", ID_INVITE))
+        all.push(oath.http.Route.post("/org/invitations/cancel", ID_CANCEL))
+        all.push(oath.http.Route.get("/org/invitations/received", ID_RECEIVED))
+        all.push(oath.http.Route.get("/org/invitation", ID_INVITATION))
+        all.push(oath.http.Route.post("/org/invitations/accept", ID_ACCEPT))
+        all.push(oath.http.Route.post("/org/invitations/reject", ID_REJECT))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        try {
+            let token = oath.http.session_token(req)
+            match id {
+                ID_LIST => http.Response.json(200, oath.orgs.Orgs.mine(token)?),
+                ID_GET => {
+                    let id = oath.http.query(req, "id")
+                    let slug = oath.http.query(req, "slug")
+                    match (id, slug) {
+                        (.Some(found), .None) => http.Response.json(200, oath.orgs.Orgs.get(token, found)?),
+                        (.None, .Some(found)) => http.Response.json(200, oath.orgs.Orgs.by_slug(token, found)?),
+                        _ => { fail oath.Error.InvalidRequest }
+                    }
+                }
+                ID_ACCESS => http.Response.json(200, oath.orgs.Orgs.access(token, asked(req, "organization")?)?),
+                ID_ACTIVE => http.Response.json(200, oath.orgs.Orgs.active(token)?),
+                ID_SET_ACTIVE => {
+                    let body = oath.http.body<ActiveChoice>(req)?
+                    match body.organization {
+                        .Some(organization) => http.Response.json(200, oath.orgs.Orgs.set_active(token, organization)?),
+                        .None => {
+                            oath.orgs.Orgs.clear_active(token)?
+                            http.Response.no_content()
+                        }
+                    }
+                }
+                ID_CREATE => {
+                    let body = oath.http.body<NewOrganization>(req)?
+                    http.Response.json(200, oath.orgs.Orgs.create(token, body.name, body.slug)?)
+                }
+                ID_UPDATE => {
+                    let body = oath.http.body<OrganizationName>(req)?
+                    http.Response.json(200, oath.orgs.Orgs.rename(token, body.organization, body.name)?)
+                }
+                ID_DELETE => {
+                    let body = oath.http.body<OrganizationId>(req)?
+                    oath.orgs.Orgs.delete(token, body.organization)?
+                    http.Response.no_content()
+                }
+                ID_LEAVE => {
+                    let body = oath.http.body<OrganizationId>(req)?
+                    oath.orgs.Orgs.leave(token, body.organization)?
+                    http.Response.no_content()
+                }
+                ID_MEMBERS => http.Response.json(200, oath.orgs.Orgs.members(token, asked(req, "organization")?)?),
+                ID_CHANGE_ROLE => {
+                    let body = oath.http.body<MemberRole>(req)?
+                    oath.orgs.Orgs.change_role(token, body.organization, body.user, body.role)?
+                    http.Response.no_content()
+                }
+                ID_REMOVE => {
+                    let body = oath.http.body<MemberId>(req)?
+                    oath.orgs.Orgs.remove(token, body.organization, body.user)?
+                    http.Response.no_content()
+                }
+                ID_INVITATIONS => http.Response.json(200, oath.orgs.Orgs.invitations(token, asked(req, "organization")?)?),
+                ID_INVITE => {
+                    let body = oath.http.body<NewInvitation>(req)?
+                    http.Response.json(200, oath.orgs.Orgs.invite(token, body.organization, body.email, body.role)?)
+                }
+                ID_CANCEL => {
+                    let body = oath.http.body<InvitationInOrganization>(req)?
+                    oath.orgs.Orgs.cancel_invitation(token, body.organization, body.invitation)?
+                    http.Response.no_content()
+                }
+                ID_RECEIVED => http.Response.json(200, oath.orgs.Orgs.received(token)?),
+                ID_INVITATION => http.Response.json(200, oath.orgs.Orgs.invitation(token, asked(req, "id")?)?),
+                ID_ACCEPT => {
+                    let body = oath.http.body<InvitationId>(req)?
+                    http.Response.json(200, oath.orgs.Orgs.accept(token, body.invitation)?)
+                }
+                ID_REJECT => {
+                    let body = oath.http.body<InvitationId>(req)?
+                    oath.orgs.Orgs.reject(token, body.invitation)?
+                    http.Response.no_content()
+                }
+                _ => oath.http.Routes.answer(id, req)?
+            }
+        } catch {
+            oath.orgs.Error.OrganizationNotFound => fail refusal(oath.orgs.Error.OrganizationNotFound),
+            oath.orgs.Error.MemberNotFound => fail refusal(oath.orgs.Error.MemberNotFound),
+            oath.orgs.Error.InvitationNotFound => fail refusal(oath.orgs.Error.InvitationNotFound),
+            oath.orgs.Error.SlugTaken => fail refusal(oath.orgs.Error.SlugTaken),
+            oath.orgs.Error.LastOwner => fail refusal(oath.orgs.Error.LastOwner),
+            oath.orgs.Error.AlreadyMember => fail refusal(oath.orgs.Error.AlreadyMember),
+            oath.orgs.Error.TooManyOrganizations => fail refusal(oath.orgs.Error.TooManyOrganizations),
+            oath.orgs.Error.TooManyMembers => fail refusal(oath.orgs.Error.TooManyMembers),
+            oath.orgs.Error.TooManyInvitations => fail refusal(oath.orgs.Error.TooManyInvitations),
+            _ => ?
+        }
+    }
+}

@@ -1,0 +1,79 @@
+namespace guide
+
+const ORG_HOME: str = "https://app.example.com"
+const ORG_JSON: str = "application/json"
+
+layer OrgTestPages: http.Exchange needs { oath.Auth, oath.orgs.Orgs, sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/projects/save", 1)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1 { return .Reply(org_save_project(req)) }
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+fn org_ask(move r: http.TestReq, cookie: str = "", origin: str = ORG_HOME) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(r.header("Content-Type", ORG_JSON).header("Origin", origin).header("Cookie", cookie))
+}
+
+fn org_text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+fn org_field(r: http.TestRes, name: str) -> str {
+    try { std.json.Cursor.new(r.body).field(name)?.as_str()? } catch { _ => "" }
+}
+
+fn org_register(email: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    let _ = oath.Auth.sign_up(email, "correct horse", .Some("Ada"), ORG_HOME)?
+    let body = sql"SELECT body FROM letters WHERE recipient = $email ORDER BY rowid DESC LIMIT 1".scalar<str>()?
+    let at = (body.find("#token=") ?? 0) + 7
+    let token = body[at..at + oath.token.CHARS].clone()
+    let made = oath.Auth.confirm(token, "correct horse", .Some("Firefox"))?
+    made.token.expose().to_owned()
+}
+
+test "organizations: migrate, invite, accept, active, permission and account deletion" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        org_migrate()?
+        provide { Queue, oath.Github.None, OrgHooks, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: ORG_HOME }), oath.orgs.Orgs.With(org_settings()), std.Log.Null } {
+            provide { OrgTestPages, oath.http.Routes.None, oath.orgs.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                let ada = "__Host-blood_oath_session=${org_register("ada@example.com")?}"
+                let bob = "__Host-blood_oath_session=${org_register("bob@example.com")?}"
+
+                // Creating an organization does not make it active.
+                let made = org_ask(http.TestReq.post("/api/auth/org/create").body_text("{\"name\":\"Acme\",\"slug\":\"acme\"}"), ada)
+                assert made.status == 200
+                let acme = org_field(made, "id")
+                assert org_text(org_ask(http.TestReq.get("/api/auth/org/active"), ada)) == "null"
+
+                // Inviting uses the mailer and points at the page in the settings.
+                let sent = org_ask(http.TestReq.post("/api/auth/org/invitations/create").body_text("{\"organization\":\"$acme\",\"email\":\"bob@example.com\",\"role\":\"member\"}"), ada)
+                assert sent.status == 200
+                let invitation = org_field(sent, "id")
+                let letter = sql"SELECT body FROM letters WHERE recipient = 'bob@example.com' ORDER BY rowid DESC LIMIT 1".scalar<str>()?
+                assert letter.contains("${ORG_HOME}/accept-invitation#id=$invitation")
+
+                // Accepting does not make it active either.
+                assert org_text(org_ask(http.TestReq.get("/api/auth/org/invitations/received"), bob)).contains(invitation)
+                let accepted = org_ask(http.TestReq.post("/api/auth/org/invitations/accept").body_text("{\"invitation\":\"$invitation\"}"), bob)
+                assert accepted.status == 200
+                assert org_text(org_ask(http.TestReq.get("/api/auth/org/active"), bob)) == "null"
+                let chosen = org_ask(http.TestReq.post("/api/auth/org/active").body_text("{\"organization\":\"$acme\"}"), bob)
+                assert chosen.status == 200
+                assert org_text(org_ask(http.TestReq.get("/api/auth/org/active"), bob)).contains(acme)
+
+                // The member may read projects, not create them. The owner has project:create.
+                let body = "{\"organization\":\"$acme\",\"name\":\"First\"}"
+                assert org_ask(http.TestReq.post("/projects/save").body_text(body), bob).status == 403
+                assert org_ask(http.TestReq.post("/projects/save").body_text(body), ada).status == 204
+                assert sql"SELECT count(*) FROM app_projects".scalar<i64>()? == 1
+
+                // The app's `user_deleted` hook refuses while ada is the only owner and bob is there.
+                assert org_ask(http.TestReq.post("/api/auth/account/delete").body_text("{}"), ada).status == 403
+                assert org_ask(http.TestReq.post("/api/auth/account/delete").body_text("{}"), bob).status == 204
+                let members = org_ask(http.TestReq.get("/api/auth/org/members?organization=$acme"), ada)
+                assert members.status == 200 && org_text(members).contains("ada@example.com") && !org_text(members).contains("bob@example.com")
+            } }
+        }
+    }
+}

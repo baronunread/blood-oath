@@ -1,0 +1,86 @@
+/// The guide's organizations code. It is part of the `guide` package so that `blood test` compiles
+/// and runs it.
+namespace guide
+
+// #region tables
+fn org_tables() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "projects", up: "CREATE TABLE app_projects(organization_id TEXT NOT NULL REFERENCES oath_orgs(id) ON DELETE CASCADE, name TEXT NOT NULL, PRIMARY KEY(organization_id, name))" },
+        sql.Migration { version: 2, name: "letters", up: "CREATE TABLE letters(id TEXT PRIMARY KEY, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL)" },
+    ]
+}
+// #endregion
+
+// #region settings
+fn org_settings() -> oath.orgs.Settings {
+    oath.orgs.Settings {
+        roles: [
+            oath.orgs.Role {
+                name: "owner"
+                may: [
+                    oath.orgs.RENAME.clone(),
+                    oath.orgs.DELETE.clone(),
+                    oath.orgs.CHANGE_ROLE.clone(),
+                    oath.orgs.REMOVE.clone(),
+                    oath.orgs.INVITE.clone(),
+                    oath.orgs.CANCEL.clone(),
+                    "project:create",
+                    "project:read",
+                ]
+            },
+            oath.orgs.Role { name: "member", may: ["project:read"] },
+        ]
+        invitation_path: "/accept-invitation"
+    }
+}
+// #endregion
+
+// #region migrate
+fn org_migrate() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = oath.migrate()?
+    let _ = oath.orgs.migrate()?
+    let _ = sql.migrate(org_tables())?
+}
+// #endregion
+
+// #region hooks
+/// Your own `oath.Hooks` keeps the organizations of a deleted account in order.
+layer OrgHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks } {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        oath.orgs.user_deleted(mut tx, user, org_settings())?
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) {}
+}
+// #endregion
+
+// #region project
+@derive(std.Json)
+struct OrgNewProject { organization: str, name: str }
+
+/// Your own handler checks the organization permission before it writes an app row.
+fn org_save_project(req: http.Request) -> http.Response needs { oath.Auth, oath.orgs.Orgs, sql.Db } {
+    if !oath.http.from_our_pages(req) { return http.Response.status(403) }
+    let new = try { std.json.decode_bytes<OrgNewProject>(req.body_bytes())? } catch { _ => return http.Response.status(400) }
+    try {
+        let .Some(now) = oath.http.session(req)? else { return http.Response.status(401) }
+        if !oath.orgs.Orgs.may(now.user.id, new.organization, "project:create")? { return http.Response.status(403) }
+        let _ = sql"INSERT INTO app_projects(organization_id, name) VALUES(${new.organization}, ${new.name})".exec()?
+        http.Response.no_content()
+    } catch { _ => http.Response.status(500) }
+}
+// #endregion
+
+// #region layers
+/// Inside `main`, which has opened the database, migrated it and provided the host. The mailer
+/// and hooks come first, then `oath.Auth`, `oath.orgs`, the route layers, and the app's own pages.
+fn serve_with_orgs(config: oath.Config) -> ()
+    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.orgs.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    provide { Queue, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), OrgHooks, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.orgs.Orgs.With(org_settings()), Pages, oath.http.Routes.None, oath.orgs.http.Routes } {
+        oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+    }
+}
+// #endregion

@@ -1,0 +1,30 @@
+/// Deleting an organization needs a recent sign-in and, for a user who has one, a recent second step.
+namespace oath.orgs
+
+test "SQLite: deleting an organization needs the second step" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        checks.step_tables()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+            checks.forward(1_000)
+            let ada = person("ada@example.com")?
+            let acme = Orgs.create(ada.token, "Acme", "acme")?
+            let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES(${ada.id}, 'code', '123456')".exec()?
+
+            // A recent sign-in, and a second step she has not passed.
+            assert said(.Delete { token: ada.token.clone(), organization: acme.id.clone() }) == "SecondStepRequired"
+            assert Orgs.mine(ada.token)?.len() == 1 && role_of(ada, acme.id)? == "owner"
+
+            // After she passes it, deleting works.
+            let _ = oath.Auth.pass_second_step(ada.token, oath.Answer { kind: .Code, text: "123456".clone() })?
+            assert said(.Delete { token: ada.token.clone(), organization: acme.id.clone() }) == "ok"
+            assert Orgs.mine(ada.token)?.is_empty()
+
+            // The recent sign-in is still asked for first.
+            let beta = Orgs.create(ada.token, "Beta", "beta")?
+            checks.forward(16)
+            assert said(.Delete { token: ada.token.clone(), organization: beta.id.clone() }) == "FreshSignInRequired"
+            assert role_of(ada, beta.id)? == "owner"
+        }
+    }
+}

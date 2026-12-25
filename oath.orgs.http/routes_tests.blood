@@ -1,0 +1,451 @@
+/// The routes of `oath.orgs` through Blood's own HTTP parser and writer, without a socket.
+namespace oath.orgs.http
+
+const JSON: str = "application/json"
+const MISSING: str = "nobody"
+
+layer Pages: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+fn post(path: str, body: str, cookie: str = "", origin: str = checks.HOME, kind: str = JSON) -> http.TestReq {
+    let r = http.TestReq.post("/api/auth$path").body_text(body)
+    if kind != "" { r = r.header("Content-Type", kind) }
+    if origin != "" { r = r.header("Origin", origin) }
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+fn get(path: str, cookie: str = "") -> http.TestReq {
+    let r = http.TestReq.get("/api/auth$path")
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+/// `status _tag`, or only the status when there is no error body.
+fn said(r: http.TestRes) -> str {
+    let tag = try { std.json.Cursor.new(r.body).opt_str("_tag")? ?? "" } catch { _ => "" }
+    if tag == "" { "${r.status}" } else { "${r.status} $tag" }
+}
+
+fn text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+fn field_text(r: http.TestRes, name: str) -> str {
+    try { std.json.Cursor.new(r.body).field(name)?.as_str()? } catch { _ => "" }
+}
+
+fn nested_text(r: http.TestRes, outer: str, inner: str) -> str {
+    try { std.json.Cursor.new(r.body).field(outer)?.field(inner)?.as_str()? } catch { _ => "" }
+}
+
+fn field_u64(r: http.TestRes, name: str) -> u64 {
+    try { std.json.Cursor.new(r.body).field(name)?.as_u64()? } catch { _ => 0 }
+}
+
+fn cookie(token: str) -> str { "__Host-blood_oath_session=$token" }
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    checks.fresh_tables()?
+    let _ = oath.orgs.migrate()?
+}
+
+fn narrow() -> oath.orgs.Settings {
+    oath.orgs.Settings { owned: 2, joined: 3, members: 2, invitations: 2 }
+}
+
+/// Every route once, with the answers and shapes the contract names.
+fn every_route() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let bob = checks.account("bob@example.com")?
+    let carol = checks.account("carol@example.com")?
+    let ada_cookie = cookie(checks.key(ada))
+    let bob_cookie = cookie(checks.key(bob))
+    let carol_cookie = cookie(checks.key(carol))
+    let ada_id = ada.current.user.id.clone()
+    let bob_id = bob.current.user.id.clone()
+    let carol_id = carol.current.user.id.clone()
+
+    // Create. Unknown fields are ignored, the name is tidied, and the caller owns it.
+    assert text(http.call_exchange(get("/org/list", ada_cookie))) == "[]"
+    let made = http.call_exchange(post("/org/create", "{\"name\":\"  Acme Works \",\"slug\":\"acme\",\"extra\":1}", ada_cookie))
+    assert said(made) == "200" && made.header("Cache-Control") == .Some("no-store")
+    let acme_id = field_text(made, "id")
+    assert acme_id != "" && field_text(made, "slug") == "acme" && field_text(made, "name") == "Acme Works"
+    assert field_u64(made, "createdAt") > 0 && field_u64(made, "createdAt") == field_u64(made, "updatedAt")
+
+    // Mine. Membership has the organization and the role.
+    let mine = http.call_exchange(get("/org/list", ada_cookie))
+    assert said(mine) == "200" && text(mine).contains(acme_id) && text(mine).contains("\"role\":\"owner\"")
+
+    // By id and by slug.
+    let by_id = http.call_exchange(get("/org?id=$acme_id", ada_cookie))
+    assert said(by_id) == "200" && field_text(by_id, "id") == acme_id && field_text(by_id, "slug") == "acme"
+    let by_slug = http.call_exchange(get("/org?slug=acme", ada_cookie))
+    assert said(by_slug) == "200" && field_text(by_slug, "id") == acme_id
+
+    // Access.
+    let access = http.call_exchange(get("/org/access?organization=$acme_id", ada_cookie))
+    assert said(access) == "200" && text(access) == "{\"role\":\"owner\",\"may\":[\"organization:update\",\"organization:delete\",\"member:update\",\"member:remove\",\"invitation:create\",\"invitation:cancel\"]}"
+
+    // The active organization of this session, set and cleared.
+    assert text(http.call_exchange(get("/org/active", ada_cookie))) == "null"
+    let chosen = http.call_exchange(post("/org/active", "{\"organization\":\"$acme_id\"}", ada_cookie))
+    assert said(chosen) == "200" && nested_text(chosen, "organization", "id") == acme_id && field_text(chosen, "role") == "owner"
+    let active = http.call_exchange(get("/org/active", ada_cookie))
+    assert said(active) == "200" && nested_text(active, "organization", "id") == acme_id
+    let cleared = http.call_exchange(post("/org/active", "{\"organization\":null}", ada_cookie))
+    assert said(cleared) == "204" && cleared.body.is_empty() && cleared.header("Cache-Control") == .Some("no-store")
+    assert text(http.call_exchange(get("/org/active", ada_cookie))) == "null"
+    let omitted = http.call_exchange(post("/org/active", "{}", ada_cookie))
+    assert said(omitted) == "204" && omitted.body.is_empty()
+
+    // Rename. The slug stays.
+    let renamed = http.call_exchange(post("/org/update", "{\"organization\":\"$acme_id\",\"name\":\"Acme Two\"}", ada_cookie))
+    assert said(renamed) == "200" && field_text(renamed, "name") == "Acme Two" && field_text(renamed, "slug") == "acme"
+
+    // Invite, list open invitations, read one's own, and accept.
+    let sent = http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\" Bob@Example.COM \",\"role\":\"admin\"}", ada_cookie))
+    assert said(sent) == "200" && sent.header("Cache-Control") == .Some("no-store")
+    let invitation_id = field_text(sent, "id")
+    assert invitation_id != "" && field_text(sent, "email") == "bob@example.com" && field_text(sent, "role") == "admin"
+    assert field_text(sent, "organizationId") == acme_id && field_text(sent, "inviterId") == ada_id
+    assert field_u64(sent, "expiresAt") > field_u64(sent, "createdAt") && field_u64(sent, "createdAt") > 0
+    let open = http.call_exchange(get("/org/invitations?organization=$acme_id", ada_cookie))
+    assert said(open) == "200" && text(open).contains(invitation_id) && text(open).contains("\"email\":\"bob@example.com\"")
+    let received = http.call_exchange(get("/org/invitations/received", bob_cookie))
+    assert said(received) == "200" && text(received).contains(invitation_id) && text(received).contains("\"slug\":\"acme\"")
+    assert text(received).contains("\"inviterEmail\":\"ada@example.com\"") && text(received).contains("\"inviterName\":\"Ada\"")
+    let one = http.call_exchange(get("/org/invitation?id=$invitation_id", bob_cookie))
+    assert said(one) == "200" && field_text(one, "id") == invitation_id && field_text(one, "role") == "admin"
+    assert nested_text(one, "organization", "id") == acme_id && field_text(one, "inviterEmail") == "ada@example.com"
+    let joined = http.call_exchange(post("/org/invitations/accept", "{\"invitation\":\"$invitation_id\"}", bob_cookie))
+    assert said(joined) == "200" && nested_text(joined, "organization", "id") == acme_id && field_text(joined, "role") == "admin"
+
+    // Members.
+    let members = http.call_exchange(get("/org/members?organization=$acme_id", ada_cookie))
+    assert said(members) == "200" && text(members).contains(ada_id) && text(members).contains(bob_id)
+    assert text(members).contains("\"email\":\"bob@example.com\"") && text(members).contains("\"role\":\"admin\"")
+    assert text(members).contains("\"image\":null")
+
+    // Change a role.
+    let demoted = http.call_exchange(post("/org/members/role", "{\"organization\":\"$acme_id\",\"user\":\"$bob_id\",\"role\":\"member\"}", ada_cookie))
+    assert said(demoted) == "204" && demoted.body.is_empty() && demoted.header("Cache-Control") == .Some("no-store")
+    let after = http.call_exchange(get("/org/access?organization=$acme_id", bob_cookie))
+    assert said(after) == "200" && text(after) == "{\"role\":\"member\",\"may\":[]}"
+
+    // Cancel an open invitation.
+    let carol_sent = http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"carol@example.com\",\"role\":\"member\"}", ada_cookie))
+    let carol_invitation = field_text(carol_sent, "id")
+    let cancelled = http.call_exchange(post("/org/invitations/cancel", "{\"organization\":\"$acme_id\",\"invitation\":\"$carol_invitation\"}", ada_cookie))
+    assert said(cancelled) == "204" && cancelled.body.is_empty()
+    assert text(http.call_exchange(get("/org/invitations?organization=$acme_id", ada_cookie))) == "[]"
+
+    // Reject an invitation.
+    let again_sent = http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"carol@example.com\",\"role\":\"member\"}", ada_cookie))
+    let rejected_id = field_text(again_sent, "id")
+    let rejected = http.call_exchange(post("/org/invitations/reject", "{\"invitation\":\"$rejected_id\"}", carol_cookie))
+    assert said(rejected) == "204" && rejected.body.is_empty()
+    assert text(http.call_exchange(get("/org/invitations/received", carol_cookie))) == "[]"
+
+    // Remove a member.
+    let removed = http.call_exchange(post("/org/members/remove", "{\"organization\":\"$acme_id\",\"user\":\"$bob_id\"}", ada_cookie))
+    assert said(removed) == "204" && removed.body.is_empty()
+    assert text(http.call_exchange(get("/org/list", bob_cookie))) == "[]"
+
+    // Join again and leave.
+    let join_sent = http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"carol@example.com\",\"role\":\"member\"}", ada_cookie))
+    let join_id = field_text(join_sent, "id")
+    assert said(http.call_exchange(post("/org/invitations/accept", "{\"invitation\":\"$join_id\"}", carol_cookie))) == "200"
+    let left = http.call_exchange(post("/org/leave", "{\"organization\":\"$acme_id\"}", carol_cookie))
+    assert said(left) == "204" && left.body.is_empty()
+    let alone = http.call_exchange(get("/org/members?organization=$acme_id", ada_cookie))
+    assert text(alone).contains(ada_id) && !text(alone).contains(carol_id)
+
+    // Delete.
+    let deleted = http.call_exchange(post("/org/delete", "{\"organization\":\"$acme_id\"}", ada_cookie))
+    assert said(deleted) == "204" && deleted.body.is_empty()
+    assert text(http.call_exchange(get("/org/list", ada_cookie))) == "[]"
+    assert said(http.call_exchange(get("/org?id=$acme_id", ada_cookie))) == "404 OrganizationNotFound"
+}
+
+test "HTTP: every route works on SQLite" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
+        }
+    }
+}
+
+fn refusal_is(r: http.TestRes, status: u16, tag: str, message: str) -> () needs { std.test.Asserts } {
+    assert r.status == status && said(r) == "$status $tag"
+    assert text(r) == "{\"_tag\":\"$tag\",\"message\":\"$message\"}"
+    assert r.header("Cache-Control") == .Some("no-store") && r.header("Retry-After") is .None
+}
+
+/// Every arm of the package's error mapping, and no answers to strangers.
+fn every_refusal() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let bob = checks.account("bob@example.com")?
+    let carol = checks.account("carol@example.com")?
+    let dave = checks.account("dave@example.com")?
+    let erin = checks.account("erin@example.com")?
+    let eve = checks.account("eve@example.com")?
+    let ada_cookie = cookie(checks.key(ada))
+    let bob_cookie = cookie(checks.key(bob))
+    let carol_cookie = cookie(checks.key(carol))
+    let dave_cookie = cookie(checks.key(dave))
+    let erin_cookie = cookie(checks.key(erin))
+    let eve_cookie = cookie(checks.key(eve))
+    let ada_id = ada.current.user.id.clone()
+    let bob_id = bob.current.user.id.clone()
+
+    let acme = http.call_exchange(post("/org/create", "{\"name\":\"Acme\",\"slug\":\"acme\"}", ada_cookie))
+    let acme_id = field_text(acme, "id")
+    let beta = http.call_exchange(post("/org/create", "{\"name\":\"Beta\",\"slug\":\"beta\"}", ada_cookie))
+    let beta_id = field_text(beta, "id")
+
+    // TooManyOrganizations.
+    refusal_is(http.call_exchange(post("/org/create", "{\"name\":\"Gamma\",\"slug\":\"gamma\"}", ada_cookie)), 409, "TooManyOrganizations", "Too many organizations")
+    // SlugTaken.
+    refusal_is(http.call_exchange(post("/org/create", "{\"name\":\"Mine\",\"slug\":\"acme\"}", bob_cookie)), 409, "SlugTaken", "That URL name is taken")
+    // TooManyInvitations.
+    assert said(http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$beta_id\",\"email\":\"carol@example.com\",\"role\":\"member\"}", ada_cookie))) == "200"
+    let dave_sent = http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$beta_id\",\"email\":\"dave@example.com\",\"role\":\"member\"}", ada_cookie))
+    let dave_invitation = field_text(dave_sent, "id")
+    refusal_is(http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$beta_id\",\"email\":\"erin@example.com\",\"role\":\"member\"}", ada_cookie)), 409, "TooManyInvitations", "Too many invitations")
+
+    // Join bob to Acme, then AlreadyMember and TooManyMembers.
+    let bob_sent = http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"bob@example.com\",\"role\":\"member\"}", ada_cookie))
+    let bob_invitation = field_text(bob_sent, "id")
+    assert said(http.call_exchange(post("/org/invitations/accept", "{\"invitation\":\"$bob_invitation\"}", bob_cookie))) == "200"
+    refusal_is(http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"bob@example.com\",\"role\":\"member\"}", ada_cookie)), 409, "AlreadyMember", "That address is already a member")
+    refusal_is(http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"carol@example.com\",\"role\":\"member\"}", ada_cookie)), 409, "TooManyMembers", "Too many members")
+
+    // NotAllowed: a member without the permission.
+    assert said(http.call_exchange(post("/org/update", "{\"organization\":\"$acme_id\",\"name\":\"Hacked\"}", bob_cookie))) == "403 NotAllowed"
+    assert said(http.call_exchange(get("/org/invitations?organization=$acme_id", bob_cookie))) == "403 NotAllowed"
+    assert said(http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"new@example.com\",\"role\":\"member\"}", bob_cookie))) == "403 NotAllowed"
+
+    // LastOwner.
+    refusal_is(http.call_exchange(post("/org/leave", "{\"organization\":\"$acme_id\"}", ada_cookie)), 409, "LastOwner", "An organization needs an owner")
+    refusal_is(http.call_exchange(post("/org/members/remove", "{\"organization\":\"$acme_id\",\"user\":\"$ada_id\"}", ada_cookie)), 409, "LastOwner", "An organization needs an owner")
+    refusal_is(http.call_exchange(post("/org/members/role", "{\"organization\":\"$acme_id\",\"user\":\"$ada_id\",\"role\":\"member\"}", ada_cookie)), 409, "LastOwner", "An organization needs an owner")
+
+    // MemberNotFound.
+    refusal_is(http.call_exchange(post("/org/members/role", "{\"organization\":\"$acme_id\",\"user\":\"$MISSING\",\"role\":\"member\"}", ada_cookie)), 404, "MemberNotFound", "No such member")
+    refusal_is(http.call_exchange(post("/org/members/remove", "{\"organization\":\"$acme_id\",\"user\":\"$MISSING\"}", ada_cookie)), 404, "MemberNotFound", "No such member")
+
+    // InvitationNotFound.
+    refusal_is(http.call_exchange(post("/org/invitations/cancel", "{\"organization\":\"$beta_id\",\"invitation\":\"$MISSING\"}", ada_cookie)), 404, "InvitationNotFound", "No such invitation")
+    refusal_is(http.call_exchange(get("/org/invitation?id=$MISSING", bob_cookie)), 404, "InvitationNotFound", "No such invitation")
+    refusal_is(http.call_exchange(post("/org/invitations/accept", "{\"invitation\":\"$MISSING\"}", bob_cookie)), 404, "InvitationNotFound", "No such invitation")
+    refusal_is(http.call_exchange(post("/org/invitations/reject", "{\"invitation\":\"$MISSING\"}", bob_cookie)), 404, "InvitationNotFound", "No such invitation")
+
+    // OrganizationNotFound.
+    refusal_is(http.call_exchange(get("/org?id=$MISSING", ada_cookie)), 404, "OrganizationNotFound", "No such organization")
+    refusal_is(http.call_exchange(get("/org/access?organization=$MISSING", ada_cookie)), 404, "OrganizationNotFound", "No such organization")
+
+    // Someone who is not a member learns nothing: every call says the same for a real
+    // organization as for one that does not exist.
+    for path in ["/org?id=$acme_id", "/org?id=$MISSING", "/org?slug=acme", "/org?slug=missing", "/org/access?organization=$acme_id", "/org/access?organization=$MISSING", "/org/members?organization=$acme_id", "/org/members?organization=$MISSING", "/org/invitations?organization=$acme_id", "/org/invitations?organization=$MISSING"] {
+        let answer = http.call_exchange(get(path, eve_cookie))
+        assert said(answer) == "404 OrganizationNotFound"
+        assert text(answer) == "{\"_tag\":\"OrganizationNotFound\",\"message\":\"No such organization\"}"
+    }
+    let eve_orgs = [
+        ("/org/update", "{\"organization\":\"$acme_id\",\"name\":\"Mine\"}"),
+        ("/org/update", "{\"organization\":\"$MISSING\",\"name\":\"Mine\"}"),
+        ("/org/leave", "{\"organization\":\"$acme_id\"}"),
+        ("/org/leave", "{\"organization\":\"$MISSING\"}"),
+        ("/org/delete", "{\"organization\":\"$acme_id\"}"),
+        ("/org/delete", "{\"organization\":\"$MISSING\"}"),
+        ("/org/members/role", "{\"organization\":\"$acme_id\",\"user\":\"$bob_id\",\"role\":\"member\"}"),
+        ("/org/members/role", "{\"organization\":\"$MISSING\",\"user\":\"$bob_id\",\"role\":\"member\"}"),
+        ("/org/members/remove", "{\"organization\":\"$acme_id\",\"user\":\"$bob_id\"}"),
+        ("/org/members/remove", "{\"organization\":\"$MISSING\",\"user\":\"$bob_id\"}"),
+        ("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"new@example.com\",\"role\":\"member\"}"),
+        ("/org/invitations/create", "{\"organization\":\"$MISSING\",\"email\":\"new@example.com\",\"role\":\"member\"}"),
+        ("/org/invitations/cancel", "{\"organization\":\"$acme_id\",\"invitation\":\"$dave_invitation\"}"),
+        ("/org/invitations/cancel", "{\"organization\":\"$MISSING\",\"invitation\":\"$dave_invitation\"}"),
+    ]
+    for (path, body) in eve_orgs {
+        let answer = http.call_exchange(post(path, body, eve_cookie))
+        assert said(answer) == "404 OrganizationNotFound"
+        assert text(answer) == "{\"_tag\":\"OrganizationNotFound\",\"message\":\"No such organization\"}"
+    }
+    assert text(http.call_exchange(get("/org/list", eve_cookie))) == "[]"
+    assert text(http.call_exchange(get("/org/active", eve_cookie))) == "null"
+    assert text(http.call_exchange(get("/org/invitations/received", eve_cookie))) == "[]"
+
+    // An invitation is hidden from everyone but the address it names.
+    for who in [bob_cookie.clone(), carol_cookie.clone(), erin_cookie.clone(), eve_cookie.clone()] {
+        refusal_is(http.call_exchange(get("/org/invitation?id=$dave_invitation", who)), 404, "InvitationNotFound", "No such invitation")
+        refusal_is(http.call_exchange(post("/org/invitations/accept", "{\"invitation\":\"$dave_invitation\"}", who)), 404, "InvitationNotFound", "No such invitation")
+        refusal_is(http.call_exchange(post("/org/invitations/reject", "{\"invitation\":\"$dave_invitation\"}", who)), 404, "InvitationNotFound", "No such invitation")
+    }
+    assert text(http.call_exchange(get("/org/invitations/received", dave_cookie))).contains(dave_invitation)
+
+    // Query and body shape.
+    for path in ["/org", "/org?id=$acme_id&slug=acme", "/org/access", "/org/members", "/org/invitations", "/org/invitation"] {
+        assert said(http.call_exchange(get(path, ada_cookie))) == "400 InvalidRequest"
+    }
+    for body in ["", "{", "[]", "{\"name\":\"Acme\"}", "{\"name\":1,\"slug\":\"acme\"}", "{\"name\":\"Acme\",\"slug\":null}"] {
+        assert said(http.call_exchange(post("/org/create", body, ada_cookie))) == "400 InvalidRequest"
+    }
+    let huge = "{\"name\":\"${std.text.repeat("a", 17_000)}\",\"slug\":\"acme\"}"
+    assert http.call_exchange(post("/org/create", huge, ada_cookie)).status == 413
+}
+
+test "HTTP: every refusal works on SQLite" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_refusal()? } }
+        }
+    }
+}
+
+test "HTTP: nobody signed in" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                let gets = ["/org/list", "/org?id=$MISSING", "/org?slug=acme", "/org/access?organization=$MISSING", "/org/active", "/org/members?organization=$MISSING", "/org/invitations?organization=$MISSING", "/org/invitations/received", "/org/invitation?id=$MISSING"]
+                for path in gets { assert said(http.call_exchange(get(path))) == "401 Unauthorized" }
+                let posts = [
+                    ("/org/active", "{\"organization\":\"$MISSING\"}"),
+                    ("/org/active", "{\"organization\":null}"),
+                    ("/org/create", "{\"name\":\"Acme\",\"slug\":\"acme\"}"),
+                    ("/org/update", "{\"organization\":\"$MISSING\",\"name\":\"Acme\"}"),
+                    ("/org/delete", "{\"organization\":\"$MISSING\"}"),
+                    ("/org/leave", "{\"organization\":\"$MISSING\"}"),
+                    ("/org/members/role", "{\"organization\":\"$MISSING\",\"user\":\"$MISSING\",\"role\":\"member\"}"),
+                    ("/org/members/remove", "{\"organization\":\"$MISSING\",\"user\":\"$MISSING\"}"),
+                    ("/org/invitations/create", "{\"organization\":\"$MISSING\",\"email\":\"new@example.com\",\"role\":\"member\"}"),
+                    ("/org/invitations/cancel", "{\"organization\":\"$MISSING\",\"invitation\":\"$MISSING\"}"),
+                    ("/org/invitations/accept", "{\"invitation\":\"$MISSING\"}"),
+                    ("/org/invitations/reject", "{\"invitation\":\"$MISSING\"}"),
+                ]
+                for (path, body) in posts {
+                    let answer = http.call_exchange(post(path, body))
+                    assert said(answer) == "401 Unauthorized"
+                }
+                let one = http.call_exchange(get("/org/list"))
+                assert text(one) == "{\"_tag\":\"Unauthorized\",\"message\":\"Not signed in\"}" && one.header("Cache-Control") == .Some("no-store")
+            } }
+        }
+    }
+}
+
+test "HTTP: a POST from another site" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                let me = cookie(checks.key(checks.account("ada@example.com")?))
+                let body = "{\"name\":\"Acme\",\"slug\":\"acme\"}"
+                for origin in ["", "https://evil.example", "http://app.example", "https://app.example.evil.example", "https://app.example:8443", "https://APP.example", "null"] {
+                    refusal_is(http.call_exchange(post("/org/create", body, me, origin)), 403, "OriginNotAllowed", "The request did not come from the app's own pages")
+                }
+                for kind in ["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data", "application/jsonp", "text/plain; application/json"] {
+                    refusal_is(http.call_exchange(post("/org/create", body, me, checks.HOME, kind)), 403, "OriginNotAllowed", "The request did not come from the app's own pages")
+                }
+                for site in ["cross-site", "same-site", "none"] {
+                    refusal_is(http.call_exchange(post("/org/create", body, me).header("Sec-Fetch-Site", site)), 403, "OriginNotAllowed", "The request did not come from the app's own pages")
+                }
+                assert text(http.call_exchange(get("/org/list", me))) == "[]"
+                // Unknown fields are ignored, and same-origin JSON works.
+                let good = post("/org/create", body, me, checks.HOME, "application/json; charset=utf-8").header("Sec-Fetch-Site", "same-origin")
+                assert said(http.call_exchange(good)) == "200"
+                // A GET skips the check.
+                assert said(http.call_exchange(get("/org/list", me).header("Origin", "https://evil.example"))) == "200"
+            } }
+        }
+    }
+}
+
+test "HTTP: deleting needs a fresh sign-in and a recent second step" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        checks.step_tables()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let ada_cookie = cookie(checks.key(ada))
+                let ada_id = ada.current.user.id.clone()
+                let acme = http.call_exchange(post("/org/create", "{\"name\":\"Acme\",\"slug\":\"acme\"}", ada_cookie))
+                let acme_id = field_text(acme, "id")
+
+                // A user with a second step who has not passed it lately gets SecondStepRequired.
+                let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES(${ada_id}, 'code', '123456')".exec()?
+                refusal_is(http.call_exchange(post("/org/delete", "{\"organization\":\"$acme_id\"}", ada_cookie)), 403, "SecondStepRequired", "Pass your second step again first")
+                assert said(http.call_exchange(get("/org?id=$acme_id", ada_cookie))) == "200"
+
+                // After passing it, deleting works.
+                let passed = http.call_exchange(post("/second-step/again", "{\"kind\":\"code\",\"answer\":\"123456\"}", ada_cookie))
+                assert said(passed) == "200"
+                assert said(http.call_exchange(post("/org/delete", "{\"organization\":\"$acme_id\"}", ada_cookie))) == "204"
+                assert said(http.call_exchange(get("/org?id=$acme_id", ada_cookie))) == "404 OrganizationNotFound"
+
+                // A sign-in older than 15 minutes gets FreshSignInRequired.
+                let bob = checks.account("bob@example.com")?
+                let bob_cookie = cookie(checks.key(bob))
+                let mine = http.call_exchange(post("/org/create", "{\"name\":\"Bob Co\",\"slug\":\"bob-co\"}", bob_cookie))
+                let bob_org = field_text(mine, "id")
+                checks.forward(16)
+                refusal_is(http.call_exchange(post("/org/delete", "{\"organization\":\"$bob_org\"}", bob_cookie)), 403, "FreshSignInRequired", "Sign in again first")
+                assert said(http.call_exchange(get("/org?id=$bob_org", bob_cookie))) == "200"
+            } }
+        }
+    }
+}
+
+test "HTTP: too many invitations to one mailbox" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings { invitations: 10, members: 10 }) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let me = cookie(checks.key(checks.account("ada@example.com")?))
+                let acme = http.call_exchange(post("/org/create", "{\"name\":\"Acme\",\"slug\":\"acme\"}", me))
+                let acme_id = field_text(acme, "id")
+                for email in ["spam@example.com", "spam+1@example.com", "spam+2@example.com", "spam+3@example.com"] {
+                    assert said(http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"$email\",\"role\":\"member\"}", me))) == "200"
+                }
+                let waiting = http.call_exchange(post("/org/invitations/create", "{\"organization\":\"$acme_id\",\"email\":\"spam+4@example.com\",\"role\":\"member\"}", me))
+                assert said(waiting) == "429 RateLimited" && waiting.header("Retry-After") is .Some("60")
+                assert text(waiting).contains("\"retryAfterSeconds\":60") && !text(waiting).contains("spam")
+            } }
+        }
+    }
+}
+
+test "PostgreSQL: every route works" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_http_tests")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_http_tests CASCADE; CREATE SCHEMA oath_orgs_http_tests")?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
+            }
+        }
+    }
+}

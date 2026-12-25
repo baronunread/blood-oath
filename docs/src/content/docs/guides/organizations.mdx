@@ -1,0 +1,121 @@
+---
+title: Add organizations
+description: Let people share an app's data in organizations, with roles, invitations and an active organization.
+---
+import { Code } from "@astrojs/starlight/components"
+import organizations from "../../../../guide/organizations.blood?raw"
+
+export const part = (name) =>
+  organizations.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+`oath.orgs` keeps organizations, their members and their invitations. Each member has one role, and a role lists what it may do. `oath.orgs.http` adds the routes under your auth path.
+
+## Add the packages
+
+Add both to `deps` in `package.blood`, then run `blood pkg lock`:
+
+```blood
+Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
+
+## Migrate
+
+Call `oath.migrate()`, then `oath.orgs.migrate()`, then your own tables. `oath.orgs.migrate()` uses its own counter, so its numbers are apart from yours.
+
+<Code code={part("migrate")} lang="blood" />
+
+`org_tables()` is your own list of migrations.
+
+## Choose roles and permissions
+
+Each role has a name and a list of things it may do. A permission is a `resource:action` string such as `project:create`, all lower-case letters, digits, `-` or `_`. The package's own permissions are:
+
+| Constant | Permission | For |
+|---|---|---|
+| `oath.orgs.RENAME` | `organization:update` | Renaming an organization |
+| `oath.orgs.DELETE` | `organization:delete` | Deleting one |
+| `oath.orgs.CHANGE_ROLE` | `member:update` | Changing a member's role |
+| `oath.orgs.REMOVE` | `member:remove` | Removing a member |
+| `oath.orgs.INVITE` | `invitation:create` | Inviting, and listing open invitations |
+| `oath.orgs.CANCEL` | `invitation:cancel` | Cancelling an invitation |
+
+The role named by `owner` has to include all of the package's permissions and everything every other role may do. Only an owner gives or takes the owner's role. Nobody gives a role with more than they have, or touches a member who has more than they do.
+
+<Code code={part("settings")} lang="blood" />
+
+The other settings are `owned` (organizations one user can own, 5), `joined` (organizations one user can be in, 100), `members` (100), `invitations` (100 open invitations for one organization), `invitation_ms` (how long an invitation lasts, 2 days) and `invitation_path` (`/invitation`, the page the letter links to).
+
+## Provide the layers in order
+
+Put your mailer and hooks underneath, then `oath.Auth`, then `oath.orgs`, then the route layers, with your own pages outside them. `oath.orgs.http.Routes` sits on top of `oath.http.Routes.None`; other packages' routes go on top of or under it, in any order.
+
+<Code code={part("layers")} lang="blood" />
+
+Your own `oath.Hooks` is where an account deletion tidies up organizations. `OrgHooks` in the example does it:
+
+<Code code={part("hooks")} lang="blood" />
+
+- `oath.Hooks.user_deleted` has to call `oath.orgs.user_deleted`. Without it, deleting an account that is in an organization fails. With it, memberships go, and invitations the user sent or was sent go. It refuses while the user is the only owner of an organization with other members; they give someone else the owner's role first. An organization with no other members goes with the account.
+- `oath.orgs.Hooks.None` is the package's own hook, for deciding whether an organization may be created, renamed or deleted. Your own layer replaces it.
+- `Queue` in the example is the mailer from [Send real letters](/guides/letters/). An invitation is a letter like the others.
+
+## Check a permission in your own handler
+
+`oath.orgs.Orgs` is a service your handlers can use. `may` answers whether the user's role in the organization includes a permission; it is false for someone who is not a member. `access_of` answers the role and its permissions instead.
+
+<Code code={part("project")} lang="blood" />
+
+Take the user's id from `oath.http.session(req)`, never from the request. Check `oath.http.from_our_pages(req)` before changing anything, as [Protect a page](/guides/protect/) explains.
+
+## Invitations and the page they lead to
+
+An invitation letter goes to the address the inviter typed, through your `oath.Mailer`. Its link is:
+
+```text
+<origin><invitation_path>#id=<invitation id>
+```
+
+The default page is `/invitation`; the example sets `/accept-invitation`. The invited person signs in, or signs up first with that address, then their page reads the id from the hash. It can show `GET /org/invitations/received` and call `POST /org/invitations/accept` or `POST /org/invitations/reject`. Only the user with that address can see or accept it, it works once, and it expires after `invitation_ms`. Cancelling an invitation removes it before it is used.
+
+**Creating an organization or accepting an invitation does not make it active.** The active organization belongs to one session, and it starts as none. Read it with `GET /org/active`, which answers `null` when there is none. Set or clear it with `POST /org/active`:
+
+```json
+{ "organization": "the organization id" }
+```
+
+```json
+{ "organization": null }
+```
+
+## The routes
+
+All are under your auth path, `/api/auth` by default. Every POST takes a JSON body with `Content-Type: application/json` and an `Origin` of one of your addresses. GET skips that check. Answers are JSON, or `204` with no body where the answer is nothing. Signed-out requests get `401 Unauthorized`.
+
+| Route | Send | Needs | Answer |
+|---|---|---|---|
+| `GET /org/list` | | Signed in | The caller's memberships |
+| `GET /org` | `id` or `slug` in the query | Member | One organization |
+| `GET /org/access` | `organization` in the query | Member | The caller's `role` and `may` |
+| `GET /org/active` | | Signed in | The active membership, or `null` |
+| `POST /org/active` | `organization`: id or `null` | Member, for an id | The membership, or `204` when cleared |
+| `POST /org/create` | `name`, `slug` | Signed in | The organization; the caller is owner |
+| `POST /org/update` | `organization`, `name` | `organization:update` | The organization |
+| `POST /org/delete` | `organization` | `organization:delete`, recent sign-in, recent second step | `204` |
+| `POST /org/leave` | `organization` | Member, and not the last owner | `204` |
+| `GET /org/members` | `organization` in the query | Member | Members, with their addresses |
+| `POST /org/members/role` | `organization`, `user`, `role` | `member:update` | `204` |
+| `POST /org/members/remove` | `organization`, `user` | `member:remove` | `204` |
+| `GET /org/invitations` | `organization` in the query | `invitation:create` | Open invitations |
+| `POST /org/invitations/create` | `organization`, `email`, `role` | `invitation:create` | The invitation, and a letter |
+| `POST /org/invitations/cancel` | `organization`, `invitation` | `invitation:cancel` | `204` |
+| `GET /org/invitations/received` | | Signed in | Invitations to the caller's address |
+| `GET /org/invitation` | `id` in the query | The invited address | One received invitation |
+| `POST /org/invitations/accept` | `invitation` | The invited address | The membership |
+| `POST /org/invitations/reject` | `invitation` | The invited address | `204` |
+
+- `GET /org` takes exactly one of `id` or `slug`; both or neither is `400 InvalidRequest`.
+- "Recent sign-in" is 15 minutes. If the user has a second step, deleting an organization also needs a second step from the last 15 minutes.
+- Somebody who isn't a member gets `OrganizationNotFound`, the same as for an organization that doesn't exist. Members can see the other members' addresses.
+
+Every error `_tag`, status and body is in [the contract](https://github.com/baronunread/blood-oath/blob/main/oath.orgs.http/CONTRACT.md).
