@@ -1,0 +1,11 @@
+namespace proofs
+
+test "an organization keeps an owner in every order of events" {
+    check_all<Owner, OwnerState, OwnerStep>(Owner { lock_first: true }).assert_proved()
+}
+
+test "without the lock on the organization the last owner can go" {
+    verify.assert_all_break([
+        verify.breaks("owner", check_all<Owner, OwnerState, OwnerStep>(Owner { lock_first: false }), op: .Some("rule")),
+    ])
+}

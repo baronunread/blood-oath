@@ -1,0 +1,167 @@
+/// Every flow, one step after another. Runs on any database.
+namespace oath.orgs
+
+/// The session's active organization and the role there, or `none`.
+fn chosen(token: str) -> str needs { Orgs } fails { oath.Error, sql.Error } {
+    let .Some(found) = Orgs.active(token)? else { return "none" }
+    "${found.role} in ${found.organization.id}"
+}
+
+fn flows() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+
+    // Create. The caller owns it.
+    assert Orgs.mine(ada.token)?.is_empty()
+    let acme = Orgs.create(ada.token, "  Acme\n Works ", "acme")?
+    assert acme.name == "Acme Works" && acme.slug == "acme" && acme.created_at == acme.updated_at && acme.created_at > 0
+    assert Orgs.get(ada.token, acme.id)?.slug == "acme"
+    assert Orgs.by_slug(ada.token, "acme")?.id == acme.id
+    let mine = Orgs.mine(ada.token)?
+    assert mine.len() == 1 && mine[0].organization.id == acme.id && mine[0].role == "owner"
+    assert Orgs.mine_of(ada.id)?.len() == 1 && Orgs.mine_of(bob.id)?.is_empty()
+
+    // Rename. The URL name stays.
+    checks.forward(1)
+    let renamed = Orgs.rename(ada.token, acme.id, "Acme Two")?
+    assert renamed.name == "Acme Two" && renamed.slug == "acme" && renamed.updated_at > renamed.created_at
+    let read = Orgs.get(ada.token, acme.id)?
+    assert read.name == "Acme Two" && read.updated_at == renamed.updated_at && read.created_at == acme.created_at
+
+    // Invite. The letter has a link with the invitation's id, on the app's own page.
+    let letters = checks.Outbox.count()
+    let invitation = Orgs.invite(ada.token, acme.id, "  Bob@Example.com ", "admin")?
+    assert invitation.email == "bob@example.com" && invitation.role == "admin" && invitation.inviter_id == ada.id
+    assert invitation.organization_id == acme.id && invitation.expires_at == invitation.created_at + 172_800_000
+    assert checks.Outbox.count() == letters + 1 && checks.Outbox.last_to() == "bob@example.com"
+    assert checks.Outbox.last_subject() == "You are invited to join Acme Two"
+    assert checks.Outbox.last().starts_with("ada@example.com invites you to join Acme Two.\n")
+    assert checks.Outbox.last().contains("https://app.example/invitation#id=${invitation.id}\n")
+    assert mailed_id() == invitation.id
+    let open = Orgs.invitations(ada.token, acme.id)?
+    assert open.len() == 1 && open[0].id == invitation.id && open[0].email == "bob@example.com"
+
+    // The invited person sees it, and accepts. Later, so the list of members has an order.
+    checks.forward(1)
+    let received = Orgs.received(bob.token)?
+    assert received.len() == 1 && received[0].id == invitation.id && received[0].role == "admin"
+    assert received[0].organization.slug == "acme" && received[0].organization.name == "Acme Two"
+    assert received[0].inviter_email == "ada@example.com" && received[0].inviter_name == .Some("Ada")
+    assert Orgs.invitation(bob.token, invitation.id)?.expires_at == invitation.expires_at
+    assert Orgs.received(ada.token)?.is_empty()
+    let joined = Orgs.accept(bob.token, invitation.id)?
+    assert joined.organization.id == acme.id && joined.role == "admin"
+    assert Orgs.invitations(ada.token, acme.id)?.is_empty() && Orgs.received(bob.token)?.is_empty()
+
+    // Members see each other.
+    let members = Orgs.members(bob.token, acme.id)?
+    assert members.len() == 2
+    assert members[0].user_id == ada.id && members[0].email == "ada@example.com" && members[0].role == "owner" && members[0].name == .Some("Ada")
+    assert members[1].user_id == bob.id && members[1].role == "admin" && members[1].joined_at >= members[0].joined_at
+
+    // Permissions, for the caller and for server code.
+    let access = Orgs.access(bob.token, acme.id)?
+    assert access.role == "admin" && access.may.len() == 7
+    assert Orgs.may(bob.id, acme.id, "project:create")? && !Orgs.may(bob.id, acme.id, DELETE)?
+    assert Orgs.may(ada.id, acme.id, DELETE)?
+
+    // Roles. The owner's can be given and taken by an owner.
+    Orgs.change_role(ada.token, acme.id, bob.id, "owner")?
+    assert role_of(bob, acme.id)? == "owner"
+    Orgs.change_role(bob.token, acme.id, ada.id, "member")?
+    assert role_of(ada, acme.id)? == "member" && !Orgs.may(ada.id, acme.id, "project:create")?
+    Orgs.change_role(bob.token, acme.id, ada.id, "owner")?
+    // An owner can step down while there is another.
+    Orgs.change_role(bob.token, acme.id, bob.id, "admin")?
+    assert role_of(bob, acme.id)? == "admin"
+    // Giving the last owner the owner's role again changes nothing and is allowed.
+    Orgs.change_role(ada.token, acme.id, ada.id, "owner")?
+
+    // The active organization of a session.
+    assert Orgs.active(bob.token)? is .None
+    let set = Orgs.set_active(bob.token, acme.id)?
+    assert set.organization.id == acme.id && set.role == "admin"
+    assert chosen(bob.token)? == "admin in ${acme.id}"
+    let elsewhere = again(bob)?
+    assert Orgs.active(elsewhere)? is .None
+    let beta = Orgs.create(bob.token, "Beta", "beta")?
+    let _ = Orgs.set_active(bob.token, beta.id)?
+    assert chosen(bob.token)? == "owner in ${beta.id}"
+    Orgs.clear_active(bob.token)?
+    assert Orgs.active(bob.token)? is .None
+
+    // Membership is checked again on every read of the active one.
+    let _ = Orgs.set_active(bob.token, acme.id)?
+    Orgs.remove(ada.token, acme.id, bob.id)?
+    assert Orgs.active(bob.token)? is .None
+    assert role_of(bob, acme.id)? == "none" && !Orgs.may(bob.id, acme.id, "project:read")?
+    assert said(.Get { token: bob.token.clone(), organization: acme.id.clone() }) == "OrganizationNotFound"
+
+    // Cancel and reject.
+    checks.no_limits()?
+    let cancelled = Orgs.invite(ada.token, acme.id, bob.email, "member")?
+    Orgs.cancel_invitation(ada.token, acme.id, cancelled.id)?
+    assert Orgs.invitations(ada.token, acme.id)?.is_empty()
+    assert said(.Accept { token: bob.token.clone(), invitation: cancelled.id.clone() }) == "InvitationNotFound"
+    let refused = Orgs.invite(ada.token, acme.id, bob.email, "member")?
+    Orgs.reject(bob.token, refused.id)?
+    assert Orgs.invitations(ada.token, acme.id)?.is_empty() && role_of(bob, acme.id)? == "none"
+    assert said(.Accept { token: bob.token.clone(), invitation: refused.id.clone() }) == "InvitationNotFound"
+
+    // Leaving.
+    join(ada, acme.id, bob, "member")?
+    Orgs.leave(bob.token, acme.id)?
+    assert role_of(bob, acme.id)? == "none" && Orgs.members(ada.token, acme.id)?.len() == 1
+
+    // Server code can make an organization for someone.
+    checks.forward(1)
+    let made = Orgs.create_for(bob.id, "Gamma", "gamma")?
+    assert role_of(bob, made.id)? == "owner"
+    assert Orgs.mine(bob.token)?.len() == 2
+    assert Orgs.mine(bob.token)?[0].organization.id == beta.id
+
+    // Deleting takes members, invitations and active choices with it, and frees the URL name.
+    join(ada, acme.id, bob, "admin")?
+    let _ = Orgs.invite(ada.token, acme.id, "carol@example.com", "member")?
+    let _ = Orgs.set_active(bob.token, acme.id)?
+    Orgs.delete(again(ada)?, acme.id)?
+    for table in ["oath_orgs_members", "oath_orgs_invitations", "oath_orgs_active"] {
+        assert sql"SELECT count(*) FROM ${sql.ident(table)} WHERE organization_id = ${acme.id}".scalar<i64>()? == 0
+    }
+    assert Orgs.active(bob.token)? is .None && Orgs.mine(ada.token)?.is_empty()
+    let _ = Orgs.create(ada.token, "Acme", "acme")?
+
+    // Signing out takes the session's choice with it.
+    let session = again(bob)?
+    let _ = Orgs.set_active(session, beta.id)?
+    assert checks.rows("oath_orgs_active")? == 1
+    oath.Auth.sign_out(session)?
+    assert checks.rows("oath_orgs_active")? == 0
+}
+
+/// Inviting and accepting say nothing about who has an account.
+fn accounts_stay_secret() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let _ = person("has@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    let texts: Vec<str> = []
+    for email in ["has@example.com", "has-not@example.com"] {
+        let letters = checks.Outbox.count()
+        let sent = Orgs.invite(ada.token, acme.id, email, "member")?
+        assert checks.Outbox.count() == letters + 1 && checks.Outbox.last_to() == email
+        texts.push(checks.Outbox.last().replace(sent.id, "ID"))
+    }
+    assert texts[0] == texts[1]
+
+    // Someone who signs up later finds the invitation that waited.
+    let late = person("has-not@example.com")?
+    assert Orgs.received(late.token)?.len() == 1
+}

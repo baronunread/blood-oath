@@ -1,0 +1,428 @@
+/// Every refusal. Runs on any database.
+namespace oath.orgs
+
+/// Every call that takes a session token.
+fn all_with(token: str, organization: str, user: str, invitation: str) -> Vec<Act> {
+    [
+        .Create { token: token.clone(), name: "Name", slug: "a-new-one" },
+        .Get { token: token.clone(), organization: organization.clone() },
+        .BySlug { token: token.clone(), slug: "acme" },
+        .Mine { token: token.clone() },
+        .Rename { token: token.clone(), organization: organization.clone(), name: "Name" },
+        .Delete { token: token.clone(), organization: organization.clone() },
+        .Members { token: token.clone(), organization: organization.clone() },
+        .ChangeRole { token: token.clone(), organization: organization.clone(), user: user.clone(), role: "member" },
+        .Remove { token: token.clone(), organization: organization.clone(), user: user.clone() },
+        .Leave { token: token.clone(), organization: organization.clone() },
+        .Invite { token: token.clone(), organization: organization.clone(), email: "new@example.com", role: "member" },
+        .Invitations { token: token.clone(), organization: organization.clone() },
+        .Cancel { token: token.clone(), organization: organization.clone(), invitation: invitation.clone() },
+        .Mailed { token: token.clone() },
+        .See { token: token.clone(), invitation: invitation.clone() },
+        .Accept { token: token.clone(), invitation: invitation.clone() },
+        .Reject { token: token.clone(), invitation: invitation.clone() },
+        .SetActive { token: token.clone(), organization: organization.clone() },
+        .Active { token: token.clone() },
+        .ClearActive { token: token.clone() },
+        .Permissions { token: token.clone(), organization: organization.clone() },
+    ]
+}
+
+/// What an outsider gets for an organization, whether it exists or not.
+fn outsiders(token: str, organization: str, user: str, invitation: str) -> str needs { Orgs, oath.Auth, sql.Db } fails { sql.Error } {
+    let answers = ""
+    for act in all_with(token, organization, user, invitation) {
+        checks.no_limits()?
+        let answer = match act {
+            // These are about the caller, not the organization.
+            .Create { .. } => "-",
+            .BySlug { .. } => "-",
+            .Mine { .. } => "-",
+            .Mailed { .. } => "-",
+            .Active { .. } => "-",
+            .ClearActive { .. } => "-",
+            _ => said(act),
+        }
+        answers.push(answer)
+        answers.push(" ")
+    }
+    answers
+}
+
+fn refusals() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let eve = person("eve@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    join(ada, acme.id, bob, "member")?
+    let invitation = Orgs.invite(ada.token, acme.id, "carol@example.com", "member")?
+
+    // No session, no answer.
+    for bad in ["", "x", "nonsense-that-is-not-a-token-of-ours-at-all"] {
+        for act in all_with(bad, acme.id, bob.id, invitation.id) { assert said(act) == "Unauthorized" }
+    }
+
+    // Someone who isn't a member can't tell an organization from none, by any call.
+    let there = outsiders(eve.token, acme.id, bob.id, invitation.id)?
+    let nowhere = outsiders(eve.token, "no-such-organization", bob.id, invitation.id)?
+    assert there == nowhere
+    assert there == "- OrganizationNotFound - - OrganizationNotFound OrganizationNotFound OrganizationNotFound OrganizationNotFound OrganizationNotFound OrganizationNotFound OrganizationNotFound OrganizationNotFound OrganizationNotFound - InvitationNotFound InvitationNotFound InvitationNotFound OrganizationNotFound - - OrganizationNotFound "
+    assert said(.BySlug { token: eve.token.clone(), slug: "acme" }) == "OrganizationNotFound"
+    assert said(.BySlug { token: eve.token.clone(), slug: "nothing" }) == "OrganizationNotFound"
+    assert !Orgs.may(eve.id, acme.id, "project:read")? && Orgs.access_of(eve.id, acme.id)? is .None
+    assert Orgs.members(ada.token, acme.id)?.len() == 2
+
+    // PostgreSQL would choke on a zero. It is only something that isn't there.
+    let zero = "a\u{0}b"
+    assert said(.Get { token: ada.token.clone(), organization: zero.clone() }) == "OrganizationNotFound"
+    assert said(.BySlug { token: ada.token.clone(), slug: zero.clone() }) == "OrganizationNotFound"
+    let unfound: Vec<Act> = [
+        .Rename { token: ada.token.clone(), organization: zero.clone(), name: "Name" },
+        .Delete { token: ada.token.clone(), organization: zero.clone() },
+        .Members { token: ada.token.clone(), organization: zero.clone() },
+        .Leave { token: ada.token.clone(), organization: zero.clone() },
+        .Invite { token: ada.token.clone(), organization: zero.clone(), email: "new@example.com", role: "member" },
+        .Invitations { token: ada.token.clone(), organization: zero.clone() },
+        .SetActive { token: ada.token.clone(), organization: zero.clone() },
+        .Permissions { token: ada.token.clone(), organization: zero.clone() },
+    ]
+    for act in unfound {
+        checks.no_limits()?
+        assert said(act) == "OrganizationNotFound"
+    }
+    assert said(.ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: zero.clone(), role: "member" }) == "MemberNotFound"
+    assert said(.Remove { token: ada.token.clone(), organization: acme.id.clone(), user: zero.clone() }) == "MemberNotFound"
+    let uninvited: Vec<Act> = [
+        .Cancel { token: ada.token.clone(), organization: acme.id.clone(), invitation: zero.clone() },
+        .See { token: ada.token.clone(), invitation: zero.clone() },
+        .See { token: ada.token.clone(), invitation: "" },
+        .Accept { token: ada.token.clone(), invitation: zero.clone() },
+        .Reject { token: ada.token.clone(), invitation: zero.clone() },
+    ]
+    for act in uninvited {
+        assert said(act) == "InvitationNotFound"
+    }
+    assert Orgs.mine_of(zero)?.is_empty() && !Orgs.may(zero, acme.id, "project:read")? && !Orgs.may(ada.id, zero, "project:read")?
+    assert said(.CreateFor { user: zero.clone(), name: "Name", slug: "a-new-one" }) == "Unauthorized"
+    assert said(.CreateFor { user: "nobody", name: "Name", slug: "a-new-one" }) == "Unauthorized"
+
+    // A member without the permission.
+    let unpermitted: Vec<Act> = [
+        .Rename { token: bob.token.clone(), organization: acme.id.clone(), name: "Name" },
+        .Delete { token: bob.token.clone(), organization: acme.id.clone() },
+        .ChangeRole { token: bob.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: "member" },
+        .Remove { token: bob.token.clone(), organization: acme.id.clone(), user: bob.id.clone() },
+        .Invite { token: bob.token.clone(), organization: acme.id.clone(), email: "new@example.com", role: "member" },
+        .Invitations { token: bob.token.clone(), organization: acme.id.clone() },
+        .Cancel { token: bob.token.clone(), organization: acme.id.clone(), invitation: invitation.id.clone() },
+    ]
+    for act in unpermitted {
+        checks.no_limits()?
+        assert said(act) == "NotAllowed"
+    }
+    assert Orgs.get(ada.token, acme.id)?.name == "Acme"
+    assert Orgs.invitations(ada.token, acme.id)?.len() == 1 && Orgs.members(ada.token, acme.id)?.len() == 2
+
+    // Deleting needs a recent sign-in.
+    checks.forward(16)
+    assert said(.Delete { token: ada.token.clone(), organization: acme.id.clone() }) == "FreshSignInRequired"
+    assert Orgs.get(ada.token, acme.id)?.slug == "acme"
+
+    // URL names.
+    checks.no_limits()?
+    for slug in ["", "ab", "-abc", "abc-", "Abc", "a b", "a_b", "a.b", "a/b", "a\u{0}b", "é-acme", "x123456789012345678901234567890123456789012345678"] {
+        assert said(.Create { token: ada.token.clone(), name: "Name", slug: slug.clone() }) == "InvalidRequest"
+    }
+    checks.no_limits()?
+    let shortest = Orgs.create(ada.token, "Name", "a-1")?
+    Orgs.delete(again(ada)?, shortest.id)?
+    checks.no_limits()?
+    let longest = Orgs.create(ada.token, "Name", "x12345678901234567890123456789012345678901234567")?
+    Orgs.delete(again(ada)?, longest.id)?
+    checks.no_limits()?
+    assert said(.Create { token: eve.token.clone(), name: "Name", slug: "acme" }) == "SlugTaken"
+    assert Orgs.mine(eve.token)?.is_empty()
+
+    // Names.
+    for name in ["", "   ", "\u{1}\n\t"] {
+        assert said(.Create { token: ada.token.clone(), name: name.clone(), slug: "a-new-one" }) == "InvalidRequest"
+        assert said(.Rename { token: ada.token.clone(), organization: acme.id.clone(), name: name.clone() }) == "InvalidRequest"
+    }
+    let long = ""
+    for _ in 0..150 { long.push("é") }
+    assert Orgs.rename(ada.token, acme.id, long)?.name.len() == 200
+
+    // Addresses and roles.
+    checks.no_limits()?
+    for email in ["", "nobody", "a@b@c", "a b@c.d"] {
+        assert said(.Invite { token: ada.token.clone(), organization: acme.id.clone(), email: email.clone(), role: "member" }) == "InvalidRequest"
+    }
+    for role in ["", "god", "Owner", "member\u{0}"] {
+        assert said(.Invite { token: ada.token.clone(), organization: acme.id.clone(), email: "new@example.com", role: role.clone() }) == "InvalidRequest"
+        assert said(.ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: role.clone() }) == "InvalidRequest"
+    }
+    assert said(.ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: eve.id.clone(), role: "member" }) == "MemberNotFound"
+    assert said(.Remove { token: ada.token.clone(), organization: acme.id.clone(), user: eve.id.clone() }) == "MemberNotFound"
+    assert said(.Invite { token: ada.token.clone(), organization: acme.id.clone(), email: "BOB@example.com", role: "admin" }) == "AlreadyMember"
+
+    // The last owner stays, whoever asks and however.
+    assert said(.Leave { token: ada.token.clone(), organization: acme.id.clone() }) == "LastOwner"
+    assert said(.Remove { token: ada.token.clone(), organization: acme.id.clone(), user: ada.id.clone() }) == "LastOwner"
+    assert said(.ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: ada.id.clone(), role: "admin" }) == "LastOwner"
+    assert role_of(ada, acme.id)? == "owner"
+
+    // Nobody gives more than they have, or touches someone who has more.
+    let max = person("max@example.com")?
+    let ann = person("ann@example.com")?
+    Orgs.change_role(ada.token, acme.id, bob.id, "admin")?
+    join(ada, acme.id, max, "manager")?
+    join(ada, acme.id, ann, "member")?
+    let _ = Orgs.invite(ada.token, acme.id, "boss@example.com", "owner")?
+    let boss = mailed_id()
+    let _ = Orgs.invite(ada.token, acme.id, "deputy@example.com", "admin")?
+    let deputy = mailed_id()
+    checks.no_limits()?
+    let above: Vec<Act> = [
+        // An admin and the owner.
+        .ChangeRole { token: bob.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: "owner" },
+        .ChangeRole { token: bob.token.clone(), organization: acme.id.clone(), user: ann.id.clone(), role: "owner" },
+        .ChangeRole { token: bob.token.clone(), organization: acme.id.clone(), user: ada.id.clone(), role: "member" },
+        .Remove { token: bob.token.clone(), organization: acme.id.clone(), user: ada.id.clone() },
+        .Invite { token: bob.token.clone(), organization: acme.id.clone(), email: "new@example.com", role: "owner" },
+        .Invite { token: bob.token.clone(), organization: acme.id.clone(), email: "boss@example.com", role: "member" },
+        .Cancel { token: bob.token.clone(), organization: acme.id.clone(), invitation: boss.clone() },
+        // A manager and an admin, who may do things the manager may not.
+        .ChangeRole { token: max.token.clone(), organization: acme.id.clone(), user: ann.id.clone(), role: "admin" },
+        .ChangeRole { token: max.token.clone(), organization: acme.id.clone(), user: max.id.clone(), role: "admin" },
+        .ChangeRole { token: max.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: "member" },
+        .Remove { token: max.token.clone(), organization: acme.id.clone(), user: bob.id.clone() },
+        .Invite { token: max.token.clone(), organization: acme.id.clone(), email: "new@example.com", role: "admin" },
+        .Invite { token: max.token.clone(), organization: acme.id.clone(), email: "deputy@example.com", role: "member" },
+        .Cancel { token: max.token.clone(), organization: acme.id.clone(), invitation: deputy.clone() },
+    ]
+    for act in above {
+        assert said(act) == "NotAllowed"
+    }
+    assert role_of(ada, acme.id)? == "owner" && role_of(bob, acme.id)? == "admin" && role_of(ann, acme.id)? == "member"
+    assert Orgs.invitations(ada.token, acme.id)?.len() == 3
+    // Up to their own role they can.
+    checks.no_limits()?
+    Orgs.change_role(max.token, acme.id, ann.id, "manager")?
+    Orgs.change_role(max.token, acme.id, ann.id, "member")?
+    Orgs.cancel_invitation(bob.token, acme.id, deputy)?
+    Orgs.cancel_invitation(ada.token, acme.id, boss)?
+    assert said(.Cancel { token: ada.token.clone(), organization: acme.id.clone(), invitation: boss.clone() }) == "InvitationNotFound"
+
+    // An invitation of another organization can't be cancelled through this one.
+    let other = Orgs.create(eve.token, "Other", "other")?
+    let _ = Orgs.invite(eve.token, other.id, "new@example.com", "member")?
+    let foreign = mailed_id()
+    assert said(.Cancel { token: ada.token.clone(), organization: acme.id.clone(), invitation: foreign.clone() }) == "InvitationNotFound"
+    assert Orgs.invitations(eve.token, other.id)?.len() == 1
+
+    // A role with every permission the owner has is still below the owner.
+    let dee = person("dee@example.com")?
+    join(eve, other.id, dee, "deputy")?
+    checks.no_limits()?
+    let _ = Orgs.invite(eve.token, other.id, "chief@example.com", "owner")?
+    let chief = mailed_id()
+    let below: Vec<Act> = [
+        .ChangeRole { token: dee.token.clone(), organization: other.id.clone(), user: dee.id.clone(), role: "owner" },
+        .ChangeRole { token: dee.token.clone(), organization: other.id.clone(), user: eve.id.clone(), role: "member" },
+        .Remove { token: dee.token.clone(), organization: other.id.clone(), user: eve.id.clone() },
+        .Invite { token: dee.token.clone(), organization: other.id.clone(), email: "new@example.com", role: "owner" },
+        .Cancel { token: dee.token.clone(), organization: other.id.clone(), invitation: chief.clone() },
+    ]
+    for act in below { assert said(act) == "NotAllowed" }
+}
+
+/// An invitation is for one address, once, for a while, and only as long as its inviter could send it.
+fn invitation_refusals() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let eve = person("eve@example.com")?
+    let max = person("max@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    join(ada, acme.id, max, "admin")?
+
+    // Someone else's answers exactly like none.
+    let for_bob = Orgs.invite(ada.token, acme.id, bob.email, "member")?
+    for id in [for_bob.id.clone(), "0190a000-0000-7000-8000-000000000000"] {
+        for who in [eve.token.clone(), ada.token.clone()] {
+            assert said(.See { token: who.clone(), invitation: id.clone() }) == "InvitationNotFound"
+            assert said(.Accept { token: who.clone(), invitation: id.clone() }) == "InvitationNotFound"
+            assert said(.Reject { token: who.clone(), invitation: id.clone() }) == "InvitationNotFound"
+        }
+    }
+    assert Orgs.received(eve.token)?.is_empty() && role_of(eve, acme.id)? == "none"
+    assert Orgs.invitations(ada.token, acme.id)?.len() == 1
+    assert said(.See { token: bob.token.clone(), invitation: "" }) == "InvitationNotFound"
+
+    // It works once.
+    let _ = Orgs.accept(bob.token, for_bob.id)?
+    assert said(.Accept { token: bob.token.clone(), invitation: for_bob.id.clone() }) == "InvitationNotFound"
+    assert said(.Reject { token: bob.token.clone(), invitation: for_bob.id.clone() }) == "InvitationNotFound"
+    assert said(.See { token: bob.token.clone(), invitation: for_bob.id.clone() }) == "InvitationNotFound"
+    Orgs.leave(bob.token, acme.id)?
+    assert said(.Accept { token: bob.token.clone(), invitation: for_bob.id.clone() }) == "InvitationNotFound"
+
+    // Inviting again replaces it: the old letter is dead.
+    checks.no_limits()?
+    let first = Orgs.invite(max.token, acme.id, bob.email, "admin")?
+    let second = Orgs.invite(max.token, acme.id, bob.email, "member")?
+    assert first.id != second.id && Orgs.invitations(ada.token, acme.id)?.len() == 1
+    assert said(.Accept { token: bob.token.clone(), invitation: first.id.clone() }) == "InvitationNotFound"
+
+    // What the inviter has lost since no longer counts. It counts again if they get it back.
+    for lost in ["member", "manager"] {
+        checks.no_limits()?
+        let sent = Orgs.invite(max.token, acme.id, bob.email, "admin")?
+        Orgs.change_role(ada.token, acme.id, max.id, lost)?
+        assert said(.Accept { token: bob.token.clone(), invitation: sent.id.clone() }) == "InvitationNotFound"
+        assert said(.See { token: bob.token.clone(), invitation: sent.id.clone() }) == "InvitationNotFound"
+        assert Orgs.received(bob.token)?.is_empty() && role_of(bob, acme.id)? == "none"
+        Orgs.change_role(ada.token, acme.id, max.id, "admin")?
+        assert Orgs.received(bob.token)?.len() == 1
+    }
+    // A role that reaches the one offered, but may not invite at all.
+    checks.no_limits()?
+    let offered = Orgs.invite(max.token, acme.id, bob.email, "member")?
+    Orgs.change_role(ada.token, acme.id, max.id, "member")?
+    assert said(.Accept { token: bob.token.clone(), invitation: offered.id.clone() }) == "InvitationNotFound"
+    assert Orgs.received(bob.token)?.is_empty()
+    Orgs.change_role(ada.token, acme.id, max.id, "admin")?
+    // Losing the owner's role takes their owner invitations.
+    checks.no_limits()?
+    Orgs.change_role(ada.token, acme.id, max.id, "owner")?
+    let as_owner = Orgs.invite(max.token, acme.id, bob.email, "owner")?
+    Orgs.change_role(ada.token, acme.id, max.id, "admin")?
+    assert said(.Accept { token: bob.token.clone(), invitation: as_owner.id.clone() }) == "InvitationNotFound"
+    // And leaving takes them all.
+    Orgs.cancel_invitation(ada.token, acme.id, as_owner.id)?
+    let left = Orgs.invite(max.token, acme.id, bob.email, "member")?
+    Orgs.remove(ada.token, acme.id, max.id)?
+    assert said(.Accept { token: bob.token.clone(), invitation: left.id.clone() }) == "InvitationNotFound"
+    assert Orgs.received(bob.token)?.is_empty()
+
+    // It expires.
+    checks.no_limits()?
+    let slow = Orgs.invite(ada.token, acme.id, bob.email, "member")?
+    checks.forward(2_879)
+    assert Orgs.invitation(bob.token, slow.id)?.id == slow.id
+    checks.forward(1)
+    assert said(.Accept { token: bob.token.clone(), invitation: slow.id.clone() }) == "InvitationNotFound"
+    assert said(.See { token: bob.token.clone(), invitation: slow.id.clone() }) == "InvitationNotFound"
+    assert said(.Reject { token: bob.token.clone(), invitation: slow.id.clone() }) == "InvitationNotFound"
+    assert said(.Cancel { token: ada.token.clone(), organization: acme.id.clone(), invitation: slow.id.clone() }) == "InvitationNotFound"
+    assert Orgs.received(bob.token)?.is_empty() && Orgs.invitations(ada.token, acme.id)?.is_empty()
+    // The next invitation clears it away.
+    checks.no_limits()?
+    let _ = Orgs.invite(ada.token, acme.id, "carol@example.com", "member")?
+    assert sql"SELECT count(*) FROM oath_orgs_invitations WHERE organization_id = ${acme.id}".scalar<i64>()? == 1
+
+    // One address can't be sent letter after letter, however it is spelled.
+    checks.no_limits()?
+    // Three are free and the fourth starts the wait.
+    for email in ["spam@example.com", "spam+1@example.com", "spam+2@example.com", "spam@example.com"] {
+        let _ = Orgs.invite(ada.token, acme.id, email, "member")?
+        for sent in Orgs.invitations(ada.token, acme.id)? {
+            if sent.email == email { Orgs.cancel_invitation(ada.token, acme.id, sent.id)? }
+        }
+    }
+    let letters = checks.Outbox.count()
+    assert said(.Invite { token: ada.token.clone(), organization: acme.id.clone(), email: "spam+4@example.com", role: "member" }) == "RateLimited"
+    assert checks.Outbox.count() == letters
+
+    // Nor can one user send without end.
+    checks.no_limits()?
+    let first_time = 0
+    for i in 0..105 {
+        if said(.Invite { token: ada.token.clone(), organization: "none", email: "n$i@example.com", role: "member" }) == "RateLimited" {
+            first_time = i
+            break
+        }
+    }
+    assert first_time == 101
+}
+
+/// The limits of the settings: 3 owned, 4 joined, 5 members and 3 open invitations.
+fn limits() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+
+    // Open invitations. Replacing one doesn't count twice.
+    for email in ["a@example.com", "b@example.com", "c@example.com", "c@example.com"] { let _ = Orgs.invite(ada.token, acme.id, email, "member")? }
+    assert said(.Invite { token: ada.token.clone(), organization: acme.id.clone(), email: "d@example.com", role: "member" }) == "TooManyInvitations"
+    assert Orgs.invitations(ada.token, acme.id)?.len() == 3
+    for sent in Orgs.invitations(ada.token, acme.id)? { Orgs.cancel_invitation(ada.token, acme.id, sent.id)? }
+
+    // Members. An invitation sent while there was room waits until there is room again.
+    checks.no_limits()?
+    let late = Orgs.invite(ada.token, acme.id, bob.email, "member")?
+    let others: Vec<Person> = []
+    for i in 0..4 { others.push(person("m$i@example.com")?) }
+    for i in 0..4 { join(ada, acme.id, others[i], "member")? }
+    assert Orgs.members(ada.token, acme.id)?.len() == 5
+    assert said(.Accept { token: bob.token.clone(), invitation: late.id.clone() }) == "TooManyMembers"
+    checks.no_limits()?
+    assert said(.Invite { token: ada.token.clone(), organization: acme.id.clone(), email: "d@example.com", role: "member" }) == "TooManyMembers"
+    Orgs.remove(ada.token, acme.id, others[0].id)?
+    let _ = Orgs.accept(bob.token, late.id)?
+
+    // Owned: by creating, by being made an owner, and by accepting an invitation as one.
+    checks.no_limits()?
+    let two = Orgs.create(bob.token, "Two", "two")?
+    let three = Orgs.create(bob.token, "Three", "three")?
+    let _ = Orgs.create(bob.token, "Four", "four")?
+    assert said(.Create { token: bob.token.clone(), name: "Five", slug: "five" }) == "TooManyOrganizations"
+    assert said(.CreateFor { user: bob.id.clone(), name: "Five", slug: "five" }) == "TooManyOrganizations"
+    assert said(.ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: "owner" }) == "TooManyOrganizations"
+    assert role_of(bob, acme.id)? == "member"
+
+    // Joined. Bob is in four already.
+    let carol = person("carol@example.com")?
+    let dan = Orgs.create(carol.token, "Dan", "dan")?
+    let _ = Orgs.invite(carol.token, dan.id, bob.email, "member")?
+    assert said(.Accept { token: bob.token.clone(), invitation: mailed_id() }) == "TooManyOrganizations"
+    Orgs.leave(bob.token, acme.id)?
+    // Three owned, so an owner's invitation is refused and a member's is not.
+    let _ = Orgs.invite(carol.token, dan.id, bob.email, "owner")?
+    assert said(.Accept { token: bob.token.clone(), invitation: mailed_id() }) == "TooManyOrganizations"
+    checks.no_limits()?
+    let _ = Orgs.invite(carol.token, dan.id, bob.email, "member")?
+    let _ = Orgs.accept(bob.token, mailed_id())?
+    assert said(.Create { token: bob.token.clone(), name: "Five", slug: "five" }) == "TooManyOrganizations"
+
+    // Owning none, but in four already.
+    let erin = person("erin@example.com")?
+    join(ada, acme.id, erin, "member")?
+    join(carol, dan.id, erin, "member")?
+    join(bob, two.id, erin, "member")?
+    join(bob, three.id, erin, "member")?
+    assert said(.Create { token: erin.token.clone(), name: "Five", slug: "five" }) == "TooManyOrganizations"
+
+    // Creating and deleting is slowed for one who does it all day.
+    checks.no_limits()?
+    let refused = 0
+    for i in 0..25 {
+        if said(.Create { token: carol.token.clone(), name: "Acme", slug: "acme" }) == "RateLimited" {
+            refused = i
+            break
+        }
+    }
+    assert refused == 21
+    assert said(.CreateFor { user: carol.id.clone(), name: "Acme", slug: "acme" }) == "SlugTaken"
+}

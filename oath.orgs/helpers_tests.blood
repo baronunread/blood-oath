@@ -1,0 +1,165 @@
+/// What the tests share: settings with small limits, people, and every call as a value.
+namespace oath.orgs
+
+/// Roles that overlap without containing each other, and limits small enough to reach.
+fn small() -> Settings {
+    Settings {
+        roles: [
+            Role { name: "owner", may: [RENAME.clone(), DELETE.clone(), CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone(), "project:create", "project:read"] },
+            Role { name: "admin", may: [RENAME.clone(), CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone(), "project:create", "project:read"] },
+            // Everything the owner may do, and still not the owner.
+            Role { name: "deputy", may: [RENAME.clone(), DELETE.clone(), CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone(), "project:create", "project:read"] },
+            // May change people, but not rename or create projects.
+            Role { name: "manager", may: [CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone(), "project:read"] },
+            Role { name: "member", may: ["project:read"] },
+        ]
+        owned: 3
+        joined: 4
+        members: 5
+        invitations: 3
+    }
+}
+
+/// An app that lets the package clean up after a deleted account.
+layer AppHooks(settings: Settings): oath.Hooks needs { sql.Db, Hooks } {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        user_deleted(mut tx, user, settings)?
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
+}
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    checks.fresh_tables()?
+    let _ = migrate()?
+}
+
+struct Person { token: str, id: str, email: str }
+
+fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+    let session = checks.account(email)?
+    Person { token: checks.key(session), id: session.current.user.id.clone(), email: email.clone() }
+}
+
+/// A new session for someone who has an account.
+fn again(who: Person) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    checks.key(oath.Auth.sign_in(who.email, checks.PASSWORD, "", .None)?)
+}
+
+/// The invitation the latest letter is about, or an empty string.
+fn mailed_id() -> str needs { checks.Outbox } {
+    let text = checks.Outbox.last()
+    let at = text.find("#id=") ?? return ""
+    text[at + 4..at + 40].clone()
+}
+
+/// Puts someone in an organization the way a person gets in: invited and accepting.
+fn join(owner: Person, organization: str, who: Person, role: str) -> () needs { Orgs, sql.Db } fails { oath.Error, Error, sql.Error } {
+    checks.no_limits()?
+    let invitation = Orgs.invite(owner.token, organization, who.email, role)?
+    let _ = Orgs.accept(who.token, invitation.id)?
+}
+
+fn role_of(who: Person, organization: str) -> str needs { Orgs } fails { sql.Error } {
+    let .Some(found) = Orgs.access_of(who.id, organization)? else { return "none" }
+    found.role.clone()
+}
+
+/// One call, so every refusal can be compared in one place.
+enum Act {
+    Create { token: str, name: str, slug: str },
+    Get { token: str, organization: str },
+    BySlug { token: str, slug: str },
+    Mine { token: str },
+    Rename { token: str, organization: str, name: str },
+    Delete { token: str, organization: str },
+    Members { token: str, organization: str },
+    ChangeRole { token: str, organization: str, user: str, role: str },
+    Remove { token: str, organization: str, user: str },
+    Leave { token: str, organization: str },
+    Invite { token: str, organization: str, email: str, role: str },
+    Invitations { token: str, organization: str },
+    Cancel { token: str, organization: str, invitation: str },
+    Mailed { token: str },
+    See { token: str, invitation: str },
+    Accept { token: str, invitation: str },
+    Reject { token: str, invitation: str },
+    SetActive { token: str, organization: str },
+    Active { token: str },
+    ClearActive { token: str },
+    Permissions { token: str, organization: str },
+    CreateFor { user: str, name: str, slug: str },
+    DeleteAccount { token: str },
+    SignOut { token: str },
+}
+
+fn run(act: Act) -> () needs { Orgs, oath.Auth } fails { oath.Error, Error, sql.Error } {
+    match act {
+        .Create { token, name, slug } => { let _ = Orgs.create(token, name, slug)? },
+        .Get { token, organization } => { let _ = Orgs.get(token, organization)? },
+        .BySlug { token, slug } => { let _ = Orgs.by_slug(token, slug)? },
+        .Mine { token } => { let _ = Orgs.mine(token)? },
+        .Rename { token, organization, name } => { let _ = Orgs.rename(token, organization, name)? },
+        .Delete { token, organization } => Orgs.delete(token, organization)?,
+        .Members { token, organization } => { let _ = Orgs.members(token, organization)? },
+        .ChangeRole { token, organization, user, role } => Orgs.change_role(token, organization, user, role)?,
+        .Remove { token, organization, user } => Orgs.remove(token, organization, user)?,
+        .Leave { token, organization } => Orgs.leave(token, organization)?,
+        .Invite { token, organization, email, role } => { let _ = Orgs.invite(token, organization, email, role)? },
+        .Invitations { token, organization } => { let _ = Orgs.invitations(token, organization)? },
+        .Cancel { token, organization, invitation } => Orgs.cancel_invitation(token, organization, invitation)?,
+        .Mailed { token } => { let _ = Orgs.received(token)? },
+        .See { token, invitation } => { let _ = Orgs.invitation(token, invitation)? },
+        .Accept { token, invitation } => { let _ = Orgs.accept(token, invitation)? },
+        .Reject { token, invitation } => Orgs.reject(token, invitation)?,
+        .SetActive { token, organization } => { let _ = Orgs.set_active(token, organization)? },
+        .Active { token } => { let _ = Orgs.active(token)? },
+        .ClearActive { token } => Orgs.clear_active(token)?,
+        .Permissions { token, organization } => { let _ = Orgs.access(token, organization)? },
+        .CreateFor { user, name, slug } => { let _ = Orgs.create_for(user, name, slug)? },
+        .DeleteAccount { token } => oath.Auth.delete_account(token)?,
+        .SignOut { token } => oath.Auth.sign_out(token)?,
+    }
+}
+
+/// `ok`, the name of the refusal, or `database`.
+fn said(act: Act) -> str needs { Orgs, oath.Auth } {
+    try { refusal_or_ok(act)? } catch { e => "database: $e" }
+}
+
+// Apart from `said`: one catch-all arm can print only one type of error.
+fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } fails { sql.Error } {
+    try { run(act)?; "ok" } catch {
+        Error.OrganizationNotFound => "OrganizationNotFound"
+        Error.MemberNotFound => "MemberNotFound"
+        Error.InvitationNotFound => "InvitationNotFound"
+        Error.SlugTaken => "SlugTaken"
+        Error.LastOwner => "LastOwner"
+        Error.AlreadyMember => "AlreadyMember"
+        Error.TooManyOrganizations => "TooManyOrganizations"
+        Error.TooManyMembers => "TooManyMembers"
+        Error.TooManyInvitations => "TooManyInvitations"
+        oath.Error.InvalidRequest => "InvalidRequest"
+        oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.NotAllowed => "NotAllowed"
+        oath.Error.RateLimited { .. } => "RateLimited"
+        oath.Error.Internal => "Internal"
+        oath.Error.WeakPassword => "WeakPassword"
+        oath.Error.InvalidToken => "InvalidToken"
+        oath.Error.InvalidCredentials => "InvalidCredentials"
+        oath.Error.SessionNotFound => "SessionNotFound"
+        oath.Error.AccountNotFound => "AccountNotFound"
+        oath.Error.EmailTaken => "EmailTaken"
+        oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.InvalidState => "InvalidState"
+        oath.Error.AccountTaken => "AccountTaken"
+        oath.Error.GithubEmailUnverified => "GithubEmailUnverified"
+        oath.Error.GithubEmailMismatch => "GithubEmailMismatch"
+        oath.Error.GithubError => "GithubError"
+        oath.Error.GithubNotConfigured => "GithubNotConfigured"
+        _ => ?
+    }
+}

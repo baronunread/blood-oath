@@ -1,0 +1,56 @@
+namespace proofs
+
+/// An organization has two owners. Two requests arrive at once, and each takes the role from one of
+/// them: by leaving, removing, demoting or deleting the account.
+///
+/// The rule: lock the organization's row, then count its owners. Broken, each request counts and
+/// writes in its own plain transaction, which PostgreSQL allows to overlap.
+@derive(Copy)
+struct Owner { lock_first: bool }
+
+@derive(Copy, Eq, Hash)
+enum Ask { Waiting, MayWrite, Done, Refused }
+
+/// `whom[i]` is the owner that request `i` takes the role from.
+@derive(Copy, Eq, Hash)
+struct OwnerState { owners: [bool; 2], whom: [u64; 2], asks: [Ask; 2] }
+
+@derive(Copy, Eq, Hash)
+enum OwnerStep { Count { request: u64 }, Write { request: u64 } }
+
+impl verify.Model<OwnerState, OwnerStep> for Owner {
+    fn init(_m: Self, mut out: Vec<OwnerState>) {
+        for first in [0u64, 1] {
+            for second in [0u64, 1] {
+                out.push(OwnerState { owners: [true, true], whom: [first, second], asks: [.Waiting, .Waiting] })
+            }
+        }
+    }
+
+    fn actions(m: Self, s: OwnerState, mut out: Vec<OwnerStep>) {
+        let locked = m.lock_first && (s.asks[0] == Ask.MayWrite || s.asks[1] == Ask.MayWrite)
+        for request in 0..2 {
+            if s.asks[request] == Ask.Waiting && !locked { out.push(.Count { request }) }
+            if s.asks[request] == Ask.MayWrite { out.push(.Write { request }) }
+        }
+    }
+
+    fn step(_m: Self, s: OwnerState, a: OwnerStep) -> Option<OwnerState> {
+        let next = s
+        match a {
+            .Count { request } => {
+                // Refused when they are no owner any more, or the only one left.
+                next.asks[request] = if s.owners[s.whom[request]] && s.owners[0] && s.owners[1] { .MayWrite } else { .Refused }
+            },
+            .Write { request } => {
+                next.owners[s.whom[request]] = false
+                next.asks[request] = .Done
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: OwnerState, mut broken: Vec<verify.FailureId>) {
+        if !s.owners[0] && !s.owners[1] { broken.push(rule("an organization without an owner")) }
+    }
+}

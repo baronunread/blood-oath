@@ -1,0 +1,76 @@
+namespace oath.orgs
+
+fn checked_as(settings: Settings) -> str {
+    try { settings.check()?; "ok" } catch {
+        SettingsError.Role => "Role"
+        SettingsError.Permission => "Permission"
+        SettingsError.Owner => "Owner"
+        SettingsError.Limit => "Limit"
+        SettingsError.Lasting => "Lasting"
+        SettingsError.Path => "Path"
+    }
+}
+
+/// The defaults with one more role.
+fn with_role(name: str, may: Vec<str>) -> Settings {
+    let roles = default_roles()
+    roles.push(Role { name: name.clone(), may: may.clone() })
+    Settings { roles }
+}
+
+test "settings are checked" {
+    assert checked_as(Settings {}) == "ok"
+    assert checked_as(small()) == "ok"
+
+    for name in ["", "Admin", "a b", "a:b", "x12345678901234567890123456789012"] { assert checked_as(with_role(name, [])) == "Role" }
+    assert checked_as(with_role("admin", [])) == "Role"
+    assert checked_as(with_role("x1234567890123456789012345678901", [])) == "ok"
+
+    for bad in ["", "read", ":read", "project:", "project:read:all", "Project:read", "project read:x"] {
+        let roles = default_roles()
+        roles[0].may.push(bad.clone())
+        assert checked_as(Settings { roles }) == "Permission"
+    }
+
+    assert checked_as(Settings { owner: "boss" }) == "Owner"
+    // The owner can't do what a member can.
+    assert checked_as(with_role("billing", ["invoice:read"])) == "Owner"
+    // The owner lacks one of the package's own.
+    for missing in [RENAME.clone(), DELETE.clone(), CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone()] {
+        let may: Vec<str> = []
+        for p in default_roles()[0].may { if p != missing { may.push(p.clone()) } }
+        assert checked_as(Settings { roles: [Role { name: "owner", may }] }) == "Owner"
+    }
+
+    assert checked_as(Settings { owned: 0 }) == "Limit"
+    assert checked_as(Settings { joined: 0 }) == "Limit"
+    assert checked_as(Settings { members: 0 }) == "Limit"
+    assert checked_as(Settings { members: 1_001 }) == "Limit"
+    assert checked_as(Settings { invitations: 0 }) == "Limit"
+    assert checked_as(Settings { invitations: 1_001 }) == "Limit"
+    assert checked_as(Settings { owned: 5, joined: 4 }) == "Limit"
+    assert checked_as(Settings { joined: 1_001 }) == "Limit"
+    assert checked_as(Settings { owned: 1, joined: 1, members: 1_000, invitations: 1_000 }) == "ok"
+
+    assert checked_as(Settings { invitation_ms: 59_999 }) == "Lasting"
+    assert checked_as(Settings { invitation_ms: 2_592_000_001 }) == "Lasting"
+    assert checked_as(Settings { invitation_ms: 60_000 }) == "ok"
+    assert checked_as(Settings { invitation_ms: 2_592_000_000 }) == "ok"
+
+    for path in ["", "invitation", "//elsewhere.example", "https://elsewhere.example/"] { assert checked_as(Settings { invitation_path: path.clone() }) == "Path" }
+}
+
+test "a server doesn't start with bad settings" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()), Hooks.None } {
+            let started = try {
+                provide { Orgs.With(Settings { owner: "boss" }) } { let _ = Orgs.settings() }
+                true
+            } catch {
+                SettingsError.Owner => false
+                _ => true
+            }
+            assert !started
+        }
+    }
+}

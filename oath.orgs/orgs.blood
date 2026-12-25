@@ -1,0 +1,325 @@
+/// Organizations: groups of users that share an app's data. Each member has one role, and the app
+/// says what each role may do.
+///
+/// The rules that hold, also when requests meet:
+///
+/// - An organization always has an owner. The last one can't leave, be removed or lose the role.
+/// - Nobody gives a role that may do more than their own, touches a member who may do more than they
+///   do, or invites with such a role. The owner's role is above all others: only an owner gives it,
+///   takes it or touches someone who has it.
+/// - An invitation is only for the user whose address it names, and works once. It is checked again
+///   when it is accepted: what the inviter has lost since no longer counts. Every address `oath` keeps
+///   is confirmed, so whoever has that address has read its mail.
+/// - For anyone else, an organization or an invitation that is not theirs answers like one that does
+///   not exist.
+///
+/// A deleted account takes its memberships with it. It stays while it is the only owner of an
+/// organization with other members. That needs one call from the app: see [[user_deleted]].
+///
+/// Inviting never tells whether an address has an account. The letter, the answer and the work are
+/// the same either way. The one thing it tells is that an address belongs to a member of this
+/// organization, which every member can read in the list of members anyway.
+///
+/// Every transaction that changes who is in an organization locks rows first, always in this order:
+/// the users it concerns, by id, then the organization. `oath` locks the user's row before it calls
+/// `user_deleted`, so the other order would deadlock. See proofs/owner.blood.
+namespace oath.orgs
+
+/// The package's own permissions, for the roles in [[Settings]].
+pub const RENAME: str = "organization:update"
+pub const DELETE: str = "organization:delete"
+pub const CHANGE_ROLE: str = "member:update"
+pub const REMOVE: str = "member:remove"
+/// Also needed to list the open invitations, which hold people's addresses.
+pub const INVITE: str = "invitation:create"
+pub const CANCEL: str = "invitation:cancel"
+
+/// The most that [[Settings]] can allow of anything, and so the longest any list is.
+priv const MOST: i64 = 1_000
+/// The most invitations one user is shown at once.
+priv const MOST_RECEIVED: i64 = 100
+
+pub struct Role {
+    /// 1 to 32 of `a` to `z`, digits, `-` and `_`. It is stored with each member, so renaming a role
+    /// takes it away from those who have it.
+    pub name: str
+    /// What it may do, each as `resource:action`, made of the same characters.
+    pub may: Vec<str>
+}
+
+/// An owner that may do all the package knows, an admin that may do all but delete, and a member who
+/// may only look.
+pub fn default_roles() -> Vec<Role> {
+    [
+        Role { name: "owner", may: [RENAME.clone(), DELETE.clone(), CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone()] },
+        Role { name: "admin", may: [RENAME.clone(), CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone()] },
+        Role { name: "member", may: [] },
+    ]
+}
+
+pub struct Settings {
+    pub roles: Vec<Role> = default_roles()
+    /// The role of whoever makes an organization. It has to include what every other role may do,
+    /// and all the permissions of the package.
+    pub owner: str = "owner"
+    /// Organizations one user can own, however they came to own them.
+    pub owned: i64 = 5
+    /// Organizations one user can be in.
+    pub joined: i64 = 100
+    /// Members one organization can have.
+    pub members: i64 = 100
+    /// Invitations one organization can have open.
+    pub invitations: i64 = 100
+    /// How long an invitation lasts, from one minute to 30 days.
+    pub invitation_ms: i64 = 172_800_000
+    /// The app's page that receives `#id=...` from an invitation letter.
+    pub invitation_path: str = "/invitation"
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    /// A role's name is not allowed or is used twice.
+    Role,
+    /// A permission is not `resource:action`.
+    Permission,
+    /// No role has the owner's name, or another role, or the package, may do what the owner may not.
+    Owner,
+    /// `owned`, `joined`, `members` or `invitations` is below 1 or above 1000, or `owned` is above `joined`.
+    Limit,
+    /// `invitation_ms` is below a minute or above 30 days.
+    Lasting,
+    /// Must be a local path such as `/invitation`.
+    Path,
+}
+
+priv fn plain_word(word: str, most: u64) -> bool {
+    if word.is_empty() || word.len() > most { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        let letter = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if !letter && !digit && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+priv fn permission_ok(permission: str) -> bool {
+    let colon = permission.find(":") ?? return false
+    plain_word(permission[..colon].clone(), 64) && plain_word(permission[colon + 1..].clone(), 64)
+}
+
+priv fn has(list: Vec<str>, one: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == one { return true }
+    }
+    false
+}
+
+/// What a role may do. A role the settings no longer have may do nothing.
+priv fn permissions(settings: Settings, role: str) -> Vec<str> {
+    for i in 0..settings.roles.len() {
+        if settings.roles[i].name == role { return settings.roles[i].may.clone() }
+    }
+    []
+}
+
+priv fn known_role(settings: Settings, role: str) -> bool {
+    for i in 0..settings.roles.len() {
+        if settings.roles[i].name == role { return true }
+    }
+    false
+}
+
+priv fn role_may(settings: Settings, role: str, permission: str) -> bool {
+    has(permissions(settings, role), permission)
+}
+
+/// Whether someone with the role `mine` may give the role `theirs`, or touch someone who has it.
+priv fn reaches(settings: Settings, mine: str, theirs: str) -> bool {
+    if theirs == settings.owner { return mine == settings.owner }
+    let have = permissions(settings, mine)
+    let need = permissions(settings, theirs)
+    for i in 0..need.len() {
+        if !has(have, need[i]) { return false }
+    }
+    true
+}
+
+pub fn Settings.check(s: Settings) fails { SettingsError } {
+    for i in 0..s.roles.len() {
+        if !plain_word(s.roles[i].name, 32) { fail .Role }
+        for j in 0..i {
+            if s.roles[j].name == s.roles[i].name { fail .Role }
+        }
+        for j in 0..s.roles[i].may.len() {
+            if !permission_ok(s.roles[i].may[j]) { fail .Permission }
+        }
+    }
+    if !known_role(s, s.owner) { fail .Owner }
+    for needed in [RENAME.clone(), DELETE.clone(), CHANGE_ROLE.clone(), REMOVE.clone(), INVITE.clone(), CANCEL.clone()] {
+        if !role_may(s, s.owner, needed) { fail .Owner }
+    }
+    let owners = permissions(s, s.owner)
+    for i in 0..s.roles.len() {
+        for j in 0..s.roles[i].may.len() {
+            if !has(owners, s.roles[i].may[j]) { fail .Owner }
+        }
+    }
+    for limit in [s.owned, s.joined, s.members, s.invitations] {
+        if limit < 1 || limit > MOST { fail .Limit }
+    }
+    if s.owned > s.joined { fail .Limit }
+    if s.invitation_ms < 60_000 || s.invitation_ms > 2_592_000_000 { fail .Lasting }
+    if oath.redirect.local(s.invitation_path) is .None { fail .Path }
+}
+
+/// Why a call was refused. Those that `oath` has a name for are `oath.Error`: `Unauthorized`,
+/// `FreshSignInRequired`, `InvalidRequest`, `NotAllowed`, `RateLimited` and `Internal`. A database
+/// failure is a separate `sql.Error`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// There is none, or the user isn't one of its members.
+    OrganizationNotFound,
+    MemberNotFound,
+    /// There is none for this user: also when it is someone else's, used, cancelled, rejected,
+    /// expired, or its inviter could no longer send it.
+    InvitationNotFound,
+    SlugTaken,
+    LastOwner,
+    AlreadyMember,
+    /// The user owns, or is in, as many organizations as the settings allow.
+    TooManyOrganizations,
+    TooManyMembers,
+    TooManyInvitations,
+}
+
+@derive(sql.Row, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Organization {
+    pub id: str
+    /// The URL name: 3 to 48 of `a` to `z`, digits and `-`, not at either end. Unique, never changed.
+    pub slug: str
+    /// At most 100 characters. Longer ones are cut, and control characters dropped.
+    pub name: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// An organization and the role a user has in it.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Membership {
+    pub organization: Organization
+    pub role: str
+}
+
+/// A user's role in one organization and what it may do.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Access {
+    pub role: str
+    pub may: Vec<str>
+}
+
+@derive(sql.Row, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Member {
+    pub user_id: str
+    pub email: str
+    pub name: Option<str>
+    pub image: Option<str>
+    pub role: str
+    pub joined_at: i64
+}
+
+/// An open invitation, as the organization sees it.
+@derive(sql.Row, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Invitation {
+    pub id: str
+    pub organization_id: str
+    pub email: str
+    pub role: str
+    pub inviter_id: str
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+/// An open invitation, as the invited person sees it.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Received {
+    pub id: str
+    pub organization: Organization
+    pub role: str
+    pub inviter_email: str
+    pub inviter_name: Option<str>
+    pub expires_at: i64
+}
+
+/// Organizations of one app.
+///
+/// The calls that take `token`, the session token, are for requests: they find the user with
+/// `oath.Auth.signed_in`, and fail with `oath.Error.Unauthorized` when nobody is signed in. The last
+/// four take a user's id instead. They are for server code that already knows who it acts for, and
+/// check no session: never give them an id that came from a request.
+///
+/// An `organization` or `invitation` below is its id.
+pub service Orgs {
+    fn settings() -> Settings
+
+    /// With a session token. The caller becomes the owner.
+    fn create(token: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error }
+    /// With a session token. For members.
+    fn get(token: str, organization: str) -> Organization fails { oath.Error, Error, sql.Error }
+    /// With a session token. For members.
+    fn by_slug(token: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error }
+    /// With a session token. The caller's organizations, the one joined first first.
+    fn mine(token: str) -> Vec<Membership> fails { oath.Error, sql.Error }
+    /// With a session token. Needs [[RENAME]]. The URL name stays.
+    fn rename(token: str, organization: str, name: str) -> Organization fails { oath.Error, Error, sql.Error }
+    /// With a session token. Needs [[DELETE]] and a sign-in from the last 15 minutes.
+    fn delete(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error }
+
+    /// With a session token. For members, who see each other's addresses.
+    fn members(token: str, organization: str) -> Vec<Member> fails { oath.Error, Error, sql.Error }
+    /// With a session token. Needs [[CHANGE_ROLE]].
+    fn change_role(token: str, organization: str, user: str, role: str) -> () fails { oath.Error, Error, sql.Error }
+    /// With a session token. Needs [[REMOVE]].
+    fn remove(token: str, organization: str, user: str) -> () fails { oath.Error, Error, sql.Error }
+    /// With a session token.
+    fn leave(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error }
+
+    /// With a session token. Needs [[INVITE]]. Sends the letter. Inviting an address that is invited
+    /// already replaces that invitation, so this also sends it again. When the mailer refuses, this
+    /// fails with `Internal` and the invitation stays.
+    fn invite(token: str, organization: str, email: str, role: str) -> Invitation fails { oath.Error, Error, sql.Error }
+    /// With a session token. Needs [[INVITE]]. The open ones, the latest first.
+    fn invitations(token: str, organization: str) -> Vec<Invitation> fails { oath.Error, Error, sql.Error }
+    /// With a session token. Needs [[CANCEL]].
+    fn cancel_invitation(token: str, organization: str, invitation: str) -> () fails { oath.Error, Error, sql.Error }
+
+    /// With the invited person's session token. The latest hundred invitations to their address.
+    fn received(token: str) -> Vec<Received> fails { oath.Error, sql.Error }
+    /// With the invited person's session token.
+    fn invitation(token: str, invitation: str) -> Received fails { oath.Error, Error, sql.Error }
+    /// With the invited person's session token.
+    fn accept(token: str, invitation: str) -> Membership fails { oath.Error, Error, sql.Error }
+    /// With the invited person's session token.
+    fn reject(token: str, invitation: str) -> () fails { oath.Error, Error, sql.Error }
+
+    /// With a session token. For members. Only this session changes.
+    fn set_active(token: str, organization: str) -> Membership fails { oath.Error, Error, sql.Error }
+    /// With a session token. `None` when none is set, or the user is no longer a member of it.
+    fn active(token: str) -> Option<Membership> fails { oath.Error, sql.Error }
+    /// With a session token.
+    fn clear_active(token: str) -> () fails { oath.Error, sql.Error }
+
+    /// With a session token. The caller's role and permissions, in one read.
+    fn access(token: str, organization: str) -> Access fails { oath.Error, Error, sql.Error }
+
+    /// For server code. Whether the user's role there includes `permission`, as `resource:action`.
+    /// False for someone who isn't a member.
+    fn may(user: str, organization: str, permission: str) -> bool fails { sql.Error }
+    /// For server code. `None` for someone who isn't a member.
+    fn access_of(user: str, organization: str) -> Option<Access> fails { sql.Error }
+    /// For server code.
+    fn mine_of(user: str) -> Vec<Membership> fails { sql.Error }
+    /// For server code. Like `create`, with the same limits and hooks, and `Unauthorized` when there
+    /// is no such user. It doesn't slow down when called often.
+    fn create_for(user: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error }
+}

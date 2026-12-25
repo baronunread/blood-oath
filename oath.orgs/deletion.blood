@@ -1,0 +1,44 @@
+/// What happens to organizations when a user deletes their account.
+namespace oath.orgs
+
+@derive(sql.Row)
+priv struct OrganizationIdRow { organization_id: str }
+
+/// Call it in your `oath.Hooks.user_deleted`, with the settings you gave `oath.orgs.Orgs.With`:
+///
+/// ```
+/// fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+///     oath.orgs.user_deleted(mut tx, user, settings)?
+/// }
+/// ```
+///
+/// It refuses, so that the account stays, while the user is the only owner of an organization with
+/// other members. They give someone else the owner's role first. An organization with no other member
+/// goes with the account, after [[Hooks]]'s `deleted`. Otherwise the memberships go, and so do the
+/// invitations the user sent and those sent to their address.
+///
+/// Without it, deleting an account that is in an organization fails.
+pub fn user_deleted(mut tx: sql.Tx, user: oath.User, settings: Settings) -> ()
+    needs { sql.Db, Hooks } fails { oath.HookError, sql.Error }
+{
+    // `oath` holds the user's row by now, so no new membership can appear. The organizations are
+    // locked in the order of their ids, so two people leaving the same ones can't deadlock.
+    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+    let theirs = tx.query_as<OrganizationIdRow>(sql"SELECT organization_id FROM oath_orgs_members WHERE user_id = ${user.id} ORDER BY organization_id LIMIT $MOST")?
+    for row in move theirs {
+        let .Some(organization) = lock_organization(mut tx, row.organization_id, postgres)? else { continue }
+        let .Some(role) = role_in(mut tx, organization.id, user.id)? else { continue }
+        if role == settings.owner && owners_in(mut tx, organization.id, settings.owner)? <= 1 {
+            if members_in(mut tx, organization.id)? > 1 { fail oath.HookError.Refused }
+            Hooks.deleted(mut tx, organization)?
+            let _ = tx.exec(sql"DELETE FROM oath_orgs WHERE id = ${organization.id}")?
+        } else {
+            drop_member(mut tx, organization.id, user.id)?
+        }
+    }
+    // In one order, so two accounts that invited each other can go at once.
+    if postgres {
+        let _ = tx.query_as<OrganizationIdRow>(sql"SELECT organization_id FROM oath_orgs_invitations WHERE inviter_id = ${user.id} OR email = ${user.email} ORDER BY id FOR UPDATE")?
+    }
+    let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = ${user.id} OR email = ${user.email}")?
+}

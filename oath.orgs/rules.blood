@@ -1,0 +1,463 @@
+/// The rules. Every change reads what it decides on under the locks it writes under.
+namespace oath.orgs
+
+/// Creating and deleting, which can roll back when the app's hook refuses.
+priv const CHANGE_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 20, first_wait_ms: 1_000, longest_wait_ms: 300_000, forget_ms: 3_600_000 }
+/// Invitations one user sends.
+priv const INVITE_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 100, first_wait_ms: 10_000, longest_wait_ms: 3_600_000, forget_ms: 86_400_000 }
+/// Invitations one user sends to one mailbox, as `oath` limits its own letters.
+priv const ADDRESS_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 3, first_wait_ms: 60_000, longest_wait_ms: 3_600_000, forget_ms: 86_400_000 }
+priv const NAME_CHARS: u64 = 100
+
+/// Why a transaction changed nothing.
+///
+/// It is returned rather than failed, so that the transaction doesn't roll back. See
+/// `oath.Auth`'s `refuse` and https://github.com/anomalyco/blood/issues/3785
+priv enum No { Core(oath.Error), Orgs(Error) }
+
+/// What the transaction answered, or why it changed nothing.
+priv fn settle<T>(move result: Result<T, No>) -> T fails { oath.Error, Error } {
+    match move result {
+        .Ok(value) => move value
+        .Err(no) => turn_down(no)?
+    }
+}
+
+// Apart from `settle`, which Blood 0.0.22 refuses to compile with these two arms in it.
+priv fn turn_down<T>(no: No) -> T fails { oath.Error, Error } {
+    match no {
+        .Core(e) => fail e
+        .Orgs(e) => fail e
+    }
+}
+
+/// What a change to an organization finds once it holds the locks.
+priv struct Held {
+    organization: Organization
+    /// The role of the one who asks.
+    role: str
+}
+
+/// Locks the users' rows in the order of their ids, then the organization's, and reads the actor's
+/// place in it. `other` is a second user the change is about.
+priv fn hold(mut tx: sql.Tx, actor: str, other: Option<str>, organization: str, postgres: bool) -> Result<Held, No>
+    needs { sql.Db } fails { sql.Error }
+{
+    if !plain(organization) { return .Err(.Orgs(Error.OrganizationNotFound)) }
+    // By id, so two people who change each other can't deadlock.
+    if other is .Some(id) && id < actor { let _ = lock_user(mut tx, id, postgres)? }
+    if !lock_user(mut tx, actor, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+    if other is .Some(id) && id > actor { let _ = lock_user(mut tx, id, postgres)? }
+    let .Some(found) = lock_organization(mut tx, organization, postgres)? else { return .Err(.Orgs(Error.OrganizationNotFound)) }
+    let .Some(role) = role_in(mut tx, organization, actor)? else { return .Err(.Orgs(Error.OrganizationNotFound)) }
+    .Ok(Held { organization: found, role })
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn new_id() -> str needs { std.sys.Clock, std.sys.Random } fails { oath.Error } {
+    let id = try { std.Uuid.v7()? } catch { _ => fail oath.Error.Internal }
+    id.text()
+}
+
+/// Without control characters and outer spaces, at most a hundred characters. `None` when nothing is left.
+priv fn clean_name(name: str) -> Option<str> {
+    let out = ""
+    let n: u64 = 0
+    for c in name.trim().chars() {
+        if n == NAME_CHARS { break }
+        let one = ""
+        one.push_char(c)
+        // PostgreSQL refuses a zero, and a line break could forge a letter's headers.
+        if one.byte(0) < 32 || one.byte(0) == 127 { continue }
+        out.push(one)
+        n += 1
+    }
+    let out: str = out.trim().clone()
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn slug_ok(slug: str) -> bool {
+    if slug.len() < 3 || slug.len() > 48 { return false }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let letter = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        let hyphen = b == 45 && i > 0 && i + 1 < slug.len()
+        if !letter && !digit && !hyphen { return false }
+    }
+    true
+}
+
+/// The organization, for a member whose role includes `permission`. A look before we ask the app's
+/// hook, so only someone allowed reaches it. What counts is read again under the lock.
+priv fn permitted(settings: Settings, user: str, organization: str, permission: str) -> Organization
+    needs { sql.Db } fails { oath.Error, Error, sql.Error }
+{
+    let .Some(found) = seat(user, organization)? else { fail Error.OrganizationNotFound }
+    if !role_may(settings, found.role, permission) { fail oath.Error.NotAllowed }
+    organization_of(found)
+}
+
+priv fn found_organization(settings: Settings, user: oath.User, name: str, slug: str) -> Organization
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks } fails { oath.Error, Error, sql.Error }
+{
+    let .Some(name) = clean_name(name) else { fail oath.Error.InvalidRequest }
+    if !slug_ok(slug) { fail oath.Error.InvalidRequest }
+    let now = now_ms()
+    let organization = Organization { id: new_id()?, slug: slug.clone(), name, created_at: now, updated_at: now }
+    try { Hooks.may_create(user, organization)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed }
+    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+    settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+        // Two of these count one after the other.
+        if !lock_user(mut tx, user.id, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+        if owned_by(mut tx, user.id, settings.owner)? >= settings.owned || joined_by(mut tx, user.id)? >= settings.joined {
+            return .Err(.Orgs(Error.TooManyOrganizations))
+        }
+        let added = tx.exec(sql"INSERT INTO oath_orgs(id, slug, name, created_at, updated_at) VALUES(${organization.id}, ${organization.slug}, ${organization.name}, $now, $now) ON CONFLICT(slug) DO NOTHING")?
+        if added == 0 { return .Err(.Orgs(Error.SlugTaken)) }
+        add_member(mut tx, organization.id, user.id, settings.owner, now)?
+        // The rows are written, so a refusal here has to roll back.
+        try { Hooks.created(mut tx, organization, user)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+        .Ok(())
+    })?)?
+    Hooks.after_create(organization, user)
+    organization
+}
+
+/// Whether an invitation still stands: its inviter could send it now.
+priv fn stands(settings: Settings, inviter_role: Option<str>, role: str) -> bool {
+    let .Some(inviter) = inviter_role else { return false }
+    known_role(settings, role) && role_may(settings, inviter, INVITE) && reaches(settings, inviter, role)
+}
+
+@derive(sql.Row)
+priv struct ReceivedRow {
+    id: str
+    role: str
+    expires_at: i64
+    inviter_email: str
+    inviter_name: Option<str>
+    inviter_role: Option<str>
+    organization_id: str
+    slug: str
+    organization_name: str
+    organization_created_at: i64
+    organization_updated_at: i64
+}
+
+/// The standing invitations to an address, the latest first. `one` is an id, or empty for all.
+priv fn received_by(settings: Settings, email: str, one: str, now: i64) -> Vec<Received> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT i.id, i.role, i.expires_at, u.email AS inviter_email, u.name AS inviter_name, m.role AS inviter_role, o.id AS organization_id, o.slug, o.name AS organization_name, o.created_at AS organization_created_at, o.updated_at AS organization_updated_at FROM oath_orgs_invitations i JOIN oath_orgs o ON o.id = i.organization_id JOIN oath_users u ON u.id = i.inviter_id LEFT JOIN oath_orgs_members m ON m.organization_id = i.organization_id AND m.user_id = i.inviter_id WHERE i.email = $email AND i.expires_at > $now AND (i.id = $one OR $one = '') ORDER BY i.created_at DESC, i.id LIMIT $MOST_RECEIVED".query_as<ReceivedRow>()?
+    let out: Vec<Received> = []
+    for r in move rows {
+        if !stands(settings, r.inviter_role.clone(), r.role) { continue }
+        out.push(Received {
+            id: r.id
+            organization: Organization { id: r.organization_id, slug: r.slug, name: r.organization_name, created_at: r.organization_created_at, updated_at: r.organization_updated_at }
+            role: r.role
+            inviter_email: r.inviter_email
+            inviter_name: r.inviter_name
+            expires_at: r.expires_at
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct SentRow { role: str, inviter_id: str }
+
+priv fn send_invitation(settings: Settings, invitation: Invitation, inviter: str, organization: str) -> ()
+    needs { oath.Auth, oath.Mailer } fails { oath.Error }
+{
+    let link = "${oath.Auth.config().origin}${settings.invitation_path}#id=${invitation.id}"
+    let text = std.Redacted.new("$inviter invites you to join $organization.\n\nOpen this link and sign in with this address. If you have no account, make one first:\n\n$link\n\nIt works once, and expires. If you don't want to join, ignore this message.\n")
+    let letter = oath.Letter.App { subject: "You are invited to join $organization", text }
+    try { oath.Mailer.send(oath.Mail { to: invitation.email.clone(), letter })? } catch { oath.MailError.Refused => fail oath.Error.Internal }
+}
+
+priv fn checked(settings: Settings) -> Settings fails { SettingsError } {
+    settings.check()?
+    settings.clone()
+}
+
+pub layer Orgs.With(settings: Settings): Orgs
+    needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Auth, oath.Mailer, Hooks }
+    fails { SettingsError }
+{
+    let rules: Settings = checked(settings)?
+
+    fn settings() -> Settings { rules.clone() }
+
+    fn create(token: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        oath.limits.count(CHANGE_LIMIT, "orgs create", me.user.id, now_ms())?
+        found_organization(rules, me.user, name, slug)?
+    }
+
+    fn create_for(user: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error } {
+        let .Some(owner) = user_by_id(user)? else { fail oath.Error.Unauthorized }
+        found_organization(rules, owner, name, slug)?
+    }
+
+    fn get(token: str, organization: str) -> Organization fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let .Some(found) = seat(me.user.id, organization)? else { fail Error.OrganizationNotFound }
+        organization_of(found)
+    }
+
+    fn by_slug(token: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if !plain(slug) { fail Error.OrganizationNotFound }
+        let found = sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs o JOIN oath_orgs_members m ON m.organization_id = o.id AND m.user_id = ${me.user.id} WHERE o.slug = $slug".query_opt<Seat>()?
+        let .Some(found) = found else { fail Error.OrganizationNotFound }
+        organization_of(found)
+    }
+
+    fn mine(token: str) -> Vec<Membership> fails { oath.Error, sql.Error } {
+        seats(oath.Auth.signed_in(token)?.user.id)?
+    }
+
+    fn mine_of(user: str) -> Vec<Membership> fails { sql.Error } { seats(user)? }
+
+    fn rename(token: str, organization: str, name: str) -> Organization fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let .Some(name) = clean_name(name) else { fail oath.Error.InvalidRequest }
+        let found = permitted(rules, me.user.id, organization, RENAME)?
+        try { Hooks.may_update(me.user, found, name)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed }
+        let now = now_ms()
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Organization, No> {
+            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            if !role_may(rules, held.role, RENAME) { return .Err(.Core(oath.Error.NotAllowed)) }
+            let _ = tx.exec(sql"UPDATE oath_orgs SET name = $name, updated_at = $now WHERE id = $organization")?
+            let renamed = held.organization.clone()
+            renamed.name = name.clone()
+            renamed.updated_at = now
+            .Ok(renamed)
+        })?)?
+    }
+
+    fn delete(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in_recently(token)?
+        let found = permitted(rules, me.user.id, organization, DELETE)?
+        // `deleted` may refuse, which takes a rollback.
+        oath.limits.count(CHANGE_LIMIT, "orgs delete", me.user.id, now_ms())?
+        try { Hooks.may_delete(me.user, found)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed }
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            if !role_may(rules, held.role, DELETE) { return .Err(.Core(oath.Error.NotAllowed)) }
+            try { Hooks.deleted(mut tx, held.organization)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+            // Members, invitations and active choices go with it.
+            let _ = tx.exec(sql"DELETE FROM oath_orgs WHERE id = $organization")?
+            .Ok(())
+        })?)?
+    }
+
+    fn members(token: str, organization: str) -> Vec<Member> fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if seat(me.user.id, organization)? is .None { fail Error.OrganizationNotFound }
+        sql"SELECT m.user_id, u.email, u.name, u.image, m.role, m.created_at AS joined_at FROM oath_orgs_members m JOIN oath_users u ON u.id = m.user_id WHERE m.organization_id = $organization ORDER BY m.created_at, m.user_id LIMIT $MOST".query_as<Member>()?
+    }
+
+    fn change_role(token: str, organization: str, user: str, role: str) -> () fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if !known_role(rules, role) { fail oath.Error.InvalidRequest }
+        if !plain(user) { fail Error.MemberNotFound }
+        let now = now_ms()
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            // The other user's row too: the count of what they own must hold still.
+            let held = match hold(mut tx, me.user.id, .Some(user.clone()), organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            if !role_may(rules, held.role, CHANGE_ROLE) { return .Err(.Core(oath.Error.NotAllowed)) }
+            let .Some(theirs) = role_in(mut tx, organization, user)? else { return .Err(.Orgs(Error.MemberNotFound)) }
+            if !reaches(rules, held.role, theirs) || !reaches(rules, held.role, role) { return .Err(.Core(oath.Error.NotAllowed)) }
+            if theirs == rules.owner && role != rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 {
+                return .Err(.Orgs(Error.LastOwner))
+            }
+            if theirs != rules.owner && role == rules.owner && owned_by(mut tx, user, rules.owner)? >= rules.owned {
+                return .Err(.Orgs(Error.TooManyOrganizations))
+            }
+            let _ = tx.exec(sql"UPDATE oath_orgs_members SET role = $role, updated_at = $now WHERE organization_id = $organization AND user_id = $user")?
+            .Ok(())
+        })?)?
+    }
+
+    fn remove(token: str, organization: str, user: str) -> () fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if !plain(user) { fail Error.MemberNotFound }
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            if !role_may(rules, held.role, REMOVE) { return .Err(.Core(oath.Error.NotAllowed)) }
+            let .Some(theirs) = role_in(mut tx, organization, user)? else { return .Err(.Orgs(Error.MemberNotFound)) }
+            if !reaches(rules, held.role, theirs) { return .Err(.Core(oath.Error.NotAllowed)) }
+            if theirs == rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 { return .Err(.Orgs(Error.LastOwner)) }
+            drop_member(mut tx, organization, user)?
+            .Ok(())
+        })?)?
+    }
+
+    fn leave(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            if held.role == rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 { return .Err(.Orgs(Error.LastOwner)) }
+            drop_member(mut tx, organization, me.user.id)?
+            .Ok(())
+        })?)?
+    }
+
+    fn invite(token: str, organization: str, email: str, role: str) -> Invitation fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let .Some(email) = oath.email.normalize(email) else { fail oath.Error.InvalidRequest }
+        if !known_role(rules, role) { fail oath.Error.InvalidRequest }
+        let now = now_ms()
+        oath.limits.count(INVITE_LIMIT, "orgs invite", me.user.id, now)?
+        // By mailbox, so ada+1@ and ada+2@ count together.
+        oath.limits.count(ADDRESS_LIMIT, "orgs invite address", "${me.user.id} ${oath.email.mailbox(email)}", now)?
+        let invitation = Invitation {
+            id: new_id()?, organization_id: organization.clone(), email, role: role.clone(), inviter_id: me.user.id.clone()
+            created_at: now, expires_at: now + rules.invitation_ms
+        }
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        let name = settle(sql.tx_write(|mut tx: sql.Tx| -> Result<str, No> {
+            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            if !role_may(rules, held.role, INVITE) || !reaches(rules, held.role, role) { return .Err(.Core(oath.Error.NotAllowed)) }
+            // Only among the members, never among all users: that would say who has an account.
+            let member = tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_members m JOIN oath_users u ON u.id = m.user_id WHERE m.organization_id = $organization AND u.email = ${invitation.email}")?
+            if member > 0 { return .Err(.Orgs(Error.AlreadyMember)) }
+            // Replacing an invitation takes it away, so it needs the same reach as giving it.
+            let before = tx.scalar_opt<str>(sql"SELECT role FROM oath_orgs_invitations WHERE organization_id = $organization AND email = ${invitation.email} AND expires_at > $now")?
+            if before is .Some(old) && !reaches(rules, held.role, old) { return .Err(.Core(oath.Error.NotAllowed)) }
+            if members_in(mut tx, organization)? >= rules.members { return .Err(.Orgs(Error.TooManyMembers)) }
+            let others = tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_invitations WHERE organization_id = $organization AND email <> ${invitation.email} AND expires_at > $now")?
+            if others >= rules.invitations { return .Err(.Orgs(Error.TooManyInvitations)) }
+            let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE organization_id = $organization AND (email = ${invitation.email} OR expires_at <= $now)")?
+            let _ = tx.exec(sql"INSERT INTO oath_orgs_invitations(id, organization_id, email, role, inviter_id, created_at, expires_at) VALUES(${invitation.id}, $organization, ${invitation.email}, $role, ${me.user.id}, $now, ${invitation.expires_at})")?
+            .Ok(held.organization.name.clone())
+        })?)?
+        send_invitation(rules, invitation, me.user.email, name)?
+        invitation
+    }
+
+    fn invitations(token: str, organization: str) -> Vec<Invitation> fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let _ = permitted(rules, me.user.id, organization, INVITE)?
+        let now = now_ms()
+        sql"SELECT id, organization_id, email, role, inviter_id, created_at, expires_at FROM oath_orgs_invitations WHERE organization_id = $organization AND expires_at > $now ORDER BY created_at DESC, id LIMIT $MOST".query_as<Invitation>()?
+    }
+
+    fn cancel_invitation(token: str, organization: str, invitation: str) -> () fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if !plain(invitation) { fail Error.InvitationNotFound }
+        let now = now_ms()
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
+            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            if !role_may(rules, held.role, CANCEL) { return .Err(.Core(oath.Error.NotAllowed)) }
+            let role = tx.scalar_opt<str>(sql"SELECT role FROM oath_orgs_invitations WHERE id = $invitation AND organization_id = $organization AND expires_at > $now")?
+            let .Some(role) = role else { return .Err(.Orgs(Error.InvitationNotFound)) }
+            if !reaches(rules, held.role, role) { return .Err(.Core(oath.Error.NotAllowed)) }
+            let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation")?
+            .Ok(())
+        })?)?
+    }
+
+    fn received(token: str) -> Vec<Received> fails { oath.Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        received_by(rules, me.user.email, "", now_ms())?
+    }
+
+    fn invitation(token: str, invitation: str) -> Received fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if invitation.is_empty() || !plain(invitation) { fail Error.InvitationNotFound }
+        let found = received_by(rules, me.user.email, invitation, now_ms())?
+        found.pop() ?? fail Error.InvitationNotFound
+    }
+
+    fn accept(token: str, invitation: str) -> Membership fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if !plain(invitation) { fail Error.InvitationNotFound }
+        let now = now_ms()
+        // Whose it is never changes, so it is settled here, together with which organization to lock.
+        // Everything else is read under the lock.
+        let found = sql"SELECT organization_id FROM oath_orgs_invitations WHERE id = $invitation AND email = ${me.user.email}".scalar_opt<str>()?
+        let .Some(organization) = found else { fail Error.InvitationNotFound }
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Membership, No> {
+            if !lock_user(mut tx, me.user.id, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+            let .Some(joining) = lock_organization(mut tx, organization, postgres)? else { return .Err(.Orgs(Error.InvitationNotFound)) }
+            let sent = tx.query_opt<SentRow>(sql"SELECT role, inviter_id FROM oath_orgs_invitations WHERE id = $invitation AND expires_at > $now")?
+            let .Some(sent) = sent else { return .Err(.Orgs(Error.InvitationNotFound)) }
+            // What the inviter has lost since no longer counts.
+            if !stands(rules, role_in(mut tx, organization, sent.inviter_id)?, sent.role) { return .Err(.Orgs(Error.InvitationNotFound)) }
+            if members_in(mut tx, organization)? >= rules.members { return .Err(.Orgs(Error.TooManyMembers)) }
+            if joined_by(mut tx, me.user.id)? >= rules.joined || (sent.role == rules.owner && owned_by(mut tx, me.user.id, rules.owner)? >= rules.owned) {
+                return .Err(.Orgs(Error.TooManyOrganizations))
+            }
+            // It works once: only the request whose delete removed it goes on. See proofs/link.blood.
+            let taken = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation")?
+            if taken == 0 { return .Err(.Orgs(Error.InvitationNotFound)) }
+            add_member(mut tx, organization, me.user.id, sent.role, now)?
+            .Ok(Membership { organization: joining, role: sent.role.clone() })
+        })?)?
+    }
+
+    fn reject(token: str, invitation: str) -> () fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        if !plain(invitation) { fail Error.InvitationNotFound }
+        let now = now_ms()
+        let gone = sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation AND email = ${me.user.email} AND expires_at > $now".exec()?
+        if gone == 0 { fail Error.InvitationNotFound }
+    }
+
+    fn set_active(token: str, organization: str) -> Membership fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Membership, No> {
+            // The user's row first: deleting the account takes the session while it holds that.
+            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            // Signing out doesn't take the lock, so hold the session too.
+            let still = if postgres {
+                sql"SELECT id FROM oath_sessions WHERE id = ${me.session.id} FOR KEY SHARE"
+            } else {
+                sql"SELECT id FROM oath_sessions WHERE id = ${me.session.id}"
+            }
+            if tx.scalar_opt<str>(still)? is .None { return .Err(.Core(oath.Error.Unauthorized)) }
+            let _ = tx.exec(sql"INSERT INTO oath_orgs_active(session_id, organization_id) VALUES(${me.session.id}, $organization) ON CONFLICT(session_id) DO UPDATE SET organization_id = excluded.organization_id")?
+            .Ok(Membership { organization: held.organization.clone(), role: held.role.clone() })
+        })?)?
+    }
+
+    fn active(token: str) -> Option<Membership> fails { oath.Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        // The join checks the membership again, every time.
+        let found = sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs_active a JOIN oath_orgs o ON o.id = a.organization_id JOIN oath_orgs_members m ON m.organization_id = a.organization_id AND m.user_id = ${me.user.id} WHERE a.session_id = ${me.session.id}".query_opt<Seat>()?
+        let .Some(found) = found else { return .None }
+        .Some(membership_of(found))
+    }
+
+    fn clear_active(token: str) -> () fails { oath.Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let _ = sql"DELETE FROM oath_orgs_active WHERE session_id = ${me.session.id}".exec()?
+    }
+
+    fn access(token: str, organization: str) -> Access fails { oath.Error, Error, sql.Error } {
+        let me = oath.Auth.signed_in(token)?
+        let .Some(found) = seat(me.user.id, organization)? else { fail Error.OrganizationNotFound }
+        Access { role: found.role.clone(), may: permissions(rules, found.role) }
+    }
+
+    fn may(user: str, organization: str, permission: str) -> bool fails { sql.Error } {
+        let .Some(found) = seat(user, organization)? else { return false }
+        role_may(rules, found.role, permission)
+    }
+
+    fn access_of(user: str, organization: str) -> Option<Access> fails { sql.Error } {
+        let .Some(found) = seat(user, organization)? else { return .None }
+        .Some(Access { role: found.role.clone(), may: permissions(rules, found.role) })
+    }
+}

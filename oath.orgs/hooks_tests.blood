@@ -1,0 +1,188 @@
+/// The app's say about organizations, and what a deleted account leaves behind.
+namespace oath.orgs
+
+/// Hooks that note what they were asked and refuse what they were told to.
+service Rules {
+    /// The name of the one hook to refuse from now on, or an empty string.
+    fn refuse(what: str)
+    /// Everything asked since the last time, one line each.
+    fn heard() -> str
+}
+
+struct Book { refusing: str, heard: str }
+
+fn note(book: view std.sync.Shared<std.sync.Mutex<Book>>, hook: str, line: str) -> bool {
+    std.sync.Shared.with_mutex(book, { mut b =>
+        b.heard.push(hook)
+        b.heard.push(" ")
+        b.heard.push(line)
+        b.heard.push("\n")
+        b.refusing == hook
+    })
+}
+
+fn told(book: view std.sync.Shared<std.sync.Mutex<Book>>, what: str) -> bool {
+    std.sync.Shared.with_mutex(book, { mut b => b.refusing == what })
+}
+
+/// Takes the role away while the app's hook is looking.
+fn demote(user: str) -> () needs { sql.Db } {
+    let role = "member"
+    try { let _ = sql"UPDATE oath_orgs_members SET role = $role WHERE user_id = $user".exec()? } catch { _ => () }
+}
+
+layer Strict: Hooks, Rules needs { sql.Db } {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book { refusing: "", heard: "" })
+
+    fn refuse(what: str) { std.sync.Shared.with_mutex(book, { mut b => b.refusing = what.clone() }) }
+    fn heard() -> str { std.sync.Shared.with_mutex(book, { mut b => std.mem.replace(mut b.heard, "") }) }
+
+    fn may_create(actor: oath.User, organization: Organization) -> () fails { oath.HookError } {
+        if note(book, "may_create", "${actor.email} ${organization.slug}") { fail .Refused }
+    }
+    // Both write before they refuse, so that a rollback has something of the app's to undo.
+    fn created(mut tx: sql.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = tx.exec(sql"INSERT INTO app_projects(organization_id) VALUES(${organization.id})")?
+        if note(book, "created", "${organization.slug} ${owner.email}") { fail oath.HookError.Refused }
+    }
+    fn after_create(organization: Organization, owner: oath.User) -> () {
+        let _ = note(book, "after_create", "${organization.slug} ${owner.email}")
+    }
+    fn may_update(actor: oath.User, organization: Organization, name: str) -> () fails { oath.HookError } {
+        if note(book, "may_update", "${actor.email} ${organization.name} $name") { fail .Refused }
+        if told(book, "meanwhile") { demote(actor.id) }
+    }
+    fn may_delete(actor: oath.User, organization: Organization) -> () fails { oath.HookError } {
+        if note(book, "may_delete", "${actor.email} ${organization.slug}") { fail .Refused }
+        if told(book, "meanwhile") { demote(actor.id) }
+    }
+    fn deleted(mut tx: sql.Tx, organization: Organization) -> () fails { oath.HookError, sql.Error } {
+        let _ = tx.exec(sql"DELETE FROM app_projects WHERE organization_id = ${organization.id}")?
+        if note(book, "deleted", organization.slug) { fail oath.HookError.Refused }
+    }
+}
+
+/// No ON DELETE CASCADE, so deleting an organization works only if `deleted` runs first.
+fn app_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE app_projects(organization_id TEXT PRIMARY KEY REFERENCES oath_orgs(id))")?
+}
+
+fn hooks() -> ()
+    needs { oath.Auth, Orgs, Rules, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let _ = Rules.heard()
+
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    assert Rules.heard() == "may_create ada@example.com acme\ncreated acme ada@example.com\nafter_create acme ada@example.com\n"
+    assert checks.rows("app_projects")? == 1
+
+    // Refused before anything is written, also for a URL name that is taken.
+    Rules.refuse("may_create")
+    for slug in ["acme", "other"] { assert said(.Create { token: bob.token.clone(), name: "B", slug: slug.clone() }) == "NotAllowed" }
+    assert checks.rows("oath_orgs")? == 1
+    // Refused in the transaction: nothing is left, and the URL name is free.
+    Rules.refuse("created")
+    assert said(.Create { token: bob.token.clone(), name: "B", slug: "other" }) == "NotAllowed"
+    assert said(.CreateFor { user: bob.id.clone(), name: "B", slug: "other" }) == "NotAllowed"
+    assert checks.rows("oath_orgs")? == 1 && checks.rows("oath_orgs_members")? == 1 && checks.rows("app_projects")? == 1
+    Rules.refuse("")
+    let _ = Orgs.create(bob.token, "B", "other")?
+
+    join(ada, acme.id, bob, "member")?
+    let _ = Rules.heard()
+    // Nobody without the permission reaches the app's hooks.
+    assert said(.Rename { token: bob.token.clone(), organization: acme.id.clone(), name: "Mine" }) == "NotAllowed"
+    assert said(.Delete { token: bob.token.clone(), organization: acme.id.clone() }) == "NotAllowed"
+    assert Rules.heard() == ""
+
+    Rules.refuse("may_update")
+    assert said(.Rename { token: ada.token.clone(), organization: acme.id.clone(), name: "New" }) == "NotAllowed"
+    assert Orgs.get(ada.token, acme.id)?.name == "Acme"
+    Rules.refuse("")
+    let _ = Orgs.rename(ada.token, acme.id, "New")?
+    assert Rules.heard() == "may_update ada@example.com Acme New\nmay_update ada@example.com Acme New\n"
+
+    let _ = Orgs.invite(ada.token, acme.id, "carol@example.com", "member")?
+    for hook in ["may_delete", "deleted"] {
+        Rules.refuse(hook)
+        assert said(.Delete { token: ada.token.clone(), organization: acme.id.clone() }) == "NotAllowed"
+        assert checks.rows("oath_orgs")? == 2 && checks.rows("app_projects")? == 2
+        assert Orgs.members(ada.token, acme.id)?.len() == 2 && Orgs.invitations(ada.token, acme.id)?.len() == 1
+    }
+    // What the caller may do is read again after the hook, under the lock.
+    let _ = Orgs.invite(ada.token, acme.id, "dan@example.com", "member")?
+    for act in [Act.Rename { token: ada.token.clone(), organization: acme.id.clone(), name: "Late" }, .Delete { token: ada.token.clone(), organization: acme.id.clone() }] {
+        Rules.refuse("meanwhile")
+        assert said(act) == "NotAllowed"
+        Rules.refuse("")
+        assert role_of(ada, acme.id)? == "member" && Orgs.get(ada.token, acme.id)?.name == "New"
+        let _ = sql"UPDATE oath_orgs_members SET role = 'owner' WHERE user_id = ${ada.id}".exec()?
+    }
+
+    // A refusal in the transaction rolls back, so it can't be asked for over and over.
+    checks.no_limits()?
+    Rules.refuse("deleted")
+    for _ in 0..21 { assert said(.Delete { token: ada.token.clone(), organization: acme.id.clone() }) == "NotAllowed" }
+    assert said(.Delete { token: ada.token.clone(), organization: acme.id.clone() }) == "RateLimited"
+    Rules.refuse("")
+    checks.no_limits()?
+
+    let _ = Rules.heard()
+    Orgs.delete(ada.token, acme.id)?
+    assert Rules.heard() == "may_delete ada@example.com acme\ndeleted acme\n"
+    assert checks.rows("oath_orgs")? == 1 && checks.rows("app_projects")? == 1
+}
+
+/// What the user_deleted hook of an app that calls [[user_deleted]] does.
+fn deletion() -> ()
+    needs { oath.Auth, Orgs, Rules, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let carol = person("carol@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    let solo = Orgs.create(ada.token, "Solo", "solo")?
+    join(ada, acme.id, bob, "admin")?
+    join(ada, acme.id, carol, "member")?
+    let _ = Orgs.invite(ada.token, solo.id, "dan@example.com", "member")?
+    let from_bob = Orgs.invite(bob.token, acme.id, "erin@example.com", "member")?
+    let to_bob = Orgs.create(carol.token, "Carols", "carols")?
+    let _ = Orgs.invite(carol.token, to_bob.id, bob.email, "member")?
+    let _ = Rules.heard()
+
+    // The only owner of an organization with other members stays, and nothing has changed.
+    let letters = checks.Outbox.count()
+    assert said(.DeleteAccount { token: ada.token.clone() }) == "NotAllowed"
+    assert checks.Outbox.count() == letters
+    assert role_of(ada, acme.id)? == "owner" && role_of(ada, solo.id)? == "owner"
+    assert checks.rows("oath_orgs")? == 3 && checks.rows("oath_orgs_invitations")? == 3 && checks.rows("app_projects")? == 3
+
+    // A member's account takes the membership, what they sent and what was sent to them.
+    assert said(.DeleteAccount { token: bob.token.clone() }) == "ok"
+    assert Orgs.members(ada.token, acme.id)?.len() == 2
+    assert said(.Cancel { token: ada.token.clone(), organization: acme.id.clone(), invitation: from_bob.id.clone() }) == "InvitationNotFound"
+    assert Orgs.invitations(carol.token, to_bob.id)?.is_empty()
+    assert sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = ${bob.id}".scalar<i64>()? == 0
+
+    // With another owner the account goes, and the organization stays. The one with only her goes too.
+    Orgs.change_role(ada.token, acme.id, carol.id, "owner")?
+    // The app can keep it.
+    Rules.refuse("deleted")
+    assert said(.DeleteAccount { token: ada.token.clone() }) == "NotAllowed"
+    assert role_of(ada, acme.id)? == "owner" && checks.rows("oath_orgs")? == 3 && checks.rows("app_projects")? == 3
+    Rules.refuse("")
+    let _ = Rules.heard()
+    assert said(.DeleteAccount { token: ada.token.clone() }) == "ok"
+    assert Rules.heard() == "deleted solo\n"
+    assert checks.rows("oath_orgs")? == 2 && checks.rows("app_projects")? == 2 && checks.rows("oath_orgs_invitations")? == 0
+    let members = Orgs.members(carol.token, acme.id)?
+    assert members.len() == 1 && members[0].user_id == carol.id && members[0].role == "owner"
+    checks.no_limits()?
+    let _ = Orgs.create(carol.token, "Solo", "solo")?
+}

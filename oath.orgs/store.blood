@@ -1,0 +1,100 @@
+/// The rows we read, and the locks. tx_write already holds SQLite's only write lock, so only
+/// PostgreSQL needs `FOR UPDATE`.
+namespace oath.orgs
+
+/// An organization and one user's role in it.
+@derive(sql.Row)
+priv struct Seat {
+    id: str
+    slug: str
+    name: str
+    created_at: i64
+    updated_at: i64
+    role: str
+}
+
+priv fn organization_of(s: Seat) -> Organization {
+    Organization { id: s.id.clone(), slug: s.slug.clone(), name: s.name.clone(), created_at: s.created_at, updated_at: s.updated_at }
+}
+
+priv fn membership_of(s: Seat) -> Membership { Membership { organization: organization_of(s), role: s.role.clone() } }
+
+@derive(sql.Row)
+priv struct UserRow {
+    id: str
+    email: str
+    name: Option<str>
+    image: Option<str>
+    created_at: i64
+    updated_at: i64
+}
+
+/// PostgreSQL would call a zero a broken query, and no id of ours has one.
+priv fn plain(id: str) -> bool { !id.contains("\u{0}") }
+
+priv fn user_by_id(id: str) -> Option<oath.User> needs { sql.Db } fails { sql.Error } {
+    if !plain(id) { return .None }
+    let found = sql"SELECT id, email, name, image, created_at, updated_at FROM oath_users WHERE id = $id".query_opt<UserRow>()?
+    let .Some(u) = found else { return .None }
+    .Some(oath.User { id: u.id.clone(), email: u.email.clone(), name: u.name.clone(), image: u.image.clone(), created_at: u.created_at, updated_at: u.updated_at })
+}
+
+/// The user's place in an organization, or `None` for someone who isn't a member.
+priv fn seat(user: str, organization: str) -> Option<Seat> needs { sql.Db } fails { sql.Error } {
+    if !plain(user) || !plain(organization) { return .None }
+    sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs o JOIN oath_orgs_members m ON m.organization_id = o.id AND m.user_id = $user WHERE o.id = $organization".query_opt<Seat>()?
+}
+
+priv fn seats(user: str) -> Vec<Membership> needs { sql.Db } fails { sql.Error } {
+    if !plain(user) { return [] }
+    let rows = sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs_members m JOIN oath_orgs o ON o.id = m.organization_id WHERE m.user_id = $user ORDER BY m.created_at, m.organization_id LIMIT $MOST".query_as<Seat>()?
+    let out: Vec<Membership> = []
+    for r in move rows { out.push(membership_of(r)) }
+    out
+}
+
+/// Holds the user's row until the transaction ends, and answers whether there is one.
+priv fn lock_user(mut tx: sql.Tx, user: str, postgres: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    let query = if postgres { sql"SELECT id FROM oath_users WHERE id = $user FOR UPDATE" } else { sql"SELECT id FROM oath_users WHERE id = $user" }
+    tx.scalar_opt<str>(query)?.is_some()
+}
+
+/// Holds the organization's row until the transaction ends. Take the users' rows first.
+priv fn lock_organization(mut tx: sql.Tx, id: str, postgres: bool) -> Option<Organization> needs { sql.Db } fails { sql.Error } {
+    let query = if postgres {
+        sql"SELECT id, slug, name, created_at, updated_at FROM oath_orgs WHERE id = $id FOR UPDATE"
+    } else {
+        sql"SELECT id, slug, name, created_at, updated_at FROM oath_orgs WHERE id = $id"
+    }
+    tx.query_opt<Organization>(query)?
+}
+
+priv fn role_in(mut tx: sql.Tx, organization: str, user: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"SELECT role FROM oath_orgs_members WHERE organization_id = $organization AND user_id = $user")?
+}
+
+priv fn members_in(mut tx: sql.Tx, organization: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_members WHERE organization_id = $organization")?
+}
+
+priv fn owners_in(mut tx: sql.Tx, organization: str, owner: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_members WHERE organization_id = $organization AND role = $owner")?
+}
+
+/// How many organizations the user owns. Count it only under the user's lock.
+priv fn owned_by(mut tx: sql.Tx, user: str, owner: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = $user AND role = $owner")?
+}
+
+/// How many organizations the user is in. Count it only under the user's lock.
+priv fn joined_by(mut tx: sql.Tx, user: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = $user")?
+}
+
+priv fn add_member(mut tx: sql.Tx, organization: str, user: str, role: str, now: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO oath_orgs_members(organization_id, user_id, role, created_at, updated_at) VALUES($organization, $user, $role, $now, $now)")?
+}
+
+priv fn drop_member(mut tx: sql.Tx, organization: str, user: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM oath_orgs_members WHERE organization_id = $organization AND user_id = $user")?
+}

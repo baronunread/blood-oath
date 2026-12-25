@@ -1,0 +1,311 @@
+/// Twelve requests at once. On PostgreSQL a deadlock or a broken constraint shows as a `database`
+/// answer, which no race may give.
+namespace oath.orgs
+
+const ROUNDS: u64 = 5
+
+/// [[small]] with room for enough open invitations to race for the other limits.
+fn wide() -> Settings {
+    let settings = small()
+    settings.invitations = 20
+    settings
+}
+
+/// Each thread gets services of its own, as separate servers on one database would have.
+fn alone(settings: Settings, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(settings.clone()), oath.Auth.With(checks.config()), Orgs.With(settings.clone()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+/// Every act on a thread of its own, and their answers.
+fn crowd(settings: Settings, acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..acts.len() { tasks.push_linear(fork { alone(settings, acts[i]) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+fn how_many(answers: Vec<str>, what: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..answers.len() { if answers[i] == what { n += 1 } }
+    n
+}
+
+/// The first answer that is a database error, deadlocks included, or a failure for no reason.
+fn trouble(answers: Vec<str>) -> str {
+    for i in 0..answers.len() {
+        if answers[i].starts_with("database") || answers[i] == "setup" || answers[i] == "Internal" { return answers[i].clone() }
+    }
+    ""
+}
+
+fn owner_count(organization: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_orgs_members WHERE organization_id = $organization AND role = 'owner'".scalar<i64>()?
+}
+
+fn owned_count(user: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = $user AND role = 'owner'".scalar<i64>()?
+}
+
+/// An organization with two owners.
+fn shared(ada: Person, bob: Person, slug: str) -> str needs { Orgs, sql.Db } fails { oath.Error, Error, sql.Error } {
+    checks.no_limits()?
+    let organization = Orgs.create(ada.token, "Shared", slug)?
+    join(ada, organization.id, bob, "owner")?
+    organization.id.clone()
+}
+
+fn last_owner_races() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    for round in 0..ROUNDS {
+        // Two owners leave: one does.
+        let acme = shared(ada, bob, "leave-$round")?
+        let acts: Vec<Act> = []
+        for _ in 0..6 {
+            acts.push(.Leave { token: ada.token.clone(), organization: acme.clone() })
+            acts.push(.Leave { token: bob.token.clone(), organization: acme.clone() })
+        }
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") == 1
+        assert owner_count(acme)? == 1
+        for id in [ada.id.clone(), bob.id.clone()] {
+            let _ = sql"DELETE FROM oath_orgs_members WHERE user_id = $id".exec()?
+        }
+
+        // Each tries every way there is to take the role from one of them.
+        let beta = shared(ada, bob, "demote-$round")?
+        let acts: Vec<Act> = [
+            .ChangeRole { token: ada.token.clone(), organization: beta.clone(), user: bob.id.clone(), role: "member" },
+            .ChangeRole { token: bob.token.clone(), organization: beta.clone(), user: ada.id.clone(), role: "member" },
+            .ChangeRole { token: ada.token.clone(), organization: beta.clone(), user: ada.id.clone(), role: "member" },
+            .ChangeRole { token: bob.token.clone(), organization: beta.clone(), user: bob.id.clone(), role: "member" },
+            .Remove { token: ada.token.clone(), organization: beta.clone(), user: bob.id.clone() },
+            .Remove { token: bob.token.clone(), organization: beta.clone(), user: ada.id.clone() },
+            .Remove { token: ada.token.clone(), organization: beta.clone(), user: ada.id.clone() },
+            .Remove { token: bob.token.clone(), organization: beta.clone(), user: bob.id.clone() },
+            .Leave { token: ada.token.clone(), organization: beta.clone() },
+            .Leave { token: bob.token.clone(), organization: beta.clone() },
+            .ChangeRole { token: ada.token.clone(), organization: beta.clone(), user: bob.id.clone(), role: "admin" },
+            .ChangeRole { token: bob.token.clone(), organization: beta.clone(), user: ada.id.clone(), role: "admin" },
+        ]
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert owner_count(beta)? >= 1
+        for id in [ada.id.clone(), bob.id.clone()] {
+            let _ = sql"DELETE FROM oath_orgs_members WHERE user_id = $id".exec()?
+        }
+    }
+}
+
+fn limit_races() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let crew: Vec<Person> = []
+    for i in 0..12 { crew.push(person("p$i@example.com")?) }
+    for round in 0..ROUNDS {
+        // Nobody keeps what the last round gave them.
+        let _ = sql"DELETE FROM oath_orgs".exec()?
+        checks.no_limits()?
+        // Twelve people ask for one URL name.
+        let acts: Vec<Act> = []
+        for i in 0..12 { acts.push(.Create { token: crew[i].token.clone(), name: "Same", slug: "same-$round" }) }
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") == 1 && how_many(answers, "SlugTaken") == 11
+
+        // One person asks for twelve organizations, and may own three.
+        let greedy = person("greedy$round@example.com")?
+        let acts: Vec<Act> = []
+        for i in 0..12 { acts.push(.Create { token: greedy.token.clone(), name: "Mine", slug: "mine-$round-$i" }) }
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") == 3 && how_many(answers, "TooManyOrganizations") == 9
+        assert owned_count(greedy.id)? == 3
+
+        // One invitation, accepted twelve times.
+        let owner = person("owner$round@example.com")?
+        let acme = Orgs.create(owner.token, "Acme", "acme-$round")?
+        let sent = Orgs.invite(owner.token, acme.id, crew[0].email, "member")?
+        let acts: Vec<Act> = []
+        for _ in 0..12 { acts.push(.Accept { token: crew[0].token.clone(), invitation: sent.id.clone() }) }
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") == 1 && how_many(answers, "InvitationNotFound") == 11
+        assert Orgs.members(owner.token, acme.id)?.len() == 2
+
+        // Accepted and rejected at once: only one of them happens. Rejecting takes no lock, so it
+        // takes some tries to fall between the two steps of accepting.
+        for _ in 0..ROUNDS {
+            checks.no_limits()?
+            let torn = Orgs.invite(owner.token, acme.id, crew[11].email, "member")?
+            let acts: Vec<Act> = []
+            for _ in 0..6 {
+                acts.push(.Accept { token: crew[11].token.clone(), invitation: torn.id.clone() })
+                acts.push(.Reject { token: crew[11].token.clone(), invitation: torn.id.clone() })
+            }
+            let answers = crowd(wide(), acts)
+            assert trouble(answers) == ""
+            assert how_many(answers, "ok") == 1 && how_many(answers, "InvitationNotFound") == 11
+            let _ = sql"DELETE FROM oath_orgs_members WHERE user_id = ${crew[11].id}".exec()?
+        }
+
+        // Twelve people accept, and there is room for three more.
+        let acts: Vec<Act> = []
+        for i in 1..12 {
+            checks.no_limits()?
+            let sent = Orgs.invite(owner.token, acme.id, crew[i].email, "member")?
+            acts.push(.Accept { token: crew[i].token.clone(), invitation: sent.id.clone() })
+        }
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") == 3 && how_many(answers, "TooManyMembers") == 8
+        assert Orgs.members(owner.token, acme.id)?.len() == 5
+
+        // Twelve invitations, and three may be open.
+        checks.no_limits()?
+        let other = Orgs.create(owner.token, "Other", "other-$round")?
+        let acts: Vec<Act> = []
+        for i in 0..12 { acts.push(.Invite { token: owner.token.clone(), organization: other.id.clone(), email: "i$i@example.com", role: "member" }) }
+        let answers = crowd(small(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") == 3 && how_many(answers, "TooManyInvitations") == 9
+        assert Orgs.invitations(owner.token, other.id)?.len() == 3
+
+        // One address invited twelve times over keeps one invitation.
+        checks.no_limits()?
+        let third = Orgs.create(owner.token, "Third", "third-$round")?
+        let acts: Vec<Act> = []
+        for _ in 0..12 { acts.push(.Invite { token: owner.token.clone(), organization: third.id.clone(), email: "one@example.com", role: "member" }) }
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") + how_many(answers, "RateLimited") == 12 && how_many(answers, "ok") >= 1
+        assert Orgs.invitations(owner.token, third.id)?.len() == 1
+
+        // The owner limit holds however the role arrives: two owned, and four offers of more.
+        let climber = person("climber$round@example.com")?
+        checks.no_limits()?
+        let _ = Orgs.create(climber.token, "One", "one-$round")?
+        let _ = Orgs.create(climber.token, "Two", "two-$round")?
+        let acts: Vec<Act> = []
+        for i in 0..2 {
+            let theirs = Orgs.create(crew[i].token, "Offer", "offer-$round-$i")?
+            join(crew[i], theirs.id, climber, "member")?
+            acts.push(.ChangeRole { token: crew[i].token.clone(), organization: theirs.id.clone(), user: climber.id.clone(), role: "owner" })
+        }
+        // The fourth organization is as far as `joined` goes, so the other offer is an own one.
+        for i in 0..6 { acts.push(.Create { token: climber.token.clone(), name: "More", slug: "more-$round-$i" }) }
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert owned_count(climber.id)? == 3 && how_many(answers, "ok") == 1
+    }
+}
+
+/// An account going while other things happen to it: the locks must be taken in one order.
+fn deletion_races() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let carol = person("carol@example.com")?
+    for round in 0..ROUNDS {
+        // Both owners of two organizations delete their accounts: one stays.
+        let ada = person("ada$round@example.com")?
+        let bob = person("bob$round@example.com")?
+        let first = shared(ada, bob, "first-$round")?
+        let second = shared(bob, ada, "second-$round")?
+        join(ada, first, carol, "member")?
+        join(bob, second, carol, "member")?
+        // Invitations to each other, which both deletions have to remove.
+        let hers = Orgs.create(ada.token, "Hers", "hers-$round")?
+        let his = Orgs.create(bob.token, "His", "his-$round")?
+        let _ = Orgs.invite(ada.token, hers.id, bob.email, "member")?
+        let _ = Orgs.invite(bob.token, his.id, ada.email, "member")?
+        let acts: Vec<Act> = [.DeleteAccount { token: ada.token.clone() }, .DeleteAccount { token: bob.token.clone() }]
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert how_many(answers, "ok") == 1 && how_many(answers, "NotAllowed") == 1
+        assert owner_count(first)? == 1 && owner_count(second)? == 1
+        for id in [first.clone(), second.clone()] { let _ = sql"DELETE FROM oath_orgs WHERE id = $id".exec()? }
+
+        // An account goes while it joins, makes, chooses, invites and is promoted.
+        let dan = person("dan$round@example.com")?
+        let eve = person("eve$round@example.com")?
+        checks.no_limits()?
+        let home = Orgs.create(dan.token, "Home", "home-$round")?
+        join(dan, home.id, eve, "admin")?
+        let away = Orgs.create(dan.token, "Away", "away-$round")?
+        let sent = Orgs.invite(dan.token, away.id, eve.email, "member")?
+        let acts: Vec<Act> = [
+            .DeleteAccount { token: eve.token.clone() },
+            .Accept { token: eve.token.clone(), invitation: sent.id.clone() },
+            .Create { token: eve.token.clone(), name: "Own", slug: "own-$round" },
+            .SetActive { token: eve.token.clone(), organization: home.id.clone() },
+            .SetActive { token: eve.token.clone(), organization: home.id.clone() },
+            .Invite { token: eve.token.clone(), organization: home.id.clone(), email: "new@example.com", role: "member" },
+            .ChangeRole { token: dan.token.clone(), organization: home.id.clone(), user: eve.id.clone(), role: "owner" },
+            .ChangeRole { token: dan.token.clone(), organization: home.id.clone(), user: eve.id.clone(), role: "member" },
+            .Remove { token: dan.token.clone(), organization: home.id.clone(), user: eve.id.clone() },
+            .Leave { token: eve.token.clone(), organization: home.id.clone() },
+            .Rename { token: eve.token.clone(), organization: home.id.clone(), name: "Ours" },
+            .SignOut { token: again(eve)? },
+        ]
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert answers[0] == "ok"
+        assert sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = ${eve.id}".scalar<i64>()? == 0
+        assert sql"SELECT count(*) FROM oath_orgs_invitations WHERE inviter_id = ${eve.id} OR email = ${eve.email}".scalar<i64>()? == 0
+        assert owner_count(home.id)? == 1
+
+        // A session ends while it chooses an organization. Signing out takes no lock of ours.
+        for _ in 0..ROUNDS {
+            let session = again(dan)?
+            let acts: Vec<Act> = []
+            for _ in 0..6 { acts.push(.SetActive { token: session.clone(), organization: home.id.clone() }) }
+            acts.push(.SignOut { token: session.clone() })
+            for _ in 0..5 { acts.push(.SetActive { token: session.clone(), organization: home.id.clone() }) }
+            let answers = crowd(wide(), acts)
+            assert trouble(answers) == ""
+            assert how_many(answers, "ok") + how_many(answers, "Unauthorized") == 12
+        }
+
+        // An organization goes while people act in it.
+        let fay = person("fay$round@example.com")?
+        checks.no_limits()?
+        join(dan, home.id, fay, "admin")?
+        let sent = Orgs.invite(dan.token, home.id, "gus@example.com", "member")?
+        let gus = person("gus$round@example.com")?
+        let offer = Orgs.invite(fay.token, home.id, gus.email, "member")?
+        let fays = again(fay)?
+        let acts: Vec<Act> = [
+            .Delete { token: again(dan)?, organization: home.id.clone() },
+            .Accept { token: gus.token.clone(), invitation: offer.id.clone() },
+            .SetActive { token: fay.token.clone(), organization: home.id.clone() },
+            .SetActive { token: fays.clone(), organization: home.id.clone() },
+            .SignOut { token: fays.clone() },
+            .SetActive { token: fays.clone(), organization: home.id.clone() },
+            .Invite { token: fay.token.clone(), organization: home.id.clone(), email: "hal@example.com", role: "member" },
+            .Cancel { token: fay.token.clone(), organization: home.id.clone(), invitation: sent.id.clone() },
+            .Leave { token: fay.token.clone(), organization: home.id.clone() },
+            .Rename { token: fay.token.clone(), organization: home.id.clone(), name: "Ours" },
+            .Leave { token: gus.token.clone(), organization: home.id.clone() },
+            .Members { token: fay.token.clone(), organization: home.id.clone() },
+        ]
+        let answers = crowd(wide(), acts)
+        assert trouble(answers) == ""
+        assert answers[0] == "ok"
+        for table in ["oath_orgs_members", "oath_orgs_invitations", "oath_orgs_active"] {
+            assert sql"SELECT count(*) FROM ${sql.ident(table)} WHERE organization_id = ${home.id}".scalar<i64>()? == 0
+        }
+    }
+}

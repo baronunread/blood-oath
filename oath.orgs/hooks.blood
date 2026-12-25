@@ -1,0 +1,37 @@
+/// Where the app has its say about organizations.
+namespace oath.orgs
+
+/// The app writes it, or provides `oath.orgs.Hooks.None`. A refusal reaches the caller as
+/// `oath.Error.NotAllowed`.
+///
+/// The `may_` hooks run before the transaction, after we have checked that the caller has the
+/// permission. Refuse there whatever you can tell there, such as a URL name you want to keep,
+/// because a rollback can be slow on a big SQLite file.
+///
+/// `created` and `deleted` run inside the transaction and can undo it. An app's own rows about an
+/// organization are made and removed there. Read and write through `tx` only: another query would
+/// wait for this transaction. Don't wait for anything outside the database, and don't lock another
+/// user's row: we lock users before organizations.
+pub service Hooks {
+    /// Before anything is read, so a refusal says nothing about which names are taken.
+    fn may_create(actor: oath.User, organization: Organization) -> () fails { oath.HookError }
+    /// The organization and its owner are written.
+    fn created(mut tx: sql.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, sql.Error }
+    /// After the transaction. It can't refuse.
+    fn after_create(organization: Organization, owner: oath.User) -> ()
+    /// `organization` is what it is now, `name` what it is about to be called.
+    fn may_update(actor: oath.User, organization: Organization, name: str) -> () fails { oath.HookError }
+    fn may_delete(actor: oath.User, organization: Organization) -> () fails { oath.HookError }
+    /// Before the organization's rows go. Also when [[user_deleted]] removes an organization with its
+    /// only member, and then `may_delete` is not asked.
+    fn deleted(mut tx: sql.Tx, organization: Organization) -> () fails { oath.HookError, sql.Error }
+}
+
+pub layer Hooks.None: Hooks {
+    fn may_create(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn created(mut _tx: sql.Tx, _organization: Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn after_create(_organization: Organization, _owner: oath.User) -> () {}
+    fn may_update(_actor: oath.User, _organization: Organization, _name: str) -> () fails { oath.HookError } {}
+    fn may_delete(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn deleted(mut _tx: sql.Tx, _organization: Organization) -> () fails { oath.HookError, sql.Error } {}
+}

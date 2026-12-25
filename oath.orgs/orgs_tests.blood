@@ -1,0 +1,181 @@
+/// Every flow, refusal and race, on SQLite and on a real PostgreSQL (`PG_URL`).
+namespace oath.orgs
+
+test "SQLite: every flow" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
+    }
+}
+
+test "SQLite: inviting says nothing about accounts" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
+    }
+}
+
+test "SQLite: every refusal" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
+    }
+}
+
+test "SQLite: who an invitation is for, and for how long" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
+    }
+}
+
+test "SQLite: limits" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
+    }
+}
+
+test "SQLite: the app's hooks" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        app_tables()?
+        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
+    }
+}
+
+test "SQLite: deleting an account" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        app_tables()?
+        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
+    }
+}
+
+/// An app that added the package and no call to `user_deleted` keeps the account of a member.
+fn forgotten_hook() -> () needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.test.Asserts } fails { oath.Error, Error, sql.Error } {
+    let ada = person("ada@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    assert said(.DeleteAccount { token: ada.token.clone() }).starts_with("database")
+    assert role_of(ada, acme.id)? == "owner" && checks.rows("oath_users")? == 1
+}
+
+test "SQLite: a forgotten hook loses nobody's only owner" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
+    }
+}
+
+/// A mailer that sends nothing.
+layer Refusing: oath.Mailer {
+    fn send(_mail: oath.Mail) -> () fails { oath.MailError } { fail .Refused }
+}
+
+test "SQLite: an invitation whose letter can't be sent stays, and can be sent again" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        let token = ""
+        let acme = ""
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+            token = person("ada@example.com")?.token.clone()
+            acme = Orgs.create(token, "Acme", "acme")?.id.clone()
+        }
+        provide { Refusing, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+            assert said(.Invite { token: token.clone(), organization: acme.clone(), email: "bob@example.com", role: "member" }) == "Internal"
+            assert Orgs.invitations(token, acme)?.len() == 1
+        }
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+            let sent = Orgs.invite(token, acme, "bob@example.com", "member")?
+            assert checks.Outbox.count() == 1 && mailed_id() == sent.id
+            assert Orgs.invitations(token, acme)?.len() == 1
+        }
+    }
+}
+
+test "SQLite: the tables are made once, next to the core's" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        checks.fresh_tables()?
+        assert migrate()? == 1
+        assert migrate()? == 0
+        assert checks.rows("oath_orgs_migrations")? == 1 && oath.migrate()? == 0
+    }
+}
+
+test "SQLite: twelve threads and the last owner" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-orgs-owners")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } { last_owner_races()? }
+        }
+    }
+}
+
+test "SQLite: twelve threads and the limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-orgs-limits")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } { limit_races()? }
+        }
+    }
+}
+
+test "SQLite: twelve threads and deletions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-orgs-deletion")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } { deletion_races()? }
+        }
+    }
+}
+
+/// Empty tables in a schema of our own, so this can run beside the other PostgreSQL tests.
+fn empty_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_tests CASCADE; CREATE SCHEMA oath_orgs_tests")?
+    fresh()?
+}
+
+/// One test, because tests run side by side and there is one schema.
+test "PostgreSQL: every flow, every refusal, twelve threads at once" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_tests")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
+            empty_schema()?
+            app_tables()?
+            provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
+            empty_schema()?
+            app_tables()?
+            provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
+        }
+        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } {
+                last_owner_races()?
+                limit_races()?
+                deletion_races()?
+            }
+        }
+    }
+}
