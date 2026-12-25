@@ -1,0 +1,123 @@
+---
+title: Sign in a command line tool
+description: Device login. A tool shows a short code, a signed-in person approves it in their browser, and the tool gets an API key.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import device from "../../../../guide/device_login.blood?raw"
+
+export const part = (name) =>
+  device.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+A command line tool, a TV or a small device has no good place to type a password. With device login ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) it shows a short code. A person opens a page of your app, where they are signed in already, checks who is asking and approves. The tool then gets a token. What the token is, you decide. Here it is an API key.
+
+## Set it up
+
+<Steps>
+
+1. Add `oath.device`, `oath.device.http` and, for API keys, `oath.keys` to `deps` in `package.blood`, then run `blood pkg lock`.
+
+2. Say which tools may ask. A client id is public: anybody can send it.
+
+   <Code code={part("settings")} lang="blood" />
+
+3. Write `oath.device.http.Grants`. It turns an approval into a token:
+
+   <Code code={part("grants")} lang="blood" />
+
+4. Add the routes. Call this from inside your `provide` with `oath.Auth`:
+
+   <Code code={part("serve")} lang="blood" />
+
+</Steps>
+
+`client_header` is the same as for [your proxy](/guides/proxy/). Give it to both. It limits how many codes one address can ask for. **Without it there is no limit**, and anybody can fill all the places for waiting requests, so that nobody can start a device login.
+
+### About `Grants`
+
+- `data` is what the person's browser sent when they approved. They can send anything. Check it, for example that they belong to that team.
+- It is called once for each approval, which is used up by then. If it fails, the person has to start again.
+- Fail with `oath.Error.NotAllowed` to refuse. The tool is told `access_denied`.
+- Never log the token.
+
+A key of a user stays when you delete the user. Delete their keys in your [`oath.Hooks`](/reference/options/#oathhooks) with `oath.keys.Keys.delete_all`.
+
+## The tool
+
+First it asks for codes:
+
+```sh
+curl https://app.example.com/api/auth/device/code -d client_id=notes-cli -d device_name=laptop
+```
+
+```json
+{
+  "device_code": "Uj1c...43 characters",
+  "user_code": "BCDF-GHJK",
+  "verification_uri": "https://app.example.com/device",
+  "verification_uri_complete": "https://app.example.com/device?user_code=BCDF-GHJK",
+  "expires_in": 600,
+  "interval": 5
+}
+```
+
+It shows `user_code` and `verification_uri` to the person, or opens `verification_uri_complete`. Then it asks every `interval` seconds:
+
+```sh
+curl https://app.example.com/api/auth/device/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:device_code \
+  -d client_id=notes-cli \
+  -d device_code=Uj1c...
+```
+
+```json
+{ "error": "authorization_pending", "interval": 5 }
+```
+
+Keep asking on `authorization_pending` and `slow_down`, always with the last `interval`. Stop on any other error. Once the person has approved:
+
+```json
+{ "access_token": "notes_...", "token_type": "Bearer", "expires_in": 2592000, "scope": "notes:read" }
+```
+
+This answer comes once. The tool keeps the key somewhere only its user can read, and sends it as `Authorization: Bearer notes_...`. Your own routes check it:
+
+<Code code={part("check")} lang="blood" />
+
+## The page
+
+Make a page at `/device` (`Settings.page_path`). It takes the code from `?user_code=` or asks the person to type it, and then **shows who is asking before it offers to approve**:
+
+```js
+const post = (path, body) =>
+  fetch(`/api/auth${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  })
+
+const asking = await (await post("/device/look", { userCode: code })).json()
+// { clientId, clientName, deviceName, askedAt, expiresAt }
+
+// Only when the person clicks:
+await post("/device/approve", { userCode: code, data: "read" })
+```
+
+`post("/device/deny", { userCode: code })` says no. Handle these answers:
+
+| `_tag` | What the page does |
+|---|---|
+| `Unauthorized`, `FreshSignInRequired` | Sign the person in, then come back with the same code. Approving and denying need a sign-in from the last 15 minutes |
+| `SecondStepRequired` | Ask for their second step, then approve again |
+| `UnknownCode` | The code is wrong, used or expired |
+| `RateLimited` | Too many tries. Wait `retryAfterSeconds` |
+
+[Every route and error](https://github.com/baronunread/blood-oath/blob/main/oath.device.http/CONTRACT.md).
+
+## Warn the person
+
+A stranger can start a login themselves, send your user the code or the link, and hope they approve it. The stranger then gets a key to your user's account. So the page has to:
+
+- Show the tool's name (`clientName`), and when it asked.
+- Say plainly: **go on only if you started this yourself, just now, on your own device.**
+- Show `deviceName` as what the device claims to be, not as a fact. Anybody can write anything there.
+- Never approve by itself, also when the code came in the link.

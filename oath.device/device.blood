@@ -103,10 +103,11 @@ pub service Devices {
     fn ask(client_id: str, device_name: Option<str>) -> Started fails { Error, sql.Error }
     /// Who is asking with this user code. Counts as a try, see `GUESSES`.
     fn look(session: str, user_code: str) -> Asking fails { oath.Error, Error, sql.Error }
-    /// Needs a sign-in from the last 15 minutes. `data` is the app's own, such as the team the person
-    /// chose. It comes back with the approval.
+    /// Needs a sign-in from the last 15 minutes, and a second step from then too when the person has
+    /// one. `data` is the app's own, such as the team the person chose. It comes back with the
+    /// approval.
     fn approve(session: str, user_code: str, data: Option<str>) -> () fails { oath.Error, Error, sql.Error }
-    /// Needs a sign-in from the last 15 minutes.
+    /// Needs a sign-in from the last 15 minutes. No second step: refusing has to stay easy.
     fn deny(session: str, user_code: str) -> () fails { oath.Error, Error, sql.Error }
     /// For a device.
     fn poll(client_id: str, device_code: str) -> Poll fails { sql.Error }
@@ -255,6 +256,8 @@ pub layer Devices.With(settings: Settings): Devices
 
     fn approve(session: str, user_code: str, data: Option<str>) -> () fails { oath.Error, Error, sql.Error } {
         let me = oath.Auth.signed_in_recently(session)?
+        // Before the code is looked at or counted: a stolen session learns nothing here.
+        let _ = oath.Auth.signed_in_with_second_step(session)?
         if data is .Some(text) {
             // PostgreSQL would call a zero a broken query.
             if text.len() > DATA_BYTES || text.contains("\u{0}") { fail Error.InvalidData }

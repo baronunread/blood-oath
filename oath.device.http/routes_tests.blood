@@ -1,0 +1,528 @@
+/// The routes of device login, through HTTP. The rules themselves are tested in `oath.device`.
+namespace oath.device.http
+
+const BASE: str = "/api/auth"
+const FORM: str = "application/x-www-form-urlencoded"
+const JSON: str = "application/json"
+const TYPE: str = "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+
+fn settings() -> oath.device.Settings {
+    oath.device.Settings { clients: [oath.device.Client { id: "cli", name: "The command line" }] }
+}
+
+/// An app with no pages of its own.
+layer Pages: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+/// Makes a token and writes it down, so a test can look for it. Some data is special: `refuse` is
+/// not allowed, `break` breaks the database after the token is made, `bad` fails in another way and
+/// `plain` answers a token without an end or a scope.
+layer Tokens: Grants needs { sql.Db, std.sys.Random } {
+    fn grant(client_id: str, user: oath.User, data: Option<str>) -> Granted fails { oath.Error, sql.Error } {
+        let token = try { oath.token.generate()? } catch { _ => fail oath.Error.Internal }
+        let what = data ?? "-"
+        let _ = sql"INSERT INTO check_tokens(token, client_id, email, data) VALUES($token, $client_id, ${user.email}, $what)".exec()?
+        if what == "refuse" { fail oath.Error.NotAllowed }
+        if what == "break" { let _ = sql"SELECT * FROM check_nothing WHERE token = $token".exec()? }
+        if what == "bad" { fail oath.Error.Internal }
+        if what == "plain" { return Granted { access_token: std.Redacted.new(token) } }
+        Granted { access_token: std.Redacted.new(token), token_type: "Key", expires_in: .Some(3_600), scope: .Some("read write") }
+    }
+}
+
+/// Everything that is logged, one line each.
+layer Lines(lines: std.sync.Channel<str>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields {
+            match f {
+                .Str(key, value) => line.push(" ${key.to_owned()}=${value.to_owned()}"),
+                _ => line.push(" ?"),
+            }
+        }
+        let _ = lines.try_send(line)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS oath_device_requests; DROP TABLE IF EXISTS oath_device_migrations; DROP TABLE IF EXISTS check_tokens")?
+    checks.fresh_tables()?
+    let _ = oath.device.migrate()?
+    sql.exec_script("CREATE TABLE check_tokens(token TEXT NOT NULL, client_id TEXT NOT NULL, email TEXT NOT NULL, data TEXT NOT NULL)")?
+}
+
+/// A POST as a program sends it: no `Origin` and no cookie.
+fn tool(path: str, body: str, kind: str = FORM) -> http.TestReq {
+    let r = http.TestReq.post("$BASE$path").body_text(body)
+    if kind != "" { r = r.header("Content-Type", kind) }
+    r
+}
+
+/// A POST from the app's page.
+fn page_post(path: str, body: str, cookie: str, origin: str = checks.HOME) -> http.TestReq {
+    let r = tool(path, body, JSON).header("Cookie", cookie)
+    if origin != "" { r = r.header("Origin", origin) }
+    r
+}
+
+fn text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+/// One string of a JSON answer, or an empty one.
+fn field(body: str, name: str) -> str {
+    let mark = "\"$name\":\""
+    let at = body.find(mark) ?? body.len()
+    if at == body.len() { return "" }
+    let rest = body[at + mark.len()..body.len()].clone()
+    rest[..rest.find("\"") ?? 0].clone()
+}
+
+/// `status body`, as a program or the page sees it.
+fn answered(move r: http.TestReq) -> str needs { http.Exchange } {
+    let got = http.call_exchange(r)
+    "${got.status} ${text(got)}"
+}
+
+/// `status _tag`, for the page's routes.
+fn refused(move r: http.TestReq) -> str needs { http.Exchange } {
+    let got = http.call_exchange(r)
+    let tag = field(text(got), "_tag")
+    if tag == "" { "${got.status}" } else { "${got.status} $tag" }
+}
+
+struct Asked { device_code: str, user_code: str }
+
+fn new_codes() -> Asked needs { http.Exchange } {
+    let got = text(http.call_exchange(tool("/device/code", "client_id=cli&device_name=laptop")))
+    Asked { device_code: field(got, "device_code"), user_code: field(got, "user_code") }
+}
+
+fn poll_body(device_code: str, client: str = "cli") -> str { "grant_type=$TYPE&device_code=$device_code&client_id=$client" }
+
+fn poll(a: Asked) -> str needs { http.Exchange } { answered(tool("/device/token", poll_body(a.device_code))) }
+
+fn approve_body(user_code: str, data: str) -> str { "{\"userCode\":\"$user_code\",\"data\":\"$data\"}" }
+
+fn approve(a: Asked, cookie: str, data: str = "team-7") -> str needs { http.Exchange } {
+    refused(page_post("/device/approve", approve_body(a.user_code, data), cookie))
+}
+
+fn deny(a: Asked, cookie: str) -> str needs { http.Exchange } {
+    refused(page_post("/device/deny", "{\"userCode\":\"${a.user_code}\"}", cookie))
+}
+
+fn look(user_code: str, cookie: str, origin: str = checks.HOME) -> http.TestReq {
+    page_post("/device/look", "{\"userCode\":\"$user_code\"}", cookie, origin)
+}
+
+fn sign_in() -> str needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+    "__Host-blood_oath_session=${checks.key(checks.account("ada@example.com")?)}"
+}
+
+fn tokens() -> i64 needs { sql.Db } fails { sql.Error } { checks.rows("check_tokens")? }
+
+/// The way there and back, with both sorts of body.
+fn main_path() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let cookie = sign_in()?
+
+    let got = http.call_exchange(tool("/device/code", "client_id=cli&device_name=my+laptop"))
+    assert got.status == 200 && got.header("Cache-Control") == .Some("no-store")
+    let body = text(got)
+    let a = Asked { device_code: field(body, "device_code"), user_code: field(body, "user_code") }
+    assert a.device_code.len() == oath.token.CHARS && a.user_code.len() == 9
+    assert body == "{\"device_code\":\"${a.device_code}\",\"user_code\":\"${a.user_code}\",\"verification_uri\":\"https://app.example/device\",\"verification_uri_complete\":\"https://app.example/device?user_code=${a.user_code}\",\"expires_in\":600,\"interval\":5}"
+
+    assert poll(a) == "400 {\"error\":\"authorization_pending\",\"interval\":5}"
+    // As JSON too, with a charset, and this one is early.
+    let as_json = "{\"grant_type\":\"urn:ietf:params:oauth:grant-type:device_code\",\"device_code\":\"${a.device_code}\",\"client_id\":\"cli\"}"
+    assert answered(tool("/device/token", as_json, "$JSON; charset=utf-8")) == "400 {\"error\":\"slow_down\",\"interval\":10}"
+
+    let seen = http.call_exchange(look(a.user_code, cookie))
+    let about = text(seen)
+    assert seen.status == 200 && seen.header("Cache-Control") == .Some("no-store")
+    assert about.starts_with("{\"clientId\":\"cli\",\"clientName\":\"The command line\",\"deviceName\":\"my laptop\",\"askedAt\":")
+    assert about.contains(",\"expiresAt\":")
+
+    assert approve(a, cookie) == "204"
+    let out = http.call_exchange(tool("/device/token", poll_body(a.device_code)))
+    assert out.status == 200 && out.header("Cache-Control") == .Some("no-store")
+    let token = sql"SELECT token FROM check_tokens WHERE client_id = 'cli' AND email = 'ada@example.com' AND data = 'team-7'".scalar<str>()?
+    assert text(out) == "{\"access_token\":\"$token\",\"token_type\":\"Key\",\"expires_in\":3600,\"scope\":\"read write\"}"
+    assert poll(a) == "400 {\"error\":\"invalid_grant\"}"
+    assert tokens()? == 1
+
+    // Without data and device name, and a token with no end and no scope. Asked as JSON.
+    let second = text(http.call_exchange(tool("/device/code", "{\"client_id\":\"cli\"}", JSON)))
+    let b = Asked { device_code: field(second, "device_code"), user_code: field(second, "user_code") }
+    assert text(http.call_exchange(look(b.user_code, cookie))).contains("\"deviceName\":null")
+    assert refused(page_post("/device/approve", "{\"userCode\":\"${b.user_code}\"}", cookie)) == "204"
+    assert poll(b).starts_with("200 ")
+    assert sql"SELECT count(*) FROM check_tokens WHERE data = '-'".scalar<i64>()? == 1
+    let c = new_codes()
+    assert approve(c, cookie, "plain") == "204"
+    let plain = poll(c)
+    assert plain.starts_with("200 {\"access_token\":\"") && plain.ends_with("\",\"token_type\":\"Bearer\"}")
+
+    let d = new_codes()
+    assert deny(d, cookie) == "204"
+    assert poll(d) == "400 {\"error\":\"access_denied\"}"
+    let e = new_codes()
+    checks.forward(10)
+    assert poll(e) == "400 {\"error\":\"expired_token\"}"
+}
+
+/// What the two routes for programs say no to.
+fn tool_refusals() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    let cookie = sign_in()?
+    let a = new_codes()
+    let invalid = "400 {\"error\":\"invalid_request\"}"
+
+    // Unreadable, another content type or none, a field twice, missing or empty.
+    let code_bodies: [(str, str)] = [
+        ("client_id=cli", ""), ("client_id=cli", "text/plain"), ("{", JSON), ("{\"client_id\":1}", JSON),
+        ("client_id=cli&client_id=cli", FORM), ("client_id=cli&device_name=a&device_name=b", FORM), ("client_id=cli&x=1&x=1", FORM),
+        ("", FORM), ("client_id=", FORM), ("{}", JSON), ("{\"client_id\":\"\"}", JSON),
+    ]
+    for (body, kind) in code_bodies { assert answered(tool("/device/code", body.clone(), kind.clone())) == invalid }
+    let whole = poll_body(a.device_code)
+    let token_bodies: [str] = [
+        "$whole&client_id=cli", "$whole&device_code=${a.device_code}", "device_code=${a.device_code}&client_id=cli",
+        "grant_type=$TYPE&client_id=cli", "grant_type=$TYPE&device_code=${a.device_code}", "grant_type=$TYPE&device_code=&client_id=cli", "",
+    ]
+    for body in token_bodies { assert answered(tool("/device/token", body.clone())) == invalid }
+    assert answered(tool("/device/token", whole, "text/plain")) == invalid
+    assert answered(tool("/device/token", "grant_type=authorization_code&device_code=${a.device_code}&client_id=cli")) == "400 {\"error\":\"unsupported_grant_type\"}"
+
+    let unknown = "401 {\"error\":\"invalid_client\"}"
+    assert answered(tool("/device/code", "client_id=web")) == unknown
+    assert answered(tool("/device/token", poll_body(a.device_code, "web"))) == unknown
+    assert answered(tool("/device/token", poll_body("never-made"))) == "400 {\"error\":\"invalid_grant\"}"
+    // None of it was a poll of the real request.
+    assert poll(a) == "400 {\"error\":\"authorization_pending\",\"interval\":5}"
+    assert checks.rows("oath_device_requests")? == 1
+
+    // With a cookie of ours it has to come from the app's own pages, as everywhere.
+    for path in ["/device/code", "/device/token"] {
+        assert refused(tool(path, "client_id=cli").header("Cookie", cookie)) == "403 OriginNotAllowed"
+        assert refused(tool(path, "client_id=cli").header("Cookie", cookie).header("Origin", "https://evil.example")) == "403 OriginNotAllowed"
+    }
+}
+
+/// With room for one request, the second is told to come back.
+fn full() -> () needs { http.Exchange, std.test.Asserts } {
+    assert answered(tool("/device/code", "client_id=cli")).starts_with("200 ")
+    assert answered(tool("/device/code", "client_id=cli")) == "400 {\"error\":\"temporarily_unavailable\"}"
+}
+
+/// What the page's routes say no to.
+fn page_refusals() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let cookie = sign_in()?
+    let a = new_codes()
+
+    // Nobody signed in hears the same for the right code and a wrong one.
+    for code in [a.user_code.clone(), "BBBB-BBBB"] {
+        let asked = Asked { device_code: "", user_code: code.clone() }
+        assert refused(look(code, "")) == "401 Unauthorized"
+        assert approve(asked, "") == "401 Unauthorized"
+        assert deny(asked, "") == "401 Unauthorized"
+    }
+    // Another site changes nothing, and doesn't use up anybody's tries.
+    checks.no_limits()?
+    for origin in ["", "https://evil.example"] {
+        assert refused(look(a.user_code, cookie, origin)) == "403 OriginNotAllowed"
+        assert refused(page_post("/device/approve", approve_body(a.user_code, ""), cookie, origin)) == "403 OriginNotAllowed"
+        assert refused(page_post("/device/deny", "{\"userCode\":\"${a.user_code}\"}", cookie, origin)) == "403 OriginNotAllowed"
+    }
+    assert poll(a) == "400 {\"error\":\"authorization_pending\",\"interval\":5}"
+
+    assert checks.rows("oath_limits")? == 0
+
+    for body in ["", "{}", "{\"userCode\":1}", "{\"user_code\":\"BBBB-BBBB\"}"] {
+        assert refused(page_post("/device/look", body.clone(), cookie)) == "400 InvalidRequest"
+        assert refused(page_post("/device/approve", body.clone(), cookie)) == "400 InvalidRequest"
+        assert refused(page_post("/device/deny", body.clone(), cookie)) == "400 InvalidRequest"
+    }
+    assert approve(a, cookie, "a\\u0000b") == "400 InvalidData"
+    let wrong = Asked { device_code: "", user_code: "BBBB-BBBB" }
+    assert refused(look("BBBB-BBBB", cookie)) == "404 UnknownCode"
+    assert approve(wrong, cookie) == "404 UnknownCode"
+    assert deny(wrong, cookie) == "404 UnknownCode"
+
+    // Too many tries.
+    for _ in 0..40 { let _ = http.call_exchange(look("BBBB-BBBB", cookie)) }
+    let slowed = http.call_exchange(look(a.user_code, cookie))
+    assert slowed.status == 429 && field(text(slowed), "_tag") == "RateLimited" && slowed.header("Retry-After").is_some()
+
+    checks.forward(16)
+    checks.no_limits()?
+    let b = new_codes()
+    assert approve(b, cookie) == "403 FreshSignInRequired"
+    assert deny(b, cookie) == "403 FreshSignInRequired"
+    assert refused(look(b.user_code, cookie)) == "200"
+}
+
+/// What `Grants` does when it can't.
+fn failing_grants(logged: std.sync.Channel<str>) -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    let cookie = sign_in()?
+    let said: Vec<str> = []
+    let answers: [(str, str)] = [("refuse", "400 {\"error\":\"access_denied\"}"), ("break", "500"), ("bad", "500")]
+    for (data, want) in answers {
+        let a = new_codes()
+        assert approve(a, cookie, data.clone()) == "204"
+        let got = poll(a)
+        assert got.starts_with(want)
+        said.push(got)
+        // The approval is used up.
+        assert poll(a) == "400 {\"error\":\"invalid_grant\"}"
+    }
+    // And one that works.
+    let a = new_codes()
+    assert approve(a, cookie) == "204"
+    assert poll(a).starts_with("200 ")
+
+    // The token that was made each time is in no log and in no error.
+    let lines: Vec<str> = []
+    loop {
+        match logged.try_recv() { .Ok(line) => lines.push(line), .Err(_) => break }
+    }
+    assert lines.len() == 2
+    let made = sql"SELECT token FROM check_tokens".query_as<TokenRow>()?
+    assert made.len() == 4
+    for row in made {
+        for line in lines { assert !line.contains(row.token) }
+        for answer in said { assert !answer.contains(row.token) }
+    }
+}
+
+@derive(sql.Row)
+struct TokenRow { token: str }
+
+/// The status of one request for a code from `address`.
+fn from(address: str, body: str = "client_id=cli") -> u16 needs { http.Exchange } {
+    http.call_exchange(tool("/device/code", body).header("X-Client", address)).status
+}
+
+fn address_limit() -> ()
+    needs { http.Exchange, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { sql.Error }
+{
+    checks.forward(1_000)
+    // Thirty free, and the one that starts the first wait. What isn't a request counts too.
+    for _ in 0..30 { assert from("2001:db8::1") == 200 }
+    assert from("2001:db8::1", "nonsense") == 400
+    let got = http.call_exchange(tool("/device/code", "client_id=cli").header("X-Client", "2001:db8::2"))
+    assert got.status == 429 && got.header("Retry-After") == .Some("1") && text(got) == "{\"error\":\"slow_down\"}"
+    assert got.header("Cache-Control") == .Some("no-store")
+    assert checks.rows("oath_device_requests")? == 30
+    // Somebody else is not held up.
+    assert from("10.0.0.1") == 200
+    // Ten quiet minutes and one second start over.
+    checks.forward(11)
+    for _ in 0..31 { assert from("2001:db8::1") == 200 }
+    assert from("2001:db8::1") == 429
+}
+
+/// Without a header nothing counts.
+fn no_address_limit() -> () needs { http.Exchange, sql.Db, std.test.Asserts } fails { sql.Error } {
+    for _ in 0..40 { assert from("10.0.0.1") == 200 }
+    assert checks.rows("oath_limits")? == 0
+}
+
+fn every_check() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, oath.device.ConfigError, sql.Error }
+{
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { oath.device.Devices.With(settings()), Tokens } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                provide { oath.http.Mount.At(BASE) } { main_path()? }
+            }
+        }
+    }
+}
+
+test "SQLite: device login over HTTP" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { every_check()? }
+}
+
+test "device login over HTTP: refusals" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let logged = std.sync.Channel.new<str>(64)
+        defer logged.release()
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { oath.device.Devices.With(settings()), Tokens } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                    provide { oath.http.Mount.At(BASE) } { tool_refusals()? }
+                }
+            }
+        }
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { oath.device.Devices.With(oath.device.Settings { clients: settings().clients, most_open: 1 }), Tokens } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                    provide { oath.http.Mount.At(BASE) } { full() }
+                }
+            }
+        }
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { oath.device.Devices.With(settings()), Tokens } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                    provide { oath.http.Mount.At(BASE) } { page_refusals()? }
+                }
+            }
+        }
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { oath.device.Devices.With(settings()), Tokens } {
+                provide { Pages, Lines(logged), oath.http.Routes.None, Routes.With(Options {}) } {
+                    provide { oath.http.Mount.At(BASE) } { failing_grants(logged)? }
+                }
+            }
+        }
+    }
+}
+
+test "device login over HTTP: a second step before approving" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        checks.step_tables()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()) } {
+            provide { oath.device.Devices.With(settings()), Tokens } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                    provide { oath.http.Mount.At(BASE) } {
+                        let cookie = sign_in()?
+                        let _ = sql"INSERT INTO check_codes(user_id, kind, code) SELECT id, 'code', '100001' FROM oath_users".exec()?
+                        let a = new_codes()
+                        assert approve(a, cookie) == "403 SecondStepRequired"
+                        assert deny(a, cookie) == "204"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "device login over HTTP: codes for each client address" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { oath.device.Devices.With(settings()), Tokens } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options { client_header: .Some("X-Client") }) } {
+                    provide { oath.http.Mount.At(BASE) } { address_limit()? }
+                }
+                fresh()?
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                    provide { oath.http.Mount.At(BASE) } { no_address_limit()? }
+                }
+            }
+        }
+    }
+}
+
+test "every error of device login has a refusal" {
+    let want: [(oath.device.Error, str)] = [
+        (.InvalidClient, "400 InvalidClient"), (.TooMany, "429 TooMany"), (.UnknownCode, "404 UnknownCode"),
+        (.InvalidData, "400 InvalidData"), (.Internal, "500 ServerError"),
+    ]
+    for (why, said) in want {
+        let r = refusal(why)
+        assert "${r.status} ${r.tag}" == said
+    }
+}
+
+const THREADS: u64 = 12
+
+/// One poll from a thread with services of its own, as separate servers on one database would have.
+fn alone(body: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { oath.device.Devices.With(settings()), Tokens } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                    provide { oath.http.Mount.At(BASE) } { answered(tool("/device/token", body)) }
+                }
+            }
+        }
+    } catch { _ => "setup" }
+}
+
+fn together() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, oath.device.ConfigError, sql.Error }
+{
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { oath.device.Devices.With(settings()), Tokens } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                provide { oath.http.Mount.At(BASE) } {
+                    let cookie = sign_in()?
+                    for round in 0..5 {
+                        let a = new_codes()
+                        assert approve(a, cookie) == "204"
+                        let body = poll_body(a.device_code)
+                        let tokens_given: u64 = 0
+                        let gone: u64 = 0
+                        scope {
+                            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                            for _ in 0..THREADS { tasks.push_linear(fork { alone(body) }) }
+                            for task in move tasks {
+                                let said = task.join_ok()
+                                if said.starts_with("200 ") { tokens_given += 1 }
+                                if said == "400 {\"error\":\"invalid_grant\"}" { gone += 1 }
+                            }
+                        }
+                        assert tokens_given == 1 && gone == THREADS - 1
+                        assert tokens()? == round.to_i64() + 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "SQLite: one approval gives one token when polls arrive together" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-device-http")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { together()? }
+    }
+}
+
+test "PostgreSQL: device login over HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        // Its own schema, so this test can run beside the other PostgreSQL checks.
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_device_http")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_device_http CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_device_http".exec()?
+            together()?
+            provide { std.sys.Clock.Test } { every_check()? }
+        }
+    }
+}

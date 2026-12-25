@@ -1,0 +1,281 @@
+/// The routes of device login, under the same path as `oath.http`. `CONTRACT.md` describes them.
+///
+/// `/device/code` and `/device/token` are for programs. They take JSON or a form and answer as
+/// RFC 8628 has it, so they never read the session. The other three are for the app's own page.
+namespace oath.device.http
+
+priv const CODE: u32 = 0x4F44_0001
+priv const TOKEN: u32 = 0x4F44_0002
+priv const LOOK: u32 = 0x4F44_0003
+priv const APPROVE: u32 = 0x4F44_0004
+priv const DENY: u32 = 0x4F44_0005
+
+priv const GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+/// Codes that one client address may ask for. An office or a school behind one address signs in a
+/// machine now and then, so thirty at once go without a wait, and then one a minute. A code lasts at
+/// most 30 minutes, so one address holds some 100 of the usual 1,000 open requests at the very most
+/// and can't fill `most_open` alone. Ten quiet minutes start the count over.
+priv const ASKS: oath.limits.Limit = oath.limits.Limit { free: 30, first_wait_ms: 1_000, longest_wait_ms: 60_000, forget_ms: 600_000 }
+
+pub struct Options {
+    /// The request header in which your proxy writes the client's address, the same as
+    /// `oath.http.Options.client_header`. Without it anybody can ask for codes until `most_open`
+    /// are waiting, and then nobody can start a device login.
+    pub client_header: Option<str> = .None
+}
+
+/// What an approval turns into. The names are those of RFC 6749 section 5.1.
+pub struct Granted {
+    pub access_token: std.Redacted<str>
+    pub token_type: str = "Bearer"
+    /// Seconds.
+    pub expires_in: Option<i64> = .None
+    pub scope: Option<str> = .None
+}
+
+/// The app writes it.
+pub service Grants {
+    /// Called once for each approval, which is used up by then. A failure means the person has to
+    /// approve again. `data` is what the person's browser sent to `/device/approve`, so check it,
+    /// such as that they belong to that team. To refuse, fail with `oath.Error.NotAllowed`: the
+    /// program is told `access_denied`.
+    fn grant(client_id: str, user: oath.User, data: Option<str>) -> Granted fails { oath.Error, sql.Error }
+}
+
+/// What a program sends, to either of its routes.
+@derive(std.Json)
+priv struct Sent {
+    grant_type: Option<str>
+    device_code: Option<str>
+    client_id: Option<str>
+    device_name: Option<str>
+}
+
+@derive(std.Json)
+priv struct Codes {
+    device_code: str
+    user_code: str
+    verification_uri: str
+    verification_uri_complete: str
+    expires_in: i64
+    interval: i64
+}
+
+@derive(std.Json)
+priv struct Token {
+    access_token: str
+    token_type: str
+    @std.Json(omit_empty: true)
+    expires_in: Option<i64>
+    @std.Json(omit_empty: true)
+    scope: Option<str>
+}
+
+/// An error of RFC 8628 section 3.5 or RFC 6749 section 5.2.
+@derive(std.Json)
+priv struct Problem {
+    error: str
+    @std.Json(omit_empty: true)
+    interval: Option<i64>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct Seen {
+    client_id: str
+    client_name: str
+    device_name: Option<str>
+    asked_at: i64
+    expires_at: i64
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct Approval { user_code: str, data: Option<str> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct UserCode { user_code: str }
+
+priv fn problem(status: u16, error: str, interval: Option<i64> = .None) -> http.Response {
+    http.Response.json(status, Problem { error: error.clone(), interval })
+}
+
+/// A field given twice could be read one way here and another way by whatever stands in front.
+priv fn repeats(fields: [(str, str)]) -> bool {
+    let seen = std.Set.new<str>()
+    for (name, _) in fields {
+        if seen.contains(name) { return true }
+        seen.insert(name.clone())
+    }
+    false
+}
+
+/// A field sent without a value counts as left out (RFC 6749 section 3.2).
+priv fn given(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text == "" { .None } else { .Some(text.clone()) }
+        .None => .None
+    }
+}
+
+/// The fields of a form or of JSON, as the `Content-Type` says. `None` when it is neither, can't be
+/// read, or names a field of a form twice.
+priv fn sent(req: http.Request) -> Option<Sent> {
+    let kind = req.header("content-type") ?? ""
+    let media = kind[..kind.find(";") ?? kind.len()].trim()
+    if media.eq_ignore_ascii_case("application/json") {
+        return try { .Some(std.json.decode_bytes<Sent>(req.body_bytes())?) } catch { _ => .None }
+    }
+    if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") { return .None }
+    let text = try { std.bytes.to_str(req.body_bytes())? } catch { _ => return .None }
+    let fields = http.Form.parse(text)
+    if repeats(fields) { return .None }
+    .Some(Sent {
+        grant_type: http.Form.get_cloned(fields, "grant_type")
+        device_code: http.Form.get_cloned(fields, "device_code")
+        client_id: http.Form.get_cloned(fields, "client_id")
+        device_name: http.Form.get_cloned(fields, "device_name")
+    })
+}
+
+/// How many seconds this client address has to wait before it may ask for another code.
+priv fn wait_to_ask(req: http.Request, header: Option<str>) -> Option<u64>
+    needs { sql.Db, std.sys.Clock } fails { oath.Error, sql.Error }
+{
+    let .Some(name) = header else { return .None }
+    let address = oath.http.neighbourhood(req.header(name) ?? "")
+    try { oath.limits.count(ASKS, "device ask", address, std.sys.Clock.wall().ns / 1_000_000)?; .None } catch {
+        oath.Error.RateLimited { retry_after_seconds } => .Some(retry_after_seconds)
+        _ => ?
+    }
+}
+
+priv fn ask(req: http.Request, header: Option<str>) -> http.Response
+    needs { oath.device.Devices, sql.Db, std.sys.Clock } fails { oath.Error, sql.Error }
+{
+    if wait_to_ask(req, header)? is .Some(seconds) { return problem(429, "slow_down").with_header("Retry-After", "$seconds") }
+    let .Some(fields) = sent(req) else { return problem(400, "invalid_request") }
+    let .Some(client_id) = given(fields.client_id) else { return problem(400, "invalid_request") }
+    try {
+        let started = oath.device.Devices.ask(client_id, fields.device_name.clone())?
+        http.Response.json(200, Codes {
+            device_code: started.device_code.expose().to_owned()
+            user_code: started.user_code.clone()
+            verification_uri: started.verification_uri.clone()
+            verification_uri_complete: started.verification_uri_complete.clone()
+            expires_in: started.expires_in
+            interval: started.interval
+        })
+    } catch {
+        oath.device.Error.InvalidClient => problem(401, "invalid_client")
+        // `most_open` are waiting.
+        oath.device.Error.TooMany => problem(400, "temporarily_unavailable")
+        // Only `look` and `approve` fail with these two.
+        oath.device.Error.UnknownCode | oath.device.Error.InvalidData => fail oath.Error.Internal
+        oath.device.Error.Internal => fail oath.Error.Internal
+        _ => ?
+    }
+}
+
+priv fn hand_out(req: http.Request) -> http.Response
+    needs { oath.device.Devices, Grants } fails { oath.Error, sql.Error }
+{
+    let .Some(fields) = sent(req) else { return problem(400, "invalid_request") }
+    let .Some(grant_type) = given(fields.grant_type) else { return problem(400, "invalid_request") }
+    if grant_type != GRANT_TYPE { return problem(400, "unsupported_grant_type") }
+    let .Some(device_code) = given(fields.device_code) else { return problem(400, "invalid_request") }
+    let .Some(client_id) = given(fields.client_id) else { return problem(400, "invalid_request") }
+    let outcome = oath.device.Devices.poll(client_id, device_code)?
+    let error = outcome.error_name() ?? ""
+    match outcome {
+        .Pending { interval } | .SlowDown { interval } => problem(400, error, .Some(interval))
+        .UnknownClient => problem(401, error)
+        .Denied | .Expired | .Unknown => problem(400, error)
+        .Approved { user, data } => {
+            try {
+                let granted = Grants.grant(client_id, user.clone(), data.clone())?
+                http.Response.json(200, Token {
+                    access_token: granted.access_token.expose().to_owned()
+                    token_type: granted.token_type.clone()
+                    expires_in: granted.expires_in
+                    scope: granted.scope.clone()
+                })
+            } catch {
+                oath.Error.NotAllowed => problem(400, "access_denied")
+                _ => ?
+            }
+        }
+    }
+}
+
+/// The one place where the package's errors become refusals of the page's routes.
+priv fn refusal(why: oath.device.Error) -> oath.http.Refusal {
+    match why {
+        .InvalidClient => oath.http.Refusal { status: 400, tag: "InvalidClient", message: "No such client" }
+        .TooMany => oath.http.Refusal { status: 429, tag: "TooMany", message: "Too many requests are waiting" }
+        .UnknownCode => oath.http.Refusal { status: 404, tag: "UnknownCode", message: "The code is wrong, expired or decided already" }
+        .InvalidData => oath.http.Refusal { status: 400, tag: "InvalidData", message: "The data is too long or has a zero character" }
+        .Internal => oath.http.Refusal { status: 500, tag: "ServerError", message: "Something went wrong" }
+    }
+}
+
+/// The routes of the app's page. `session` is read here and nowhere else.
+priv fn page(id: u32, req: http.Request) -> http.Response
+    needs { oath.Auth, oath.device.Devices } fails { oath.Error, oath.device.Error, sql.Error }
+{
+    let session = oath.http.session_token(req)
+    match id {
+        LOOK => {
+            let found = oath.device.Devices.look(session, oath.http.body<UserCode>(req)?.user_code)?
+            http.Response.json(200, Seen {
+                client_id: found.client_id.clone()
+                client_name: found.client_name.clone()
+                device_name: found.device_name.clone()
+                asked_at: found.asked_at
+                expires_at: found.expires_at
+            })
+        }
+        APPROVE => {
+            let b = oath.http.body<Approval>(req)?
+            oath.device.Devices.approve(session, b.user_code, b.data.clone())?
+            http.Response.no_content()
+        }
+        _ => {
+            let b = oath.http.body<UserCode>(req)?
+            oath.device.Devices.deny(session, b.user_code)?
+            http.Response.no_content()
+        }
+    }
+}
+
+/// Adds the routes of device login to those under it, as `oath.http.Routes` has it.
+pub layer Routes.With(options: Options): oath.http.Routes
+    needs { oath.http.Routes, oath.Auth, oath.device.Devices, Grants, sql.Db, std.sys.Clock }
+{
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.post_for_tools("/device/code", CODE))
+        all.push(oath.http.Route.post_for_tools("/device/token", TOKEN))
+        // A POST, because it counts as a try. Otherwise any site could send people here and use up
+        // their tries.
+        all.push(oath.http.Route.post("/device/look", LOOK))
+        all.push(oath.http.Route.post("/device/approve", APPROVE))
+        all.push(oath.http.Route.post("/device/deny", DENY))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        match id {
+            CODE => ask(req, options.client_header)?
+            TOKEN => hand_out(req)?
+            LOOK | APPROVE | DENY => try { page(id, req)? } catch {
+                oath.device.Error.InvalidClient => fail refusal(.InvalidClient)
+                oath.device.Error.TooMany => fail refusal(.TooMany)
+                oath.device.Error.UnknownCode => fail refusal(.UnknownCode)
+                oath.device.Error.InvalidData => fail refusal(.InvalidData)
+                oath.device.Error.Internal => fail refusal(.Internal)
+                _ => ?
+            }
+            _ => oath.http.Routes.answer(id, req)?
+        }
+    }
+}

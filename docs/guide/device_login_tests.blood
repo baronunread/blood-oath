@@ -1,0 +1,63 @@
+namespace guide
+
+fn tool_post(path: str, body: str) -> str needs { http.Exchange } {
+    text(http.call_exchange(http.TestReq.post(path).header("Content-Type", "application/x-www-form-urlencoded").body_text(body)))
+}
+
+fn value(body: str, name: str) -> str {
+    let mark = "\"$name\":\""
+    let at = body.find(mark) ?? body.len()
+    if at == body.len() { return "" }
+    let rest = body[at + mark.len()..body.len()].clone()
+    rest[..rest.find("\"") ?? 0].clone()
+}
+
+/// The notes route on its own, to try a key.
+layer KeyPages: http.Exchange needs { oath.keys.Keys, sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/tool/note", 3)? }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(notes_for_tools(req)) }
+}
+
+test "a tool signs in and gets a key of the person who approved" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        let _ = oath.migrate()?
+        let _ = sql.migrate(tables())?
+        let _ = oath.device.migrate()?
+        let _ = oath.keys.migrate()?
+        provide { Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: HOME }) } {
+            provide { oath.device.Devices.With(device_settings()), oath.keys.Keys.With(key_settings()), ApiKeys } {
+                let cookie = ""
+                provide { Pages, oath.http.Routes.None, oath.device.http.Routes.With(oath.device.http.Options {}) } { provide { oath.http.Mount.At("/api/auth") } {
+                    assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
+                    let letter = sql"SELECT body FROM letters".scalar<str>()?
+                    let at = (letter.find("#token=") ?? 0) + 7
+                    let token = letter[at..at + oath.token.CHARS].clone()
+                    let made = ask(http.TestReq.post("/api/auth/sign-up/confirm").body_text("{\"token\":\"$token\",\"password\":\"correct horse\"}"), "")
+                    let set = made.header("Set-Cookie") ?? ""
+                    cookie = set[..set.find(";") ?? 0].clone()
+
+                    for (choice, scope) in [("read", "notes:read"), ("write", "notes:read notes:write")] {
+                        let codes = tool_post("/api/auth/device/code", "client_id=notes-cli&device_name=laptop")
+                        let approval = "{\"userCode\":\"${value(codes, "user_code")}\",\"data\":\"$choice\"}"
+                        assert ask(http.TestReq.post("/api/auth/device/approve").body_text(approval), cookie).status == 204
+                        let got = tool_post("/api/auth/device/token", "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=notes-cli&device_code=${value(codes, "device_code")}")
+                        assert value(got, "access_token").starts_with("notes_")
+                        assert got.contains("\"token_type\":\"Bearer\",\"expires_in\":2592000,\"scope\":\"$scope\"}")
+                        let key = value(got, "access_token")
+                        provide { KeyPages } {
+                            let note = http.call_exchange(http.TestReq.get("/tool/note").header("Authorization", "Bearer $key"))
+                            assert note.status == 200
+                            assert http.call_exchange(http.TestReq.get("/tool/note")).status == 401
+                        }
+                    }
+                    // What isn't offered is refused.
+                    let codes = tool_post("/api/auth/device/code", "client_id=notes-cli")
+                    let approval = "{\"userCode\":\"${value(codes, "user_code")}\",\"data\":\"admin\"}"
+                    assert ask(http.TestReq.post("/api/auth/device/approve").body_text(approval), cookie).status == 204
+                    assert tool_post("/api/auth/device/token", "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=notes-cli&device_code=${value(codes, "device_code")}") == "{\"error\":\"access_denied\"}"
+                } }
+                assert sql"SELECT count(*) FROM oath_keys WHERE name = 'notes-cli'".scalar<i64>()? == 2
+            }
+        }
+    }
+}

@@ -46,6 +46,7 @@ fn tried(session: str, code: str, act: Act) -> str needs { Devices } {
     try { run(session, code, act)?; "ok" } catch {
         oath.Error.Unauthorized => "Unauthorized"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.SecondStepRequired => "SecondStepRequired"
         oath.Error.RateLimited { .. } => "RateLimited"
         Error.UnknownCode => "UnknownCode"
         Error.InvalidData => "InvalidData"
@@ -323,6 +324,42 @@ fn bounded() -> ()
     }
 }
 
+/// Approving is risky, so somebody with a second step has to have passed it lately. Denying isn't.
+fn second_step() -> ()
+    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    forward_ms(60_000_000)
+    let ada = checks.account("ada@example.com")?
+    let me = checks.key(ada)
+    let user = ada.current.user.id.clone()
+    let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($user, 'code', '100001')".exec()?
+
+    let first = start()?
+    checks.no_limits()?
+    // Neither the right code, a wrong one nor bad data is looked at, and no try is counted.
+    for code in [first.user_code.clone(), "BBBB-BBBB"] {
+        assert tried(me, code, approving()) == "SecondStepRequired"
+        assert tried(me, code, .Approve { data: .Some("a\u{0}b") }) == "SecondStepRequired"
+    }
+    assert checks.rows("oath_limits")? == 0
+    assert polled(first)? == "pending 5"
+
+    // Refusing needs none.
+    let unwanted = start()?
+    assert tried(me, unwanted.user_code, .Deny) == "ok"
+    assert polled(unwanted)? == "denied"
+
+    let _ = oath.Auth.pass_second_step(me, oath.Answer { kind: .Code, text: "lasting" })?
+    assert tried(me, first.user_code, approving()) == "ok"
+    assert polled(first)? == "approved ada@example.com -"
+
+    // The recent sign-in is asked for first, and the second step goes stale with it.
+    forward_ms(900_001)
+    let later = start()?
+    assert tried(me, later.user_code, approving()) == "FreshSignInRequired"
+}
+
 /// Everything above, each on empty tables.
 fn every_check() -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
@@ -347,6 +384,11 @@ fn every_check() -> ()
     fresh()?
     provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { bounded()? }
+    }
+    fresh()?
+    checks.step_tables()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()) } {
+        provide { Devices.With(settings()) } { second_step()? }
     }
 }
 

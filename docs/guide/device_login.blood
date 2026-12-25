@@ -1,0 +1,83 @@
+/// The code of the guide "Sign in a command line tool": the app of `guide.blood`, where a person
+/// approves a tool and the tool gets an API key of theirs.
+namespace guide
+
+// #region settings
+fn device_settings() -> oath.device.Settings {
+    oath.device.Settings { clients: [oath.device.Client { id: "notes-cli", name: "Notes command line" }] }
+}
+
+fn key_settings() -> oath.keys.Settings { oath.keys.Settings { prefix: "notes" } }
+// #endregion
+
+// #region grants
+const KEY_SECONDS: i64 = 2_592_000
+
+/// An approval becomes an API key of the person who approved, for 30 days.
+layer ApiKeys: oath.device.http.Grants needs { oath.keys.Keys, sql.Db, std.sys.Clock } {
+    fn grant(client_id: str, user: oath.User, data: Option<str>) -> oath.device.http.Granted fails { oath.Error, sql.Error } {
+        // `data` is what the person's browser sent. Take only what you offer them.
+        let permissions: Vec<str> = match data ?? "read" {
+            "read" => ["notes:read"]
+            "write" => ["notes:read", "notes:write"]
+            _ => fail oath.Error.NotAllowed
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        try {
+            let made = oath.keys.Keys.create(oath.keys.New {
+                owner: oath.keys.Owner { kind: "user", id: user.id.clone() }
+                name: client_id.clone()[..std.num.min(client_id.len(), 64)].clone()
+                permissions: permissions.clone()
+                most_allowed: permissions.clone()
+                ends_at: .Some(now + KEY_SECONDS * 1_000)
+                created_by: user.id.clone()
+            })?
+            // They may have deleted their account just now. A key must not outlive its owner.
+            if sql"SELECT id FROM oath_users WHERE id = ${user.id}".scalar_opt<str>()? is .None {
+                oath.keys.Keys.delete(made.info.owner, made.info.id) ?? ()
+                fail oath.Error.NotAllowed
+            }
+            oath.device.http.Granted { access_token: made.key, expires_in: .Some(KEY_SECONDS), scope: .Some(std.text.join(permissions, " ")) }
+        } catch {
+            // The person has as many keys as they may have.
+            oath.keys.Error.TooManyKeys => fail oath.Error.NotAllowed
+            oath.keys.Error.InvalidRequest | oath.keys.Error.NotAllowed | oath.keys.Error.NotFound | oath.keys.Error.Expired | oath.keys.Error.Internal => fail oath.Error.Internal
+            _ => ?
+        }
+    }
+}
+// #endregion
+
+// #region serve
+/// `main` has opened and migrated the database, and provides what `main` in `guide.blood` does.
+fn serve_device_login() -> ()
+    needs { oath.Auth, http.Exchange, sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, sql.Error, oath.device.ConfigError, oath.keys.SettingsError, oath.keys.Error, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let _ = oath.device.migrate()?
+    let _ = oath.keys.migrate()?
+    let header: str = "CF-Connecting-IP"
+    provide { oath.device.Devices.With(device_settings()), oath.keys.Keys.With(key_settings()), ApiKeys } {
+        provide { oath.http.Routes.None, oath.device.http.Routes.With(oath.device.http.Options { client_header: .Some(header.clone()) }) } {
+            oath.http.serve(3000, oath.http.Options { client_header: .Some(header.clone()) })?
+        }
+    }
+}
+// #endregion
+
+// #region check
+/// A route of your own that a tool calls with its key.
+fn notes_for_tools(req: http.Request) -> http.Response needs { oath.keys.Keys, sql.Db } {
+    let .Some(sent) = oath.keys.from_authorization(req.header("authorization") ?? "", "notes") else { return http.Response.status(401) }
+    try {
+        let key = oath.keys.Keys.check(sent.expose().to_owned())?
+        if !key.permissions.contains("notes:read") { return http.Response.status(403) }
+        let note = sql"SELECT text FROM notes WHERE user_id = ${key.owner.id}".query_opt<Note>()?
+        http.Response.text(200, match note { .Some(n) => n.text.clone(), .None => "" })
+    } catch {
+        oath.keys.Refusal.RateLimited { .. } => http.Response.status(429)
+        oath.keys.Refusal.Unknown | oath.keys.Refusal.Expired => http.Response.status(401)
+        _ => http.Response.status(500)
+    }
+}
+// #endregion
