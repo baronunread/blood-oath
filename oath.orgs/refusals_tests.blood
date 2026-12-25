@@ -49,6 +49,10 @@ fn outsiders(token: str, organization: str, user: str, invitation: str) -> str n
     answers
 }
 
+fn renewed(who: Person) -> Person needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    Person { token: again(who)?, id: who.id.clone(), email: who.email.clone() }
+}
+
 fn refusals() -> ()
     needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
     fails { oath.Error, Error, sql.Error }
@@ -131,6 +135,11 @@ fn refusals() -> ()
     checks.forward(16)
     assert said(.Delete { token: ada.token.clone(), organization: acme.id.clone() }) == "FreshSignInRequired"
     assert Orgs.get(ada.token, acme.id)?.slug == "acme"
+    // So does everything about the owner's role. From here on with sessions that are fresh again,
+    // so the other reasons to refuse show.
+    let ada = renewed(ada)?
+    let bob = renewed(bob)?
+    let eve = renewed(eve)?
 
     // URL names.
     checks.no_limits()?

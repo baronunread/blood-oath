@@ -72,10 +72,9 @@ priv struct CreateBody {
     name: str
     permissions: Vec<str>
     ends_at: Option<i64>
-    data: Option<str>
 }
 
-/// `endsAt` and `data` are read again through a cursor, so an absent field and `null` differ.
+/// `endsAt` is read again through a cursor, so an absent field and `null` differ.
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct UpdateBody {
     owner: Option<OwnerBody>
@@ -83,7 +82,6 @@ priv struct UpdateBody {
     name: Option<str>
     permissions: Option<Vec<str>>
     ends_at: Option<i64>
-    data: Option<str>
 }
 
 @derive(std.Json)
@@ -169,7 +167,6 @@ priv fn create_key(req: http.Request) -> Result<http.Response, Problem>
         most_allowed: allowed,
         ends_at: body.ends_at,
         limit: .None,
-        data: body.data,
         created_by: who,
     }
     let made = try { oath.keys.Keys.create(new)? } catch {
@@ -194,7 +191,8 @@ priv fn create_key(req: http.Request) -> Result<http.Response, Problem>
 priv fn update_key(req: http.Request) -> Result<http.Response, Problem>
     needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error }
 {
-    let me = oath.Auth.signed_in(oath.http.session_token(req))?
+    let token = oath.http.session_token(req)
+    let me = oath.Auth.signed_in(token.clone())?
     let peek = oath.http.body<OwnerPeek>(req)?
     let owner = owner_of(me.clone(), peek.owner)
     let allowed = match Managers.may(me, owner.clone(), .Change)? {
@@ -210,19 +208,17 @@ priv fn update_key(req: http.Request) -> Result<http.Response, Problem>
             .Some(value) => if value.kind()? is .Null { .Some(.None) } else { .Some(.Some(value.as_i64()?)) },
         }
     } catch { _ => return .Err(.InvalidRequest) }
-    let data: Option<Option<str>> = try {
-        match cursor.get_field("data")? {
-            .None => .None,
-            .Some(value) => if value.kind()? is .Null { .Some(.None) } else { .Some(.Some(value.as_str()?)) },
-        }
-    } catch { _ => return .Err(.InvalidRequest) }
+    // What a key opens, or for how long, is changed like a key is made. A new name is not.
+    if body.permissions is .Some(_) || ends_at is .Some(_) {
+        let _ = oath.Auth.signed_in_recently(token.clone())?
+        let _ = oath.Auth.signed_in_with_second_step(token)?
+    }
     let changes = oath.keys.Changes {
         name: body.name,
         permissions: body.permissions,
         most_allowed: allowed,
         limit: .None,
         ends_at,
-        data,
     }
     let key = try { oath.keys.Keys.update(owner, body.id, changes)? } catch {
         oath.keys.Error.InvalidRequest => return .Err(.InvalidRequest),

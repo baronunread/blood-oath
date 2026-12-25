@@ -104,7 +104,6 @@ check("lists, creates, updates and deletes keys", (fake, keys) => Effect.gen(fun
     name: "deploy",
     permissions: [],
     endsAt: later,
-    data: "meta",
   })
   expect(detailed.info).toBeInstanceOf(Key)
   expectSent(fake, {
@@ -112,7 +111,7 @@ check("lists, creates, updates and deletes keys", (fake, keys) => Effect.gen(fun
     path: "/api-key/create",
     body:
       '{"owner":{"kind":"organization","id":"org-1"},"name":"deploy","permissions":[],'
-      + `"endsAt":${DateTime.toEpochMillis(later)},"data":"meta"}`,
+      + `"endsAt":${DateTime.toEpochMillis(later)}}`,
   })
 
   const renamed = yield* keys.update({ id: "k1", name: "ci2" })
@@ -122,10 +121,6 @@ check("lists, creates, updates and deletes keys", (fake, keys) => Effect.gen(fun
   const noEnd = yield* keys.update({ id: "k1", endsAt: null })
   expect(noEnd).toBeInstanceOf(Key)
   expectSent(fake, { method: "POST", path: "/api-key/update", body: '{"id":"k1","endsAt":null}' })
-
-  const noData = yield* keys.update({ id: "k1", data: null })
-  expect(noData).toBeInstanceOf(Key)
-  expectSent(fake, { method: "POST", path: "/api-key/update", body: '{"id":"k1","data":null}' })
 
   yield* keys.update({ id: "k1", name: null, permissions: null })
   expectSent(fake, {
@@ -140,7 +135,6 @@ check("lists, creates, updates and deletes keys", (fake, keys) => Effect.gen(fun
     name: "ci3",
     permissions: ["posts:write"],
     endsAt: later,
-    data: "meta2",
   })
   expect(changed).toBeInstanceOf(Key)
   expectSent(fake, {
@@ -148,7 +142,7 @@ check("lists, creates, updates and deletes keys", (fake, keys) => Effect.gen(fun
     path: "/api-key/update",
     body:
       '{"owner":{"kind":"user","id":"u1"},"id":"k1","name":"ci3","permissions":["posts:write"],'
-      + `"endsAt":${DateTime.toEpochMillis(later)},"data":"meta2"}`,
+      + `"endsAt":${DateTime.toEpochMillis(later)}}`,
   })
 
   expect(yield* keys.delete({ id: "k1" })).toBeUndefined()
@@ -205,6 +199,8 @@ const routes = (keys: ApiKeys["Service"]): ReadonlyArray<{
       ["InvalidRequest", 400],
       ["Unauthorized", 401],
       ["OriginNotAllowed", 403],
+      ["FreshSignInRequired", 403],
+      ["SecondStepRequired", 403],
       ["NotAllowed", 403],
       ["KeyNotFound", 404],
       ["KeyExpired", 409],

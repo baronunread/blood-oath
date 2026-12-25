@@ -104,10 +104,10 @@ All are under your auth path, `/api/auth` by default. Every POST takes a JSON bo
 | `POST /org/delete` | `organization` | `organization:delete`, recent sign-in, recent second step | `204` |
 | `POST /org/leave` | `organization` | Member, and not the last owner | `204` |
 | `GET /org/members` | `organization` in the query | Member | Members, with their addresses |
-| `POST /org/members/role` | `organization`, `user`, `role` | `member:update` | `204` |
-| `POST /org/members/remove` | `organization`, `user` | `member:remove` | `204` |
+| `POST /org/members/role` | `organization`, `user`, `role` | `member:update`; recent sign-in and second step to give or take the owner's role | `204` |
+| `POST /org/members/remove` | `organization`, `user` | `member:remove`; recent sign-in and second step to remove an owner | `204` |
 | `GET /org/invitations` | `organization` in the query | `invitation:create` | Open invitations |
-| `POST /org/invitations/create` | `organization`, `email`, `role` | `invitation:create` | The invitation, and a letter |
+| `POST /org/invitations/create` | `organization`, `email`, `role` | `invitation:create`; recent sign-in and second step for the owner's role | The invitation, and a letter |
 | `POST /org/invitations/cancel` | `organization`, `invitation` | `invitation:cancel` | `204` |
 | `GET /org/invitations/received` | | Signed in | Invitations to the caller's address |
 | `GET /org/invitation` | `id` in the query | The invited address | One received invitation |
@@ -115,7 +115,7 @@ All are under your auth path, `/api/auth` by default. Every POST takes a JSON bo
 | `POST /org/invitations/reject` | `invitation` | The invited address | `204` |
 
 - `GET /org` takes exactly one of `id` or `slug`; both or neither is `400 InvalidRequest`.
-- "Recent sign-in" is 15 minutes. If the user has a second step, deleting an organization also needs a second step from the last 15 minutes.
+- "Recent sign-in" is 15 minutes, and "recent second step" is one passed in the last 15 minutes by a user who has one. Deleting an organization and everything about the owner's role ask for both, so that an old cookie somebody got hold of can't take an organization over. Leaving asks for neither.
 - Somebody who isn't a member gets `OrganizationNotFound`, the same as for an organization that doesn't exist. Members can see the other members' addresses.
 
 Every error `_tag`, status and body is in [the contract](https://github.com/baronunread/blood-oath/blob/main/oath.orgs.http/CONTRACT.md).
@@ -154,4 +154,4 @@ Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSecond
 | `LastOwner` | `leave`, `members.remove`, `members.changeRole`: somebody else has to become an owner first |
 | `AlreadyMember`, `TooManyMembers`, `TooManyInvitations` | `invitations.create` |
 | `InvitationNotFound` | `invitations.accept`: used, expired, cancelled, or for another address |
-| `FreshSignInRequired`, `SecondStepRequired` | `delete`: ask them to sign in again, or for a code with `auth.secondStep.again`, then make the call again |
+| `FreshSignInRequired`, `SecondStepRequired` | `delete`, and `invitations.create`, `members.changeRole` and `members.remove` when the owner's role is concerned: ask them to sign in again, or for a code with `auth.secondStep.again`, then make the call again |

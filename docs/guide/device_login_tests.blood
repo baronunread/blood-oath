@@ -12,6 +12,15 @@ fn value(body: str, name: str) -> str {
     rest[..rest.find("\"") ?? 0].clone()
 }
 
+/// One device login from start to finish: the tool asks, the person approves, the tool gets a key.
+fn approve_one(cookie: str) -> () needs { http.Exchange, std.test.Asserts } {
+    let codes = tool_post("/api/auth/device/code", "client_id=notes-cli")
+    let approval = "{\"userCode\":\"${value(codes, "user_code")}\"}"
+    assert ask(http.TestReq.post("/api/auth/device/approve").body_text(approval), cookie).status == 204
+    let got = tool_post("/api/auth/device/token", "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=notes-cli&device_code=${value(codes, "device_code")}")
+    assert value(got, "access_token").starts_with("notes_")
+}
+
 /// The notes route on its own, to try a key.
 layer KeyPages: http.Exchange needs { oath.keys.Keys, sql.Db } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/tool/note", 3)? }
@@ -27,7 +36,7 @@ test "a tool signs in and gets a key of the person who approved" {
         provide { Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: HOME }) } {
             provide { oath.device.Devices.With(device_settings()), oath.keys.Keys.With(key_settings()), ApiKeys } {
                 let cookie = ""
-                provide { Pages, oath.http.Routes.None, oath.device.http.Routes.With(oath.device.http.Options {}) } { provide { oath.http.Mount.At("/api/auth") } {
+                provide { Pages, oath.http.Routes.None, oath.device.http.Routes.With(oath.device.http.Options {}), oath.keys.http.Managers.Own(["notes:read", "notes:write"]), oath.keys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
                     assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
                     let letter = sql"SELECT body FROM letters".scalar<str>()?
                     let at = (letter.find("#token=") ?? 0) + 7
@@ -55,8 +64,35 @@ test "a tool signs in and gets a key of the person who approved" {
                     let approval = "{\"userCode\":\"${value(codes, "user_code")}\",\"data\":\"admin\"}"
                     assert ask(http.TestReq.post("/api/auth/device/approve").body_text(approval), cookie).status == 204
                     assert tool_post("/api/auth/device/token", "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=notes-cli&device_code=${value(codes, "device_code")}") == "{\"error\":\"access_denied\"}"
+
+                    assert sql"SELECT count(*) FROM oath_keys WHERE name = 'notes-cli'".scalar<i64>()? == 2
+
+                    // Ada sees the keys of her devices, and can end one.
+                    let listed = ask(http.TestReq.get("/api/auth/api-key/list"), cookie)
+                    assert listed.status == 200
+                    let ada = sql"SELECT id FROM oath_users".scalar<str>()?
+                    let owner = oath.keys.Owner { kind: "user", id: ada.clone() }
+                    let kept = oath.keys.Keys.list(owner.clone())?
+                    assert kept.len() == 2 && text(listed).contains(kept[0].id)
+                    assert ask(http.TestReq.post("/api/auth/api-key/delete").body_text("{\"id\":\"${kept[0].id}\"}"), cookie).status == 204
+
+                    // Keys that have ended don't stand in the way of the next one, and the others stay.
+                    for _ in 0..99 {
+                        let _ = oath.keys.Keys.create(oath.keys.New { owner: owner.clone(), name: "old", ends_at: .Some(std.sys.Clock.wall().ns / 1_000_000 + 1_000), created_by: ada.clone() })?
+                    }
+                    std.sys.Clock.TestControl.advance(std.time.millis(2_000))
+                    assert sql"SELECT count(*) FROM oath_keys".scalar<i64>()? == 100
+                    approve_one(cookie)
+                    assert sql"SELECT count(*) FROM oath_keys".scalar<i64>()? == 2
+                    // With nothing but ended keys, as many as a person may have.
+                    sql"DELETE FROM oath_keys".exec()?
+                    for _ in 0..100 {
+                        let _ = oath.keys.Keys.create(oath.keys.New { owner: owner.clone(), name: "old", ends_at: .Some(std.sys.Clock.wall().ns / 1_000_000 + 1_000), created_by: ada.clone() })?
+                    }
+                    std.sys.Clock.TestControl.advance(std.time.millis(2_000))
+                    approve_one(cookie)
+                    assert sql"SELECT count(*) FROM oath_keys".scalar<i64>()? == 1
                 } }
-                assert sql"SELECT count(*) FROM oath_keys WHERE name = 'notes-cli'".scalar<i64>()? == 2
             }
         }
     }

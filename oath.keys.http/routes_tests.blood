@@ -141,13 +141,13 @@ fn main_flows() -> ()
     let jar = session_cookie(checks.key(ada))
     let end = now() + 100_000
 
-    let first = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"],\"endsAt\":$end,\"data\":\"old\"}", jar))
+    let first = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"],\"endsAt\":$end}", jar))
     assert first.status == 200 && first.header("Cache-Control") == .Some("no-store")
     let made = made_body(first)?
     assert made.key.starts_with("test_app_") && made.key.len() == "test_app_".len() + oath.token.CHARS
     assert made.info.name == "ci" && made.info.permissions == ["posts:read"]
     assert made.info.owner == oath.keys.Owner { kind: "user", id: who.clone() }
-    assert made.info.ends_at == .Some(end) && made.info.data == .Some("old")
+    assert made.info.ends_at == .Some(end) && made.info.data == .None
     assert made.info.limit == key_settings().default_limit && made.info.created_by == who
     let id = made.info.id.clone()
 
@@ -163,33 +163,29 @@ fn main_flows() -> ()
     assert stayed.status == 200
     let kept = key_of(stayed)?
     assert kept.name == "ci" && kept.permissions == ["posts:read"]
-    assert kept.ends_at == .Some(end) && kept.data == .Some("old")
+    assert kept.ends_at == .Some(end)
 
-    // null takes an end and data away, and absent leaves the other.
+    // null takes the end away.
     let no_end = http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"endsAt\":null}", jar))
     assert no_end.status == 200
     let ended = key_of(no_end)?
-    assert ended.ends_at == .None && ended.data == .Some("old") && ended.name == "ci"
+    assert ended.ends_at == .None && ended.name == "ci"
 
-    let other = http.call_exchange(post("/api-key/create", "{\"name\":\"deploy\",\"permissions\":[\"posts:write\"],\"endsAt\":$end,\"data\":\"old\"}", jar))
+    let other = http.call_exchange(post("/api-key/create", "{\"name\":\"deploy\",\"permissions\":[\"posts:write\"],\"endsAt\":$end}", jar))
     assert other.status == 200
     let second = made_body(other)?
     let other_id = second.info.id.clone()
-    let no_data = http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"data\":null}", jar))
-    assert no_data.status == 200
-    let cleared = key_of(no_data)?
-    assert cleared.data == .None && cleared.ends_at == .Some(end) && cleared.name == "deploy"
 
-    // Both back, and then left alone while another field changes.
-    let set = http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"endsAt\":${end + 5},\"data\":\"new\",\"permissions\":[\"posts:write\",\"posts:read\"]}", jar))
+    // Set again, and then left alone while another field changes.
+    let set = http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"endsAt\":${end + 5},\"permissions\":[\"posts:write\",\"posts:read\"]}", jar))
     assert set.status == 200
     let changed = key_of(set)?
-    assert changed.ends_at == .Some(end + 5) && changed.data == .Some("new")
+    assert changed.ends_at == .Some(end + 5) && changed.data == .None
     assert changed.permissions == ["posts:write", "posts:read"]
     let renamed = http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"name\":\"staging\"}", jar))
     assert renamed.status == 200
     let after = key_of(renamed)?
-    assert after.name == "staging" && after.ends_at == .Some(end + 5) && after.data == .Some("new")
+    assert after.name == "staging" && after.ends_at == .Some(end + 5)
 
     // Delete one, and the other stays.
     let gone = http.call_exchange(post("/api-key/delete", "{\"id\":\"$other_id\"}", jar))
@@ -530,7 +526,8 @@ test "SQLite: refusals from the rules and from the body" {
                 assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"name\":\"\"}", jar))) == "400 InvalidRequest"
                 assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"permissions\":[\"posts:delete\"]}", jar))) == "403 NotAllowed"
                 assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"endsAt\":\"soon\"}", jar))) == "400 InvalidRequest"
-                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"data\":5}", jar))) == "400 InvalidRequest"
+                // `data` is an unknown field now, whatever it holds.
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"data\":5}", jar))) == "200"
                 assert http.call_exchange(post("/api-key/update", "{\"id\":\"$id\"}", jar)).status == 200
                 assert said(http.call_exchange(post("/api-key/delete", "{}", jar))) == "400 InvalidRequest"
                 assert said(http.call_exchange(post("/api-key/delete", "{\"id\":\"nope\"}", jar))) == "404 KeyNotFound"

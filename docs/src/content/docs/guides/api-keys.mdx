@@ -41,8 +41,8 @@ The routes are under your `oath.http` path (default `/api/auth`):
 | Route | What it does |
 |---|---|
 | `GET /api-key/list?kind=&owner=` | Lists the keys of one owner. Without either parameter, your own. `kind` without `owner`, or the other way round, is `400 InvalidRequest` |
-| `POST /api-key/create` | Makes a key. `{ "name", "permissions", "owner"?, "endsAt"?, "data"? }`. Answers `{ "key", "info" }` and is the only time the full key is shown |
-| `POST /api-key/update` | Changes `{ "id", "owner"?, "name"?, "permissions"?, "endsAt"?, "data"? }`. A field left out stays. `null` for `endsAt` or `data` removes it |
+| `POST /api-key/create` | Makes a key. `{ "name", "permissions", "owner"?, "endsAt"? }`. Answers `{ "key", "info" }` and is the only time the full key is shown |
+| `POST /api-key/update` | Changes `{ "id", "owner"?, "name"?, "permissions"?, "endsAt"? }`. A field left out stays. `null` for `endsAt` removes it |
 | `POST /api-key/delete` | Deletes `{ "id", "owner"? }`, answers `204` |
 
 `owner` is `{ "kind", "id" }`, such as `user` and its id, or `organization` and its id.
@@ -55,7 +55,7 @@ The routes are under your `oath.http` path (default `/api/auth`):
 oath.keys.http.Managers.Own(["posts:read", "posts:write"])
 ```
 
-- `POST /api-key/create` needs a sign-in from the last 15 minutes, and a second step passed in the last 15 minutes for somebody who has one. The other routes need only a valid session.
+- `POST /api-key/create` needs a sign-in from the last 15 minutes, and a second step passed in the last 15 minutes for somebody who has one. So does `POST /api-key/update` with `permissions` or `endsAt`, because it changes what a key opens or how long. Renaming, listing and deleting need only a valid session.
 - The key's `limit` comes from your settings. `most_allowed` comes from `Managers.may`. `created_by` is the signed-in user's id.
 - A requested permission outside `most_allowed` answers `403 NotAllowed`.
 - The manager is asked again right after the key is made. If the person has lost the right meanwhile, the key is deleted and the answer is `404 KeyNotFound`.
@@ -111,7 +111,11 @@ A key comes only from `Authorization: Bearer <key>`. `from_authorization` takes 
 - The full key is shown once, by `POST /api-key/create`. A list shows `start`, its first characters.
 - Request limits are counted in memory by each server. A restart forgets the counts, and several servers count for themselves.
 - An expired key stays in the list and can't be changed: updating it answers `409 KeyExpired`. Call `oath.keys.Keys.clean_up()` now and then to delete those that ended 30 days ago.
-- A key belongs to its owner's kind and id. Use `data` for anything of your own, up to 4096 bytes.
+- A key belongs to its owner's kind and id.
+- `data` is for anything of your own, up to 4096 bytes. It is set by your server, with `oath.keys.Keys.create` and `update`: the person who owns the key can read it but not change it, so don't put a secret in it.
+- A key ends at the latest a hundred years from now.
+- **A changed or reset password doesn't end API keys.** After a break-in, delete them too, with `oath.keys.Keys.delete_all` or from the list.
+- A key of an organization outlives the membership of whoever made or copied it. Delete the key when somebody leaves who had it.
 
 ## From the browser
 
@@ -134,7 +138,7 @@ Provide `ApiKeys.layer()` next to `Auth.layer()`. It takes the same `basePath` a
 
 - `made.key` is `Redacted`, so it doesn't end up in a log by accident. Nobody can read it again later.
 - `keys.list({ kind: "organization", id })` lists the keys of another owner, and the other calls take an `owner`.
-- `keys.update({ id, name })` leaves everything else as it is. `endsAt: null` takes the end away and `data: null` the data.
+- `keys.update({ id, name })` leaves everything else as it is. `endsAt: null` takes the end away. `data` is read only here.
 
 Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSeconds`), `ServerError`, and `RequestFailed` when no usable answer came. The type of each call lists the rest. The ones to show people:
 
@@ -144,4 +148,4 @@ Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSecond
 | `NotAllowed` | They asked for a permission they can't give |
 | `TooManyKeys` | `create` |
 | `KeyExpired` | `update`: make a new key instead |
-| `FreshSignInRequired`, `SecondStepRequired` | `create`: ask them to sign in again, or for a code with `auth.secondStep.again`, then make the call again |
+| `FreshSignInRequired`, `SecondStepRequired` | `create`, and `update` of `permissions` or `endsAt`: ask them to sign in again, or for a code with `auth.secondStep.again`, then make the call again |

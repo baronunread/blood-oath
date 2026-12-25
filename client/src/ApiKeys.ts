@@ -50,7 +50,6 @@ const CreateBody = Schema.Struct({
   name: Schema.String,
   permissions: Schema.Array(Schema.String),
   endsAt: Schema.optionalKey(Schema.NullOr(Schema.DateTimeUtcFromMillis)),
-  data: Schema.optionalKey(Schema.NullOr(Schema.String)),
 })
 const UpdateBody = Schema.Struct({
   owner: Schema.optionalKey(Schema.NullOr(OwnerInput)),
@@ -58,7 +57,6 @@ const UpdateBody = Schema.Struct({
   name: Schema.optionalKey(Schema.NullOr(Schema.String)),
   permissions: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
   endsAt: Schema.optionalKey(Schema.NullOr(Schema.DateTimeUtcFromMillis)),
-  data: Schema.optionalKey(Schema.NullOr(Schema.String)),
 })
 const DeleteBody = Schema.Struct({
   owner: Schema.optionalKey(Schema.NullOr(OwnerInput)),
@@ -93,7 +91,15 @@ class KeysApiGroup extends HttpApiGroup.make("keys")
     HttpApiEndpoint.post("update", "/api-key/update", {
       payload: UpdateBody,
       success: Key,
-      error: [...post, Errors.NotAllowed, KeyNotFound, KeyExpired, Errors.RateLimited],
+      error: [
+        ...post,
+        Errors.FreshSignInRequired,
+        Errors.SecondStepRequired,
+        Errors.NotAllowed,
+        KeyNotFound,
+        KeyExpired,
+        Errors.RateLimited,
+      ],
     }),
     HttpApiEndpoint.post("delete", "/api-key/delete", {
       payload: DeleteBody,
@@ -116,16 +122,15 @@ export class ApiKeys extends Context.Service<ApiKeys, {
     readonly name: string
     readonly permissions: ReadonlyArray<string>
     readonly endsAt?: DateTime.Utc | null
-    readonly data?: string | null
   }) => Read<Groups["create"]>
-  /** Changes a key. A field left out stays; `null` for `endsAt` or `data` removes it. */
+  /** Changes a key. A field left out stays; `null` for `endsAt` removes it. Changing `permissions`
+   * or `endsAt` needs a sign-in and second step from the last 15 minutes, as `create` does. */
   readonly update: (input: {
     readonly owner?: Owner | null
     readonly id: string
     readonly name?: string | null
     readonly permissions?: ReadonlyArray<string> | null
     readonly endsAt?: DateTime.Utc | null
-    readonly data?: string | null
   }) => Read<Groups["update"]>
   /** Deletes a key. */
   readonly delete: (input: { readonly owner?: Owner | null; readonly id: string }) => Read<Groups["delete"]>

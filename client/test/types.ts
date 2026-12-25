@@ -150,13 +150,14 @@ export const orgsMembersListValue: Same<
 > = true
 export const orgsChangeRole: Same<
   Effect.Error<ReturnType<OrgsService["members"]["changeRole"]>>,
-  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound | OrgsModule.MemberNotFound
-    | OrgsModule.LastOwner | OrgsModule.TooManyOrganizations
+  OrgsPost | Errors.FreshSignInRequired | Errors.SecondStepRequired | Errors.NotAllowed
+    | OrgsModule.OrganizationNotFound | OrgsModule.MemberNotFound | OrgsModule.LastOwner
+    | OrgsModule.TooManyOrganizations
 > = true
 export const orgsRemoveMember: Same<
   Effect.Error<ReturnType<OrgsService["members"]["remove"]>>,
-  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound | OrgsModule.MemberNotFound
-    | OrgsModule.LastOwner
+  OrgsPost | Errors.FreshSignInRequired | Errors.SecondStepRequired | Errors.NotAllowed
+    | OrgsModule.OrganizationNotFound | OrgsModule.MemberNotFound | OrgsModule.LastOwner
 > = true
 export const orgsInvitationsList: Same<
   Effect.Error<ReturnType<OrgsService["invitations"]["list"]>>,
@@ -168,8 +169,9 @@ export const orgsInvitationsListValue: Same<
 > = true
 export const orgsInvite: Same<
   Effect.Error<ReturnType<OrgsService["invitations"]["create"]>>,
-  OrgsPost | Errors.NotAllowed | OrgsModule.OrganizationNotFound | OrgsModule.AlreadyMember
-    | OrgsModule.TooManyMembers | OrgsModule.TooManyInvitations
+  OrgsPost | Errors.FreshSignInRequired | Errors.SecondStepRequired | Errors.NotAllowed
+    | OrgsModule.OrganizationNotFound | OrgsModule.AlreadyMember | OrgsModule.TooManyMembers
+    | OrgsModule.TooManyInvitations
 > = true
 export const orgsInviteValue: Same<
   Effect.Success<ReturnType<OrgsService["invitations"]["create"]>>,
@@ -230,8 +232,8 @@ export const keysCreateValue: Same<
 export const keysSecret: Same<ApiKeysModule.CreatedKey["key"], Redacted.Redacted<string>> = true
 export const keysUpdate: Same<
   Effect.Error<ReturnType<KeysService["update"]>>,
-  FeaturePost | Errors.NotAllowed | ApiKeysModule.KeyNotFound | ApiKeysModule.KeyExpired
-    | Errors.RateLimited
+  FeaturePost | Errors.FreshSignInRequired | Errors.SecondStepRequired | Errors.NotAllowed
+    | ApiKeysModule.KeyNotFound | ApiKeysModule.KeyExpired | Errors.RateLimited
 > = true
 export const keysUpdateValue: Same<
   Effect.Success<ReturnType<KeysService["update"]>>,
@@ -250,8 +252,12 @@ export const keysUpdateInput: Same<
     readonly name?: string | null
     readonly permissions?: ReadonlyArray<string> | null
     readonly endsAt?: DateTime.Utc | null
-    readonly data?: string | null
   }
+> = true
+// `data` is set by the app's server, so the browser can't send it.
+export const keysCreateInput: Same<
+  keyof Parameters<KeysService["create"]>[0],
+  "owner" | "name" | "permissions" | "endsAt"
 > = true
 export const keysServices: Same<Effect.Services<ReturnType<KeysService["update"]>>, never> = true
 

@@ -200,6 +200,10 @@ test "features: a person with all the keys they may have gets none for a device"
             assert granted(max.user) == "granted"
             assert granted(max.user) == "NotAllowed"
             assert keys_kept(owned_by(max))? == 1
+            // Once that one has ended, it makes room.
+            std.sys.Clock.TestControl.advance(std.time.seconds(DEVICE_KEY_SECONDS + 1))
+            assert granted(max.user) == "granted"
+            assert keys_kept(owned_by(max))? == 1
         }
     }
 }

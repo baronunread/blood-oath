@@ -1,0 +1,99 @@
+/// An update that waits for a key's row while the key ends, or is deleted.
+namespace oath.keys
+
+/// Holds the key's row, as a second update or a slow database would, long enough for the update to
+/// get to the lock. Then the key's end passes, and only then is the row let go.
+fn hold_past_the_end(id: str, held: std.sync.Latch, gone: bool) -> bool needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            if gone {
+                let _ = tx.exec(sql"DELETE FROM oath_keys WHERE id = $id")?
+            } else {
+                let _ = tx.exec(sql"UPDATE oath_keys SET name = name WHERE id = $id")?
+            }
+            held.count_down()
+            // Real time: the test clock moves only when it is told to.
+            provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(500)) }
+            std.sys.Clock.TestControl.advance(std.time.millis(2_000))
+        })?
+        true
+    } catch {
+        _ => {
+            held.count_down()
+            false
+        }
+    }
+}
+
+/// Takes the end away, once the other thread holds the row.
+fn late_update(id: str, held: std.sync.Latch) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Keys.With(settings()) } {
+            held.wait()
+            changing(user("u"), id, Changes { ends_at: .Some(.None) })
+        }
+    } catch { _ => "layer" }
+}
+
+/// What the update answers when the row is let go.
+fn overtaken(id: str, gone: bool) -> str needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.test.Asserts } {
+    let held = std.sync.Latch.new(1)
+    let answer = ""
+    scope {
+        let holder = fork { hold_past_the_end(id, held, gone) }
+        let updater = fork { late_update(id, held) }
+        assert holder.join_ok()
+        answer = updater.join_ok()
+    }
+    answer
+}
+
+fn never_revived() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { Error, sql.Error, SettingsError }
+{
+    std.sys.Clock.TestControl.advance(std.time.millis(1_000_000_000))
+    provide { Keys.With(settings()) } {
+        let short = request("u")
+        short.ends_at = .Some(now() + 1_500)
+        let made = Keys.create(short)?
+        let text = key(made)
+        assert overtaken(made.info.id, false) == "Expired"
+        assert said(text) == "expired"
+        let after = Keys.get(user("u"), made.info.id)?
+        assert after.updated_at == made.info.updated_at && after.ends_at == made.info.ends_at
+
+        let short = request("u")
+        short.ends_at = .Some(now() + 1_500)
+        let made = Keys.create(short)?
+        assert overtaken(made.info.id, true) == "NotFound"
+    }
+}
+
+test "SQLite: an update can't bring an expired key back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-keys-expiry")?
+        defer { dir.close() ?? () }
+        // Outside the test clock, so waiting for SQLite's lock takes real time.
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            provide { std.sys.Clock.Test, std.sys.Random.Live } {
+                fresh()?
+                never_revived()?
+            }
+        }
+    }
+}
+
+test "PostgreSQL: an update can't bring an expired key back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(address("oath_keys_expiry"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            provide { std.sys.Clock.Test, std.sys.Random.Live } {
+                let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_expiry".exec()?
+                fresh()?
+                never_revived()?
+            }
+        }
+    }
+}

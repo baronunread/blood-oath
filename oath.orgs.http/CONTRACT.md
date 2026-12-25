@@ -62,7 +62,17 @@ GET routes skip this check. They never change anything. There are no CORS header
 
 Every route uses the session cookie from `oath.http`: `__Host-blood_oath_session` on HTTPS or `blood_oath_session` on `http://localhost`. The token in it is passed to `oath.orgs.Orgs`, which checks the session on every call. An invalid, expired or unknown session is `401 Unauthorized`.
 
-`POST /org/delete` also needs a sign-in from the last 15 minutes (`403 FreshSignInRequired`) and, when the user has a second step, a second step from the last 15 minutes (`403 SecondStepRequired`). A missing or stale sign-in is answered first.
+These also need a sign-in from the last 15 minutes (`403 FreshSignInRequired`) and, when the user has a second step, a second step from the last 15 minutes (`403 SecondStepRequired`). A missing or stale sign-in is answered first.
+
+| Route | When | Where the check comes |
+|---|---|---|
+| `POST /org/delete` | Always | Before the organization is looked at |
+| `POST /org/invitations/create` | `role` is the owner's (`Settings.owner`) | Before the organization is looked at |
+| `POST /org/members/role` | `role` is the owner's | Before the organization is looked at |
+| `POST /org/members/role` | The member has the owner's role now | After `404 OrganizationNotFound`, `404 MemberNotFound` and `403 NotAllowed` |
+| `POST /org/members/remove` | The member has the owner's role now | After `404 OrganizationNotFound`, `404 MemberNotFound` and `403 NotAllowed` |
+
+So somebody who isn't a member never learns who the owners are. Other roles, and `POST /org/leave`, need only a session.
 
 ## Shapes
 
@@ -306,7 +316,7 @@ Request body:
 { "organization": "string", "user": "string", "role": "string" }
 ```
 
-Auth: valid session. Needs the role permission `member:update` (`oath.orgs.CHANGE_ROLE`).
+Auth: valid session. Needs the role permission `member:update` (`oath.orgs.CHANGE_ROLE`). Giving the owner's role or taking it also needs a sign-in and a second step from the last 15 minutes.
 
 Success: `204` with no body.
 
@@ -316,7 +326,7 @@ Success: `204` with no body.
 - The last owner cannot lose the owner's role: `409 LastOwner`.
 - Giving the owner's role when the user already owns as many as `Settings.owned` allows: `409 TooManyOrganizations`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/members/remove`
 
@@ -326,7 +336,7 @@ Request body:
 { "organization": "string", "user": "string" }
 ```
 
-Auth: valid session. Needs the role permission `member:remove` (`oath.orgs.REMOVE`).
+Auth: valid session. Needs the role permission `member:remove` (`oath.orgs.REMOVE`). Removing an owner also needs a sign-in and a second step from the last 15 minutes.
 
 Success: `204` with no body.
 
@@ -334,7 +344,7 @@ Success: `204` with no body.
 - Nobody touches a member who has more than they do, and only an owner removes an owner: `403 NotAllowed`.
 - The last owner cannot be removed: `409 LastOwner`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/invitations`
 
@@ -360,7 +370,7 @@ Request body:
 { "organization": "string", "email": "string", "role": "string" }
 ```
 
-Auth: valid session. Needs the role permission `invitation:create` (`oath.orgs.INVITE`), and the caller's role must be able to give `role`.
+Auth: valid session. Needs the role permission `invitation:create` (`oath.orgs.INVITE`), and the caller's role must be able to give `role`. Inviting with the owner's role also needs a sign-in and a second step from the last 15 minutes.
 
 Success: `200` with the `Invitation`, and a letter is sent to `email` through `oath.Mailer`.
 
@@ -376,7 +386,7 @@ Success: `200` with the `Invitation`, and a letter is sent to `email` through `o
 - If the mailer refuses, the answer is `500 ServerError` and the invitation stays.
 - Attempts and letters to one mailbox are limited: `429 RateLimited`. `ada+1@` and `ada+2@` count as one mailbox for this limit.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `409 AlreadyMember`, `409 TooManyMembers`, `409 TooManyInvitations`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 OrganizationNotFound`, `409 AlreadyMember`, `409 TooManyMembers`, `409 TooManyInvitations`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/invitations/cancel`
 

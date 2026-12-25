@@ -166,6 +166,8 @@ class OrgsApiGroup extends HttpApiGroup.make("orgs")
       success: Done,
       error: [
         ...post,
+        Errors.FreshSignInRequired,
+        Errors.SecondStepRequired,
         Errors.NotAllowed,
         OrganizationNotFound,
         MemberNotFound,
@@ -178,6 +180,8 @@ class OrgsApiGroup extends HttpApiGroup.make("orgs")
       success: Done,
       error: [
         ...post,
+        Errors.FreshSignInRequired,
+        Errors.SecondStepRequired,
         Errors.NotAllowed,
         OrganizationNotFound,
         MemberNotFound,
@@ -194,6 +198,8 @@ class OrgsApiGroup extends HttpApiGroup.make("orgs")
       success: Invitation,
       error: [
         ...post,
+        Errors.FreshSignInRequired,
+        Errors.SecondStepRequired,
         Errors.NotAllowed,
         OrganizationNotFound,
         AlreadyMember,

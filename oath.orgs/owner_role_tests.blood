@@ -1,0 +1,104 @@
+/// Giving the owner's role, taking it and removing an owner ask what deleting the organization asks.
+namespace oath.orgs
+
+/// A new session that has not passed the second step. Signing in would leave it open, so the code is
+/// away for that long.
+fn without_step(who: Person) -> Person needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    let _ = sql"DELETE FROM check_codes WHERE user_id = ${who.id}".exec()?
+    let token = again(who)?
+    let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES(${who.id}, 'code', '123456')".exec()?
+    Person { token, id: who.id.clone(), email: who.email.clone() }
+}
+
+/// Passes the second step the test layer knows about.
+fn stepped(who: Person) -> () needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    let _ = oath.Auth.pass_second_step(who.token, oath.Answer { kind: .Code, text: "lasting".clone() })?
+}
+
+fn gives_and_takes(ada: Person, acme: str, bob: Person, max: Person) -> Vec<Act> {
+    [
+        .Invite { token: ada.token.clone(), organization: acme.clone(), email: "new@example.com", role: "owner" },
+        // To the owner's role, and away from it.
+        .ChangeRole { token: ada.token.clone(), organization: acme.clone(), user: max.id.clone(), role: "owner" },
+        .ChangeRole { token: ada.token.clone(), organization: acme.clone(), user: bob.id.clone(), role: "member" },
+        .Remove { token: ada.token.clone(), organization: acme.clone(), user: bob.id.clone() },
+    ]
+}
+
+fn owners_role() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let max = person("max@example.com")?
+    let eve = person("eve@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?.id.clone()
+    join(ada, acme, bob, "owner")?
+    join(ada, acme, max, "member")?
+    let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES(${ada.id}, 'code', '123456')".exec()?
+    checks.forward(1_440)
+
+    // Ada's session is a day old, as a stolen cookie would be.
+    for act in gives_and_takes(ada, acme, bob, max) { assert said(act) == "FreshSignInRequired" }
+    assert role_of(bob, acme)? == "owner" && role_of(max, acme)? == "member"
+    assert Orgs.invitations(ada.token, acme)?.is_empty()
+    // What has nothing to do with the owner's role still works with it.
+    let _ = Orgs.invite(ada.token, acme, "carol@example.com", "member")?
+    Orgs.change_role(ada.token, acme, max.id, "admin")?
+    Orgs.change_role(ada.token, acme, max.id, "member")?
+
+    // Someone who isn't a member learns nothing about who the owners are, fresh or not.
+    for who in [eve.token.clone(), again(eve)?] {
+        assert said(.ChangeRole { token: who.clone(), organization: acme.clone(), user: bob.id.clone(), role: "member" }) == "OrganizationNotFound"
+        assert said(.Remove { token: who.clone(), organization: acme.clone(), user: bob.id.clone() }) == "OrganizationNotFound"
+    }
+    let eve = Person { token: again(eve)?, id: eve.id.clone(), email: eve.email.clone() }
+    assert said(.Invite { token: eve.token.clone(), organization: acme.clone(), email: "new@example.com", role: "owner" }) == "OrganizationNotFound"
+    assert said(.ChangeRole { token: eve.token.clone(), organization: acme.clone(), user: max.id.clone(), role: "owner" }) == "OrganizationNotFound"
+
+    // A fresh sign-in alone is not enough for someone who has a second step.
+    let ada = without_step(ada)?
+    for act in gives_and_takes(ada, acme, bob, max) { assert said(act) == "SecondStepRequired" }
+    assert role_of(bob, acme)? == "owner" && role_of(max, acme)? == "member"
+    assert Orgs.invitations(ada.token, acme)?.len() == 1
+
+    // With both, each of them works.
+    stepped(ada)?
+    for act in gives_and_takes(ada, acme, bob, max) {
+        checks.no_limits()?
+        assert said(act) == "ok"
+    }
+    assert role_of(bob, acme)? == "none" && role_of(max, acme)? == "owner"
+
+    // Leaving asks nothing, also for an owner.
+    checks.forward(1_440)
+    Orgs.leave(ada.token, acme)?
+    assert role_of(ada, acme)? == "none"
+}
+
+test "SQLite: the owner's role takes a fresh sign-in and second step" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        checks.step_tables()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } { owners_role()? }
+    }
+}
+
+test "PostgreSQL: the owner's role takes a fresh sign-in and second step" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_owner_role")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_owner_role CASCADE; CREATE SCHEMA oath_orgs_owner_role")?
+            fresh()?
+            checks.step_tables()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } { owners_role()? }
+        }
+    }
+}

@@ -14,7 +14,7 @@ A command line tool, a TV or a small device has no good place to type a password
 
 <Steps>
 
-1. Add `oath.device`, `oath.device.http` and, for API keys, `oath.keys` to `deps` in `package.blood`, then run `blood pkg lock`.
+1. Add `oath.device`, `oath.device.http` and, for API keys, `oath.keys` and `oath.keys.http` to `deps` in `package.blood`, then run `blood pkg lock`.
 
 2. Say which tools may ask. A client id is public: anybody can send it.
 
@@ -24,11 +24,13 @@ A command line tool, a TV or a small device has no good place to type a password
 
    <Code code={part("grants")} lang="blood" />
 
-4. Add the routes. Call this from inside your `provide` with `oath.Auth`:
+4. Add the routes. Call this from inside your `provide` with `oath.Auth`. It takes `oath.keys.http` too:
 
    <Code code={part("serve")} lang="blood" />
 
 </Steps>
+
+People list and delete the keys of their devices with the [API key routes](/guides/api-keys/), which `Managers.Own` and `oath.keys.http.Routes` add. They also let people make and change keys of their own, with the permissions you list there.
 
 `client_header` is the same as for [your proxy](/guides/proxy/). Give it to both. It limits how many codes one address can ask for. **Without it there is no limit**, and anybody can fill all the places for waiting requests, so that nobody can start a device login.
 
@@ -38,6 +40,8 @@ A command line tool, a TV or a small device has no good place to type a password
 - It is called once for each approval, which is used up by then. If it fails, the person has to start again.
 - Fail with `oath.Error.NotAllowed` to refuse. The tool is told `access_denied`.
 - Never log the token.
+- A person can have only so many keys (`keys_per_owner`, 100), and ended ones count. So `Grants` above deletes the person's ended keys before it makes a new one.
+- **A changed or reset password doesn't end API keys.** After a break-in, delete them too, with `oath.keys.Keys.delete_all` or from the list.
 
 A key of a user stays when you delete the user. Delete their keys in your [`oath.Hooks`](/reference/options/#oathhooks) with `oath.keys.Keys.delete_all`.
 

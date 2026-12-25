@@ -153,13 +153,21 @@ pub fn flows() -> ()
         bad.limit = .Some(limit)
         refused.push(bad)
     }
-    let bad = request("u2")
-    bad.ends_at = .Some(now())
-    refused.push(bad)
+    for end in [now(), now() + 3_153_600_000_001, 9_000_000_000_000_000_000] {
+        let bad = request("u2")
+        bad.ends_at = .Some(end)
+        refused.push(bad)
+    }
     for new in move refused { assert creating(new) == "InvalidRequest" }
     let long = request("u2")
     long.name = std.text.repeat("é", 64)
     assert creating(long) == "ok"
+    // A hundred years is the latest end there is, when a key is made and when it is changed.
+    let century = request("u7")
+    century.ends_at = .Some(now() + 3_153_600_000_000)
+    let century = Keys.create(century)?
+    assert changing(user("u7"), century.info.id, Changes { ends_at: .Some(.Some(now() + 3_153_600_000_001)) }) == "InvalidRequest"
+    assert changing(user("u7"), century.info.id, Changes { ends_at: .Some(.Some(now() + 3_153_600_000_000)) }) == "ok"
 
     // A key can't do more than whoever makes it may give. It is refused, not cut down.
     let greedy = request("u2")

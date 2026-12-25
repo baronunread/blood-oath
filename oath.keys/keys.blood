@@ -88,7 +88,8 @@ pub struct New {
     pub ends_at: Option<i64> = .None
     /// `None` for [[Settings]]' `default_limit`.
     pub limit: Option<Limit> = .None
-    /// The app's own, at most 4096 bytes.
+    /// The app's own, at most 4096 bytes. Only server code sets it. Whoever may list the owner's
+    /// keys reads it: `list` over the routes of `oath.keys.http` shows it.
     pub data: Option<str> = .None
     /// Who made the key, in the app's words.
     pub created_by: str
@@ -103,7 +104,8 @@ pub struct Changes {
     pub limit: Option<Limit> = .None
     /// `.Some(.None)` takes the end away, which under `longest_life_ms` gives the latest one.
     pub ends_at: Option<Option<i64>> = .None
-    /// `.Some(.None)` removes the data.
+    /// `.Some(.None)` removes the data. Only server code changes it, and `list` over the routes of
+    /// `oath.keys.http` shows it.
     pub data: Option<Option<str>> = .None
 }
 
@@ -204,9 +206,17 @@ priv fn end_for(asked: Option<i64>, longest: Option<i64>, created_at: i64, now: 
         }
     }
     let end: Option<i64> = if asked is .None { latest } else { asked }
+    // A time far past any date is one no client can read, and it hides the whole list.
+    if end is .Some(at) {
+        if at > now + MOST_LIFE_MS { fail Error.InvalidRequest }
+    }
     if ended(end, now) { fail Error.InvalidRequest }
     end
 }
+
+/// What [[Keys.update]] reads once it holds the key's row.
+@derive(sql.Row)
+priv struct EndRow { ends_at: Option<i64> }
 
 /// The row, if the key is this owner's. A zero would be a broken query on PostgreSQL.
 priv fn owned(owner: Owner, id: str) -> KeyRow needs { sql.Db } fails { Error, sql.Error } {
@@ -311,7 +321,6 @@ pub layer Keys.With(settings: Settings): Keys
     }
 
     fn update(owner: Owner, id: str, changes: Changes) -> Key fails { Error, sql.Error } {
-        let now = now_ms()
         if changes.name is .Some(name) {
             if !name_ok(name) { fail Error.InvalidRequest }
         }
@@ -326,21 +335,34 @@ pub layer Keys.With(settings: Settings): Keys
             .None => .None,
         }
         let found = owned(owner, id)?
-        if ended(found.ends_at, now) { fail Error.Expired }
-        // `created_at` never changes, so this can be worked out before the transaction.
-        let new_end: Option<Option<i64>> = match changes.ends_at {
-            .Some(asked) => .Some(end_for(asked, settings.longest_life_ms, found.created_at, now)?),
-            .None => .None,
-        }
-        sql.tx_write(|mut tx: sql.Tx| -> () {
-            // First, so the row is locked and two updates don't mix.
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        // An expired key is asked about again and again, so that leaves without a rollback: see
+        // `refuse` in `oath/auth.blood`.
+        let refused = sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+            // The row's lock first, then the clock and the end: waiting for the lock can take past
+            // the end, and a key that has ended must not come back. tx_write already holds SQLite's
+            // only write lock.
+            let query = if postgres { sql"SELECT ends_at FROM oath_keys WHERE id = $id FOR UPDATE" } else { sql"SELECT ends_at FROM oath_keys WHERE id = $id" }
+            let .Some(held) = tx.query_opt<EndRow>(query)? else { return .Some(.NotFound) }
+            let now = now_ms()
+            if ended(held.ends_at, now) { return .Some(.Expired) }
+            // `created_at` never changes, so the read before the lock will do.
+            let new_end: Option<Option<i64>> = match changes.ends_at {
+                .Some(asked) => match (try end_for(asked, settings.longest_life_ms, found.created_at, now)) {
+                    .Ok(end) => .Some(end)
+                    .Err(_) => return .Some(.InvalidRequest)
+                }
+                .None => .None
+            }
             let _ = tx.exec(sql"UPDATE oath_keys SET updated_at = $now WHERE id = $id")?
             if changes.name is .Some(name) { let _ = tx.exec(sql"UPDATE oath_keys SET name = $name WHERE id = $id")? }
             if permissions is .Some(joined) { let _ = tx.exec(sql"UPDATE oath_keys SET permissions = $joined WHERE id = $id")? }
             if changes.limit is .Some(limit) { let _ = tx.exec(sql"UPDATE oath_keys SET limit_requests = ${limit.requests}, limit_window_ms = ${limit.window_ms} WHERE id = $id")? }
             if new_end is .Some(end) { let _ = tx.exec(sql"UPDATE oath_keys SET ends_at = $end WHERE id = $id")? }
             if changes.data is .Some(data) { let _ = tx.exec(sql"UPDATE oath_keys SET data = $data WHERE id = $id")? }
+            .None
         })?
+        if refused is .Some(why) { fail why }
         // Answers `NotFound` if it was deleted meanwhile.
         owned(owner, id)?.key()
     }

@@ -609,6 +609,33 @@ fn timed(lifetime_seconds: i64, interval_seconds: i64) -> Settings {
     Settings { clients: settings().clients, lifetime_seconds, interval_seconds }
 }
 
+/// `a`, the character, `b`.
+fn between(c: std.text.Char) -> str {
+    let out = "a"
+    out.push_char(c)
+    out.push("b")
+    out
+}
+
+test "every hidden character goes, and its neighbours stay" {
+    // The first and the last of each run of them.
+    let gone: Vec<std.text.Char> = [
+        0x00, 0x1F, 0x7F, 0x9F, 0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x200B, 0x200F,
+        0x2028, 0x202E, 0x2060, 0x2069, 0x3164, 0xFE00, 0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0, 0xFFFB, 0xE0000, 0xE0FFF,
+    ]
+    let stay: Vec<std.text.Char> = [
+        0x20, 0x7E, 0xA0, 0xAC, 0xAE, 0x34E, 0x350, 0x61B, 0x61D, 0x115E, 0x1161, 0x17B3, 0x17B6, 0x180A, 0x1810, 0x200A, 0x2010,
+        0x2027, 0x202F, 0x205F, 0x206A, 0x3163, 0x3165, 0xFDFF, 0xFE10, 0xFEFE, 0xFF00, 0xFF9F, 0xFFA1, 0xFFEF, 0xFFFC, 0xDFFFF, 0xE1000,
+    ]
+    for c in gone { assert clean(.Some(between(c))) == .Some("ab") }
+    for c in stay { assert clean(.Some(between(c))) == .Some(between(c)) }
+
+    let ordinary = "Adà's Zürich 笔记本 💻"
+    assert clean(.Some(ordinary.clone())) == .Some(ordinary.clone())
+    // An emoji may lose its variation selector.
+    assert clean(.Some("I \u{2764}\u{FE0F} it")) == .Some("I \u{2764} it")
+}
+
 test "settings are checked at the start" {
     assert refused(settings()) == .None
     assert refused(of([])) == .Some(.Clients)

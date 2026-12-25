@@ -40,8 +40,9 @@ Managers.may(current, owner, deed) -> Option<Vec<str>>
 ## Freshness and the second step
 
 - `POST /api-key/create` needs a session signed in within the last 15 minutes and, when the user has a second step, passed within the last 15 minutes. Otherwise it answers `403 FreshSignInRequired` or `403 SecondStepRequired`.
-- `GET /api-key/list`, `POST /api-key/update` and `POST /api-key/delete` need only a valid session.
-- Check order is fixed: first the session (and its freshness and second step for create), then `Managers.may`, then everything else. A request that fails an earlier check never reaches a later one.
+- `POST /api-key/update` needs the same when the body changes what the key opens or how long: when it has `permissions` (not `null`) or `endsAt` (`null` too). Renaming needs only a valid session.
+- `GET /api-key/list` and `POST /api-key/delete` need only a valid session.
+- Check order is fixed. For create: the session with its freshness and second step, then `Managers.may`, then everything else. For update: the session, then `Managers.may`, then the body, then freshness and second step when the body asks for them, then the key and the rules. A request that fails an earlier check never reaches a later one.
 
 ## Shapes
 
@@ -70,9 +71,9 @@ Managers.may(current, owner, deed) -> Option<Vec<str>>
 ```
 
 - `start` is the first characters of the key, safe to show in a list. The full key is never in a `Key`.
-- `data` is the app's own string, at most 4096 bytes. `permissions` holds at most 64 distinct `resource:action` strings, each side at most 64 bytes of letters, digits, `_`, `-` and `.` (exactly one `:` between the sides).
+- `data` is the app's own string, at most 4096 bytes. Only server code sets it, with `Keys.create` and `Keys.update`. No route takes it: whoever may list an owner's keys reads it and can't change it. `permissions` holds at most 64 distinct `resource:action` strings, each side at most 64 bytes of letters, digits, `_`, `-` and `.` (exactly one `:` between the sides).
 - `name` is 1 to 64 characters, not empty and without control characters or a zero byte.
-- `endsAt` is in the future and no later than `createdAt + longest_life_ms` when the app set one.
+- `endsAt` is in the future, no later than 3153600000000 ms (a hundred years) from now, and no later than `createdAt + longest_life_ms` when the app set one.
 - `limit` comes from the app's settings, never from the request. A request field named `limit` is ignored by create and update. A key made without one gets `default_limit`.
 
 ## Routes
@@ -105,12 +106,12 @@ Errors: `400 InvalidRequest`, `401 Unauthorized`, `404 KeyNotFound`, `429 RateLi
 Body:
 
 ```json
-{ "owner": { "kind": "string", "id": "string" }, "name": "string", "permissions": ["string"], "endsAt": 0, "data": "string" }
+{ "owner": { "kind": "string", "id": "string" }, "name": "string", "permissions": ["string"], "endsAt": 0 }
 ```
 
 - `owner` is optional; absent or `null` means the caller's own owner.
-- `name` and `permissions` are required (an empty array is allowed). `endsAt` and `data` are optional; absent or `null` means none.
-- A field named `limit` or `mostAllowed` is an unknown field and ignored. `most_allowed` is always the answer of `Managers.may(current, owner, Change)`.
+- `name` and `permissions` are required (an empty array is allowed). `endsAt` is optional; absent or `null` means none.
+- A field named `data`, `limit` or `mostAllowed` is an unknown field and ignored. `most_allowed` is always the answer of `Managers.may(current, owner, Change)`.
 
 Auth: valid session, signed in within 15 minutes, and second step passed within 15 minutes when the user has one.
 
@@ -122,7 +123,7 @@ Success: `200`
 
 - `key` is the full key, the only time the server shows it. `info.createdBy` is the signed-in user's id. `info.limit` is the app's default limit. `info.start` is its first characters.
 - The key is made with `most_allowed` from `Managers.may`. If `Managers.may` then answers `None` or lacks a permission in `info.permissions`, the key is deleted and the answer is `404 KeyNotFound`, as if `may` had refused before it was made.
-- `Managers.may(current, owner, Change)` answers `None`: `404 KeyNotFound`. A requested permission outside `most_allowed`: `403 NotAllowed`. An owner already at its key limit: `409 TooManyKeys`. A bad name, permission, `endsAt` or `data`: `400 InvalidRequest`.
+- `Managers.may(current, owner, Change)` answers `None`: `404 KeyNotFound`. A requested permission outside `most_allowed`: `403 NotAllowed`. An owner already at its key limit: `409 TooManyKeys`. A bad name, permission or `endsAt`: `400 InvalidRequest`.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 KeyNotFound`, `409 TooManyKeys`, `429 RateLimited`, `500 ServerError`.
 
@@ -131,25 +132,25 @@ Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 F
 Body:
 
 ```json
-{ "owner": { "kind": "string", "id": "string" }, "id": "string", "name": "string", "permissions": ["string"], "endsAt": 0, "data": "string" }
+{ "owner": { "kind": "string", "id": "string" }, "id": "string", "name": "string", "permissions": ["string"], "endsAt": 0 }
 ```
 
 - `owner` is optional; absent or `null` means the caller's own owner.
 - `id` is required.
-- A field left out stays as it is. For `endsAt` and `data`, `null` removes it: `endsAt` becomes `null` (or the latest end under `longest_life_ms`, as `oath.keys` does), and `data` becomes `null`. Setting `endsAt` to `null` does not touch `data` and the other way round.
+- A field left out stays as it is. For `endsAt`, `null` removes it: `endsAt` becomes `null` (or the latest end under `longest_life_ms`, as `oath.keys` does).
 - For `name` and `permissions`, `null` is the same as leaving them out.
-- A field named `limit` or `mostAllowed` is ignored. The key's limit never changes here and `most_allowed` is always the answer of `Managers.may(current, owner, Change)`.
+- A field named `data`, `limit` or `mostAllowed` is ignored. The key's `data` and limit never changes here and `most_allowed` is always the answer of `Managers.may(current, owner, Change)`.
 
-Auth: valid session.
+Auth: valid session. With `permissions` or `endsAt` in the body, also signed in within 15 minutes, and second step passed within 15 minutes when the user has one.
 
 Success: `200` with the updated `Key`.
 
 - `id` not a key of this owner: `404 KeyNotFound`, also when `Managers.may` answered `None`.
-- The key has ended: `409 KeyExpired`. Delete it instead.
+- The key has ended: `409 KeyExpired`, also when it ended while the request was waiting. Delete it instead.
 - A requested permission outside `most_allowed` from `Managers.may(current, owner, Change)`: `403 NotAllowed`.
-- A bad name, permission, `endsAt` or `data`, or a past `endsAt`: `400 InvalidRequest`.
+- A bad name, permission or `endsAt`, a past `endsAt` or one more than a hundred years away: `400 InvalidRequest`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 KeyNotFound`, `409 KeyExpired`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 KeyNotFound`, `409 KeyExpired`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/api-key/delete`
 
@@ -177,8 +178,8 @@ Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 K
 | `InvalidRequest` | 400 | Malformed JSON or body, a missing or wrong field, a missing partner of `kind`/`owner`, or a value the rules refuse |
 | `Unauthorized` | 401 | No valid session cookie |
 | `OriginNotAllowed` | 403 | A POST failed the Origin, Content-Type or Sec-Fetch-Site check |
-| `FreshSignInRequired` | 403 | The session is valid but its sign-in is older than 15 minutes (create only) |
-| `SecondStepRequired` | 403 | The user has a second step and this session has not passed it in the last 15 minutes (create only) |
+| `FreshSignInRequired` | 403 | The session is valid but its sign-in is older than 15 minutes (create, and update of `permissions` or `endsAt`) |
+| `SecondStepRequired` | 403 | The user has a second step and this session has not passed it in the last 15 minutes (create, and update of `permissions` or `endsAt`) |
 | `NotAllowed` | 403 | A key was given a permission its maker may not give |
 | `KeyNotFound` | 404 | No such key of this owner, no such owner, `may` answered `None`, or a new key was taken back after the second `may` |
 | `TooManyKeys` | 409 | The owner already has as many keys as the settings allow |

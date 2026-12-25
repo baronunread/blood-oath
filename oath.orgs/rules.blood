@@ -53,6 +53,21 @@ priv fn hold(mut tx: sql.Tx, actor: str, other: Option<str>, organization: str, 
     .Ok(Held { organization: found, role })
 }
 
+/// A sign-in from the last 15 minutes, and a second step as recent from whoever has one.
+priv fn asked_again(token: str) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
+    let _ = oath.Auth.signed_in_recently(token)?
+    let _ = oath.Auth.signed_in_with_second_step(token)?
+}
+
+/// Why [[asked_again]] would refuse, for a call that learns only under its lock whether to ask.
+priv fn not_proven(token: str) -> Option<oath.Error> needs { oath.Auth } fails { oath.Error, sql.Error } {
+    try { asked_again(token)?; .None } catch {
+        oath.Error.FreshSignInRequired => .Some(oath.Error.FreshSignInRequired)
+        oath.Error.SecondStepRequired => .Some(oath.Error.SecondStepRequired)
+        _ => ?
+    }
+}
+
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 priv fn new_id() -> str needs { std.sys.Clock, std.sys.Random } fails { oath.Error } {
@@ -239,8 +254,8 @@ pub layer Orgs.With(settings: Settings): Orgs
     }
 
     fn delete(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error } {
-        let me = oath.Auth.signed_in_recently(token)?
-        let _ = oath.Auth.signed_in_with_second_step(token)?
+        let me = oath.Auth.signed_in(token)?
+        asked_again(token)?
         let found = permitted(rules, me.user.id, organization, DELETE)?
         // `deleted` may refuse, which takes a rollback.
         oath.limits.count(CHANGE_LIMIT, "orgs delete", me.user.id, now_ms())?
@@ -265,7 +280,10 @@ pub layer Orgs.With(settings: Settings): Orgs
     fn change_role(token: str, organization: str, user: str, role: str) -> () fails { oath.Error, Error, sql.Error } {
         let me = oath.Auth.signed_in(token)?
         if !known_role(rules, role) { fail oath.Error.InvalidRequest }
+        if role == rules.owner { asked_again(token)? }
         if !plain(user) { fail Error.MemberNotFound }
+        // Asked for only if the member turns out to be an owner, which the lock decides.
+        let unproven = not_proven(token)?
         let now = now_ms()
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
@@ -274,6 +292,7 @@ pub layer Orgs.With(settings: Settings): Orgs
             if !role_may(rules, held.role, CHANGE_ROLE) { return .Err(.Core(oath.Error.NotAllowed)) }
             let .Some(theirs) = role_in(mut tx, organization, user)? else { return .Err(.Orgs(Error.MemberNotFound)) }
             if !reaches(rules, held.role, theirs) || !reaches(rules, held.role, role) { return .Err(.Core(oath.Error.NotAllowed)) }
+            if theirs == rules.owner && unproven is .Some(why) { return .Err(.Core(why)) }
             if theirs == rules.owner && role != rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 {
                 return .Err(.Orgs(Error.LastOwner))
             }
@@ -288,12 +307,14 @@ pub layer Orgs.With(settings: Settings): Orgs
     fn remove(token: str, organization: str, user: str) -> () fails { oath.Error, Error, sql.Error } {
         let me = oath.Auth.signed_in(token)?
         if !plain(user) { fail Error.MemberNotFound }
+        let unproven = not_proven(token)?
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
             let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, REMOVE) { return .Err(.Core(oath.Error.NotAllowed)) }
             let .Some(theirs) = role_in(mut tx, organization, user)? else { return .Err(.Orgs(Error.MemberNotFound)) }
             if !reaches(rules, held.role, theirs) { return .Err(.Core(oath.Error.NotAllowed)) }
+            if theirs == rules.owner && unproven is .Some(why) { return .Err(.Core(why)) }
             if theirs == rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 { return .Err(.Orgs(Error.LastOwner)) }
             drop_member(mut tx, organization, user)?
             .Ok(())
@@ -315,6 +336,7 @@ pub layer Orgs.With(settings: Settings): Orgs
         let me = oath.Auth.signed_in(token)?
         let .Some(email) = oath.email.normalize(email) else { fail oath.Error.InvalidRequest }
         if !known_role(rules, role) { fail oath.Error.InvalidRequest }
+        if role == rules.owner { asked_again(token)? }
         let now = now_ms()
         oath.limits.count(INVITE_LIMIT, "orgs invite", me.user.id, now)?
         // By mailbox, so ada+1@ and ada+2@ count together.

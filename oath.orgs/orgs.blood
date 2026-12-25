@@ -6,7 +6,8 @@
 /// - An organization always has an owner. The last one can't leave, be removed or lose the role.
 /// - Nobody gives a role that may do more than their own, touches a member who may do more than they
 ///   do, or invites with such a role. The owner's role is above all others: only an owner gives it,
-///   takes it or touches someone who has it.
+///   takes it or touches someone who has it. Giving it, taking it and removing an owner ask what
+///   deleting the organization asks, so an old cookie can't be turned into a takeover.
 /// - An invitation is only for the user whose address it names, and works once. It is checked again
 ///   when it is accepted: what the inviter has lost since no longer counts. Every address `oath` keeps
 ///   is confirmed, so whoever has that address has read its mail.
@@ -278,16 +279,19 @@ pub service Orgs {
 
     /// With a session token. For members, who see each other's addresses.
     fn members(token: str, organization: str) -> Vec<Member> fails { oath.Error, Error, sql.Error }
-    /// With a session token. Needs [[CHANGE_ROLE]].
+    /// With a session token. Needs [[CHANGE_ROLE]]. To the owner's role or away from it, also a
+    /// sign-in from the last 15 minutes, and a second step as recent from whoever has one.
     fn change_role(token: str, organization: str, user: str, role: str) -> () fails { oath.Error, Error, sql.Error }
-    /// With a session token. Needs [[REMOVE]].
+    /// With a session token. Needs [[REMOVE]]. To remove an owner, also a sign-in from the last 15
+    /// minutes, and a second step as recent from whoever has one.
     fn remove(token: str, organization: str, user: str) -> () fails { oath.Error, Error, sql.Error }
     /// With a session token.
     fn leave(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error }
 
     /// With a session token. Needs [[INVITE]]. Sends the letter. Inviting an address that is invited
     /// already replaces that invitation, so this also sends it again. When the mailer refuses, this
-    /// fails with `Internal` and the invitation stays.
+    /// fails with `Internal` and the invitation stays. With the owner's role it also needs a sign-in
+    /// from the last 15 minutes, and a second step as recent from whoever has one.
     fn invite(token: str, organization: str, email: str, role: str) -> Invitation fails { oath.Error, Error, sql.Error }
     /// With a session token. Needs [[INVITE]]. The open ones, the latest first.
     fn invitations(token: str, organization: str) -> Vec<Invitation> fails { oath.Error, Error, sql.Error }

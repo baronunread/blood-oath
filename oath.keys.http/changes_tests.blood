@@ -1,0 +1,86 @@
+/// What the browser may not do to a key it has: open it further or for longer with an old session, or
+/// write what the app keeps on it.
+namespace oath.keys.http
+
+/// A day old session of a person with a second step, who holds a read only key that is about to end.
+fn widening() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, oath.keys.Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, oath.keys.Error, oath.keys.Refusal, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let who = ada.current.user.id.clone()
+    let jar = session_cookie(checks.key(ada))
+    let end = now() + 172_800_000
+    let made = made_body(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"],\"endsAt\":$end}", jar)))?
+    let id = made.info.id.clone()
+    let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($who, 'code', '123456')".exec()?
+    checks.forward(1_440)
+
+    let changes = [
+        "{\"id\":\"$id\",\"permissions\":[\"posts:read\",\"posts:write\"]}"
+        "{\"id\":\"$id\",\"endsAt\":null}"
+        "{\"id\":\"$id\",\"endsAt\":${end + 1_000}}"
+        "{\"id\":\"$id\",\"name\":\"x\",\"permissions\":[]}"
+    ]
+    for body in changes { assert said(http.call_exchange(post("/api-key/update", body, jar))) == "403 FreshSignInRequired" }
+    let kept = oath.keys.Keys.check(made.key.clone())?
+    assert kept.permissions == ["posts:read"] && kept.ends_at == .Some(end) && kept.name == "ci"
+    // A new name is not a new key. Neither is `null` for what stays as it is.
+    assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"name\":\"ci2\",\"permissions\":null}", jar))) == "200"
+
+    // Signed in again, without the second step.
+    checks.no_limits()?
+    let _ = sql"DELETE FROM check_codes".exec()?
+    let token = checks.key(checks.opened(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)?)
+    let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($who, 'code', '654321')".exec()?
+    let jar = session_cookie(token.clone())
+    for body in changes { assert said(http.call_exchange(post("/api-key/update", body, jar))) == "403 SecondStepRequired" }
+    assert oath.keys.Keys.check(made.key.clone())?.permissions == ["posts:read"]
+
+    checks.no_limits()?
+    let _ = oath.Auth.pass_second_step(token, oath.Answer { kind: .Code, text: "lasting" })?
+    for body in changes { assert said(http.call_exchange(post("/api-key/update", body, jar))) == "200" }
+}
+
+test "SQLite: a key is opened further, or for longer, only like a key is made" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        checks.step_tables()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { widening()? } }
+        }
+    }
+}
+
+/// The app writes `data` from server code. The person who holds the key can read it, not change it.
+fn apps_own() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, oath.keys.Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, oath.keys.Error, oath.keys.Refusal, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let who = ada.current.user.id.clone()
+    let jar = session_cookie(checks.key(ada))
+    let made = oath.keys.Keys.create(oath.keys.New { owner: oath.keys.Owner { kind: "user", id: who.clone() }, name: "app", data: .Some("plan:free"), created_by: "server" })?
+    let id = made.info.id.clone()
+    for data in ["\"plan:unlimited\"", "null"] {
+        let changed = http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"name\":\"mine\",\"data\":$data}", jar))
+        assert said(changed) == "200" && key_of(changed)?.data == .Some("plan:free")
+    }
+    assert oath.keys.Keys.check(made.key.expose().to_owned())?.data == .Some("plan:free")
+    assert text(http.call_exchange(get("/api-key/list", jar))).contains("\"data\":\"plan:free\"")
+
+    // Nor does a key made in the browser get any.
+    let theirs = made_body(http.call_exchange(post("/api-key/create", "{\"name\":\"new\",\"permissions\":[],\"data\":\"plan:unlimited\"}", jar)))?
+    assert theirs.info.data == .None
+}
+
+test "SQLite: the browser can't write what the app keeps on a key" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone()]) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { apps_own()? } }
+        }
+    }
+}

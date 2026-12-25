@@ -99,6 +99,11 @@ layer DeviceKeys: oath.device.http.Grants needs { oath.keys.Keys, sql.Db, std.sy
     fn grant(client_id: str, user: oath.User, _data: Option<str>) -> oath.device.http.Granted fails { oath.Error, sql.Error } {
         let now = std.sys.Clock.wall().ns / 1_000_000
         try {
+            // Ended keys count against how many a person may have.
+            for old in oath.keys.Keys.list(oath.keys.Owner { kind: "user", id: user.id.clone() })? {
+                let .Some(end) = old.ends_at else { continue }
+                if end <= now { oath.keys.Keys.delete(old.owner, old.id) ?? () }
+            }
             let made = oath.keys.Keys.create(oath.keys.New {
                 owner: oath.keys.Owner { kind: "user", id: user.id.clone() }
                 name: client_id.clone()
