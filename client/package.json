@@ -11,7 +11,8 @@
     "./orgs": { "types": "./dist/Orgs.d.ts", "default": "./dist/Orgs.js" },
     "./keys": { "types": "./dist/ApiKeys.d.ts", "default": "./dist/ApiKeys.js" },
     "./two-factor": { "types": "./dist/TwoFactor.d.ts", "default": "./dist/TwoFactor.js" },
-    "./device": { "types": "./dist/DeviceLogin.d.ts", "default": "./dist/DeviceLogin.js" }
+    "./device": { "types": "./dist/DeviceLogin.d.ts", "default": "./dist/DeviceLogin.js" },
+    "./passkeys": { "types": "./dist/Passkeys.d.ts", "default": "./dist/Passkeys.js" }
   },
   "sideEffects": false,
   "files": ["dist"],

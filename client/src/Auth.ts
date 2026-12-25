@@ -1,11 +1,12 @@
-import { Context, Data, Effect, Fiber, Layer, Scope, Semaphore, Stream, SubscriptionRef } from "effect"
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
+import { Context, Data, Effect, Fiber, Layer, Schema, Scope, Semaphore, Stream, SubscriptionRef } from "effect"
+import { FetchHttpClient, HttpClient, type HttpClientError, HttpClientRequest } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import {
   type AccountApi, type AccountsApi, type Current, OathApi, type PasswordApi, type SecondStepApi, type SessionsApi,
   type SignInApi, type SignUpApi,
 } from "./Api.ts"
 import { Browser } from "./Browser.ts"
+import type { RequestFailed } from "./Errors.ts"
 import { type Failure, type Method, type Read, tidy } from "./Request.ts"
 
 /** Who is signed in, as far as this tab knows. */
@@ -59,6 +60,14 @@ export class Auth extends Context.Service<Auth, {
     /** A signed-in user answers once more, before something that fails with `SecondStepRequired`. */
     readonly again: Method<Groups["secondStep"]["again"]>
   }
+  /**
+   * Runs a request that signs in and treats it like our own sign-ins, for packages that sign in another way.
+   * Only the request belongs in it: no other sign-in or sign-out runs until it ends, so never wait for a person there.
+   */
+  readonly signInWith: <E>(effect: Effect.Effect<Current, E>) => Effect.Effect<
+    Current,
+    Exclude<E, HttpClientError.HttpClientError | Schema.SchemaError> | RequestFailed
+  >
   readonly signOut: Read<Groups["sessions"]["signOut"]>
   readonly password: {
     readonly forgot: Method<Groups["password"]["forgot"]>
@@ -197,6 +206,7 @@ export class Auth extends Context.Service<Auth, {
         finish: (payload) => change(api.secondStep.finish({ payload }), signedIn),
         again: (payload) => change(api.secondStep.again({ payload }), signedIn),
       },
+      signInWith: (effect) => change(effect, signedIn),
       signOut: change(api.sessions.signOut({ payload: {} }), signedOut),
       password: {
         forgot: (payload) => tidy(api.password.forgot({ payload })),

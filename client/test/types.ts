@@ -1,10 +1,11 @@
 // Checked by `tsc`, never run.
-import type { DateTime, Effect, Redacted } from "effect"
+import type { DateTime, Effect, Layer, Redacted } from "effect"
 import type * as ApiKeysModule from "../src/ApiKeys.ts"
 import type * as DeviceModule from "../src/DeviceLogin.ts"
 import type * as Errors from "../src/Errors.ts"
 import type { Auth, Current, Kind, SignIn } from "../src/index.ts"
 import type * as OrgsModule from "../src/Orgs.ts"
+import type * as PasskeysModule from "../src/Passkeys.ts"
 import type * as TwoFactorModule from "../src/TwoFactor.ts"
 
 type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
@@ -315,3 +316,52 @@ export const twoFactorCodes: Same<
 > = true
 export const twoFactorCodesValue: Same<Effect.Success<ReturnType<TwoFactorService["newRecoveryCodes"]>>, RecoveryCodes> = true
 export const twoFactorServices: Same<Effect.Services<ReturnType<TwoFactorService["start"]>>, never> = true
+
+type PasskeysService = PasskeysModule.Passkeys["Service"]
+type Browsers = PasskeysModule.PasskeyCancelled | PasskeysModule.PasskeyUnavailable
+type PasskeySignedIn = Post | Errors.Unauthorized
+type PasskeyFresh = Post | Risky
+
+export const passkeysList: Same<
+  Effect.Error<PasskeysService["list"]>,
+  Errors.Unauthorized | Errors.RateLimited | Errors.ServerError | Errors.RequestFailed
+> = true
+export const passkeysListValue: Same<Effect.Success<PasskeysService["list"]>, ReadonlyArray<PasskeysModule.Passkey>> = true
+export const passkeysAdd: Same<
+  Effect.Error<ReturnType<PasskeysService["add"]>>,
+  PasskeyFresh | Errors.InvalidCredentials | PasskeysModule.TooManyPasskeys | PasskeysModule.PasskeyRefused | Browsers
+    | PasskeysModule.PasskeyAlreadyAdded
+> = true
+export const passkeysAddValue: Same<Effect.Success<ReturnType<PasskeysService["add"]>>, PasskeysModule.Passkey> = true
+export const passkeysRename: Same<
+  Effect.Error<ReturnType<PasskeysService["rename"]>>,
+  PasskeySignedIn | PasskeysModule.PasskeyNotFound
+> = true
+export const passkeysRemove: Same<
+  Effect.Error<ReturnType<PasskeysService["remove"]>>,
+  PasskeyFresh | PasskeysModule.PasskeyNotFound
+> = true
+export const passkeysRemoveValue: Same<Effect.Success<ReturnType<PasskeysService["remove"]>>, void> = true
+export const passkeysSignIn: Same<
+  Effect.Error<PasskeysService["signIn"]>,
+  Post | PasskeysModule.PasskeyRefused | Browsers
+> = true
+export const passkeysSignInValue: Same<Effect.Success<PasskeysService["signIn"]>, Current> = true
+export const passkeysAutofill: Same<PasskeysService["signInFromAutofill"], PasskeysService["signIn"]> = true
+export const passkeysFinish: Same<
+  Effect.Error<PasskeysService["finishSecondStep"]>,
+  Post | Errors.InvalidState | Errors.InvalidAnswer | Browsers
+> = true
+export const passkeysAgain: Same<
+  Effect.Error<PasskeysService["secondStepAgain"]>,
+  PasskeySignedIn | Errors.InvalidAnswer | Browsers
+> = true
+export const passkeysServices: Same<Effect.Services<PasskeysService["signInFromAutofill"]>, never> = true
+export const passkeysLayer: Same<Layer.Services<ReturnType<typeof PasskeysModule.Passkeys.layer>>, Auth> = true
+export const signInWith: Same<
+  ReturnType<typeof withRefusal>,
+  Effect.Effect<Current, Errors.InvalidState | Errors.RequestFailed>
+> = true
+declare const service: Service
+declare const refused: Effect.Effect<Current, Errors.InvalidState>
+const withRefusal = () => service.signInWith(refused)

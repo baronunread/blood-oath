@@ -61,18 +61,49 @@ const enter = (code: string) =>
 - `InvalidAnswer` means try again. `InvalidState` means the step is over, so sign in again.
 - A risky call can fail with `SecondStepRequired`. Ask for a code, run `auth.secondStep.again`, then make the call again.
 
-## Features
+## Passkeys
 
-Two-factor, organizations, API keys and device login are separate entry points. An app that imports none of them doesn't ship them. 0.0.1 doesn't have them yet.
+Signing in with a passkey is one step: it needs no password and asks for no second step. `Passkeys` needs the `Auth` the page follows, so build both in one runtime.
 
 ```ts
+import { Auth } from "blood-oath"
+import { Passkeys } from "blood-oath/passkeys"
+import { Fiber, Layer, ManagedRuntime } from "effect"
+
+const app = ManagedRuntime.make(Passkeys.layer().pipe(Layer.provideMerge(Auth.layer())))
+
+app.runPromise(Passkeys.use((passkeys) => passkeys.signIn))
+```
+
+To offer passkeys in the e-mail field, give it `autocomplete="username webauthn"` and run `signInFromAutofill` when the page opens:
+
+```ts
+const offered = app.runFork(Passkeys.use((passkeys) => passkeys.signInFromAutofill))
+// When the page goes away:
+app.runFork(Fiber.interrupt(offered))
+```
+
+- It waits for as long as the person does, and asks the server for new options every 4 minutes.
+- In a browser without it, it never answers and never fails.
+- A passkey dialog, such as the one of `signIn`, ends it with `PasskeyCancelled`. Run it again if the person closes the dialog.
+- `add({ name, password })` makes one, and `list`, `rename` and `remove` manage them. Leave the password out only for somebody who has none.
+- When `signIn.email` answers `SecondStep` and `kinds` has `passkey`, run `finishSecondStep`. When a call fails with `SecondStepRequired`, run `secondStepAgain`.
+- `PasskeyCancelled` means the person closed the dialog or it took too long. `PasskeyAlreadyAdded` means this device or password manager has one. `PasskeyRefused` means the server didn't take it, so start again.
+- `WebAuthn` is what touches `navigator.credentials`. Give `Passkeys.layerWith` your own for tests.
+
+## Features
+
+Passkeys, two-factor, organizations, API keys and device login are separate entry points. An app that imports none of them doesn't ship them. 0.0.1 doesn't have them yet.
+
+```ts
+import { Passkeys } from "blood-oath/passkeys"
 import { TwoFactor } from "blood-oath/two-factor"
 import { Orgs } from "blood-oath/orgs"
 import { ApiKeys } from "blood-oath/keys"
 import { DeviceLogin } from "blood-oath/device"
 ```
 
-Each has a `layer({ basePath })` and a `layerWith({ basePath })` like `Auth`, and holds no state. So read again when somebody signs in or out:
+Each has a `layer({ basePath })` and a `layerWith({ basePath })` like `Auth`, and holds no state. `Passkeys` is the one that also needs `Auth`. So read again when somebody signs in or out:
 
 ```ts
 const follow = Effect.gen(function*() {

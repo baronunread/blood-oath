@@ -12,8 +12,10 @@ const sources = [
   "DeviceLogin.ts",
   "Errors.ts",
   "Orgs.ts",
+  "Passkeys.ts",
   "Request.ts",
   "TwoFactor.ts",
+  "WebAuthn.ts",
   "index.ts",
 ]
 
@@ -46,11 +48,18 @@ test("the feature entry points import from the built dist and the main entry doe
   const twoFactor = await load("blood-oath/two-factor")
   expect(typeof twoFactor.TwoFactor).toBe("function")
 
+  expect(import.meta.resolve("blood-oath/passkeys")).toEndWith("/dist/Passkeys.js")
+  const passkeys = await load("blood-oath/passkeys")
+  expect(typeof passkeys.Passkeys).toBe("function")
+  expect(typeof passkeys.WebAuthn).toBe("function")
+
   const main = await load("blood-oath")
   expect("Orgs" in main).toBe(false)
   expect("ApiKeys" in main).toBe(false)
   expect("DeviceLogin" in main).toBe(false)
   expect("TwoFactor" in main).toBe(false)
+  expect("Passkeys" in main).toBe(false)
+  expect("WebAuthn" in main).toBe(false)
 
   const index = readFileSync(join(dist, "index.js"), "utf8")
   expect(index).not.toContain("Orgs")
@@ -73,4 +82,6 @@ test("the feature entry points import from the built dist and the main entry doe
   expect(files).not.toContain("ApiKeys.js")
   expect(files).not.toContain("DeviceLogin.js")
   expect(files).not.toContain("TwoFactor.js")
+  expect(files).not.toContain("Passkeys.js")
+  expect(files).not.toContain("WebAuthn.js")
 })
