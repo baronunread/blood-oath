@@ -1,0 +1,102 @@
+/// An `oath.mail.Sender` for Cloudflare Email Sending, over its HTTP API:
+/// https://developers.cloudflare.com/email-service/api/send-emails/rest-api/
+///
+/// The app provides the `http.Client`. Use `http.ClientFetch`, with `http.DnsLookup`: it follows no
+/// redirects. A client that does could carry the token to another host.
+namespace oath.mail.cloudflare
+
+pub struct Config {
+    pub account_id: str
+    /// An API token with the permission "Email Sending Write".
+    pub api_token: std.Redacted<str>
+    /// An address on a domain set up for Email Sending.
+    pub from: str
+    /// Shown as the sender's name. Empty for none.
+    pub from_name: str = ""
+    /// Changed only in tests.
+    pub api: str = "https://api.cloudflare.com"
+}
+
+priv const MOST_BYTES: u64 = 65_536
+priv const PATIENCE_MS: u64 = 10_000
+
+@derive(std.Json)
+priv struct From { address: str, name: Option<str> }
+@derive(std.Json)
+priv struct Body { from: From, to: str, subject: str, text: str }
+
+@derive(std.Json)
+priv struct Problem { code: u64 }
+@derive(std.Json)
+priv struct Delivery { permanent_bounces: Option<Vec<str>>, suppressed_recipients: Option<Vec<str>> }
+/// The errors and the per-recipient lists:
+/// https://developers.cloudflare.com/api/resources/email_sending/methods/send/
+@derive(std.Json)
+priv struct Answer { success: bool, errors: Option<Vec<Problem>>, result: Option<Delivery> }
+
+/// Worth another try: no connection, 429 and 5xx. Any other refusal would only happen again.
+///
+/// The log lines carry numbers only. Cloudflare's messages, and Blood's errors, can quote the
+/// address or the request.
+pub layer Live(config: Config): oath.mail.Sender needs { http.Client, std.Log } {
+    fn send(message: oath.mail.Message) -> () fails { oath.mail.SendError } {
+        let body = Body {
+            from: From { address: config.from.clone(), name: if config.from_name.is_empty() { Option.None } else { .Some(config.from_name.clone()) } }
+            to: message.to.clone()
+            subject: message.subject.clone()
+            text: message.text.expose().to_owned()
+        }
+        let url = "${config.api}/client/v4/accounts/"
+        std.url.encode_component(mut url, config.account_id.clone())
+        url.push("/email/sending/send")
+        let request = try {
+            http.ClientRequest.post(url).with_bearer(config.api_token.expose())?
+                .with_json(body)
+                .with_timeout(http.ClientTimeout { total_ms: PATIENCE_MS })
+                .with_max_response_bytes(MOST_BYTES)
+        } catch {
+            _ => {
+                std.Log.warn("oath.mail.cloudflare: the token can't be sent in a header", [])
+                fail oath.mail.SendError.GiveUp
+            }
+        }
+        match (try http.Client.execute(request)) {
+            .Ok(answer) => {
+                let read: Option<Answer> = match (try answer.json<Answer>()) { .Ok(a) => .Some(a), .Err(_) => .None }
+                judge(answer.status, read)?
+            },
+            // An answer too large to read still has its status.
+            .Err(http.ClientError.Response { status, .. }) => judge(status, .None)?,
+            .Err(http.ClientError.Request { kind, .. }) => match kind {
+                .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => {
+                    std.Log.warn("oath.mail.cloudflare: the request can't be made", [])
+                    fail oath.mail.SendError.GiveUp
+                },
+                _ => {
+                    std.Log.warn("oath.mail.cloudflare: no answer", [])
+                    fail oath.mail.SendError.TryAgain
+                },
+            },
+        }
+    }
+}
+
+priv fn judge(status: u16, answer: Option<Answer>) -> () needs { std.Log } fails { oath.mail.SendError } {
+    let code: u64 = 0
+    let refused = false
+    if answer is .Some(a) {
+        if a.errors is .Some(errors) && !errors.is_empty() { code = errors[0].code }
+        // A 200 can still say that the address takes no mail.
+        refused = !a.success || (a.result is .Some(r) && (any(r.permanent_bounces) || any(r.suppressed_recipients)))
+    }
+    // A 200 that can't be read was still accepted. Sending again could send it twice.
+    let accepted = status >= 200 && status < 300
+    if accepted && !refused { return }
+    std.Log.warn("oath.mail.cloudflare: not accepted", [.Uint("status", status.to_u64()), .Uint("code", code)])
+    if status == 429 || status >= 500 { fail oath.mail.SendError.TryAgain }
+    fail oath.mail.SendError.GiveUp
+}
+
+priv fn any(addresses: Option<Vec<str>>) -> bool {
+    match addresses { .Some(a) => !a.is_empty(), .None => false }
+}

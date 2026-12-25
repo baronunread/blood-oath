@@ -1,0 +1,267 @@
+/// An `oath.Mailer` that never makes a request wait for e-mail. It keeps letters in memory, and
+/// threads of its own give them to a [[Sender]].
+///
+/// Letters are only in memory, so the links in them never reach a disk. A restart loses the ones
+/// still waiting, and people ask for another.
+namespace oath.mail
+
+/// How long an idle thread sleeps before it looks again, so how long a new letter may wait.
+priv const TICK_MS: u64 = 100
+
+/// A letter as it is sent.
+pub struct Message {
+    pub to: str
+    pub subject: str
+    /// Plain text. It may hold a link that signs someone in.
+    pub text: std.Redacted<str>
+}
+
+/// Why a letter did not go out.
+@derive(Copy, Eq, Show)
+pub enum SendError {
+    /// It may work later: no connection, or the service is busy or broken.
+    TryAgain,
+    /// It never will: the service refuses this letter or this app.
+    GiveUp,
+}
+
+/// Sends one letter. Several threads call it at once.
+///
+/// It has to give up by itself after some seconds. Its thread waits for it, and so does stopping.
+pub service Sender {
+    fn send(message: Message) -> () fails { SendError };
+}
+
+pub struct Text {
+    pub subject: str
+    pub text: str
+}
+
+/// What each letter says. Provide `oath.mail.Template.Plain`, or your own to change the words. End it with
+/// `_ => Text { subject: mail.subject(), text: mail.text() }` for the letters you leave as they are.
+pub service Template {
+    fn render(mail: oath.Mail) -> Text;
+}
+
+pub layer Template.Plain: Template {
+    fn render(mail: oath.Mail) -> Text { Text { subject: mail.subject(), text: mail.text() } }
+}
+
+@derive(Copy)
+pub struct Options {
+    /// Letters that may wait. Password reset letters have as many places again, of their own.
+    pub room: u64 = 1_000
+    /// Threads that send. One slow address holds up one of them.
+    pub senders: u64 = 4
+    /// Tries for each letter, the first one included.
+    pub tries: u64 = 6
+    /// The wait before the second try. It doubles after each one, up to `longest_wait_ms`. With the
+    /// defaults the last try comes about five minutes after the first, while links work for thirty.
+    pub first_wait_ms: u64 = 10_000
+    pub longest_wait_ms: u64 = 300_000
+    /// How long stopping goes on starting to send what waits. A letter already being sent is
+    /// finished, so stopping can take this long and one [[Sender]] timeout.
+    pub stop_ms: u64 = 5_000
+}
+
+priv struct Entry {
+    mail: oath.Mail
+    tries: u64
+    due_ms: u64
+}
+
+/// The letters that wait, and what has become of others. [[run]] makes it, [[Queue]] puts letters
+/// in, and the sending threads take them out.
+pub struct Letters {
+    priv options: Options
+    /// In the order they are tried. A letter that failed goes to the back.
+    priv waiting: Vec<Entry>
+    /// Set when stopping: nothing is sent after it.
+    priv stop_at_ms: Option<u64>
+    /// Refused for lack of room since the last log line.
+    priv refused: u64
+    /// Not sent because of stopping.
+    priv lost: u64
+}
+
+priv fn empty(options: Options) -> Letters {
+    Letters { options, waiting: Vec.new(), stop_at_ms: .None, refused: 0, lost: 0 }
+}
+
+/// The mailer. `send` only takes a lock and adds to a list, the same for every address.
+///
+/// When there is no room, or the app is stopping, the letter is not taken and `send` fails. `oath`
+/// then answers sign-up with `Internal`, whether or not the address has an account, and says nothing
+/// to the other requests, forgot-password among them. Reset letters have places of their own because
+/// only known addresses get one: if they shared, a stranger could fill the queue but one, ask for a
+/// reset, and see from a second sign-up whether that took the last place.
+pub layer Queue(letters: std.sync.Shared<std.sync.Mutex<Letters>>): oath.Mailer {
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        let taken = std.sync.Shared.with_mutex(letters, { mut s => put(mut s, mail.clone()) })
+        if !taken { fail .Refused }
+    }
+}
+
+priv fn resets(mail: oath.Mail) -> bool { mail.letter is .ResetPassword { .. } }
+
+priv fn put(mut s: Letters, move mail: oath.Mail) -> bool {
+    if s.stop_at_ms is .Some(_) { return false }
+    let reset = resets(mail)
+    let taken: u64 = 0
+    for i in 0..s.waiting.len() {
+        if resets(s.waiting[i].mail) == reset { taken += 1 }
+    }
+    if taken >= s.options.room {
+        // Counted here and logged by a sending thread, so no request waits for the log.
+        s.refused += 1
+        return false
+    }
+    s.waiting.push(Entry { mail, tries: 0, due_ms: 0 })
+    true
+}
+
+priv enum Next {
+    Send { entry: Entry },
+    Wait { ms: u64 },
+    Done,
+}
+
+priv fn next(mut s: Letters, now: u64) -> Next {
+    if s.stop_at_ms is .Some(at) {
+        if now >= at || s.waiting.is_empty() { return .Done }
+    }
+    let soonest = TICK_MS
+    for i in 0..s.waiting.len() {
+        let due = s.waiting[i].due_ms
+        if due <= now {
+            let .Ok(entry) = try s.waiting.remove(i) else { break }
+            return .Send { entry }
+        }
+        soonest = std.num.min(soonest, due - now)
+    }
+    .Wait { ms: soonest }
+}
+
+priv enum Step {
+    Again,
+    Wait { ms: u64 },
+    Done,
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Sends the first letter that is due, if there is one.
+priv fn step(state: std.sync.Shared<std.sync.Mutex<Letters>>) -> Step needs { Sender, Template, std.sys.Clock, std.Log } {
+    let now = now_ms()
+    let refused = std.sync.Shared.with_mutex(state, { mut s => std.mem.replace(mut s.refused, 0) })
+    if refused > 0 { std.Log.warn("oath.mail: no room, so letters were refused", [.Uint("letters", refused)]) }
+    match std.sync.Shared.with_mutex(state, { mut s => next(mut s, now) }) {
+        .Send { entry } => { deliver(state, entry); .Again },
+        .Wait { ms } => .Wait { ms },
+        .Done => .Done,
+    }
+}
+
+priv fn deliver(state: std.sync.Shared<std.sync.Mutex<Letters>>, move entry: Entry) needs { Sender, Template, std.sys.Clock, std.Log } {
+    let words = Template.render(entry.mail)
+    let message = Message { to: entry.mail.to.clone(), subject: words.subject.clone(), text: std.Redacted.new(words.text.clone()) }
+    try { Sender.send(message)? } catch {
+        SendError.GiveUp => std.Log.warn("oath.mail: a letter was refused and is dropped", [.Uint("tries", entry.tries + 1)]),
+        SendError.TryAgain => later(state, entry),
+    }
+}
+
+/// Puts a letter back to be tried again, unless it has had its tries or there is no more time.
+///
+/// The log lines name no address, subject, link or text.
+priv fn later(state: std.sync.Shared<std.sync.Mutex<Letters>>, move entry: Entry) needs { std.sys.Clock, std.Log } {
+    let now = now_ms()
+    entry.tries += 1
+    let tries = entry.tries
+    let gave_up = std.sync.Shared.with_mutex(state, { mut s =>
+        if tries >= s.options.tries {
+            true
+        } else {
+            if s.stop_at_ms is .Some(_) {
+                s.lost += 1
+            } else {
+                entry.due_ms = now + wait_ms(s.options, tries)
+                s.waiting.push(move entry)
+            }
+            false
+        }
+    })
+    if gave_up { std.Log.warn("oath.mail: gave up on a letter", [.Uint("tries", tries)]) }
+}
+
+/// The wait after try number `tries`.
+priv fn wait_ms(options: Options, tries: u64) -> u64 {
+    let wait = options.first_wait_ms
+    for _ in 1..tries {
+        if wait >= options.longest_wait_ms { break }
+        wait *= 2
+    }
+    std.num.min(wait, options.longest_wait_ms)
+}
+
+/// Takes no more letters, and makes all that wait due now: each gets one more try.
+priv fn stop(state: std.sync.Shared<std.sync.Mutex<Letters>>) needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(state, { mut s =>
+        s.stop_at_ms = .Some(now + s.options.stop_ms)
+        for i in 0..s.waiting.len() { s.waiting[i].due_ms = 0 }
+    })
+}
+
+/// One sending thread. `wake` is closed to end its sleep when stopping.
+priv fn work(state: std.sync.Shared<std.sync.Mutex<Letters>>, wake: std.sync.Channel<u64>) needs { Sender, Template, std.sys.Clock, std.Log } {
+    loop {
+        match step(state) {
+            .Again => (),
+            .Wait { ms } => { let _ = wake.recv_timeout(ms * 1_000_000) },
+            .Done => break,
+        }
+    }
+}
+
+priv fn report_lost(state: std.sync.Shared<std.sync.Mutex<Letters>>) needs { std.Log } {
+    let lost = std.sync.Shared.with_mutex(state, { mut s => s.lost + s.waiting.len() })
+    if lost > 0 { std.Log.warn("oath.mail: stopped with letters not sent", [.Uint("letters", lost)]) }
+}
+
+priv fn finish(move crew: Vec<std.tasks.Task<(), std.tasks.NoError>>, state: std.sync.Shared<std.sync.Mutex<Letters>>, wake: std.sync.Channel<u64>)
+    needs { std.sys.Clock, std.Log, std.tasks.Tasks }
+{
+    stop(state)
+    wake.close()
+    for t in move crew { t.join_ok() }
+    report_lost(state)
+}
+
+/// Starts the sending threads, runs `body`, then stops them: see `Options.stop_ms`. Provide
+/// [[Queue]] inside `body` and serve there, so that every request is over before the queue closes.
+///
+/// ```blood
+/// oath.mail.run(oath.mail.Options {}) { letters =>
+///     provide { oath.mail.Queue(letters), oath.Hooks.None, oath.Auth.With(config) } { oath.http.serve(3000)? }
+/// }
+/// ```
+///
+/// The threads are real ones: provide `std.tasks.PoolTasks`.
+@inline pub fn run<R>(options: Options, body: std.sync.Shared<std.sync.Mutex<Letters>> -> R fails E) -> R
+    needs { Sender, Template, std.sys.Clock, std.Log, std.tasks.Tasks }
+    fails E
+{
+    let senders = std.num.max<u64>(options.senders, 1)
+    let state = std.sync.Shared.new_mutex<Letters>(empty(options))
+    defer state.release_mutex()
+    let wake = std.sync.Channel.new<u64>(1)
+    defer wake.release()
+    scope {
+        let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..senders { crew.push_linear(fork { work(state, wake) }) }
+        // Runs when `body` fails too.
+        defer finish(move crew, state, wake)
+        body(state)?
+    }
+}

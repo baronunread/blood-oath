@@ -1,0 +1,126 @@
+/// What goes to Cloudflare and what is made of its answers, against a stub.
+namespace oath.mail.cloudflare
+
+const TOKEN: str = "cf-token-not-for-the-log"
+const PATH: str = "/client/v4/accounts/acc%2F1/email/sending/send"
+const SENT: str = "{\"success\":true,\"errors\":[],\"messages\":[],\"result\":{\"message_id\":\"<m@x.test>\",\"delivered\":[\"ada@x.test\"],\"permanent_bounces\":[],\"queued\":[]}}"
+
+fn config(token: str = TOKEN) -> Config {
+    Config { account_id: "acc/1", api_token: std.Redacted.new(token.clone()), from: "hello@app.test", from_name: "The \"App\"" }
+}
+
+priv layer Notes(lines: std.sync.Channel<str>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields {
+            match f {
+                .Uint(key, n) => line.push(" ${key.to_owned()}=$n"),
+                _ => line.push(" ?"),
+            }
+        }
+        let _ = lines.try_send(line)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+fn answers(status: u16, body: str) -> () needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post(PATH, status, body)
+}
+
+fn send() -> str needs { oath.mail.Sender } {
+    let message = oath.mail.Message { to: "ada@x.test", subject: "Hello", text: std.Redacted.new("line one\nthe link") }
+    try { oath.mail.Sender.send(message)?; "sent" } catch {
+        oath.mail.SendError.TryAgain => "again",
+        oath.mail.SendError.GiveUp => "give up",
+    }
+}
+
+fn taken(notes: std.sync.Channel<str>) -> str {
+    let all = ""
+    while notes.try_recv() is .Ok(line) {
+        if !all.is_empty() { all.push(", ") }
+        all.push(line)
+    }
+    all
+}
+
+test "Cloudflare: the request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } { provide { Live(config()) } {
+        answers(200, SENT)
+        assert send() == "sent"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        assert sent[0].url == "https://api.cloudflare.com$PATH"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer $TOKEN")
+        // The client sends `Content-Type: application/json` for a JSON body.
+        let body = match sent[0].body { .Json { data } => data.clone(), _ => "" }
+        assert body == "{\"from\":{\"address\":\"hello@app.test\",\"name\":\"The \\\"App\\\"\"},\"to\":\"ada@x.test\",\"subject\":\"Hello\",\"text\":\"line one\\nthe link\"}"
+    } }
+}
+
+test "Cloudflare: which answers are worth another try" {
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Notes(notes) } { provide { Live(config()) } {
+        let refusal = "{\"success\":false,\"errors\":[{\"code\":10004,\"message\":\"ada@x.test $TOKEN\"}],\"messages\":[],\"result\":null}"
+        for (status, outcome) in [(429u16, "again"), (500, "again"), (502, "again"), (503, "again"), (400, "give up"), (401, "give up"), (403, "give up"), (404, "give up"), (409, "give up"), (302, "give up")] {
+            answers(status, refusal)
+            assert send() == outcome
+            assert taken(notes) == "oath.mail.cloudflare: not accepted status=$status code=10004"
+        }
+        // A proxy's own page, with no code.
+        answers(502, "<html>")
+        assert send() == "again"
+        assert taken(notes) == "oath.mail.cloudflare: not accepted status=502 code=0"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    } }
+}
+
+test "Cloudflare: a 200 that refuses the address" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.Log.Null } { provide { Live(config()) } {
+        for body in [
+            "{\"success\":true,\"result\":{\"permanent_bounces\":[\"ada@x.test\"]}}"
+            "{\"success\":true,\"result\":{\"permanent_bounces\":[],\"suppressed_recipients\":[\"ada@x.test\"]}}"
+            "{\"success\":false,\"errors\":[],\"result\":null}"
+        ] {
+            answers(200, body)
+            assert send() == "give up"
+        }
+        // Accepted, though it can't be read: a second try could send it twice.
+        for body in ["", "<html>", std.text.repeat(" ", 70_000), "{\"success\":true,\"result\":{\"queued\":[\"ada@x.test\"]}}"] {
+            answers(200, body)
+            assert send() == "sent"
+        }
+    } }
+}
+
+test "Cloudflare: no connection is worth another try, a bad address of the service is not" {
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Notes(notes) } { provide { Live(config()) } {
+        for (kind, outcome, line) in [
+            (http.RequestError.Connect { detail: "refused" }, "again", "oath.mail.cloudflare: no answer")
+            (http.RequestError.Dns { host: "api.cloudflare.com", detail: "none" }, "again", "oath.mail.cloudflare: no answer")
+            (http.RequestError.Timeout { phase: .Total }, "again", "oath.mail.cloudflare: no answer")
+            (http.RequestError.InvalidUrl { detail: TOKEN }, "give up", "oath.mail.cloudflare: the request can't be made")
+        ] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(.Post, http.StubMatch.Exact { path: PATH }, kind.clone())
+            assert send() == outcome
+            assert taken(notes) == line
+        }
+    } }
+}
+
+test "Cloudflare: a token that can't go in a header stays out of the log" {
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Notes(notes) } { provide { Live(config("$TOKEN\nX: y")) } {
+        assert send() == "give up"
+        assert taken(notes) == "oath.mail.cloudflare: the token can't be sent in a header"
+        assert http.ClientStubCtrl.requests().is_empty()
+    } }
+}

@@ -1,0 +1,71 @@
+---
+title: Send real e-mail
+description: Send the letters with Cloudflare or your own service, from a queue, without making anyone wait.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import mail from "../../../../guide/mail.blood?raw"
+
+export const part = (name) =>
+  mail.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+`oath.mail` is a mailer you don't have to write. It puts each letter in a queue in memory and returns at once. Threads of its own send them, and try again when the service is busy or can't be reached. `oath.mail.cloudflare` sends them with [Cloudflare Email Sending](https://developers.cloudflare.com/email-service/).
+
+<Steps>
+
+1. Set up your domain for Email Sending in Cloudflare, and make an API token with the permission **Email Sending Write**.
+
+2. Add the two packages to `deps` in `package.blood`, then run `blood pkg lock`.
+
+   ```blood
+   Dep { name: "oath.mail", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.mail" }, caps: [.Clock, .Random, .Scheduler] }
+   Dep { name: "oath.mail.cloudflare", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.mail.cloudflare" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   ```
+
+3. Read the account id and the token from the environment. `from` is an address on your domain.
+
+   <Code code={part("cloudflare")} lang="blood" />
+
+4. Serve inside `oath.mail.run`, and provide `oath.mail.Queue` as the mailer. This takes the place of the inner `provide` in `main` from [Protect a page](/guides/protect/), with `http.DnsLookup` added to the outer one:
+
+   <Code code={part("serve")} lang="blood" />
+
+</Steps>
+
+## Your own words
+
+Every letter has plain English words already. To change some, provide an `oath.mail.Template`, as `Welcome` above:
+
+<Code code={part("words")} lang="blood" />
+
+Keep the `_` arm: there are letters you don't name. Without a template of your own, provide `oath.mail.Template.Plain` where `Welcome` is.
+
+## Another service
+
+A sender is one function. Provide your own in place of `oath.mail.cloudflare.Live`:
+
+```blood
+layer Mine: oath.mail.Sender {
+    fn send(message: oath.mail.Message) -> () fails { oath.mail.SendError } {
+        // message.to, message.subject, message.text.expose()
+    }
+}
+```
+
+- Fail with `TryAgain` when it may work later, and with `GiveUp` when it never will.
+- Give up by yourself after some seconds. A thread waits for you, and so does stopping.
+- Several threads call it at once.
+- The text may hold a link that signs someone in. Never log it.
+
+## What to know
+
+- **A restart loses the letters still waiting.** They are only in memory, so no link is ever written to a disk. People ask for another.
+- **Stopping sends what waits, if the server stops.** `oath.http.serve` runs until the program is killed, and killing it loses them. To stop cleanly, use `oath.http.serve_with` and an `http.Ticker` of your own that answers `.Stop`. Each waiting letter then gets one more try, for five seconds (`stop_ms`).
+- **A busy service** gets six tries over about five minutes. After that the letter is dropped.
+- **A full queue** holds 1,000 letters (`room`), and 1,000 password reset letters besides. Then sign-up answers `ServerError`, for every address. The other requests answer as always.
+- **You only hear of lost letters in the log.** `std.Log.Null`, as above, throws it away: provide a real `std.Log`, such as one from Blood's `log` package. The lines name no address and hold no link.
+
+The options are in `oath.mail.Options`:
+
+```blood
+oath.mail.run(oath.mail.Options { senders: 8, room: 10_000 }) { letters =>
+```

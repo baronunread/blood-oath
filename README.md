@@ -22,6 +22,8 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath` | The rules and the tables. Knows nothing about HTTP | Clock, random numbers |
 | `oath.http` | Routes, cookies and cross-site checks for Blood's HTTP server | What that server needs |
 | `oath.github` | The three requests to GitHub | Network |
+| `oath.mail` | Sends letters from a queue in memory, and tries again | Clock, random numbers, threads |
+| `oath.mail.cloudflare` | The request to Cloudflare Email Sending | Network |
 | `client` | The browser client, `blood-oath` on npm | |
 | `example` | A whole small app | |
 | `checks` | Tests against both databases and over HTTP | |

@@ -1,0 +1,45 @@
+/// The code of the guide "Send real e-mail": the app of `guide.blood`, with letters that are sent
+/// through `oath.mail`.
+namespace guide
+
+// #region words
+/// Your own words for one letter. The others stay as they are.
+layer Welcome: oath.mail.Template {
+    fn render(mail: oath.Mail) -> oath.mail.Text {
+        match mail.letter {
+            .ConfirmSignUp { link } => oath.mail.Text {
+                subject: "Welcome to Notes"
+                text: "Open this link and enter the password you chose:\n\n${link.expose()}\n\nIt works once, for 30 minutes.\n"
+            },
+            _ => oath.mail.Text { subject: mail.subject(), text: mail.text() },
+        }
+    }
+}
+// #endregion
+
+// #region cloudflare
+fn cloudflare() -> oath.mail.cloudflare.Config needs { std.sys.Env } {
+    oath.mail.cloudflare.Config {
+        account_id: std.sys.Env.var("CLOUDFLARE_ACCOUNT_ID") ?? ""
+        api_token: std.Redacted.new(std.sys.Env.var("CLOUDFLARE_API_TOKEN") ?? "")
+        from: "hello@app.example.com"
+        from_name: "Notes"
+    }
+}
+// #endregion
+
+// #region serve
+/// `main` has opened the database and migrated it, and provides what `main` in `guide.blood` does.
+fn serve_with_mail(config: oath.Config) -> ()
+    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    provide { http.ClientFetch(http.ClientFetchConfig.default()), oath.mail.cloudflare.Live(cloudflare()), Welcome, oath.Github.None, oath.Hooks.None } {
+        oath.mail.run(oath.mail.Options {}) { letters =>
+            provide { oath.mail.Queue(letters), oath.Auth.With(config), Pages } {
+                oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+            }
+        }
+    }
+}
+// #endregion

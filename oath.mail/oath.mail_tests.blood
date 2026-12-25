@@ -1,0 +1,292 @@
+/// The queue with a sender that only takes notes. Most tests send one letter at a time by hand, on
+/// the test clock. The last ones use the real threads.
+namespace oath.mail
+
+/// Sends to nobody. The start of the address says how it goes.
+priv layer Fake(sent: std.sync.Channel<str>): Sender needs { std.sys.Clock } {
+    fn send(message: Message) -> () fails { SendError } {
+        let _ = sent.try_send("${message.to}: ${message.subject}")
+        // On the test clock this takes no real time.
+        if message.to.starts_with("slow") { std.sys.Clock.sleep(std.time.seconds(2)) }
+        if message.to.starts_with("busy") { fail SendError.TryAgain }
+        if message.to.starts_with("bad") { fail SendError.GiveUp }
+    }
+}
+
+/// Waits for `release` before it sends to the stuck address.
+priv layer Stuck(sent: std.sync.Channel<str>, release: std.sync.Channel<u64>): Sender {
+    fn send(message: Message) -> () fails { SendError } {
+        if message.to.starts_with("stuck") { let _ = release.recv_timeout(20_000_000_000) }
+        let _ = sent.try_send(message.to.clone())
+    }
+}
+
+priv layer Notes(lines: std.sync.Channel<str>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = msg.clone()
+        for f in fields {
+            match f {
+                .Uint(key, n) => line.push(" ${key.to_owned()}=$n"),
+                _ => line.push(" ?"),
+            }
+        }
+        let _ = lines.try_send(line)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv layer Spanish: Template {
+    fn render(mail: oath.Mail) -> Text {
+        match mail.letter {
+            .PasswordChanged => Text { subject: "Contraseña cambiada", text: "Hola" },
+            _ => Text { subject: mail.subject(), text: mail.text() },
+        }
+    }
+}
+
+const LINK: str = "https://app.example.com/confirm#token=not-for-the-log"
+
+fn confirm(to: str) -> oath.Mail { oath.Mail { to: to.clone(), letter: .ConfirmSignUp { link: std.Redacted.new(LINK.clone()) } } }
+fn reset(to: str) -> oath.Mail { oath.Mail { to: to.clone(), letter: .ResetPassword { link: std.Redacted.new(LINK.clone()) } } }
+
+fn add(state: std.sync.Shared<std.sync.Mutex<Letters>>, move mail: oath.Mail) -> bool {
+    std.sync.Shared.with_mutex(state, { mut s => put(mut s, move mail) })
+}
+
+/// Sends everything that is due now.
+fn send_due(state: std.sync.Shared<std.sync.Mutex<Letters>>) needs { Sender, Template, std.sys.Clock, std.Log } {
+    while step(state) is .Again {}
+}
+
+fn taken(notes: std.sync.Channel<str>) -> str {
+    let all = ""
+    while notes.try_recv() is .Ok(line) {
+        if !all.is_empty() { all.push(", ") }
+        all.push(line)
+    }
+    all
+}
+
+fn forward(ms: u64) needs { std.sys.Clock.TestControl } { std.sys.Clock.TestControl.advance(std.time.millis(ms.to_i64())) }
+
+test "letters go out in the order they came in, with the app's words" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options {}))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, std.Log.Null } { provide { Fake(sent), Spanish } {
+        assert add(state, confirm("a@x.test"))
+        assert add(state, oath.Mail { to: "b@x.test", letter: .PasswordChanged })
+        assert add(state, reset("c@x.test"))
+        send_due(state)
+        assert taken(sent) == "a@x.test: Confirm your address, b@x.test: Contraseña cambiada, c@x.test: Reset your password"
+    } }
+}
+
+test "a busy service is tried again after waits that double, then the letter is dropped" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options { tries: 5, first_wait_ms: 1_000, longest_wait_ms: 3_000 }))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, Notes(notes) } { provide { Fake(sent), Template.Plain } {
+        assert add(state, confirm("busy@x.test"))
+        send_due(state)
+        assert taken(sent) == "busy@x.test: Confirm your address"
+        for wait in [1_000u64, 2_000, 3_000, 3_000] {
+            forward(wait - 1)
+            send_due(state)
+            assert taken(sent) == ""
+            assert taken(notes) == ""
+            forward(1)
+            send_due(state)
+            assert taken(sent) == "busy@x.test: Confirm your address"
+        }
+        assert taken(notes) == "oath.mail: gave up on a letter tries=5"
+        forward(3_600_000)
+        send_due(state)
+        assert taken(sent) == ""
+    } }
+}
+
+test "a refused letter is tried once, and the log says nothing about it" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options {}))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, Notes(notes) } { provide { Fake(sent), Template.Plain } {
+        assert add(state, confirm("bad@x.test"))
+        send_due(state)
+        forward(3_600_000)
+        send_due(state)
+        assert taken(sent) == "bad@x.test: Confirm your address"
+        assert taken(notes) == "oath.mail: a letter was refused and is dropped tries=1"
+    } }
+}
+
+test "a letter that waits to be tried again does not hold up the next" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options {}))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, std.Log.Null } { provide { Fake(sent), Template.Plain } {
+        assert add(state, confirm("busy@x.test"))
+        send_due(state)
+        let _ = taken(sent)
+        assert add(state, confirm("a@x.test"))
+        send_due(state)
+        assert taken(sent) == "a@x.test: Confirm your address"
+    } }
+}
+
+test "no room: the letter is refused, and reset letters have places of their own" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options { room: 2 }))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, Notes(notes) } { provide { Fake(sent), Template.Plain } {
+        assert add(state, confirm("a@x.test"))
+        assert add(state, confirm("b@x.test"))
+        assert !add(state, confirm("c@x.test"))
+        assert !add(state, oath.Mail { to: "c@x.test", letter: .AlreadyRegistered })
+        assert add(state, reset("d@x.test"))
+        assert add(state, reset("e@x.test"))
+        assert !add(state, reset("f@x.test"))
+        send_due(state)
+        assert taken(notes) == "oath.mail: no room, so letters were refused letters=3"
+        assert add(state, confirm("c@x.test"))
+    } }
+}
+
+test "stopping tries what waits once, the letters waiting for another try too, and takes no more" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    let wake = std.sync.Channel.new<u64>(1)
+    defer wake.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options {}))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, Notes(notes) } { provide { Fake(sent), Template.Plain } {
+        assert add(state, confirm("busy@x.test"))
+        send_due(state)
+        let _ = taken(sent)
+        assert add(state, confirm("a@x.test"))
+        stop(state)
+        wake.close()
+        assert !add(state, confirm("late@x.test"))
+        work(state, wake)
+        report_lost(state)
+        assert taken(sent) == "busy@x.test: Confirm your address, a@x.test: Confirm your address"
+        assert taken(notes) == "oath.mail: stopped with letters not sent letters=1"
+    } }
+}
+
+test "stopping gives up after its time" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let notes = std.sync.Channel.new<str>(16)
+    defer notes.release()
+    let wake = std.sync.Channel.new<u64>(1)
+    defer wake.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options { stop_ms: 5_000 }))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, Notes(notes) } { provide { Fake(sent), Template.Plain } {
+        for _ in 0..10 { assert add(state, confirm("slow@x.test")) }
+        stop(state)
+        wake.close()
+        // Sends at 0, 2 and 4 seconds.
+        work(state, wake)
+        report_lost(state)
+        assert sent.len() == 3
+        assert taken(notes) == "oath.mail: stopped with letters not sent letters=7"
+    } }
+}
+
+test "a full queue answers the same for known and unknown addresses" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let state = std.sync.Shared.new_mutex<Letters>(empty(Options { room: 1 }))
+    defer state.release_mutex()
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        let _ = oath.migrate()?
+        provide { Queue(state), Fake(sent), Template.Plain, oath.Github.None, oath.Hooks.None, oath.Auth.With(oath.Config { origin: "https://app.example.com" }) } {
+            oath.Auth.sign_up("ada@x.test", "correct horse", .None)?
+            send_due(state)
+            // An account for one address, made by hand.
+            let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES('u', 'known@x.test', 1, 0, 0)".exec()?
+            let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES('a', 'u', 'password', 'u', 'x', 0, 0)".exec()?
+
+            assert add(state, confirm("filler@x.test"))
+            assert add(state, reset("filler@x.test"))
+            for email in ["known@x.test", "nobody@x.test"] {
+                let why = try { oath.Auth.sign_up(email, "correct horse", .None)?; "taken" } catch {
+                    oath.Error.Internal => "Internal",
+                    _ => "something else",
+                }
+                assert why == "Internal"
+                oath.Auth.forgot_password(email, "")?
+            }
+        }
+    }
+}
+
+test "run sends what waits before it returns" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null } { provide { Fake(sent), Template.Plain } {
+        let n = run(Options {}) { letters => provide { Queue(letters) } {
+            for to in ["a@x.test", "b@x.test", "c@x.test"] {
+                assert (try oath.Mailer.send(confirm(to))) is .Ok(_)
+            }
+            3u64
+        } }
+        assert n == 3 && sent.len() == 3
+    } }
+}
+
+struct Broken {}
+
+fn serve_and_fail() -> () needs { oath.Mailer } fails { Broken, oath.MailError } {
+    oath.Mailer.send(confirm("a@x.test"))?
+    fail Broken {}
+}
+
+fn run_broken() -> () needs { Sender, Template, std.sys.Clock, std.Log, std.tasks.Tasks } fails { Broken, oath.MailError } {
+    run(Options {}) { letters => provide { Queue(letters) } { serve_and_fail()? } }
+}
+
+test "run stops the threads when what it runs fails" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null } { provide { Fake(sent), Template.Plain } {
+        let failed = try { run_broken()?; false } catch { Broken { .. } => true, _ => false }
+        assert failed && sent.len() == 1
+    } }
+}
+
+test "one stuck address does not hold up the others" {
+    let sent = std.sync.Channel.new<str>(16)
+    defer sent.release()
+    let release = std.sync.Channel.new<u64>(1)
+    defer release.release()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null } { provide { Stuck(sent, release), Template.Plain } {
+        run(Options { senders: 2 }) { letters => provide { Queue(letters) } {
+            for to in ["stuck@x.test", "a@x.test", "b@x.test", "c@x.test"] {
+                assert (try oath.Mailer.send(confirm(to))) is .Ok(_)
+            }
+            for want in ["a@x.test", "b@x.test", "c@x.test"] {
+                let got = match sent.recv_timeout(10_000_000_000) { .Ok(to) => to, .Err(_) => "nothing" }
+                assert got == want
+            }
+            let _ = release.try_send(0)
+        } }
+    } }
+}

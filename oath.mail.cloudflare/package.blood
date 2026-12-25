@@ -1,0 +1,10 @@
+/// Separate from `oath.mail` because it needs the network.
+Package {
+    name: "oath.mail.cloudflare"
+    version: "0.0.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "oath.mail", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

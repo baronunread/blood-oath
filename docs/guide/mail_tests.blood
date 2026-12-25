@@ -1,0 +1,28 @@
+namespace guide
+
+/// Stands in for Cloudflare: keeps what it is asked to send.
+layer Kept(sent: std.sync.Channel<str>): oath.mail.Sender {
+    fn send(message: oath.mail.Message) -> () fails { oath.mail.SendError } {
+        let _ = sent.try_send("${message.to}\n${message.subject}\n${message.text.expose()}")
+    }
+}
+
+test "sign-up sends its letter through the queue, in the app's words" {
+    let sent = std.sync.Channel.new<str>(4)
+    defer sent.release()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        let _ = oath.migrate()?
+        let _ = sql.migrate(tables())?
+        provide { Kept(sent), Welcome, oath.Github.None, oath.Hooks.None } {
+            oath.mail.run(oath.mail.Options {}) { letters =>
+                provide { oath.mail.Queue(letters), oath.Auth.With(oath.Config { origin: HOME }), Pages } { provide { oath.http.Mount.At("/api/auth") } {
+                    assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
+                } }
+            }
+        }
+        // `run` has sent what was waiting before it returned.
+        let letter = match sent.try_recv() { .Ok(l) => l, .Err(_) => "" }
+        assert letter.starts_with("ada@example.com\nWelcome to Notes\n")
+        assert letter.contains("https://app.example.com/confirm#token=")
+    }
+}

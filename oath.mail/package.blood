@@ -1,0 +1,15 @@
+/// A queue between `oath` and whatever sends e-mail. It can't reach the network itself.
+Package {
+    name: "oath.mail"
+    version: "0.0.1"
+    caps: [.Clock, .Random, .Scheduler]
+    /// For the database in the tests.
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+    ]
+    test_deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
