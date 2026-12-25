@@ -1,4 +1,4 @@
-import { Auth, Browser, type State } from "blood-oath"
+import { Auth, Browser, type Kind, SignIn, type State } from "blood-oath"
 import { Effect, Layer, ManagedRuntime, Option, Redacted, Stream } from "effect"
 
 const runtime = ManagedRuntime.make(Layer.merge(Auth.layer(), Browser.layer))
@@ -17,6 +17,8 @@ const explain = (error: Failure) => {
     case "GithubEmailMismatch": return "That GitHub account has a different e-mail address than yours here."
     case "AccountTaken": return "That GitHub account, or yours here, is already linked to another."
     case "InvalidState": return "That sign-in was used, expired or started in another browser."
+    case "InvalidAnswer": return "That code is wrong or already used."
+    case "SecondStepRequired": return "Sign in again, with your code."
     case "FreshSignInRequired": return "Sign in again first."
     case "RateLimited": return `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`
     default: return `That didn't work (${error._tag}).`
@@ -36,8 +38,40 @@ const onSubmit = (id: string, act: (fields: Fields) => Effect.Effect<string, Fai
     run(act({ text, secret: (name) => Redacted.make(text(name)) }).pipe(Effect.tap(() => Effect.sync(() => form.reset()))))
   })
 
+// The open second step, and where to go after it. The example server has none yet, see `SecondStep.None`.
+let step: { readonly redirectTo: string | null } | undefined
+const labels = [["code", "Code from your app"], ["recovery", "Recovery code"]] as const
+const ask = (kinds: ReadonlyArray<string>, redirectTo: string | null) => {
+  // A passkey needs more than a text field, so this page leaves it out.
+  const options = labels.filter(([kind]) => kinds.includes(kind)).map(([kind, label]) => new window.Option(label, kind))
+  if (options.length === 0) return "This page can't do your second step."
+  at("second-step").querySelector("select")!.replaceChildren(...options)
+  step = { redirectTo }
+  if (latest) render(latest)
+  return "Enter your code."
+}
+const closeStep = () => {
+  step = undefined
+  if (location.pathname === "/second-step") history.replaceState(null, "", "/")
+  if (latest) render(latest)
+}
 onSubmit("sign-in", ({ text, secret }) =>
-  Auth.use((auth) => auth.signIn.email({ email: text("email"), password: secret("password") })).pipe(Effect.as("Signed in.")))
+  Auth.use((auth) => auth.signIn.email({ email: text("email"), password: secret("password") })).pipe(
+    Effect.map(SignIn.$match({ SignedIn: () => "Signed in.", SecondStep: ({ kinds }) => ask(kinds, null) })),
+  ))
+onSubmit("second-step", ({ text, secret }) =>
+  Auth.use((auth) => auth.secondStep.finish({ kind: text("kind") as Kind, answer: secret("answer") })).pipe(
+    Effect.tap(() =>
+      Effect.sync(() => {
+        const to = step?.redirectTo
+        closeStep()
+        if (to && to !== "/") location.assign(to)
+      })
+    ),
+    // The step is over, so the only way on is to sign in again.
+    Effect.tapError((error) => Effect.sync(() => { if (error._tag === "InvalidState") closeStep() })),
+    Effect.as("Signed in."),
+  ))
 onSubmit("sign-up", ({ text, secret }) =>
   Auth.use((auth) => auth.signUp.email({ email: text("email"), password: secret("password"), ...(text("name") && { name: text("name") }) }))
     .pipe(Effect.as("Check your e-mail for a link.")))
@@ -102,8 +136,9 @@ const render = (state: State) => {
   const page = Option.isSome(link) && (location.pathname === "/confirm" || location.pathname === "/reset") ? location.pathname.slice(1) : ""
   at("confirm").hidden = page !== "confirm"
   at("reset").hidden = page !== "reset"
-  at("signed-out").hidden = page !== "" || state._tag !== "SignedOut"
-  at("signed-in").hidden = page !== "" || state._tag !== "SignedIn"
+  at("second-step").hidden = page !== "" || step === undefined
+  at("signed-out").hidden = page !== "" || step !== undefined || state._tag !== "SignedOut"
+  at("signed-in").hidden = page !== "" || step !== undefined || state._tag !== "SignedIn"
   if (state._tag === "Unknown") say("Can't reach the server.")
   if (state._tag === "SignedOut" && at("said").textContent === "Loading") say("Not signed in.")
   if (state._tag !== "SignedIn") return
@@ -112,3 +147,7 @@ const render = (state: State) => {
   void showSessions()
 }
 runtime.runFork(Auth.use((auth) => Stream.runForEach(auth.changes, (state) => Effect.sync(() => render(state)))))
+// GitHub sends a person with a second step here.
+if (location.pathname === "/second-step") {
+  run(Auth.use((auth) => auth.secondStep.open()).pipe(Effect.map(({ kinds, redirectTo }) => ask(kinds, redirectTo))))
+}

@@ -2,8 +2,8 @@ import { Context, Data, Effect, Fiber, Layer, Schema, Scope, Semaphore, Stream, 
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import {
-  type AccountApi, type AccountsApi, type Current, OathApi, type PasswordApi, type SessionsApi, type SignInApi,
-  type SignUpApi,
+  type AccountApi, type AccountsApi, type Current, OathApi, type PasswordApi, type SecondStepApi, type SessionsApi,
+  type SignInApi, type SignUpApi,
 } from "./Api.ts"
 import { Browser } from "./Browser.ts"
 import { RequestFailed } from "./Errors.ts"
@@ -19,9 +19,18 @@ export type State = Data.TaggedEnum<{
 }>
 export const State = Data.taggedEnum<State>()
 
+/** What a right password led to. */
+export type SignIn = Data.TaggedEnum<{
+  SignedIn: { readonly current: Current }
+  /** Nobody new is signed in until `secondStep.finish` answers one of `kinds`. */
+  SecondStep: { readonly kinds: ReadonlyArray<string> }
+}>
+export const SignIn = Data.taggedEnum<SignIn>()
+
 type Groups = {
   readonly signUp: typeof SignUpApi["endpoints"]
   readonly signIn: typeof SignInApi["endpoints"]
+  readonly secondStep: typeof SecondStepApi["endpoints"]
   readonly password: typeof PasswordApi["endpoints"]
   readonly sessions: typeof SessionsApi["endpoints"]
   readonly accounts: typeof AccountsApi["endpoints"]
@@ -54,9 +63,18 @@ export class Auth extends Context.Service<Auth, {
     readonly confirm: Method<Groups["signUp"]["confirm"]>
   }
   readonly signIn: {
-    readonly email: Method<Groups["signIn"]["email"]>
+    /** Signs in, unless the user has a second step. */
+    readonly email: Method<Groups["signIn"]["email"], SignIn>
     /** Leaves the page for GitHub. */
     readonly github: Method<Groups["signIn"]["github"], void>
+  }
+  readonly secondStep: {
+    /** The step that is open, for the page GitHub sign-in sends the person to. */
+    readonly open: () => Read<Groups["secondStep"]["open"]>
+    /** Answers the open step. Signs in. */
+    readonly finish: Method<Groups["secondStep"]["finish"]>
+    /** A signed-in user answers once more, before something that fails with `SecondStepRequired`. */
+    readonly again: Method<Groups["secondStep"]["again"]>
   }
   readonly signOut: Read<Groups["sessions"]["signOut"]>
   readonly password: {
@@ -178,8 +196,22 @@ export class Auth extends Context.Service<Auth, {
         confirm: (payload) => change(api.signUp.confirm({ payload }), signedIn),
       },
       signIn: {
-        email: (payload) => change(api.signIn.email({ payload }), signedIn),
+        email: (payload) =>
+          change(
+            api.signIn.email({ payload }).pipe(
+              Effect.map((answer) =>
+                "secondStep" in answer ? SignIn.SecondStep(answer.secondStep) : SignIn.SignedIn({ current: answer })
+              ),
+            ),
+            // An open second step says nothing about who is signed in now.
+            (result) => result._tag === "SignedIn" ? signedIn(result.current) : undefined,
+          ),
         github: (payload) => tidy(api.signIn.github({ payload })).pipe(Effect.flatMap(({ url }) => browser.open(url))),
+      },
+      secondStep: {
+        open: () => tidy(api.secondStep.open({})),
+        finish: (payload) => change(api.secondStep.finish({ payload }), signedIn),
+        again: (payload) => change(api.secondStep.again({ payload }), signedIn),
       },
       signOut: change(api.sessions.signOut({ payload: {} }), signedOut),
       password: {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { Deferred, Effect, Fiber, Redacted, type Scope, Stream } from "effect"
-import { Auth, State } from "../src/index.ts"
-import { current, email, make, password, settle } from "./fake.ts"
+import { Auth, SignIn, State } from "../src/index.ts"
+import { code, current, email, make, passed, password, settle } from "./fake.ts"
 
 type Fake = Effect.Success<typeof make>
 
@@ -26,7 +26,7 @@ check("starts by asking who is signed in", (fake, auth) => Effect.gen(function*(
 
 check("signs in and out, and tells the other tabs", (fake, auth) => Effect.gen(function*() {
   const got = yield* auth.signIn.email({ email, password })
-  expect(got.user.email).toBe(email)
+  expect(got).toEqual(SignIn.SignedIn({ current }))
   expect(yield* auth.state).toEqual(State.SignedIn({ current }))
   yield* auth.signOut
   expect(yield* tag(auth)).toBe("SignedOut")
@@ -201,4 +201,108 @@ check("every request that changes something carries JSON, as the server insists"
   yield* auth.signOut
   const sent = fake.world.requests.filter((request) => /revoke-others|sign-out/.test(request.path))
   expect(sent.map(({ body, type }) => [body, type?.split(";")[0]])).toEqual([["{}", "application/json"], ["{}", "application/json"]])
+}))
+
+const twoFactor = (fake: Fake) => { fake.world.kinds = ["code", "recovery"] }
+
+check("a password that needs a second step leaves the state alone and tells nobody", (_, auth) => Effect.gen(function*() {
+  expect(yield* auth.signIn.email({ email, password })).toEqual(SignIn.SecondStep({ kinds: ["code", "recovery"] }))
+  expect(yield* auth.state).toEqual(State.SignedOut())
+}), twoFactor)
+
+check("a second step does not sign out who is signed in", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.kinds = ["code"]
+  yield* auth.signIn.email({ email, password })
+  expect(yield* auth.state).toEqual(State.SignedIn({ current }))
+  expect(fake.world.announced).toBe(1)
+}))
+
+check("a kind this client doesn't know is passed on, not a broken answer", (fake, auth) => Effect.gen(function*() {
+  const got = yield* auth.signIn.email({ email, password })
+  expect(got).toEqual(SignIn.SecondStep({ kinds: ["code", "carrier pigeon"] }))
+  expect((yield* auth.secondStep.open()).kinds).toEqual(["code", "carrier pigeon"])
+  expect(fake.world.announced).toBe(0)
+}), (fake) => { fake.world.kinds = ["code", "carrier pigeon"] })
+
+check("the open second step says what it takes and where to go", (fake, auth) => Effect.gen(function*() {
+  expect((yield* Effect.flip(auth.secondStep.open()))._tag).toBe("InvalidState")
+  yield* auth.signIn.email({ email, password })
+  expect(yield* auth.secondStep.open()).toEqual({ kinds: ["code", "recovery"], redirectTo: "/notes" })
+  expect(fake.world.requests.at(-1)!.path).toBe("/api/auth/second-step")
+}), twoFactor)
+
+check("finishing the second step signs in and tells the other tabs", (fake, auth) => Effect.gen(function*() {
+  expect((yield* Effect.flip(auth.secondStep.finish({ kind: "code", answer: code })))._tag).toBe("InvalidState")
+  yield* auth.signIn.email({ email, password })
+  const wrong = yield* Effect.flip(auth.secondStep.finish({ kind: "code", answer: Redacted.make("000000") }))
+  expect(wrong._tag).toBe("InvalidAnswer")
+  expect(yield* tag(auth)).toBe("SignedOut")
+  expect(fake.world.announced).toBe(0)
+  expect(yield* auth.secondStep.finish({ kind: "code", answer: code })).toEqual(passed)
+  expect(yield* auth.state).toEqual(State.SignedIn({ current: passed }))
+  expect(fake.world.announced).toBe(1)
+  const sent = fake.world.requests.at(-1)!
+  expect(sent.path).toBe("/api/auth/second-step")
+  expect(sent.type).toContain("application/json")
+  expect(JSON.parse(sent.body)).toEqual({ kind: "code", answer: "123456" })
+}), twoFactor)
+
+check("interrupting a second step that reached the server still ends up signed in", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.holdAnswer = yield* Deferred.make<void>()
+  const fiber = yield* Effect.forkChild(auth.secondStep.finish({ kind: "code", answer: code }))
+  yield* settle
+  expect(yield* tag(auth)).toBe("SignedOut")
+  yield* Fiber.interrupt(fiber)
+  yield* settle
+  expect(yield* tag(auth)).toBe("SignedIn")
+}), twoFactor)
+
+check("a late answer from before the second step is ignored", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  const hold = yield* Deferred.make<void>()
+  fake.world.holdRead = hold
+  const slow = yield* Effect.forkChild(auth.refresh)
+  yield* settle
+  yield* auth.secondStep.finish({ kind: "code", answer: code })
+  yield* Deferred.succeed(hold, undefined)
+  yield* Fiber.join(slow)
+  expect(yield* tag(auth)).toBe("SignedIn")
+}), twoFactor)
+
+check("answering again updates the session and tells the other tabs", (fake, auth) => Effect.gen(function*() {
+  expect((yield* Effect.flip(auth.secondStep.again({ kind: "code", answer: code })))._tag).toBe("Unauthorized")
+  yield* auth.signIn.email({ email, password })
+  const wrong = yield* Effect.flip(auth.secondStep.again({ kind: "recovery", answer: Redacted.make("nope") }))
+  expect(wrong._tag).toBe("InvalidAnswer")
+  expect(yield* auth.state).toEqual(State.SignedIn({ current }))
+  yield* auth.secondStep.again({ kind: "code", answer: code })
+  expect(yield* auth.state).toEqual(State.SignedIn({ current: passed }))
+  expect(fake.world.announced).toBe(2)
+  expect(fake.world.requests.at(-1)!.path).toBe("/api/auth/second-step/again")
+}))
+
+check("interrupting an answer that reached the server asks what the session says now", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.holdAnswer = yield* Deferred.make<void>()
+  const fiber = yield* Effect.forkChild(auth.secondStep.again({ kind: "code", answer: code }))
+  yield* settle
+  yield* Fiber.interrupt(fiber)
+  yield* settle
+  expect(yield* auth.state).toEqual(State.SignedIn({ current: passed }))
+}))
+
+check("a risky call can ask for the second step", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.deleteRefusal = "secondStep"
+  expect((yield* Effect.flip(auth.account.delete))._tag).toBe("SecondStepRequired")
+  expect(yield* tag(auth)).toBe("SignedIn")
+}))
+
+check("a server from before the second step still signs people in", (fake, auth) => Effect.gen(function*() {
+  fake.world.old = true
+  yield* auth.signIn.email({ email, password })
+  expect(yield* auth.state).toEqual(State.SignedIn({ current }))
+  expect((yield* auth.sessions.list)[0]!.secondStepAt).toBeNull()
 }))

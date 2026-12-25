@@ -7,16 +7,19 @@ The browser client for [Blood Oath](https://blood-oath.dev): accounts and sign-i
 It is written for [Effect](https://effect.website) 4. Every call is an `Effect` with typed errors, passwords are `Redacted`, and the session is a `Stream`.
 
 ```ts
-import { Auth } from "blood-oath"
+import { Auth, SignIn } from "blood-oath"
 import { Effect, Redacted } from "effect"
 
 const signIn = Effect.gen(function*() {
   const auth = yield* Auth
-  const { user } = yield* auth.signIn.email({
+  const result = yield* auth.signIn.email({
     email: "ada@example.com",
     password: Redacted.make("correct horse battery"),
   })
-  return `Hello ${user.email}`
+  return SignIn.$match(result, {
+    SignedIn: ({ current }) => `Hello ${current.user.email}`,
+    SecondStep: () => "Now enter your code.",
+  })
 }).pipe(
   Effect.catchTags({
     InvalidCredentials: () => Effect.succeed("Wrong e-mail or password."),
@@ -43,6 +46,20 @@ const follow = Auth.use((auth) =>
 - Tabs keep each other up to date, and coming back to a tab refreshes it at most once every 30 seconds.
 - A slow answer from before a sign-in or sign-out is ignored.
 - The session token stays in a cookie that scripts can't read.
+
+## Second step
+
+When a user has one, the password alone signs nobody in: `signIn.email` answers `SecondStep` with the `kinds` the server takes, and the state stays as it was.
+
+```ts
+const enter = (code: string) =>
+  Auth.use((auth) => auth.secondStep.finish({ kind: "code", answer: Redacted.make(code) }))
+```
+
+- `kind` is `code`, `recovery` or `passkey`. `kinds` can hold one this version doesn't know, so look for the ones your page can handle.
+- After GitHub the person lands on `/second-step`. There `auth.secondStep.open()` says what the server takes and where they were headed.
+- `InvalidAnswer` means try again. `InvalidState` means the step is over, so sign in again.
+- A risky call can fail with `SecondStepRequired`. Ask for a code, run `auth.secondStep.again`, then make the call again.
 
 ## What is in it
 

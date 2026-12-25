@@ -8,7 +8,7 @@
   body { max-width: 30rem; margin: 3rem auto; padding: 0 1rem }
   form, section > ul { margin: 0 0 1.5rem }
   label { display: block; margin: 0 0 .75rem }
-  input { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .5rem }
+  input, select { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .5rem }
   button { font: inherit; padding: .5rem 1rem; min-height: 2.75rem }
   li { margin: 0 0 .5rem }
   [hidden] { display: none }
@@ -37,6 +37,13 @@
     <button>Send a link</button>
   </form>
 </main>
+
+<form id="second-step" hidden>
+  <h2>One more step</h2>
+  <label>With <select name="kind"></select></label>
+  <label>Code <input name="answer" autocomplete="one-time-code" required></label>
+  <button>Continue</button>
+</form>
 
 <form id="confirm" hidden>
   <h2>Confirm your address</h2>

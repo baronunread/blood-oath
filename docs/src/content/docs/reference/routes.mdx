@@ -36,7 +36,7 @@ All are under `/api/auth`. Change that with `oath.http.Options.path`.
 
 ## Second step
 
-Only for apps with an [`oath.SecondStep`](/reference/options/#oathsecondstep). When the user has one, `POST /sign-in/email` answers 202 with `{ "secondStep": { "kinds": ["code"] } }` and sets a cookie for 5 minutes, but no session. Send the answer to `POST /second-step`: `kind` is `code`, `recovery` or `passkey`. After GitHub the browser lands on `second_step_path`, where your page asks `GET /second-step` what to ask for. The client doesn't know these routes yet.
+Only for apps with an [`oath.SecondStep`](/reference/options/#oathsecondstep). When the user has one, `POST /sign-in/email` answers 202 with `{ "secondStep": { "kinds": ["code"] } }` and sets a cookie for 5 minutes, but no session. Send the answer to `POST /second-step`: `kind` is `code`, `recovery` or `passkey`. After GitHub the browser lands on `second_step_path`, where your page asks `GET /second-step` what to ask for. The client has them as [`auth.secondStep`](/guides/pages/#second-step).
 
 ## Rules for every POST
 

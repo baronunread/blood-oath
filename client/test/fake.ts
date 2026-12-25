@@ -12,9 +12,12 @@ export const current = new Current({
   user: new User({ id: "u1", email, name: "Ada", image: null, createdAt: at, updatedAt: at }),
   session: new Session({
     id: "s1", userId: "u1", userAgent: null,
-    createdAt: at, signedInAt: at, lastSeenAt: at, idleExpiresAt: at, expiresAt: at,
+    createdAt: at, signedInAt: at, lastSeenAt: at, idleExpiresAt: at, expiresAt: at, secondStepAt: null,
   }),
 })
+
+export const code = Redacted.make("123456")
+export const passed = new Current({ user: current.user, session: new Session({ ...current.session, secondStepAt: at }) })
 
 /** A server in memory that follows the real API definition, and a page to go with it. */
 export const make = Effect.gen(function*() {
@@ -29,8 +32,15 @@ export const make = Effect.gen(function*() {
     /** Set to hold the next session read after the server has decided its answer. */
     holdRead: undefined as Deferred.Deferred<void> | undefined,
     holdSignIn: undefined as Deferred.Deferred<void> | undefined,
+    holdAnswer: undefined as Deferred.Deferred<void> | undefined,
+    /** What the user's second step takes. Unset when they have none. */
+    kinds: undefined as ReadonlyArray<string> | undefined,
+    stepOpen: false,
+    passed: false,
+    /** Answer as a server from before the second step. */
+    old: false,
     /** The next account deletion fails with this error. */
-    deleteRefusal: undefined as "fresh" | "notAllowed" | "rateLimited" | undefined,
+    deleteRefusal: undefined as "fresh" | "secondStep" | "notAllowed" | "rateLimited" | undefined,
   }
   const shown = yield* PubSub.unbounded<void>()
   const changed = yield* PubSub.unbounded<void>()
@@ -42,6 +52,19 @@ export const make = Effect.gen(function*() {
     Redacted.value(given) === Redacted.value(password)
       ? Effect.void
       : Effect.fail(new Errors.InvalidCredentials({ message: "no" }))
+  const session = () => world.passed ? passed : current
+  const answer = Effect.fnUntraced(function*(given: Redacted.Redacted<string>) {
+    if (Redacted.value(given) !== Redacted.value(code)) {
+      return yield* Effect.fail(new Errors.InvalidAnswer({ message: "wrong" }))
+    }
+    world.signedIn = true
+    world.passed = true
+    if (world.holdAnswer) yield* Deferred.await(world.holdAnswer)
+    return passed
+  })
+  const needStep = Effect.suspend(() =>
+    world.stepOpen ? Effect.void : Effect.fail(new Errors.InvalidState({ message: "no step" }))
+  )
   const link = { url: "https://github.com/login/oauth/authorize?state=x" }
 
   const handlers = Layer.mergeAll(
@@ -60,11 +83,25 @@ export const make = Effect.gen(function*() {
       Effect.succeed(h.handleAll({
         email: Effect.fnUntraced(function*({ payload }) {
           yield* check(payload.password)
+          if (world.kinds) {
+            world.stepOpen = true
+            return { secondStep: { kinds: world.kinds } }
+          }
           world.signedIn = true
           if (world.holdSignIn) yield* Deferred.await(world.holdSignIn)
           return current
         }),
         github: () => Effect.succeed(link),
+      }))),
+    HttpApiBuilder.group(OathApi, "secondStep", (h) =>
+      Effect.succeed(h.handleAll({
+        open: () => Effect.as(needStep, { kinds: world.kinds!, redirectTo: "/notes" }),
+        finish: ({ payload }) =>
+          needStep.pipe(
+            Effect.andThen(answer(payload.answer)),
+            Effect.tap(() => Effect.sync(() => { world.stepOpen = false })),
+          ),
+        again: ({ payload }) => need.pipe(Effect.andThen(answer(payload.answer))),
       }))),
     HttpApiBuilder.group(OathApi, "password", (h) =>
       Effect.succeed(h.handleAll({
@@ -76,11 +113,11 @@ export const make = Effect.gen(function*() {
       Effect.succeed(h.handleAll({
         current: Effect.fnUntraced(function*() {
           world.reads++
-          const answer = yield* Effect.exit(Effect.as(need, current))
+          const decided = yield* Effect.exit(Effect.map(need, session))
           const hold = world.holdRead
           world.holdRead = undefined
           if (hold) yield* Deferred.await(hold)
-          return yield* answer
+          return yield* decided
         }),
         signOut: () => Effect.sync(() => { world.signedIn = false }),
         list: () => Effect.as(need, [current.session]),
@@ -103,6 +140,7 @@ export const make = Effect.gen(function*() {
           const refusal = world.deleteRefusal
           world.deleteRefusal = undefined
           if (refusal === "fresh") return yield* Effect.fail(new Errors.FreshSignInRequired({ message: "sign in again" }))
+          if (refusal === "secondStep") return yield* Effect.fail(new Errors.SecondStepRequired({ message: "answer again" }))
           if (refusal === "notAllowed") return yield* Effect.fail(new Errors.NotAllowed({ message: "refused" }))
           if (refusal === "rateLimited") return yield* Effect.fail(new Errors.RateLimited({ message: "slow down", retryAfterSeconds: 30 }))
           world.signedIn = false
@@ -128,7 +166,10 @@ export const make = Effect.gen(function*() {
     if (world.garbage) return new Response("<h1>proxy error</h1>", { status: 502 })
     if (!url.pathname.startsWith("/api/auth/")) return new Response("wrong path", { status: 404 })
     url.pathname = url.pathname.slice("/api/auth".length)
-    return server.handler(new Request(url, request))
+    const reply = await server.handler(new Request(url, request))
+    if (!world.old || reply.status !== 200) return reply
+    const body = (await reply.text()).replace(/,"secondStepAt":(null|\d+)/g, "")
+    return new Response(body, { status: reply.status, headers: { "content-type": "application/json" } })
   }) as typeof fetch
 
   const layer = Auth.layerWith({ basePath: "http://app.test/api/auth" }).pipe(

@@ -31,6 +31,55 @@ If the routes are not under `/api/auth`, use `Auth.layer({ basePath: "/elsewhere
 
 The `autocomplete` values are what password managers look for.
 
+## Second step
+
+Skip this if your app has no second step. It needs a client newer than 0.0.1, which is not on npm yet. When a user has one, the password alone signs nobody in: `signIn.email` answers `SecondStep`, and who is signed in stays as it was. Ask for the code right away, on the same page:
+
+```ts
+const signIn = (email: string, password: string) =>
+  Auth.use((auth) => auth.signIn.email({ email, password: Redacted.make(password) })).pipe(
+    Effect.map(SignIn.$match({
+      SignedIn: () => "Signed in.",
+      SecondStep: ({ kinds }) => showCodeForm(kinds),
+    })),
+  )
+```
+
+```ts
+const enterCode = (kind: Kind, answer: string) =>
+  Auth.use((auth) => auth.secondStep.finish({ kind, answer: Redacted.make(answer) })).pipe(
+    Effect.as("Signed in."),
+    Effect.catchTags({
+      InvalidAnswer: () => Effect.succeed("That code is wrong or already used."),
+      InvalidState: () => Effect.succeed("That took too long. Sign in again."),
+      RateLimited: ({ retryAfterSeconds }) => Effect.succeed(`Try again in ${retryAfterSeconds} seconds.`),
+    }),
+  )
+```
+
+`kind` is `code`, `recovery` or `passkey`. `kinds` can hold one that your version of the client doesn't know, so look for the ones your page can handle.
+
+GitHub leaves your page, so a person with a second step comes back to `/second-step`. There you ask what the server takes and where they were going:
+
+```ts
+// On your `/second-step` page, when it loads:
+const open = await runtime.runPromise(Auth.use((auth) => auth.secondStep.open()))
+showCodeForm(open.kinds)
+// After `enterCode` worked:
+location.assign(open.redirectTo ?? "/")
+```
+
+Some calls, like deleting the account, fail with `SecondStepRequired` when the last code is older than 15 minutes. Ask for a code, answer once more, and make the call again:
+
+```ts
+const deleteAccount = (code: string) =>
+  Auth.use((auth) =>
+    auth.secondStep.again({ kind: "code", answer: Redacted.make(code) }).pipe(
+      Effect.andThen(auth.account.delete),
+    )
+  )
+```
+
 ## Sign up
 
 Two steps. The first sends a letter:
@@ -69,6 +118,7 @@ To sign out, run `Auth.use((auth) => auth.signOut)`.
 |---|---|---|
 | `/confirm` | The link in the sign-up letter | `confirm_path` |
 | `/reset` | The link in the reset letter | `reset_path` |
+| `/second-step` | GitHub sign-in that needs a second step | `second_step_path` |
 | `/` | GitHub sign-in that failed, as `/?error=...` | `error_path` |
 
 [The example](https://github.com/baronunread/blood-oath/tree/main/example) has all of them in one file.

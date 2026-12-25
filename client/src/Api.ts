@@ -1,4 +1,4 @@
-import { Schema } from "effect"
+import { Effect, Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api"
 import * as Errors from "./Errors.ts"
 
@@ -20,10 +20,20 @@ export class Session extends Schema.Class<Session>("blood-oath/Session")({
   lastSeenAt: Schema.DateTimeUtcFromMillis,
   idleExpiresAt: Schema.DateTimeUtcFromMillis,
   expiresAt: Schema.DateTimeUtcFromMillis,
+  /** When this session last passed a second step. */
+  // A server from before the second step leaves it out, and there no session ever passed one.
+  secondStepAt: Schema.NullOr(Schema.DateTimeUtcFromMillis).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
 }) {}
 
 export const Provider = Schema.Literals(["password", "github"])
 export type Provider = typeof Provider.Type
+
+/** The ways to answer a second step that this client can send. */
+export const Kind = Schema.Literals(["code", "recovery", "passkey"])
+export type Kind = typeof Kind.Type
+
+// Any string, not `Kind`: a newer server can offer a way this client doesn't know yet.
+const Kinds = Schema.Array(Schema.String)
 
 export class Account extends Schema.Class<Account>("blood-oath/Account")({
   id: Schema.String,
@@ -43,10 +53,13 @@ const SendTo = Schema.Struct({ url: Schema.String })
 /** The server takes only JSON, which a form on another site can't send. So even no input is `{}`. */
 const Nothing = Schema.Struct({})
 const Github = Schema.Struct({ redirectTo: Schema.optionalKey(Schema.String) })
+const Answer = Schema.Struct({ kind: Kind, answer: Secret })
+/** The password was right and no session was made yet. */
+const SecondStepNeeded = Schema.Struct({ secondStep: Schema.Struct({ kinds: Kinds }) }).pipe(HttpApiSchema.status(202))
 
 const post = [Errors.InvalidRequest, Errors.OriginNotAllowed, Errors.RateLimited, Errors.ServerError] as const
 const signedIn = [Errors.Unauthorized, Errors.ServerError] as const
-const fresh = [Errors.Unauthorized, Errors.FreshSignInRequired] as const
+const fresh = [Errors.Unauthorized, Errors.FreshSignInRequired, Errors.SecondStepRequired] as const
 
 export class SignUpApi extends HttpApiGroup.make("signUp")
   .add(
@@ -67,13 +80,32 @@ export class SignInApi extends HttpApiGroup.make("signIn")
   .add(
     HttpApiEndpoint.post("email", "/sign-in/email", {
       payload: Schema.Struct({ email: Schema.String, password: Secret }),
-      success: Current,
+      success: [Current, SecondStepNeeded],
       error: [...post, Errors.InvalidCredentials],
     }),
     HttpApiEndpoint.post("github", "/sign-in/github", {
       payload: Github,
       success: SendTo,
       error: [...post, Errors.GithubNotConfigured],
+    }),
+  )
+{}
+
+export class SecondStepApi extends HttpApiGroup.make("secondStep")
+  .add(
+    HttpApiEndpoint.get("open", "/second-step", {
+      success: Schema.Struct({ kinds: Kinds, redirectTo: Schema.NullOr(Schema.String) }),
+      error: [Errors.InvalidState, Errors.ServerError],
+    }),
+    HttpApiEndpoint.post("finish", "/second-step", {
+      payload: Answer,
+      success: Current,
+      error: [...post, Errors.InvalidState, Errors.InvalidAnswer],
+    }),
+    HttpApiEndpoint.post("again", "/second-step/again", {
+      payload: Answer,
+      success: Current,
+      error: [...post, Errors.Unauthorized, Errors.InvalidAnswer],
     }),
   )
 {}
@@ -146,6 +178,7 @@ export class AccountApi extends HttpApiGroup.make("account")
 export class OathApi extends HttpApi.make("blood-oath")
   .add(SignUpApi)
   .add(SignInApi)
+  .add(SecondStepApi)
   .add(PasswordApi)
   .add(SessionsApi)
   .add(AccountsApi)

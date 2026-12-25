@@ -132,8 +132,6 @@ For apps that provide an `oath.SecondStep`. When the user has set one up, the pa
 
 Answers are also counted like passwords, 5 free and then growing waits, for the user: a browser that has passed a second step since the last password change counts for itself. Only someone who passed the first step can add to the count. `POST /second-step/again` has a count apart.
 
-The browser client doesn't know these routes yet.
-
 ## Routes of other packages
 
 A package adds its routes under the same `basePath` through `oath.http.Routes`. Its routes are GET or POST. The conventions above, the error body, `cache-control: no-store` and the Origin and Content-Type rule below hold for them too. All of them, GETs included, count against the limit for each client address. A package can mark a POST as one for programs: then a request without `Origin` is let through if it carries none of our cookies. A package can answer with any `_tag` of the table above, or with one of its own.

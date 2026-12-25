@@ -17,7 +17,7 @@ layer Terminal: oath.Mailer needs { std.sys.Stdio } {
     }
 }
 
-/// The pages. `/`, `/confirm` and `/reset` are the same file; its script looks at the address.
+/// The pages. `/`, `/confirm`, `/reset` and `/second-step` are the same file; its script looks at the address.
 layer Pages(html: str, script: str): http.Exchange needs { oath.Auth, sql.Db } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1)?
@@ -25,11 +25,12 @@ layer Pages(html: str, script: str): http.Exchange needs { oath.Auth, sql.Db } {
         b.add(.Get, "/reset", 3)?
         b.add(.Get, "/app.js", 4)?
         b.add(.Get, "/note", 5)?
+        b.add(.Get, "/second-step", 6)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(match meta.route_id {
-            1 | 2 | 3 => http.Response.text(200, html.clone()).with_content_type("text/html; charset=utf-8")
+            1 | 2 | 3 | 6 => http.Response.text(200, html.clone()).with_content_type("text/html; charset=utf-8")
             4 => http.Response.text(200, script.clone()).with_content_type("text/javascript; charset=utf-8")
             5 => note(req)
             _ => http.unmatched_response(req) ?? http.Response.status(404)

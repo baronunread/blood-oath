@@ -11,6 +11,12 @@ export class WeakPassword extends Schema.TaggedError<WeakPassword>()("WeakPasswo
 /** The link is unknown, expired or already used. */
 export class InvalidToken extends Schema.TaggedError<InvalidToken>()("InvalidToken", fields, { httpApiStatus: 400 }) {}
 
+/** No second step is open: it ran out, was used, or took too many wrong answers. Sign in again. */
+export class InvalidState extends Schema.TaggedError<InvalidState>()("InvalidState", fields, { httpApiStatus: 400 }) {}
+
+/** The answer to a second step is wrong or already used. */
+export class InvalidAnswer extends Schema.TaggedError<InvalidAnswer>()("InvalidAnswer", fields, { httpApiStatus: 401 }) {}
+
 /** Wrong address or password. The server never says which. */
 export class InvalidCredentials extends Schema.TaggedError<InvalidCredentials>()("InvalidCredentials", fields, { httpApiStatus: 401 }) {}
 
@@ -22,6 +28,9 @@ export class OriginNotAllowed extends Schema.TaggedError<OriginNotAllowed>()("Or
 
 /** This action needs a sign-in from the last 15 minutes. */
 export class FreshSignInRequired extends Schema.TaggedError<FreshSignInRequired>()("FreshSignInRequired", fields, { httpApiStatus: 403 }) {}
+
+/** This action needs a second step from the last 15 minutes. */
+export class SecondStepRequired extends Schema.TaggedError<SecondStepRequired>()("SecondStepRequired", fields, { httpApiStatus: 403 }) {}
 
 /** The app or one of its packages refused. */
 export class NotAllowed extends Schema.TaggedError<NotAllowed>()("NotAllowed", fields, { httpApiStatus: 403 }) {}
