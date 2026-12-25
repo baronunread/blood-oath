@@ -1,0 +1,61 @@
+/// The code of the guide "Passkeys": the app of `guide.blood`, with `oath.passkeys`.
+namespace guide
+
+// #region settings
+/// `name` is the name of your app, which the browser may show.
+fn passkey_settings() -> oath.passkeys.Settings { oath.passkeys.Settings { name: "Notes" } }
+// #endregion
+
+// #region site
+/// An app on three addresses. Passkeys work on the first two, which are on `example.com`.
+fn passkey_addresses() -> oath.Config {
+    oath.Config { origin: "https://app.example.com", also: ["https://admin.example.com", "https://notes.example.org"] }
+}
+
+fn passkey_site() -> oath.passkeys.Settings { oath.passkeys.Settings { name: "Notes", site: .Some("example.com") } }
+// #endregion
+
+// #region migrate
+fn migrate_with_passkeys() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = oath.migrate()?
+    let _ = oath.passkeys.migrate()?
+    let _ = sql.migrate(tables())?
+}
+// #endregion
+
+// #region serve
+/// `main` has opened the database and migrated it, and provides what `main` in `guide.blood` does.
+fn serve_with_passkeys(config: oath.Config, settings: oath.passkeys.Settings) -> ()
+    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.passkeys.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    provide { Queue, oath.Github.None, oath.Hooks.None } {
+        // `Step` goes under `oath.Auth`, and `Passkeys` on top of it.
+        provide { oath.SecondStep.None, oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config), oath.passkeys.Passkeys.With(settings) } {
+            provide { oath.http.Routes.None, oath.passkeys.http.Routes, Pages } {
+                oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+            }
+        }
+    }
+}
+// #endregion
+
+// #region both
+/// With two-factor too. `oath.passkeys.Step` goes over `oath.twofactor.Step`: under it, it would add
+/// nothing.
+fn serve_with_passkeys_and_two_factor(config: oath.Config, settings: oath.passkeys.Settings, totp: oath.twofactor.Settings) -> ()
+    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.passkeys.SettingsError, oath.twofactor.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    provide { Queue, oath.Github.None, oath.Hooks.None } {
+        provide {
+            oath.SecondStep.None, oath.twofactor.Step(totp.clone()), oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config)
+            oath.twofactor.TwoFactor.With(totp), oath.passkeys.Passkeys.With(settings)
+        } {
+            provide { oath.http.Routes.None, oath.twofactor.http.Routes, oath.passkeys.http.Routes, Pages } {
+                oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+            }
+        }
+    }
+}
+// #endregion

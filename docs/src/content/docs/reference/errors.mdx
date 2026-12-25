@@ -30,6 +30,19 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 | `Unauthorized` (401) | Nobody is signed in | Show the sign-in form |
 | `NotAllowed` (403) | Your `oath.Hooks`, or a package, said no | You know why, so say it on your page |
 
+## From passkeys
+
+Only for apps with [passkeys](/guides/passkeys/). The first three come from the server, the others only from the client.
+
+| Error | What happened | What to do |
+|---|---|---|
+| `PasskeyRefused` (401) | The answer is wrong, used or older than 5 minutes, or the passkey was removed here. We never say which | Let them try again, or sign in another way |
+| `TooManyPasskeys` (409) | They have 25 | Let them remove one first |
+| `PasskeyNotFound` (404) | That passkey is not there | Load the list again |
+| `PasskeyCancelled` | They closed the dialog, or it took too long | Nothing |
+| `PasskeyAlreadyAdded` | This device or password manager has one already | Say so |
+| `PasskeyUnavailable` | The browser can't use passkeys here: it has none, the page is not on HTTPS or `localhost`, or its address is not on your `site`. `cause` says more | Let them sign in another way |
+
 ## From GitHub
 
 These come back to your page as `/?error=...`, because the person was away at GitHub.

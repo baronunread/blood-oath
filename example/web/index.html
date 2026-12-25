@@ -21,11 +21,11 @@
 <main id="signed-out" hidden>
   <form id="sign-in">
     <h2>Sign in</h2>
-    <label>E-mail <input name="email" type="email" autocomplete="username" required></label>
+    <label>E-mail <input name="email" type="email" autocomplete="username webauthn" required></label>
     <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
     <button>Sign in</button>
   </form>
-  <p><button id="github">Sign in with GitHub</button></p>
+  <p><button id="passkey-sign-in">Sign in with a passkey</button> <button id="github">Sign in with GitHub</button></p>
   <form id="sign-up">
     <h2>Sign up</h2>
     <label>Name <input name="name" autocomplete="name"></label>
@@ -45,6 +45,7 @@
   <label>With <select name="kind"></select></label>
   <label>Code <input name="answer" autocomplete="one-time-code" required></label>
   <button>Continue</button>
+  <button type="button" id="second-step-passkey" hidden>Use a passkey</button>
 </form>
 
 <form id="confirm" hidden>
@@ -67,6 +68,7 @@
     <label>With <select name="kind"><option value="code">Code from your app</option><option value="recovery">Recovery code</option></select></label>
     <label>Code <input name="answer" autocomplete="one-time-code" required></label>
     <button>Continue</button>
+    <button type="button" id="again-passkey" hidden>Use a passkey</button>
   </form>
   <section>
     <h2>Where you are signed in</h2>
@@ -103,6 +105,16 @@
       <label>Code <input name="answer" autocomplete="one-time-code" required></label>
       <button value="codes">New recovery codes</button>
       <button value="off">Turn off</button>
+    </form>
+  </section>
+  <section>
+    <h2>Passkeys</h2>
+    <p>Sign in with your finger, face or PIN instead of typing.</p>
+    <ul id="passkeys"></ul>
+    <form id="passkey-add">
+      <label>Name, such as the device it is on <input name="name" maxlength="100"></label>
+      <label id="passkey-password" hidden>Your password <input name="password" type="password" autocomplete="current-password"></label>
+      <button>Add a passkey</button>
     </form>
   </section>
   <section>

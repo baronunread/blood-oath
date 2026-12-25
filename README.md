@@ -14,6 +14,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - Growing waiting times after wrong passwords. A stranger can't use them to keep someone out: a browser that has signed in since the last password change, or that used a mailed reset link, has a count of its own.
 - Deleting an account, with a last letter.
 - Two-factor sign-in with an authenticator app, and recovery codes for a lost phone. [How to add it](https://oath.bloodpkgs.org/guides/two-factor/).
+- Passkeys, to sign in without a password or as the second step. [How to add them](https://oath.bloodpkgs.org/guides/passkeys/).
 - A letter to the owner when their password or a way to sign in changes.
 - Organizations, with roles and permissions of your own, and invitations. [How to add them](https://oath.bloodpkgs.org/guides/organizations/).
 - API keys for people and organizations, with permissions, an end and a request limit. [How to add them](https://oath.bloodpkgs.org/guides/api-keys/).
@@ -31,6 +32,8 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.mail.cloudflare` | The request to Cloudflare Email Sending | Network |
 | `oath.twofactor` | Two-factor: authenticator apps and recovery codes | Clock, random numbers |
 | `oath.twofactor.http` | Its routes | What the server needs |
+| `oath.passkeys` | Passkeys, checked by [blood-passkey](https://github.com/ericfode/blood-passkey) | Clock, random numbers, and files because Blood's `tls` asks for them |
+| `oath.passkeys.http` | Their routes | What the server needs |
 | `oath.orgs` | Organizations: members, roles, invitations | Clock, random numbers |
 | `oath.orgs.http` | Their routes | What the server needs |
 | `oath.keys` | API keys. Stores only their hash | Clock, random numbers |
@@ -38,7 +41,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.device` | Device login, RFC 8628 | Clock, random numbers |
 | `oath.device.http` | Its routes | What the server needs |
 | `client` | The browser client, `blood-oath` on npm | |
-| `oath.better_auth` | Moves users, second steps, organizations and API keys over from Better Auth. [How](https://oath.bloodpkgs.org/guides/better-auth/) | Clock, random numbers |
+| `oath.better_auth` | Moves users, second steps, organizations, API keys and passkeys over from Better Auth. [How](https://oath.bloodpkgs.org/guides/better-auth/) | Clock, random numbers, and files because `oath.passkeys` asks for them |
 | `example` | A whole small app | |
 | `checks` | Tests against both databases and over HTTP | |
 | `proofs` | [Models of the rules](proofs/README.md), checked in every order of events | |
@@ -130,13 +133,13 @@ blood build example -o example-app && ./example-app
 
 Open http://localhost:3000. Letters are printed in the terminal instead of sent.
 
-The app has two-factor, organizations, API keys and device login too, put together in [example/features.blood](example/features.blood). A program sends a key to `GET /api/hello` as `Authorization: Bearer example_…`, and can get one with the device login client `example-cli`. The two-factor key is read from `TWO_FACTOR_KEY` (64 hex characters). Without it, one is made and kept in `example.key`.
+The app has two-factor, passkeys, organizations, API keys and device login too, put together in [example/features.blood](example/features.blood). A program sends a key to `GET /api/hello` as `Authorization: Bearer example_…`, and can get one with the device login client `example-cli`. The two-factor key is read from `TWO_FACTOR_KEY` (64 hex characters). Without it, one is made and kept in `example.key`.
 
 For GitHub sign-in, make an OAuth app under [github.com/settings/developers](https://github.com/settings/developers) with the callback address `http://localhost:3000/api/auth/callback/github` (GitHub takes up to 10, one for each address of your app), and set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
 
 ## Set it up
 
-This is the setup of an app with passwords, GitHub and pages of its own. [example/example.blood](example/example.blood) has the rest of it, and two-factor, organizations, API keys and device login too:
+This is the setup of an app with passwords, GitHub and pages of its own. [example/example.blood](example/example.blood) has the rest of it, and two-factor, passkeys, organizations, API keys and device login too:
 
 ```blood
 provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()), oath.http.Routes.None, Pages(html, script) } {
@@ -150,7 +153,7 @@ provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.Clie
 | `Pages` | Your own pages, an `http.Exchange`. Our routes are added under `/api/auth` |
 | `config()` | `oath.Config`. Only `origin` is required: the address people use, such as `https://app.example.com`. List any others in `also` |
 | `oath.http.Routes.None` | The routes of other packages, or none. A package brings a layer that goes after this one |
-| `oath.SecondStep.None` | No [second step](client/CONTRACT.md#second-step). `oath.twofactor` brings one |
+| `oath.SecondStep.None` | No [second step](client/CONTRACT.md#second-step). `oath.twofactor` brings one, and `oath.passkeys` adds another way to pass it |
 | `oath.Hooks.None` | Your say in what happens to accounts, or none. Write an `oath.Hooks` to refuse sign-ups, to make and remove your own rows with the user, and to hear of sign-ins |
 | `github()` | `oath.github.Config`. To leave GitHub out, provide `oath.Github.None` and drop the HTTP client |
 | `options` | `oath.http.Options`. **Set `client_header`** to the header in which your proxy writes the client's address, such as `CF-Connecting-IP` |

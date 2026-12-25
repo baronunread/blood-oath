@@ -1,8 +1,9 @@
 import { Auth, Browser, type Kind, SignIn, type State } from "blood-oath"
-import { Effect, Layer, ManagedRuntime, Option, Redacted, Stream } from "effect"
-import { type Failure, type Fields, layer, type Services, setUp } from "./features"
+import { Passkeys } from "blood-oath/passkeys"
+import { type Duration, Effect, Fiber, Layer, ManagedRuntime, Option, Redacted, Stream } from "effect"
+import { asPasskey, type Failure, type Fields, layer, type Services, setUp } from "./features"
 
-const runtime = ManagedRuntime.make(Layer.mergeAll(Auth.layer(), Browser.layer, layer))
+const runtime = ManagedRuntime.make(Layer.mergeAll(Browser.layer, layer.pipe(Layer.provideMerge(Auth.layer()))))
 const at = <E extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as E
 const say = (text: string) => { at("said").textContent = text }
 
@@ -29,18 +30,29 @@ const explain = (error: Failure) => {
     case "InvitationNotFound": return "This invitation is not for you, or is used or expired."
     case "KeyNotFound": return "There is no such key, or you may not touch it."
     case "UnknownCode": return "That code is wrong, expired or decided already."
+    case "PasskeyCancelled": return "No passkey was used. Try again."
+    case "PasskeyUnavailable": return "Passkeys are not available here."
+    case "PasskeyAlreadyAdded": return "This device already has a passkey for you."
+    case "PasskeyRefused": return "This passkey can't be used here."
+    case "PasskeyNotFound": return "There is no such passkey."
+    case "TooManyPasskeys": return "You have 25 passkeys. Remove one first."
     default: return `That didn't work (${error._tag}).`
   }
 }
 
-const run = (effect: Effect.Effect<string, Failure, Services>) =>
-  runtime.runPromise(Effect.match(effect, {
+const told = (effect: Effect.Effect<string, Failure, Services>) =>
+  Effect.match(effect, {
     onSuccess: say,
     onFailure: (error) => {
       if (error._tag === "SecondStepRequired") features.askAgain()
       say(explain(error))
     },
-  }))
+  })
+const run = (effect: Effect.Effect<string, Failure, Services>) => runtime.runPromise(told(effect))
+const fork = (effect: Effect.Effect<string, Failure, Services>) => {
+  const fiber = runtime.runFork(told(effect))
+  return (after: Duration.Input) => { runtime.runFork(Effect.sleep(after).pipe(Effect.andThen(Fiber.interrupt(fiber)))) }
+}
 
 const onSubmit = (id: string, act: (fields: Fields) => Effect.Effect<string, Failure, Services>) =>
   at<HTMLFormElement>(id).addEventListener("submit", (event) => {
@@ -51,13 +63,14 @@ const onSubmit = (id: string, act: (fields: Fields) => Effect.Effect<string, Fai
     const button = (event.submitter as HTMLButtonElement | null)?.value ?? ""
     run(act({ text, secret: (name) => Redacted.make(text(name)), button }).pipe(Effect.tap(() => Effect.sync(() => form.reset()))))
   })
-const features = setUp({ at, run, onSubmit })
+const features = setUp({ at, run, fork, onSubmit })
 
 // The open second step of a sign-in, and where to go after it.
 let step: { readonly redirectTo: string | null } | undefined
 const labels = [["code", "Code from your app"], ["recovery", "Recovery code"]] as const
 const ask = (kinds: ReadonlyArray<string>, redirectTo: string | null) => {
-  // A passkey needs more than a text field, so this page leaves it out.
+  // A passkey is no text to type, so it has a button of its own.
+  at("second-step-passkey").hidden = !kinds.includes("passkey")
   const options = labels.filter(([kind]) => kinds.includes(kind)).map(([kind, label]) => new window.Option(label, kind))
   if (options.length === 0) return "This page can't do your second step."
   at("second-step").querySelector("select")!.replaceChildren(...options)
@@ -74,8 +87,9 @@ onSubmit("sign-in", ({ text, secret }) =>
   Auth.use((auth) => auth.signIn.email({ email: text("email"), password: secret("password") })).pipe(
     Effect.map(SignIn.$match({ SignedIn: () => "Signed in.", SecondStep: ({ kinds }) => ask(kinds, null) })),
   ))
-onSubmit("second-step", ({ text, secret }) =>
-  Auth.use((auth) => auth.secondStep.finish({ kind: text("kind") as Kind, answer: secret("answer") })).pipe(
+/** Goes on after an answer to the open step, however it was given. */
+const answered = <A>(answer: Effect.Effect<A, Failure, Services>) =>
+  answer.pipe(
     Effect.tap(() =>
       Effect.sync(() => {
         const to = step?.redirectTo
@@ -86,7 +100,11 @@ onSubmit("second-step", ({ text, secret }) =>
     // The step is over, so the only way on is to sign in again.
     Effect.tapError((error) => Effect.sync(() => { if (error._tag === "InvalidState") closeStep() })),
     Effect.as("Signed in."),
-  ))
+  )
+onSubmit("second-step", ({ text, secret }) =>
+  answered(Auth.use((auth) => auth.secondStep.finish({ kind: text("kind") as Kind, answer: secret("answer") }))))
+at("second-step-passkey").addEventListener("click", () =>
+  run(answered(asPasskey(Passkeys.use((passkeys) => passkeys.finishSecondStep)))))
 onSubmit("sign-up", ({ text, secret }) =>
   Auth.use((auth) => auth.signUp.email({ email: text("email"), password: secret("password"), ...(text("name") && { name: text("name") }) }))
     .pipe(Effect.as("Check your e-mail for a link.")))
@@ -155,6 +173,7 @@ const render = (state: State) => {
   at("second-step").hidden = page !== "" || step === undefined
   at("signed-out").hidden = page !== "" || step !== undefined || state._tag !== "SignedOut"
   at("signed-in").hidden = page !== "" || step !== undefined || state._tag !== "SignedIn"
+  features.offer(!at("signed-out").hidden, state._tag === "SignedIn")
   if (state._tag === "Unknown") say("Can't reach the server.")
   if (state._tag === "SignedOut" && at("said").textContent === "Loading") say("Not signed in.")
   if (state._tag !== "SignedIn") return

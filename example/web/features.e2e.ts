@@ -4,18 +4,18 @@
 import type { Browser, Page } from "playwright-core"
 import { createHmac, randomBytes } from "node:crypto"
 
-const home = "http://localhost:3000"
-const password = "correct horse"
+export const home = "http://localhost:3000"
+export const password = "correct horse"
 const wrongAnswer = "That code is wrong or already used."
 
-const check = (what: string, ok: boolean) => {
+export const check = (what: string, ok: boolean) => {
   if (!ok) throw new Error(`failed: ${what}`)
   console.log(`ok  ${what}`)
 }
 /** Every letter to this address with this subject, the newest last. */
-const letters = async (to: string, subject: string) =>
+export const letters = async (to: string, subject: string) =>
   (await Bun.file(process.env.LOG!).text()).split("--- to ").filter((part) => part.startsWith(`${to}: ${subject}`))
-const letter = async (to: string, subject: string) => {
+export const letter = async (to: string, subject: string) => {
   for (let i = 0; i < 50; i++) {
     const found = (await letters(to, subject)).at(-1)
     if (found) return found
@@ -23,10 +23,10 @@ const letter = async (to: string, subject: string) => {
   }
   throw new Error(`no letter: ${subject}`)
 }
-const link = async (to: string, subject: string) => (await letter(to, subject)).match(/http\S+#\S+/)![0]
+export const link = async (to: string, subject: string) => (await letter(to, subject)).match(/http\S+#\S+/)![0]
 
 /** Does it, and waits for the page to say `text` about it. */
-const does = async (page: Page, action: () => Promise<unknown>, text: string) => {
+export const does = async (page: Page, action: () => Promise<unknown>, text: string) => {
   await page.evaluate(() => { document.getElementById("said")!.textContent = "" })
   await action()
   await page.waitForFunction((text) => document.getElementById("said")?.textContent === text, text, { timeout: 10_000 })
@@ -40,22 +40,22 @@ const fill = async (page: Page, form: string, fields: Record<string, string>) =>
     else await field.fill(value)
   }
 }
-const submit = (page: Page, form: string, fields: Record<string, string>, button = "button") => async () => {
+export const submit = (page: Page, form: string, fields: Record<string, string>, button = "button") => async () => {
   await fill(page, form, fields)
   await page.click(`#${form} ${button}`)
 }
 const textOf = async (page: Page, selector: string) => (await page.textContent(selector)) ?? ""
-const has = (page: Page, selector: string, text: string) => page.locator(selector, { hasText: text }).waitFor()
+export const has = (page: Page, selector: string, text: string) => page.locator(selector, { hasText: text }).waitFor()
 const gone = (page: Page, selector: string) => page.waitForFunction((selector) => !document.querySelector(selector), selector)
 
 /** RFC 6238 as `oath.twofactor` has it: HMAC-SHA-1, 30 seconds, six digits. */
-const totp = (secret: Buffer, step: number) => {
+export const totp = (secret: Buffer, step: number) => {
   const message = Buffer.alloc(8)
   message.writeBigUInt64BE(BigInt(step))
   const mac = createHmac("sha1", secret).update(message).digest()
   return String((mac.readUInt32BE(mac[19]! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0")
 }
-const fromBase32 = (text: string) => {
+export const fromBase32 = (text: string) => {
   const bits = [...text].map((letter) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(letter).toString(2).padStart(5, "0")).join("")
   return Buffer.from(bits.match(/.{8}/g)!.map((byte) => parseInt(byte, 2)))
 }

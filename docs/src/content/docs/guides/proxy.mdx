@@ -48,6 +48,6 @@ let config = oath.Config { origin: "https://app.example.com", also: ["https://ww
 
 - A request may come from any of them.
 - The links in letters and the return from GitHub go back to the one the person used. It is read from the `Origin` header, never from `Host`, and an address that isn't listed is never linked to.
-- Each address has its own cookies, so people sign in on each separately. Passkeys will need the addresses to share a domain.
+- Each address has its own cookies, so people sign in on each separately. A [passkey](/guides/passkeys/) works on all of them only if they share a domain.
 - All of them are `https://`, or all are `http://localhost`. The cookies have one name for all, and the `__Host-` name that keeps other hosts out needs HTTPS. A mix doesn't start.
 - With GitHub, add a callback address for each at [github.com/settings/developers](https://github.com/settings/developers). It takes up to 10.

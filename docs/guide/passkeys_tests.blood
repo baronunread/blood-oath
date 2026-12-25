@@ -1,0 +1,129 @@
+namespace guide
+
+@derive(std.Json)
+struct PasskeySent { answer: str }
+@derive(std.Json)
+struct PasskeyStepSent { kind: str, answer: str }
+
+fn passkey_answer(answer: str) -> str { std.json.encode(PasskeySent { answer: answer.clone() }) }
+
+/// An account that has signed up and followed the link. Answers its session cookie.
+fn passkey_account() -> str needs { http.Exchange, sql.Db, std.test.Asserts } fails { sql.Error } {
+    assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
+    let letter = sql"SELECT body FROM letters".scalar<str>()?
+    let at = (letter.find("#token=") ?? 0) + 7
+    let token = letter[at..at + oath.token.CHARS].clone()
+    let made = ask(http.TestReq.post("/api/auth/sign-up/confirm").body_text("{\"token\":\"$token\",\"password\":\"correct horse\"}"), "")
+    assert made.status == 200
+    cookie_named(made, "__Host-blood_oath_session")
+}
+
+fn passkey_added(mut device: checks.Device, session: str, how: checks.Shape) -> () needs { http.Exchange, std.test.Asserts } {
+    let options = ask(http.TestReq.post("/api/auth/passkeys/add/start").body_text("{\"password\":\"correct horse\"}"), session)
+    assert options.status == 200
+    let made = checks.passkey_registration(mut device, text(options), how)
+    assert ask(http.TestReq.post("/api/auth/passkeys/add/finish").body_text(passkey_answer(made)), session).status == 200
+}
+
+/// Signs in with the passkey alone, from the page at `origin`.
+fn passkey_sign_in(device: checks.Device, how: checks.Shape) -> http.TestRes needs { http.Exchange, std.test.Asserts } {
+    let options = ask(http.TestReq.post("/api/auth/sign-in/passkey/start").body_text("{}"), "", how.origin.clone())
+    assert options.status == 200
+    let answer = checks.passkey_assertion(device, text(options), how)
+    ask(http.TestReq.post("/api/auth/sign-in/passkey").body_text(passkey_answer(answer)), "", how.origin.clone())
+}
+
+fn here() -> checks.Shape { checks.Shape { site: "app.example.com", origin: HOME } }
+
+test "passkeys: added, the whole sign-in, and still there after a password reset" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        migrate_with_passkeys()?
+        std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
+        let config = oath.Config { origin: HOME }
+        passkey_settings().check(config)?
+        let settings = passkey_settings()
+        provide { Queue, oath.Github.None, oath.Hooks.None } {
+            provide { oath.SecondStep.None, oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config), oath.passkeys.Passkeys.With(settings) } {
+                provide { Pages, oath.http.Routes.None, oath.passkeys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                    let session = passkey_account()?
+                    let device = checks.passkey_device(1)
+                    passkey_added(mut device, session, here())
+                    assert sql"SELECT count(*) FROM letters WHERE subject = 'A new way to sign in was added'".scalar<i64>()? == 1
+
+                    let in_ = passkey_sign_in(device, here())
+                    assert in_.status == 200
+                    assert !text(in_).contains("\"secondStepAt\":null")
+
+                    // Without two-factor a passkey turns no second step on.
+                    let password = ask(http.TestReq.post("/api/auth/sign-in/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "")
+                    assert password.status == 200
+
+                    assert ask(http.TestReq.post("/api/auth/password/forgot").body_text("{\"email\":\"ada@example.com\"}"), "").status == 204
+                    let letter = sql"SELECT body FROM letters WHERE body LIKE '%/reset#token=%'".scalar<str>()?
+                    let at = (letter.find("#token=") ?? 0) + 7
+                    let token = letter[at..at + oath.token.CHARS].clone()
+                    assert ask(http.TestReq.post("/api/auth/password/reset").body_text("{\"token\":\"$token\",\"password\":\"a new password\"}"), "").status == 204
+                    assert ask(http.TestReq.get("/api/auth/passkeys"), session).status == 401
+                    assert passkey_sign_in(device, here()).status == 200
+                } }
+            }
+        }
+    }
+}
+
+test "passkeys: with two-factor on, one is a second step, and alone needs none" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        migrate_with_passkeys()?
+        let _ = oath.twofactor.migrate()?
+        std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
+        let config = oath.Config { origin: HOME }
+        let settings = passkey_settings()
+        let totp = oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "test", secret: std.Redacted.new(std.sys.Random.bytes(32)?) } }
+        provide { Queue, oath.Github.None, oath.Hooks.None } {
+            provide {
+                oath.SecondStep.None, oath.twofactor.Step(totp.clone()), oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config)
+                oath.twofactor.TwoFactor.With(totp), oath.passkeys.Passkeys.With(settings)
+            } {
+                provide { Pages, oath.http.Routes.None, oath.twofactor.http.Routes, oath.passkeys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                    let session = passkey_account()?
+                    let device = checks.passkey_device(1)
+                    passkey_added(mut device, session, here())
+                    let started = ask(http.TestReq.post("/api/auth/two-factor/start").body_text("{\"password\":\"correct horse\"}"), session)
+                    let code = shown_by_the_app(json_field(started, "secret"))
+                    assert ask(http.TestReq.post("/api/auth/two-factor/turn-on").body_text("{\"code\":\"$code\"}"), session).status == 200
+
+                    let first = ask(http.TestReq.post("/api/auth/sign-in/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "")
+                    assert first.status == 202 && text(first).contains("\"passkey\"")
+                    let step = cookie_named(first, "__Host-blood_oath_step")
+                    let options = ask(http.TestReq.post("/api/auth/passkeys/second-step").body_text("{}"), step)
+                    let answer = checks.passkey_assertion(device, text(options), here())
+                    let body = std.json.encode(PasskeyStepSent { kind: "passkey", answer: answer.clone() })
+                    assert ask(http.TestReq.post("/api/auth/second-step").body_text(body), step).status == 200
+
+                    assert passkey_sign_in(device, here()).status == 200
+                } }
+            }
+        }
+    }
+}
+
+test "passkeys: the addresses that are on the site, and no other" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        migrate_with_passkeys()?
+        std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
+        let config = passkey_addresses()
+        passkey_site().check(config)?
+        let settings = passkey_site()
+        provide { Queue, oath.Github.None, oath.Hooks.None } {
+            provide { oath.SecondStep.None, oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config), oath.passkeys.Passkeys.With(settings) } {
+                provide { Pages, oath.http.Routes.None, oath.passkeys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                    let session = passkey_account()?
+                    let device = checks.passkey_device(1)
+                    passkey_added(mut device, session, checks.Shape { site: "example.com", origin: HOME })
+                    assert passkey_sign_in(device, checks.Shape { site: "example.com", origin: "https://admin.example.com" }).status == 200
+                    assert passkey_sign_in(device, checks.Shape { site: "example.com", origin: "https://notes.example.org" }).status == 401
+                } }
+            }
+        }
+    }
+}

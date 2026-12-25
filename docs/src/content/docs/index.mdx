@@ -21,6 +21,7 @@ New here? [Get started](/start/) goes from an empty folder to a signed-in user.
 - Show people where they are signed in, and let them end one session or all the others.
 - Sign in with GitHub, and add or remove GitHub on an account.
 - Ask for a code from an authenticator app, with [two-factor sign-in](/guides/two-factor/).
+- Sign in with a [passkey](/guides/passkeys/) instead of a password, or use one as the second step.
 - Make people wait longer after each wrong password, without letting a stranger lock someone out.
 - Delete an account.
 - Write to the owner when their password or a way to sign in changes.
@@ -31,7 +32,7 @@ New here? [Get started](/start/) goes from an empty folder to a signed-in user.
 - Work with SQLite and PostgreSQL, next to your own tables.
 - [Move from Better Auth](/guides/better-auth/), with everyone's password.
 
-There is no e-mail change and there are no passkeys yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
+There is no e-mail change yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
 
 ## What it is made of
 
@@ -41,6 +42,7 @@ There is no e-mail change and there are no passkeys yet. [What is planned](https
 | `oath.http` | Routes, cookies and cross-site checks for Blood's HTTP server | Your server |
 | `oath.github` | The three requests to GitHub. Leave it out if you don't need it | Your server |
 | `oath.twofactor`, `oath.twofactor.http` | [Two-factor sign-in](/guides/two-factor/) | Your server |
+| `oath.passkeys`, `oath.passkeys.http` | [Passkeys](/guides/passkeys/) | Your server |
 | `oath.orgs`, `oath.orgs.http` | [Organizations](/guides/organizations/). Leave them out if you don't need them | Your server |
 | `oath.keys`, `oath.keys.http` | [API keys](/guides/api-keys/) | Your server |
 | `oath.device`, `oath.device.http` | [Device login](/guides/device-login/) | Your server |

@@ -83,6 +83,7 @@ const offered = app.runFork(Passkeys.use((passkeys) => passkeys.signInFromAutofi
 app.runFork(Fiber.interrupt(offered))
 ```
 
+- `Auth` says `SignedIn` just before this answers. Interrupt it right then and you lose its answer, so give it a moment.
 - It waits for as long as the person does, and asks the server for new options every 4 minutes.
 - In a browser without it, it never answers and never fails.
 - A passkey dialog, such as the one of `signIn`, ends it with `PasskeyCancelled`. Run it again if the person closes the dialog.

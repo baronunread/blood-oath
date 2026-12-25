@@ -17,6 +17,7 @@ Most sign-in bugs are about two things happening at once. These rules of ours ar
 | The code of a second step is used up in the transaction that opens the session | One code opens two sessions |
 | An open second step carries the version read with the password hash | An old password still opens the account after a change |
 | Two-factor is found off and turned on in one step, for the secret the code was checked against | Someone is shown recovery codes that don't work |
+| A passkey's challenge is deleted, and only while it is fresh, before the answer is checked | One answer opens two sessions |
 | A device gets an approval only if its own delete removed the request | One approval signs in two devices |
 | Lock the organization before counting its owners | Two owners leave at once, and nobody owns it |
 

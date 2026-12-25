@@ -121,6 +121,9 @@ export class Passkeys extends Context.Service<Passkeys, {
    * Offers passkeys in the autofill of a field with `autocomplete="username webauthn"`, and signs in with the
    * one the person picks. Run it when the page opens and interrupt it when the page goes away.
    *
+   * `Auth.changes` says `SignedIn` just before this answers. Interrupt it right then and its answer is lost,
+   * so give it a moment.
+   *
    * In a browser that can't do this it never answers and never fails. A passkey dialog, such as the one of
    * `signIn`, ends it with `PasskeyCancelled`: run it again if the person closes that one.
    */

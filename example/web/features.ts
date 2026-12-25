@@ -1,14 +1,16 @@
-// Two-factor, organizations, API keys and device login, on the same page as the rest.
+// Two-factor, passkeys, organizations, API keys and device login, on the same page as the rest.
 // Text from the server only ever goes into `textContent`.
 import { Auth, type Browser, type Kind, type State } from "blood-oath"
 import { DeviceLogin } from "blood-oath/device"
 import { ApiKeys, type Key } from "blood-oath/keys"
 import { Orgs } from "blood-oath/orgs"
+import { Passkeys } from "blood-oath/passkeys"
 import { TwoFactor } from "blood-oath/two-factor"
-import { DateTime, Effect, Layer, Redacted } from "effect"
+import { DateTime, type Duration, Effect, Layer, Redacted } from "effect"
 
-export const layer = Layer.mergeAll(TwoFactor.layer(), Orgs.layer(), ApiKeys.layer(), DeviceLogin.layer())
-export type Services = Auth | Browser | TwoFactor | Orgs | ApiKeys | DeviceLogin
+/** `Passkeys` signs in, so it takes the `Auth` that the page follows. */
+export const layer = Layer.mergeAll(TwoFactor.layer(), Passkeys.layer(), Orgs.layer(), ApiKeys.layer(), DeviceLogin.layer())
+export type Services = Auth | Browser | TwoFactor | Passkeys | Orgs | ApiKeys | DeviceLogin
 
 export type Failure = { readonly _tag: string; readonly retryAfterSeconds?: number }
 export type Fields = {
@@ -22,6 +24,8 @@ export type Page = {
   readonly at: <E extends HTMLElement = HTMLElement>(id: string) => E
   /** Runs it and says how it went. */
   readonly run: (effect: Effect.Effect<string, Failure, Services>) => Promise<void>
+  /** The same for what may wait for as long as the page is open. What it answers ends it, after that long. */
+  readonly fork: (effect: Effect.Effect<string, Failure, Services>) => (after: Duration.Input) => void
   readonly onSubmit: (id: string, act: (fields: Fields) => Effect.Effect<string, Failure, Services>) => void
 }
 
@@ -36,7 +40,11 @@ const element = <K extends keyof HTMLElementTagNameMap>(tag: K, text = "") => {
   return made
 }
 
-export const setUp = ({ at, run, onSubmit }: Page) => {
+/** The core calls a refused passkey a wrong answer, as it does a wrong code. */
+export const asPasskey = <A, E extends Failure, R>(answer: Effect.Effect<A, E, R>) =>
+  Effect.mapError(answer, (error): Failure => error._tag === "InvalidAnswer" ? { _tag: "PasskeyRefused" } : error)
+
+export const setUp = ({ at, run, fork, onSubmit }: Page) => {
   const list = (id: string, items: ReadonlyArray<HTMLLIElement>) => at(id).replaceChildren(...items)
   const row = (text: string, ...rest: ReadonlyArray<HTMLElement>) => {
     const item = element("li", `${text} `)
@@ -86,6 +94,38 @@ export const setUp = ({ at, run, onSubmit }: Page) => {
     at("two-factor-start").hidden = onSince !== null
     at("two-factor-manage").hidden = onSince === null
   })
+
+  const passkeysPart = part(
+    Effect.gen(function*() {
+      const passkeys = yield* Passkeys
+      const auth = yield* Auth
+      const mine = yield* passkeys.list
+      const accounts = yield* auth.accounts.list
+      return { mine, hasPassword: accounts.some((account) => account.provider === "password") }
+    }),
+    ({ mine, hasPassword }) => {
+      // Somebody who only uses GitHub has no password to give.
+      at("passkey-password").hidden = !hasPassword
+      at("again-passkey").hidden = mine.length === 0
+      list("passkeys", mine.map(({ id, name, createdAt, lastUsedAt, synced }) => {
+        const called = element("input")
+        called.value = name
+        called.maxLength = 100
+        called.setAttribute("aria-label", `New name of ${name}`)
+        const used = lastUsedAt === null ? "never used" : `last used ${DateTime.formatIso(lastUsedAt)}`
+        return row(
+          `${name} (added ${DateTime.formatIso(createdAt)}, ${used}${synced ? ", synced" : ""})`,
+          called,
+          button("Rename", () =>
+            Passkeys.use((passkeys) => passkeys.rename({ id, name: called.value })).pipe(
+              Effect.tap(() => passkeysPart.refresh), Effect.as("Passkey renamed."))),
+          button("Remove", () =>
+            Passkeys.use((passkeys) => passkeys.remove({ id })).pipe(
+              Effect.tap(() => passkeysPart.refresh), Effect.as("Passkey removed."))),
+        )
+      }))
+    },
+  )
 
   const accept = (invitation: string, name: string) =>
     Orgs.use((orgs) => orgs.invitations.accept({ invitation })).pipe(
@@ -174,7 +214,8 @@ export const setUp = ({ at, run, onSubmit }: Page) => {
 
   // Which keys to list depends on the active organization.
   const organizationsAndKeys = Effect.suspend(() => organizationsPart.refresh.pipe(Effect.andThen(keysPart.refresh)))
-  const everything = Effect.suspend(() => twoFactorPart.refresh.pipe(Effect.andThen(organizationsAndKeys)))
+  const everything = Effect.suspend(() =>
+    twoFactorPart.refresh.pipe(Effect.andThen(passkeysPart.refresh), Effect.andThen(organizationsAndKeys)))
 
   const showCodes = (codes: ReadonlyArray<Redacted.Redacted<string>>) => {
     list("recovery-codes", codes.map((code) => element("li", Redacted.value(code))))
@@ -227,6 +268,49 @@ export const setUp = ({ at, run, onSubmit }: Page) => {
       Effect.tap(() => Effect.sync(() => { at("again").hidden = true })),
       Effect.as("Done. Now try again."),
     ))
+
+  onSubmit("passkey-add", ({ text, secret }) =>
+    Passkeys.use((passkeys) => passkeys.add({ name: text("name"), ...(text("password") && { password: secret("password") }) })).pipe(
+      Effect.tap(() => passkeysPart.refresh), Effect.as("Passkey added.")))
+  at("again-passkey").addEventListener("click", () =>
+    run(asPasskey(Passkeys.use((passkeys) => passkeys.secondStepAgain)).pipe(
+      Effect.tap(() => Effect.sync(() => { at("again").hidden = true })),
+      Effect.as("Done. Now try again."),
+    )))
+
+  // The offer of passkeys in the autofill of the e-mail field. It waits as long as the sign-in form
+  // is shown.
+  let formShown = false
+  let endOffer: ((after: Duration.Input) => void) | undefined
+  const end = (after: Duration.Input) => {
+    endOffer?.(after)
+    endOffer = undefined
+  }
+  const offer = (shown: boolean, signedIn: boolean) => {
+    formShown = shown
+    // The offer may be what signed in. It gets a moment to say so.
+    if (!shown) end(signedIn ? "2 seconds" : 0)
+    else endOffer ??= fork(fromAutofill)
+  }
+  /** After an offer or a dialog ended without a sign-in, so that the field offers passkeys again. */
+  const offerAgain = () => {
+    // It may be the offer itself that asks for this, and it has yet to say why.
+    end("2 seconds")
+    offer(formShown, false)
+  }
+  const fromAutofill = Passkeys.use((passkeys) => passkeys.signInFromAutofill).pipe(
+    Effect.as("Signed in."),
+    // Nobody asked for the offer. A browser that ends it, or can't make it, is no news.
+    Effect.catchTag(["PasskeyCancelled", "PasskeyUnavailable"], () => Effect.never),
+    // The person picked one and the server refused it. That used the options up.
+    Effect.tapError((error) => Effect.sync(() => { if (error._tag === "PasskeyRefused") offerAgain() })),
+  )
+  // The dialog ends the offer in the field.
+  at("passkey-sign-in").addEventListener("click", () =>
+    run(Passkeys.use((passkeys) => passkeys.signIn).pipe(
+      Effect.as("Signed in."),
+      Effect.tapError(() => Effect.sync(offerAgain)),
+    )))
 
   onSubmit("organization-create", ({ text }) =>
     Orgs.use((orgs) => orgs.create({ name: text("name"), slug: text("slug") })).pipe(
@@ -283,14 +367,16 @@ export const setUp = ({ at, run, onSubmit }: Page) => {
 
   /** Everything here is one person's, and some of it is secret. */
   const clear = () => {
-    for (const one of [twoFactorPart, organizationsPart, keysPart]) one.forget()
+    for (const one of [twoFactorPart, passkeysPart, organizationsPart, keysPart]) one.forget()
     active = undefined
     showSecret("", "")
     showCodes([])
     showKey("")
     hideAsking()
     at("again").hidden = true
-    for (const id of ["organizations", "members", "received", "my-keys", "organization-keys", "invitation"]) at(id).replaceChildren()
+    at("again-passkey").hidden = true
+    at("passkey-password").hidden = true
+    for (const id of ["passkeys", "organizations", "members", "received", "my-keys", "organization-keys", "invitation"]) at(id).replaceChildren()
     at("active").hidden = true
     at("invitation").hidden = true
     at("two-factor-status").textContent = ""
@@ -313,5 +399,7 @@ export const setUp = ({ at, run, onSubmit }: Page) => {
       if (changed && now !== undefined) start(everything)
     },
     askAgain: () => { at("again").hidden = false },
+    /** Call it with whether the sign-in form is on the page, and whether somebody is signed in. */
+    offer,
   }
 }

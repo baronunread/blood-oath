@@ -10,6 +10,8 @@ Package {
         Dep { name: "oath.github", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
         Dep { name: "oath.twofactor.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath.passkeys", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "oath.passkeys.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
         Dep { name: "oath.orgs.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "oath.keys", caps: [.Clock, .Random] }

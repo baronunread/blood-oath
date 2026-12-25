@@ -1,4 +1,4 @@
-/// Two-factor, organizations, API keys and device login, put together as the guides have it.
+/// Two-factor, passkeys, organizations, API keys and device login, put together as the guides have it.
 /// `example.blood` serves them.
 namespace example
 
@@ -32,6 +32,10 @@ fn two_factor_settings(given: Option<str>, file: str) -> oath.twofactor.Settings
     }
 }
 
+/// The name the browser shows when it asks for a passkey. Passkeys belong to the host of the app's
+/// address, here `localhost`.
+fn passkey_settings() -> oath.passkeys.Settings { oath.passkeys.Settings { name: "Blood Oath example" } }
+
 /// The package's roles, with who may see and change an organization's keys, and what those keys may
 /// open.
 fn org_settings() -> oath.orgs.Settings {
@@ -52,6 +56,7 @@ fn device_settings() -> oath.device.Settings {
 
 fn migrate_features() -> () needs { sql.Db } fails { sql.Error } {
     let _ = oath.twofactor.migrate()?
+    let _ = oath.passkeys.migrate()?
     let _ = oath.orgs.migrate()?
     let _ = oath.keys.migrate()?
     let _ = oath.device.migrate()?

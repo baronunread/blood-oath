@@ -1,0 +1,183 @@
+---
+title: Passkeys
+description: Sign in with a finger, a face or a PIN instead of a password, and use the same as a second step.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import source from "../../../../guide/passkeys.blood?raw"
+
+export const part = (name) =>
+  source.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+`oath.passkeys` lets people sign in with a passkey: they unlock their phone or computer, and type nothing. `oath.passkeys.http` adds the routes. A passkey is an extra way in, next to a password or GitHub, so losing every passkey locks nobody out.
+
+Browsers offer passkeys only on **HTTPS**, or on `http://localhost` while you build.
+
+[`blood-passkey`](https://github.com/ericfode/blood-passkey), which checks what the browser answers, is a young library by another person. It has had no outside audit, and neither has the cryptography in Blood under it.
+
+## Add it to your app
+
+<Steps>
+
+1. Add the two packages to `deps` in `package.blood`, and allow `blood-passkey` to read files, which Blood's cryptography asks for. Then run `blood pkg lock`.
+
+   ```blood
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   ```
+
+   This line goes in `grants`:
+
+   ```blood
+   Grant { via: ["oath.passkeys", "passkey"], caps: [.Fs] }
+   ```
+
+2. Say what your app is called.
+
+   <Code code={part("settings")} lang="blood" />
+
+3. Make the two tables, where `main` in [Protect a page](/guides/protect/) migrates:
+
+   <Code code={part("migrate")} lang="blood" />
+
+4. Serve with both layers and the routes. This takes the place of the inner `provide` in `main`. The order matters: `oath.passkeys.Step` goes under `oath.Auth.With`, which asks it at sign-in, and `oath.passkeys.Passkeys.With` goes on top. If you use GitHub, keep your GitHub layers where `oath.Github.None` is.
+
+   <Code code={part("serve")} lang="blood" />
+
+   In `main`, call `serve_with_passkeys(config, passkey_settings())?`, and add `oath.passkeys.SettingsError` to what it fails with. A `site` that doesn't fit your address stops the server at the start.
+
+</Steps>
+
+### With two-factor
+
+If you have [two-factor sign-in](/guides/two-factor/), `oath.passkeys.Step` goes **on top of** `oath.twofactor.Step`. Under it, it adds nothing, and nobody can use a passkey as their second step. Keep `oath.twofactor.migrate()` with the other migrations.
+
+<Code code={part("both")} lang="blood" />
+
+## The site
+
+A passkey belongs to a domain, its site. Without `site` in the settings, that is the host of `Config.origin`. **Choose it before people add passkeys:** passkeys made for another domain stop working.
+
+With [several addresses](/reference/options/#oathconfig), passkeys work on `origin` and on each of `also` that is the site or under it, and on no other. `origin` has to be one of them.
+
+<Code code={part("site")} lang="blood" />
+
+Here one passkey works on `app.example.com` and `admin.example.com`. On `notes.example.org` people sign in another way. Each address still has its own session.
+
+## On your page
+
+It needs a client newer than 0.0.1, which is not on npm yet. `Passkeys.layer()` signs people in, so give it the `Auth` your page follows:
+
+```ts
+import { Auth, Browser } from "blood-oath"
+import { Passkeys } from "blood-oath/passkeys"
+import { Effect, Fiber, Layer, ManagedRuntime, Redacted } from "effect"
+
+const runtime = ManagedRuntime.make(
+  Layer.mergeAll(Browser.layer, Passkeys.layer().pipe(Layer.provideMerge(Auth.layer()))),
+)
+```
+
+### Sign in
+
+For a button next to your password form:
+
+```ts
+const signIn = Passkeys.use((passkeys) => passkeys.signIn)
+```
+
+No second step is asked for after it.
+
+The browser can also offer passkeys while somebody fills in their e-mail address. Mark the field:
+
+```html
+<input name="email" type="email" autocomplete="username webauthn">
+```
+
+Start the offer when the form shows, and end it when the form goes away:
+
+```ts
+const offer = runtime.runFork(Passkeys.use((passkeys) => passkeys.signInFromAutofill))
+// The form went away, and nobody signed in with a passkey.
+runtime.runFork(Fiber.interrupt(offer))
+```
+
+- **Don't end it the moment somebody is signed in.** It may be what signed them in, and you would lose its result. Give it a moment.
+- It never answers in a browser that can't do this.
+- `signIn` ends the offer. If the person closes that dialog, start the offer again.
+- It also ends when the server refuses the passkey somebody picked. Say so, and start it again.
+
+[The example](https://github.com/baronunread/blood-oath/blob/main/example/web/features.ts) does all of this.
+
+### Add one
+
+This is a page of yours, for somebody who is signed in:
+
+```ts
+const add = (name: string, password: string) =>
+  Passkeys.use((passkeys) => passkeys.add({ name, password: Redacted.make(password) }))
+```
+
+Leave `password` out for somebody who has none, such as one who only uses GitHub. `auth.accounts.list` says who has one.
+
+- Adding needs a sign-in from the last 15 minutes, and a [second step](/guides/pages/#second-step) as recent from whoever has one. It fails with `FreshSignInRequired` or `SecondStepRequired`.
+- It also needs the password from whoever has one. A passkey stays when the password is reset, so a stolen cookie must not be enough to add one.
+- A wrong password is `InvalidCredentials`. A dialog that was closed is `PasskeyCancelled`. A device that has one already is `PasskeyAlreadyAdded`.
+
+### List, rename, remove
+
+```ts
+// Each has id, name, createdAt, lastUsedAt and synced. Oldest first.
+const list = Passkeys.use((passkeys) => passkeys.list)
+
+const rename = (id: string, name: string) => Passkeys.use((passkeys) => passkeys.rename({ id, name }))
+
+const remove = (id: string) => Passkeys.use((passkeys) => passkeys.remove({ id }))
+```
+
+A name is what the person typed, so show it with `textContent`, never as HTML. `synced` means the passkey is backed up, so it is on their other devices too.
+
+Removing needs the recent sign-in and second step, not the password. Sessions that the passkey opened stay open: end them as in [Make a settings page](/guides/account/#where-you-are-signed-in). The passkey stays on the person's device until they delete it there, but it signs nobody in.
+
+### As a second step
+
+When `kinds` has `passkey`, after the password or GitHub:
+
+```ts
+const usePasskey = Passkeys.use((passkeys) => passkeys.finishSecondStep)
+```
+
+In a session that is open, before a call that failed with `SecondStepRequired`:
+
+```ts
+const usePasskeyAgain = Passkeys.use((passkeys) => passkeys.secondStepAgain)
+```
+
+Here a passkey the server refuses fails with `InvalidAnswer`, as a wrong code does.
+
+## What a passkey counts for
+
+The person unlocks it with a finger, a face or a PIN. So one passkey counts as **a sign-in and a second step in one**, and `session.secondStepAt` is set.
+
+| | Two-factor off | Two-factor on |
+|---|---|---|
+| Sign in with the passkey alone | Signed in | Signed in, no code asked for |
+| Sign in with the password or GitHub | Signed in | A code, a recovery code or a passkey |
+
+So a passkey that was added before two-factor was turned on goes on signing in without a code. When somebody turns two-factor on, show them their passkeys, so they can remove any they don't know.
+
+A passkey never turns on a second step by itself. So nobody is asked for a passkey they have lost, unless they have recovery codes to use instead.
+
+## A forgotten password
+
+A password reset changes the password and ends every session. **It leaves passkeys, and two-factor, as they are.** So the person can still sign in with a passkey afterwards.
+
+That also means a reset doesn't remove a passkey somebody else added. If another person may have been in the account, the owner resets the password and then removes every passkey they don't know.
+
+## What to know
+
+- The owner gets a letter when a passkey is added and when one is removed.
+- A person can have 25. One more fails with `TooManyPasskeys`.
+- Deleting an account removes its passkeys.
+- An answer counts once, for 5 minutes. The server keeps a hash of its challenge and never the passkey's private key, which stays on the device.
+
+Every [error](/reference/errors/#from-passkeys), and the [settings](/reference/options/#oathpasskeyssettings). Every route and its limits are in the [contract](https://github.com/baronunread/blood-oath/blob/main/oath.passkeys.http/CONTRACT.md).

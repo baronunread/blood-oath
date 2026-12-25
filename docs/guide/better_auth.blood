@@ -37,6 +37,8 @@ fn better_auth_source(two_factor: oath.twofactor.Settings, secret: str) -> oath.
         two_factor: .Some(oath.better_auth.TwoFactorTable {})
         two_factor_settings: .Some(two_factor.clone())
         secret: .Some(std.Redacted.new(secret.clone()))
+        // The passkey plugin. See "Passkeys" first: your site has to be your `rpID`.
+        passkeys: .Some(oath.better_auth.PasskeyTable {})
     }
 }
 // #endregion
@@ -52,12 +54,13 @@ fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
     let _ = oath.orgs.migrate()?
     let _ = oath.keys.migrate()?
     let _ = oath.twofactor.migrate()?
+    let _ = oath.passkeys.migrate()?
     let report = if write { oath.better_auth.run(from)? } else { oath.better_auth.check(from)? }
     for part in [
         ("users", report.users), ("passwords", report.passwords), ("GitHub accounts", report.github)
         ("second steps", report.second_steps)
         ("organizations", report.organizations), ("members", report.members), ("invitations", report.invitations)
-        ("API keys", report.keys)
+        ("API keys", report.keys), ("passkeys", report.passkeys)
     ] {
         std.sys.Stdio.eprintln("${part.0}: ${part.1.moved} to move or moved, ${part.1.there} there already")
     }

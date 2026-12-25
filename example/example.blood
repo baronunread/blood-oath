@@ -69,7 +69,7 @@ fn tables() -> Vec<sql.Migration> {
 
 pub fn main() fails {
     std.sys.IoError, std.Malformed, std.os.Errno, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
-    oath.twofactor.SettingsError, oath.orgs.SettingsError, oath.keys.SettingsError, oath.keys.Error, oath.device.ConfigError
+    oath.twofactor.SettingsError, oath.passkeys.SettingsError, oath.orgs.SettingsError, oath.keys.SettingsError, oath.keys.Error, oath.device.ConfigError
 } {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("example.db", sql.sqlite.OpenOptions {}), http.DnsLookup } {
         let html = std.sys.Fs.read_text("example/web/index.html")?
@@ -82,12 +82,14 @@ pub fn main() fails {
         let client_header = std.sys.Env.var("CLIENT_HEADER")
         provide {
             log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github())
-            // Each of these needs only those above it. `Step` goes under `oath.Auth`, `TwoFactor` on top.
+            // Each of these needs only those above it. The `Step`s go under `oath.Auth`, passkeys over
+            // two-factor, and `TwoFactor` and `Passkeys` on top.
             oath.keys.Keys.With(key_settings()), OrganizationHooks, AccountHooks
-            oath.SecondStep.None, oath.twofactor.Step(two_factor.clone()), oath.Auth.With(config()), oath.twofactor.TwoFactor.With(two_factor)
+            oath.SecondStep.None, oath.twofactor.Step(two_factor.clone()), oath.passkeys.Step(passkey_settings(), config()), oath.Auth.With(config())
+            oath.twofactor.TwoFactor.With(two_factor), oath.passkeys.Passkeys.With(passkey_settings())
             oath.orgs.Orgs.With(org_settings()), oath.device.Devices.With(device_settings()), KeyManagers, DeviceKeys
             oath.http.Routes.None, oath.twofactor.http.Routes, oath.orgs.http.Routes, oath.keys.http.Routes
-            oath.device.http.Routes.With(oath.device.http.Options { client_header: client_header.clone() })
+            oath.device.http.Routes.With(oath.device.http.Options { client_header: client_header.clone() }), oath.passkeys.http.Routes
             Pages(html, script)
         } {
             std.sys.Stdio.eprintln("http://localhost:$PORT")

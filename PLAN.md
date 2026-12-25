@@ -506,17 +506,26 @@ A reviewer who hadn't written it read all of it on 2026-12-25 and attacked it: l
 - A passkey is an extra way to sign in, next to a password or GitHub. The last of those two can't be removed, so losing every passkey never locks anybody out.
 - It never turns on a second step by itself. With two-factor on, it is one more way to pass it, also in a session that is open. So nobody is asked for a passkey they have lost without having recovery codes.
 
+**The review** by an agent who wrote none of it, on 2026-12-25, forged and replayed nothing. It found two holes, both closed with a test:
+
+| Finding | What we did |
+|---|---|
+| Anybody can ask for sign-in options, and nobody deleted the old ones: `oath.http.serve` cleans up only the core's tables | Asking for options deletes about 200 expired ones first |
+| Somebody with only the password could ask to add a passkey, wait until the owner turned two-factor on, and finish within 5 minutes | Finishing is refused when the user has a second step and the session never passed one |
+
+A passkey added before two-factor was turned on stays, and signs in without a code. The guide says to look at the list.
+
 ### Routes of the packages
 
-One package for each: `oath.orgs.http`, `oath.keys.http`, `oath.device.http`, `oath.twofactor.http`. Each is a layer called `Routes` (or `Routes.With(settings)`) for `oath.http.Routes`, with a `CONTRACT.md` in its folder that the browser client is written against.
+One package for each: `oath.orgs.http`, `oath.keys.http`, `oath.device.http`, `oath.twofactor.http`, `oath.passkeys.http`. Each is a layer called `Routes` (or `Routes.With(settings)`) for `oath.http.Routes`, with a `CONTRACT.md` in its folder that the browser client is written against.
 
 - **Thin.** A route reads the body, makes one call of the rules package and writes the answer. A rule that isn't in the rules package doesn't belong in the route.
-- **Paths:** `/org/...`, `/api-key/...`, `/device/...`, `/two-factor/...`. GET reads, POST changes, ids go in the query or the body, never in the path. JSON names are camelCase.
+- **Paths:** `/org/...`, `/api-key/...`, `/device/...`, `/two-factor/...`, `/passkeys/...`. GET reads, POST changes, ids go in the query or the body, never in the path. JSON names are camelCase.
 - **Errors:** each error of the package has one `_tag` and one status in one place. "Not a member" and "no such organization" are the same answer.
 - **Device login** has two routes for programs, `/device/code` and `/device/token`, which take JSON or a form as RFC 8628 has it. They use `Route.post_for_tools`: no `Origin`, and refused with a cookie of ours. The first has a limit of its own for each client address. What an approval turns into is the app's: a service `Grants` makes the token, such as an API key.
 - **API keys:** the rules package doesn't ask who is calling, so the routes take a service `Managers` that says whether this person may read or change this owner's keys, and which permissions they can give. It is asked again after a key is made, and the key is deleted if the answer has changed. `Managers.Own(permissions)` lets people manage their own.
 - **Risky calls ask for the second step too:** deleting an organization, giving or taking the owner's role, approving a device, making a key, and changing what a key opens or how long. That is `signed_in_recently` and `signed_in_with_second_step`.
-- **Second steps stack** like routes do: `oath.SecondStep.None`, then `oath.twofactor.Step(settings)`, later passkeys. Each adds its kinds to those under it and passes on answers of other kinds.
+- **Second steps stack** like routes do: `oath.SecondStep.None`, then `oath.twofactor.Step(settings)`, then `oath.passkeys.Step(settings, config)`. Each adds its kinds to those under it and passes on answers of other kinds.
 
 ### Moving from Better Auth
 
@@ -538,7 +547,7 @@ One package for each: `oath.orgs.http`, `oath.keys.http`, `oath.device.http`, `o
 | 2 | Core: several addresses, second step, routes of other packages | Core, step 1 | Yes |
 | 2 | Organizations, API keys, device login: the rules | Core, step 1 | Yes |
 | 3 | Their routes | Core, step 2 | Yes |
-| 3 | Two-factor, passkeys | Second step | Two-factor. Passkeys wait for a decision |
+| 3 | Two-factor, passkeys | Second step | Yes |
 | 3 | Routes in the browser client, example, docs | Each feature | Yes |
 | 4 | Moving from Better Auth | All of the above | Yes |
 | 4 | A security review by someone who wrote none of it | All of the above | Yes |

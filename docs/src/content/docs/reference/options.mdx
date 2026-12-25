@@ -37,7 +37,7 @@ A service your app provides next to `oath.Auth.With`. `oath.Hooks.None` does not
 
 ## `oath.SecondStep`
 
-What is asked after the password or GitHub, from somebody who has set one up. [Two-factor sign-in](/guides/two-factor/) brings a layer for it, and you can write your own. An app without any provides `oath.SecondStep.None`.
+What is asked after the password or GitHub, from somebody who has set one up. [Two-factor sign-in](/guides/two-factor/) brings a layer for it, [passkeys](/guides/passkeys/) add one on top, and you can write your own. An app without any provides `oath.SecondStep.None`.
 
 | Function | What it answers |
 |---|---|
@@ -52,6 +52,15 @@ With a second step:
 - An open step lasts 5 minutes, takes 5 wrong answers and works once. A change or reset of the password ends it.
 - `delete_account`, `change_password`, `unlink` and `github_link` also need a second step from the last 15 minutes, and fail with `SecondStepRequired`. `pass_second_step(token, answer)` asks for it again.
 - `signed_in_with_second_step(token)` asks the same before something risky of your own. `session.second_step_at` says when it was last passed.
+
+## `oath.passkeys.Settings`
+
+Goes into `oath.passkeys.Step(settings, config)` and `oath.passkeys.Passkeys.With(settings)`. See [passkeys](/guides/passkeys/).
+
+| Field | Default | What it is |
+|---|---|---|
+| `name` | | The name of your app, which the browser may show |
+| `site` | The host of `origin` | The domain passkeys belong to. **Don't change it later:** passkeys made for another domain stop working |
 
 ## `oath.http.Routes`
 

@@ -3,6 +3,7 @@
 // BROWSER=firefox or webkit uses Playwright's own, after `bunx playwright-core install`.
 import { chromium, firefox, webkit, type Page } from "playwright-core"
 import { features } from "./features.e2e.ts"
+import { passkeys } from "./passkeys.e2e.ts"
 
 const home = "http://localhost:3000"
 const email = `ada${Date.now()}@example.com`
@@ -115,6 +116,7 @@ try {
   await said(page, "Signed in.")
   check("no script errors", errors.length === 0)
   await features(browser)
+  await passkeys(browser)
 } finally {
   await browser.close()
 }

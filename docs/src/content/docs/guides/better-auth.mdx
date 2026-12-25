@@ -1,6 +1,6 @@
 ---
 title: Move from Better Auth
-description: Keep your users, their passwords, second steps, organizations and API keys when you switch from Better Auth to Blood Oath.
+description: Keep your users, their passwords, second steps, organizations, API keys and passkeys when you switch from Better Auth to Blood Oath.
 ---
 import { Code, Steps } from "@astrojs/starlight/components"
 import move from "../../../../guide/better_auth.blood?raw"
@@ -8,13 +8,40 @@ import move from "../../../../guide/better_auth.blood?raw"
 export const part = (name) =>
   move.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
 
-`oath.better_auth` reads Better Auth's tables and fills ours, in the same database. People keep their accounts, passwords and authenticator apps. You stop your old server, run the move once, and start the new one.
+`oath.better_auth` reads Better Auth's tables and fills ours, in the same database. People keep their accounts, passwords, authenticator apps and passkeys. You stop your old server, run the move once, and start the new one.
 
 :::danger[Not for real users]
 Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Try the move on a copy, and keep your app on Better Auth until [that changes](/before/).
 :::
 
 It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL.
+
+## Passkeys: check your site first
+
+A passkey belongs to a domain, which Better Auth calls `rpID`. **Moved passkeys work only when your new server's `site` is exactly that domain.** The move can't check this, because the table doesn't say. If it is wrong, every moved passkey is refused.
+
+To find your `rpID`, ask your old server while it still runs, and read `rpId` in what it answers (change the path if you changed `basePath`):
+
+```sh
+curl https://app.example.com/api/auth/passkey/generate-authenticate-options
+```
+
+It is the `rpID` you gave `passkey({ rpID })`. Without one, it is the host of `baseURL` (or `BETTER_AUTH_URL`), with no `https://` and no port.
+
+Give that domain to `oath.passkeys.Settings` on your new server. Without a `site`, we use the host of `Config.origin`:
+
+```blood
+oath.passkeys.Settings { name: "Notes", site: .Some("example.com") }
+```
+
+`Config.origin` has to be that domain or under it. So you can't move to another domain and keep the passkeys.
+
+Also tell people what may be different:
+
+- **A passkey made as non-discoverable can't sign somebody in alone.** The browser isn't told which passkey to look for, so it doesn't find this one. It still works as the second step, for somebody who has two-factor on. Better Auth asks for discoverable passkeys when it can (`residentKey: "preferred"`), so these are mostly older security keys, or from an app that set `residentKey` otherwise.
+- **The person has to unlock the passkey** with a finger, a face or a PIN, every time. Better Auth only prefers that by default. A security key without a PIN asks for one to be set, or doesn't work.
+
+Somebody whose passkey doesn't work signs in another way and adds a new one. If it was their only way in, **Forgot password** lets them set a password.
 
 ## What moves
 
@@ -33,7 +60,8 @@ It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL.
 | Keys that are disabled, expired, or count uses (`remaining`, refills) | Not moved |
 | Authenticator apps (two-factor plugin) | Moved. The app on the phone goes on showing the right codes |
 | Recovery codes | Those not used yet, with at least ten letters and digits |
-| Codes by mail or SMS as the second step, trusted devices, passkeys | Not moved |
+| Passkeys (passkey plugin) | Moved with their names, at most 25 for each user. [Your domain has to stay](#passkeys-check-your-site-first) |
+| Codes by mail or SMS as the second step, trusted devices | Not moved |
 | Sessions, verification tokens | Not moved. Everyone signs in again |
 | Your own columns on `user` | Not moved. [Copy them](#your-own-columns) |
 
@@ -45,13 +73,23 @@ Two users whose addresses become one once written our way (capitals, for example
 
 <Steps>
 
-1. Add the package, then run `blood pkg lock`. Add `oath.orgs`, `oath.keys` and `oath.twofactor` for what you use of them.
+1. Add these to `deps` in `package.blood`, also the ones you have no use for: the move is made of all of them.
 
    ```blood
-   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.better_auth" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
    ```
 
-2. Say where your old tables are. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned`, `twoFactorEnabled` or `verified` column you didn't name.
+   This line goes in `grants`, because Blood's cryptography asks for files. Then run `blood pkg lock`.
+
+   ```blood
+   Grant { via: ["oath.passkeys", "passkey"], caps: [.Fs] }
+   ```
+
+2. Say where your old tables are. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned`, `twoFactorEnabled` or `verified` column you didn't name. For passkeys, name `passkeys: .Some(oath.better_auth.PasskeyTable {})`, and [check your site](#passkeys-check-your-site-first).
 
    <Code code={part("source")} lang="blood" />
 
@@ -79,7 +117,7 @@ A move that stops halfway goes on when you run it again: what is there already i
 
 ## Read the report
 
-`check` and `run` answer the same `Report`: for users, passwords, GitHub accounts, second steps, organizations, members, invitations and keys, how many `moved` and how many were `there` already. `left` lists up to 1000 rows that stayed behind, and `left_count` counts all of them. An entry has ids only, never an address, a name, a hash or a key.
+`check` and `run` answer the same `Report`: for users, passwords, GitHub accounts, second steps, organizations, members, invitations, keys and passkeys, how many `moved` and how many were `there` already. `left` lists up to 1000 rows that stayed behind, and `left_count` counts all of them. An entry has ids only, never an address, a name, a hash or a key.
 
 For `User`, `Password`, `Github`, `Provider`, `SecondStep` and `RecoveryCodes` the id is the user's. For the others it is the row's.
 
@@ -106,6 +144,11 @@ For `User`, `Password`, `Github`, `Provider`, `SecondStep` and `RecoveryCodes` t
 | `Disabled`, `Counted`, `OwnerNotMoved` | A key that is off, that counts uses, or whose owner didn't move |
 | `UnknownConfig` | The key's `configId` isn't in `key_configs` |
 | `BadPermissions`, `BadData` | The key's permissions aren't `resource:action` words, or its metadata is over 4096 bytes |
+| `BadCredential`, `BadKey` | A passkey's `credentialID` or `publicKey` isn't what Better Auth writes, or the key is of a kind we can't check. We take Ed25519, ES256 and RS256, which are Better Auth's defaults |
+| `BadCounter`, `BadDevice` | A passkey's `counter` isn't a number of 32 bits, or its `deviceType` or `backedUp` isn't what Better Auth writes |
+| `TooMany` | The user has 25 passkeys already. The oldest 25 move |
+
+A passkey is left with `UserNotMoved` when its user didn't move, and with `Duplicate` when an older row has the same `credentialID`.
 
 ## Roles
 
@@ -135,7 +178,7 @@ Better Auth encrypts the secret of an authenticator app with your app's own secr
 
 ## The browser
 
-Better Auth's client doesn't work with our server. Replace it with ours: see [your own pages](/guides/pages/). For example, `authClient.signIn.email({ email, password })` becomes:
+Better Auth's client doesn't work with our server. Replace it with ours: see [your own pages](/guides/pages/), and for passkeys [the passkey guide](/guides/passkeys/). For example, `authClient.signIn.email({ email, password })` becomes:
 
 ```ts
 Auth.use((auth) => auth.signIn.email({ email, password: Redacted.make(password) }))
