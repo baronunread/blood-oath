@@ -55,6 +55,11 @@ export const setUp = ({ at, run, onSubmit }: Page) => {
   let active: string | undefined
   let user: string | undefined
 
+  // Firefox and Safari end what is still being read when the page is left. That is no news either.
+  let leaving = false
+  window.addEventListener("beforeunload", () => { leaving = true })
+  window.addEventListener("pageshow", () => { leaving = false })
+
   /** One part of the page. Each read counts against the server's limit, so it is read on its own. */
   const part = <A>(read: Effect.Effect<A, Failure, Services>, draw: (found: A) => void) => {
     // Only the latest read is shown. An older one can arrive after it, or after signing out.
@@ -67,7 +72,7 @@ export const setUp = ({ at, run, onSubmit }: Page) => {
           Effect.map((found) => { if (mine === latest) draw(found) }),
           // Signing out while reading is no news. Anything else is said, never swallowed.
           Effect.catch((error) => Effect.sync(() => {
-            if (mine === latest && error._tag !== "Unauthorized") at("said").textContent = `Couldn't read your settings (${error._tag}).`
+            if (mine === latest && !leaving && error._tag !== "Unauthorized") at("said").textContent = `Couldn't read your settings (${error._tag}).`
           })),
         )
       }),
