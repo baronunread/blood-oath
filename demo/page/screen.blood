@@ -1,0 +1,8 @@
+namespace demo.page
+
+struct Model { screen: demo.layout.Screen = demo.layout.Screen {} }
+enum Msg { Native }
+
+fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    cmds
+}

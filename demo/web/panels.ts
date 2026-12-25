@@ -24,6 +24,33 @@ export type Page = {
   readonly answered: (invitation: string) => void
 }
 
+const copy = (text: string, label: string) => {
+  const action = make("button", { type: "button", class: "b", "aria-label": "Copy " + label }, "Copy")
+  let reset: number | undefined
+  action.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      action.textContent = "✓ Copied"
+      say("Copied " + label + ".")
+      clearTimeout(reset)
+      reset = window.setTimeout(() => { action.textContent = "Copy" }, 1800)
+    } catch {
+      // A painted secret cannot be selected. Offer a native, selectable copy instead.
+      if (!action.isConnected) return
+      const field = make("textarea", { readonly: true, "aria-label": label, rows: "6" })
+      field.value = text
+      const close = make("button", { type: "button", class: "b" }, "Done")
+      const dialog = make("dialog", { "aria-label": "Copy " + label }, field, close)
+      document.body.append(dialog)
+      close.addEventListener("click", () => dialog.close())
+      dialog.addEventListener("close", () => dialog.remove(), { once: true })
+      dialog.showModal()
+      field.select()
+    }
+  })
+  return action
+}
+
 const roles = ["member", "admin", "owner"]
 const HELLO = "hello:read"
 const TABS = ["passkeys", "two-factor", "sessions", "keys", "orgs", "account"] as const
@@ -180,6 +207,7 @@ export const setUpPanels = (page: Page) => {
   const codesList = () => [
     make("p", { class: "sub" }, "Your recovery codes, for when the app is gone. Keep them: they are shown once."),
     make("ul", { class: "codes" }, ...state.codes.map((code) => make("li", {}, code))),
+    copy(state.codes.join("\n"), "recovery codes"),
     row(button("I kept them", "codes-done", () => {
       state.codes = []
       void then("two-factor-off")
@@ -205,6 +233,7 @@ export const setUpPanels = (page: Page) => {
       make("p", { class: "sub" }, "Scan this with your authenticator app, or type the secret into it."),
       qrImage(state.setup!.address),
       make("code", { class: "secret", "data-testid": "secret" }, state.setup!.secret),
+      copy(state.setup!.secret, "authenticator secret"),
       make("p", { class: "sub" }, make("a", { href: state.setup!.address }, "Open it in an app on this device")),
       form((data) => page.act(async () => {
         const codes = must(await twoFactor((api) => api.turnOn({ code: Redacted.make(data("code").replace(/\s/g, "")) })))
@@ -300,6 +329,7 @@ export const setUpPanels = (page: Page) => {
       make("p", { class: "sub" }, "Your new key, shown once. A script sends it as ", make("code", {}, "Authorization: Bearer …")),
       make("code", { class: "secret", "data-testid": "key" }, state.newKey),
       row(
+        copy(state.newKey, "API key"),
         button("Try it", "try-key", tryKey, "m"),
         button("Done", "key-done", () => {
           state.newKey = ""
@@ -336,7 +366,7 @@ export const setUpPanels = (page: Page) => {
   const slugFor = (name: string) => {
     const plain = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40)
     const tail = crypto.getRandomValues(new Uint32Array(1))[0]!.toString(36).slice(0, 6)
-    return `${plain || "coven"}-${tail}`
+    return `${plain || "team"}-${tail}`
   }
 
   const orgsTab = async (mine: number) => {
@@ -403,7 +433,7 @@ export const setUpPanels = (page: Page) => {
       return [form((data) => page.act(async () => {
         const to = data("person")
         if (!must(await orgs((api) => api.invitations.create({ organization, email: to, role: data("role") })))) return
-        say(`A letter is waiting for ${nameOf(to)}.${invitable.find((one) => one.address === to)?.account ? "" : " They have to sign up first."}`)
+        say(`An e-mail is waiting for ${nameOf(to)}.${invitable.find((one) => one.address === to)?.account ? "" : " They have to sign up first."}`)
         await then("invite")
       }),
         make("h3", {}, "Invite"),
@@ -445,7 +475,7 @@ export const setUpPanels = (page: Page) => {
         say("Organization created.")
         await then("select-person")
       }),
-        ...field(memberships.value.length ? "Another one, called" : "Found one, called", "organization", { value: pickOne(["The Coven", "Night Shift", "The Lantern Club", "Ravens"]), maxlength: "64", required: true, "data-key": "organization-name" }),
+        ...field(memberships.value.length ? "Another one, called" : "Found one, called", "organization", { value: pickOne(["Acme", "Night Shift", "Blue Door", "Corner Store"]), maxlength: "64", required: true, "data-key": "organization-name" }),
         row(submit("Create", "create-organization", memberships.value.length ? "" : "m")))
 
     show(
@@ -506,7 +536,7 @@ export const setUpPanels = (page: Page) => {
         const from = page.person().address
         if (!must(await auth((api) => api.email.change({ email: to, password: passwordOr(data("current")) })))) return
         page.moving(from, to)
-        say(`A letter is waiting at ${nameOf(to)}'s address.`)
+        say(`An e-mail is waiting at ${nameOf(to)}'s address.`)
         drawn = ""
         await then("open-address")
       }),
@@ -553,7 +583,13 @@ export const setUpPanels = (page: Page) => {
     if (open) await tabs[tab](++latest)
   }
 
+  const sources: Record<Tab, string> = {
+    passkeys: "tree/main/oath.passkeys", "two-factor": "tree/main/oath.twofactor",
+    sessions: "blob/main/oath/auth.blood", keys: "tree/main/oath.keys",
+    orgs: "tree/main/oath.orgs", account: "tree/main/oath",
+  }
   const choose = (next: Tab) => {
+    at<HTMLAnchorElement>("feature-source").href = "https://github.com/baronunread/blood-oath/" + sources[next]
     tab = next
     drawn = ""
     for (const name of TABS) {

@@ -1,0 +1,144 @@
+namespace demo.page
+
+const GAP: f32 = 24.0
+const EDGES: f32 = 42.0
+
+fn colors(s: demo.layout.Screen) -> ui.Theme { if s.dark { ui.Theme.dark() } else { ui.Theme.light() } }
+
+fn action(p: demo.layout.Part) -> bool {
+    p.kind == .Primary || p.kind == .Button || p.kind == .Selected || p.kind == .Tab
+}
+
+fn control(s: demo.layout.Screen, mut v: ui.View<Msg>, p: demo.layout.Part, width: f32) {
+    let t = colors(s)
+    let primary = p.kind == .Primary || p.kind == .Selected
+    let image = p.kind == .Image
+    let bg = if primary { t.text } else if image { ui.Color.clear() } else { t.bg }
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center)
+        color: .Some(if primary { t.bg } else { t.text })
+        radius: 8.0
+        bg: .Some(bg)
+        border_w: if primary || image { 0.0 } else { 1.0 }
+        border: .Some(t.border)
+    })
+    let height = if image { width } else { 44.0 }
+    v.button_box("slot-${p.slot}", p.text, .Fixed { pt: width }, .Fixed { pt: height }, style, Msg.Native)
+    v.describe_u64(0u8, p.slot)
+}
+
+fn ink(s: demo.layout.Screen, kind: demo.layout.Kind) -> Ink {
+    let t = colors(s)
+    match kind {
+        demo.layout.Kind.Title => Ink { size: 19.0, face: ui.FACE_SEMIBOLD, color: t.text, heading: true }
+        demo.layout.Kind.Heading => Ink { size: 15.0, face: ui.FACE_SEMIBOLD, color: t.text, heading: true }
+        demo.layout.Kind.Note => Ink { size: 14.0, face: ui.FACE_REGULAR, color: t.muted }
+        demo.layout.Kind.Code => Ink { size: 13.0, face: ui.FACE_MONO, color: t.text }
+        demo.layout.Kind.Error => Ink { size: 14.0, face: ui.FACE_MEDIUM, color: ui.Color.from_rgb(if s.dark { 0xfca5a5u32 } else { 0xb91c1cu32 }, 1.0) }
+        _ => Ink { size: 14.0, face: ui.FACE_MEDIUM, color: t.text }
+    }
+}
+
+fn button_width(s: demo.layout.Screen, p: demo.layout.Part, most: f32) -> f32 {
+    let pad = if p.kind == .Tab || p.kind == .Selected { 18.0 } else { 32.0 }
+    // Keep adjacent actions still while the clipboard confirmation is visible.
+    let measure = if p.text == "Copy" { "✓ Copied" } else { p.text.clone() }
+    let width = demo.layout.label_width(s, measure) + pad
+    if width > most { most } else if width < 44.0 { 44.0 } else { width }
+}
+
+/// The browser supplies stable keys, so opening a letter or refreshing an unchanged
+/// session does not replay its entrance. Only the storage rows leave fading copies.
+fn group_style(s: demo.layout.Screen, kind: demo.layout.Kind) -> ui.Style {
+    if kind == .Fresh || kind == .Record {
+        let green = ui.Color.from_rgb(0x22c55eu32, if s.dark { 0.19 } else { 0.13 })
+        return ui.Style {
+            pad: ui.Insets.all(8.0), radius: 6.0
+            bg: .Some(if kind == .Fresh { green } else { ui.Color.clear() })
+            fade_exit: s.motion
+            transition: if s.motion { .Curve(ui.motion.SWIFT.enter) } else { .Snap }
+        }
+    }
+    if !s.motion { return ui.Style { transition: .Snap } }
+    if kind == .Mail {
+        return ui.Style { fade_enter: true, enter_dy: -6.0, transition: .Curve(ui.motion.SNAP.enter) }
+    }
+    ui.Style { fade_enter: true, transition: .Curve(ui.motion.LEAD.enter) }
+}
+
+fn content(s: demo.layout.Screen, mut v: ui.View<Msg>, parts: Vec<demo.layout.Part>, first: u64, last: u64, most: f32) {
+    let i = first
+    while i < last {
+        let p = parts[i]
+        if p.kind == .Mail || p.kind == .Panel || p.kind == .Record || p.kind == .Fresh {
+            let start = i + 1
+            i = start
+            while i < last && parts[i].kind != .End { i += 1 }
+            let inside = if p.kind == .Fresh || p.kind == .Record { most - 16.0 } else { most }
+            let style = v.style(group_style(s, p.kind))
+            v.col(p.text, ui.Box { style, gap: 10.0 }) { mut v =>
+                content(s, mut v, parts, start, i, inside)
+            }
+            i += 1
+            continue
+        }
+        if action(p) {
+            let start = i
+            let room = most
+            while i < last && action(parts[i]) {
+                let width = button_width(s, parts[i], most)
+                if width > room && i > start { break }
+                room -= width + 8.0
+                i += 1
+            }
+            v.row_ix(start, ui.Box { gap: 8.0 }) { mut v =>
+                for j in start..i { control(s, mut v, parts[j], button_width(s, parts[j], most)) }
+            }
+            continue
+        }
+        if p.kind == .Line {
+            v.rect("line-$i", ui.Box { style: v.style(ui.Style { bg: .Some(colors(s).border) }), h: .Fixed { pt: 1.0 } })
+        } else if p.kind == .Field || p.kind == .Image {
+            control(s, mut v, p, if p.kind == .Image && most > 228.0 { 228.0 } else { most })
+        } else {
+            write(s, mut v, "text-$i", p.text, ink(s, p.kind), most)
+        }
+        i += 1
+    }
+}
+
+fn card(s: demo.layout.Screen, mut v: ui.View<Msg>, key: str, parts: Vec<demo.layout.Part>, most: f32) {
+    let t = colors(s)
+    let st = v.style(ui.Style { pad: ui.Insets.all(20.0), radius: 12.0, border_w: 1.0, border: .Some(t.border), bg: .Some(if s.dark { t.surface } else { t.bg }) })
+    v.col(key, ui.Box { style: st, gap: 10.0, w: .Fixed { pt: most + EDGES } }) { mut v =>
+        if key == "account" {
+            let style = v.style(if s.motion { ui.Style { fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter) } } else { ui.Style { transition: .Snap } })
+            v.col("view-${s.view}", ui.Box { style, gap: 10.0 }) { mut v =>
+                content(s, mut v, parts, 0, parts.len(), most)
+            }
+        } else {
+            content(s, mut v, parts, 0, parts.len(), most)
+        }
+    }
+}
+
+fn draw(m: Model, mut v: ui.View<Msg>) {
+    let s = m.screen
+    if s.faces.len() < 4 { return }
+    let width = v.width()
+    let half = (width - GAP) / 2.0 - EDGES
+    v.scroll("window", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box { gap: GAP }) { mut v =>
+            if width >= 760.0 {
+                v.row("cards", ui.Box { gap: GAP }) { mut v =>
+                    card(s, mut v, "account", s.account, half)
+                    card(s, mut v, "inbox", s.inbox, half)
+                }
+            } else {
+                card(s, mut v, "account", s.account, width - EDGES)
+                card(s, mut v, "inbox", s.inbox, width - EDGES)
+            }
+            card(s, mut v, "stored", s.stored, width - EDGES)
+        }
+    }
+}

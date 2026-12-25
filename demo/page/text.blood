@@ -1,0 +1,20 @@
+namespace demo.page
+
+struct Ink { size: f32, face: u8, color: ui.Color, heading: bool = false }
+
+/// `most` is the width there is.
+fn write(s: demo.layout.Screen, mut v: ui.View<Msg>, key: str, text: str, ink: Ink, most: f32) {
+    let at = if ink.face == ui.FACE_MONO { 3u64 } else { ink.face.to_u64() }
+    let st = v.style(ui.Style { font: ui.Font.sized(ink.size, ink.face), color: .Some(ink.color) })
+    // Before the first screen there are no widths, and nothing to say.
+    if at >= s.faces.len() { return }
+    let broken = demo.layout.lines(text, s.faces[at], ink.size, most)
+    v.col(key, ui.Box { w: .Fixed { pt: most } }) { mut v =>
+        for i in 0..broken.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: ink.size * 1.5 }, align: .Center }) { mut v =>
+                v.text_box("line", broken[i], .Fill, .Hug, st)
+                if ink.heading { v.describe_heading() }
+            }
+        }
+    }
+}

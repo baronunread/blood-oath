@@ -2,33 +2,64 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0b0808">
-<title>Blood Oath demo</title>
-<meta name="description" content="Try passwords, passkeys and codes on a real server, as somebody we made up.">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="/style.css">
+<link rel="preload" href="/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/geist-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="modulepreload" href="/app.js">
+<link rel="preload" href="/surface.wasm" as="fetch" crossorigin>
+<script src="/theme.js"></script>
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
+<title>Blood Oath demo</title>
+<meta name="description" content="Try the auth library for Blood: passwords, passkeys, two-factor, organizations and API keys.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 
 <div class="page">
 <header class="top">
-  <span class="brand">
+  <a class="brand" href="/">
     <svg width="20" height="20" viewBox="4 4 24 25" fill="none" stroke="#d3132f" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M16 27v-9.5"/><path d="M11.5 25.5v-8a4.5 4.5 0 0 1 9 0v8"/><path d="M7 21.5v-4.5a9 9 0 0 1 18 0v4.5"/><path d="M8.5 8.5a11.5 11.5 0 0 1 15 0"/></svg>
-    Blood Oath demo
-  </span>
-  <span class="wipe">Everything is wiped in <b id="clock">--:--:--</b></span>
+    <span>Blood Oath demo</span>
+  </a>
+  <nav aria-label="Site">
+    <a href="https://oath.bloodpkgs.org">Docs</a>
+    <a href="https://github.com/baronunread/blood-oath">GitHub</a>
+    <button type="button" id="theme">
+      <svg class="moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 12.2A7 7 0 0 1 7.800 3.500a7 7 0 1 0 8.700 8.700Z"/></svg>
+      <svg class="sun" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.4"/><path d="M10 1.800v1.900M10 16.300v1.900M1.800 10h1.900M16.300 10h1.900M4.200 4.200l1.350 1.350M14.450 14.450l1.350 1.350M4.200 15.800l1.350-1.350M14.450 5.550l1.350-1.350"/></svg>
+      <span class="quiet moon">Switch to dark</span><span class="quiet sun">Switch to light</span>
+    </button>
+  </nav>
 </header>
-<div class="vein" aria-hidden="true"><i id="vein"></i></div>
 
 <main>
 <div class="hero">
-  <h1>Swear in. Be forgotten.</h1>
-  <p>Try passwords, passkeys and codes on a real server, as somebody we made up. Your letters land on this page, and everything is wiped each night.</p>
+  <h1>Blood Oath demo</h1>
+  <p>Try the auth library for Blood on a real server. You get a made-up account and an inbox on this page, so there is no address of yours to give.</p>
+  <ul class="features" aria-label="What you can try">
+    <li><a href="https://oath.bloodpkgs.org/guides/account/">E-mail and password</a></li>
+    <li><a href="https://oath.bloodpkgs.org/guides/passkeys/">Passkeys</a></li>
+    <li><a href="https://oath.bloodpkgs.org/guides/two-factor/">Two-factor</a></li>
+    <li><a href="https://oath.bloodpkgs.org/guides/account/">Sessions</a></li>
+    <li><a href="https://oath.bloodpkgs.org/guides/organizations/">Organizations</a></li>
+    <li><a href="https://oath.bloodpkgs.org/guides/api-keys/">API keys</a></li>
+  </ul>
 </div>
 <noscript><p class="noscript">This demo needs JavaScript.</p></noscript>
 
+<div id="stage" aria-busy="true">
+<div class="loading" role="status">
+  <span class="quiet">Loading demo</span>
+  <div></div><div></div><div></div>
+</div>
+<div id="surface" aria-hidden="true" inert>
+  <canvas id="back"></canvas>
+  <canvas id="labels"></canvas>
+  <div id="access"></div>
+</div>
+<div id="forms">
 <div class="two">
 <section aria-label="The app">
-  <p class="cap">The app</p>
   <div class="who" id="who" hidden>
     <label for="person">Acting as</label>
     <select id="person"></select>
@@ -109,46 +140,36 @@
     <div class="panel" role="tabpanel" id="panel-keys" aria-labelledby="tab-keys" tabindex="-1" hidden></div>
     <div class="panel" role="tabpanel" id="panel-orgs" aria-labelledby="tab-orgs" tabindex="-1" hidden></div>
     <div class="panel" role="tabpanel" id="panel-account" aria-labelledby="tab-account" tabindex="-1" hidden></div>
-    <div class="row"><button type="button" class="b" id="bye">Sign out</button></div>
+    <div class="row"><button type="button" class="b" id="bye">Sign out</button><a id="feature-source" href="https://github.com/baronunread/blood-oath">View source ↗</a></div>
   </div>
 
   <p class="say" id="say" role="status"></p>
 </section>
 
-<section aria-label="Your letters">
-  <p class="cap">Your letters</p>
-  <div class="letters" id="letters"><p class="empty">None yet. Sign up and one arrives.</p></div>
+<section aria-labelledby="inbox">
+  <h2 class="t" id="inbox">Inbox</h2>
+  <div class="letters" id="letters"><p class="empty">No e-mails yet.</p></div>
 </section>
 </div>
 
 <section class="led" aria-labelledby="led-title">
-  <h2 id="led-title">What the server keeps</h2>
-  <p>“Yours” is what you have. “Kept” is all that a stolen database would show.</p>
+  <h2 class="t" id="led-title">What the server stores</h2>
+  <p class="sub">What you have, next to what is in the database.</p>
   <dl class="rows" id="rows"><div><dt>nothing</dt></div></dl>
 </section>
+</div>
+</div>
 </main>
 
 <footer class="foot">
+  <span class="built">Built with Blood and Blood Oath. The server keeps demo data in memory.</span>
   <a href="/privacy">Privacy</a>
   <a href="/terms">Terms</a>
   <a href="https://github.com/baronunread/blood-oath/tree/main/demo">Source</a>
-  <button type="button" id="now">Wipe me now</button>
+  <span class="wipe">Reset in <b id="clock">--:--:--</b></span>
+  <button type="button" id="now">Delete my data</button>
 </footer>
 </div>
-
-<!-- The two halves of a wax seal, for every letter. -->
-<svg class="defs" width="0" height="0" aria-hidden="true">
-  <defs>
-    <clipPath id="seal-left"><path d="M0 0H27L23 14L30 25L22 36L27 52H0Z"/></clipPath>
-    <clipPath id="seal-right"><path d="M52 0H27L23 14L30 25L22 36L27 52H52Z"/></clipPath>
-    <g id="wax">
-      <path d="M26 3C34 2 39 6 43 11C49 15 48 21 49 27C50 34 45 38 41 43C36 49 30 48 24 49C16 50 12 45 8 40C3 36 4 30 3 24C2 17 7 13 11 9C15 4 20 4 26 3Z" fill="#b30f28"/>
-      <circle cx="26" cy="26" r="16.5" fill="#cf1531"/>
-      <g fill="none" stroke="#7d0b1e" stroke-width="2" stroke-linecap="round" transform="translate(10.5 10) scale(.97)"><path d="M16 27v-9.5"/><path d="M11.5 25.5v-8a4.5 4.5 0 0 1 9 0v8"/><path d="M7 21.5v-4.5a9 9 0 0 1 18 0v4.5"/><path d="M8.5 8.5a11.5 11.5 0 0 1 15 0"/></g>
-    </g>
-  </defs>
-</svg>
-<template id="seal"><svg class="seal" viewBox="0 0 52 52" aria-hidden="true"><g class="a"><g clip-path="url(#seal-left)"><use href="#wax"/></g></g><g class="z"><g clip-path="url(#seal-right)"><use href="#wax"/></g></g></svg></template>
 
 <script type="module" src="/app.js"></script>
 </html>

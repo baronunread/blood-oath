@@ -15,8 +15,9 @@ const LASTING: str = "public, max-age=604800"
 /// What `demo/web` builds. The first is the page itself.
 priv fn names() -> Vec<(str, str)> { [
     ("index.html", "text/html; charset=utf-8"), ("privacy.html", "text/html; charset=utf-8"), ("terms.html", "text/html; charset=utf-8")
-    ("app.js", "text/javascript; charset=utf-8"), ("style.css", "text/css; charset=utf-8"), ("favicon.svg", "image/svg+xml")
-    ("pirata.woff2", "font/woff2"), ("geist.woff2", "font/woff2"), ("geist-mono.woff2", "font/woff2")
+    ("app.js", "text/javascript; charset=utf-8"), ("theme.js", "text/javascript; charset=utf-8"), ("style.css", "text/css; charset=utf-8"), ("favicon.svg", "image/svg+xml")
+    ("surface.wasm", "application/wasm"), ("ui.wgsl", "text/plain; charset=utf-8")
+    ("geist.woff2", "font/woff2"), ("geist-mono.woff2", "font/woff2")
 ] }
 
 fn files(folder: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -80,7 +81,7 @@ layer Pages(files: Vec<File>, client_header: Option<str>): http.Exchange needs {
 
     /// The page may load only its own files, and nobody may frame it.
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
-        head.headers.set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'") ?? ()
+        head.headers.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'") ?? ()
         head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
         head.headers.set("Referrer-Policy", "no-referrer") ?? ()
     }

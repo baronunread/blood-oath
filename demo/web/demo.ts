@@ -42,7 +42,7 @@ export const wipe = async () => { await post("/demo/wipe") }
 
 export const explainDemo = (error: unknown) => {
   if (!(error instanceof Refused)) return "Can't reach the server. Try again."
-  if (error.status === 429) return "No more made-up people for now. “Wipe me now” starts over."
+  if (error.status === 429) return "No more made-up people for now. “Delete my data” starts over."
   if (error.status === 503) return "The demo is full right now. Try again tomorrow."
   return "Something went wrong on the server."
 }

@@ -1,0 +1,20 @@
+/// The browser keeps native forms for password managers, selection, validation and keyboard access.
+/// Only the text and layout go to Blood. A slot identifies the native control over a painted box.
+namespace demo.layout
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum Kind { Title, Heading, Body, Note, Error, Code, Line, Button, Primary, Tab, Selected, Field, Image, Mail, Record, Fresh, Panel, End }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Part { kind: Kind, text: str, slot: u64 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Screen {
+    motion: bool = false
+    view: str = ""
+    dark: bool = false
+    faces: Vec<Vec<i64>> = []
+    account: Vec<Part> = []
+    inbox: Vec<Part> = []
+    stored: Vec<Part> = []
+}

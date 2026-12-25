@@ -2,8 +2,10 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0b0808">
+<meta name="color-scheme" content="light dark">
+<script src="/theme.js"></script>
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <title>Terms - Blood Oath demo</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
@@ -12,16 +14,24 @@
 <header class="top">
   <a class="brand" href="/">
     <svg width="20" height="20" viewBox="4 4 24 25" fill="none" stroke="#d3132f" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M16 27v-9.5"/><path d="M11.5 25.5v-8a4.5 4.5 0 0 1 9 0v8"/><path d="M7 21.5v-4.5a9 9 0 0 1 18 0v4.5"/><path d="M8.5 8.5a11.5 11.5 0 0 1 15 0"/></svg>
-    Blood Oath demo
+    <span>Blood Oath demo</span>
   </a>
+  <nav aria-label="Site">
+    <a href="https://oath.bloodpkgs.org">Docs</a>
+    <a href="https://github.com/baronunread/blood-oath">GitHub</a>
+    <button type="button" id="theme">
+      <svg class="moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 12.2A7 7 0 0 1 7.800 3.500a7 7 0 1 0 8.700 8.700Z"/></svg>
+      <svg class="sun" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.4"/><path d="M10 1.800v1.900M10 16.300v1.900M1.800 10h1.900M16.300 10h1.900M4.200 4.200l1.350 1.350M14.450 14.450l1.350 1.350M4.200 15.800l1.350-1.350M14.450 5.550l1.350-1.350"/></svg>
+      <span class="quiet moon">Switch to dark</span><span class="quiet sun">Switch to light</span>
+    </button>
+  </nav>
 </header>
-<div class="vein" aria-hidden="true"><i></i></div>
 <main class="prose">
   <h1>Terms</h1>
   <ul>
     <li>This is a demo of software that is not ready for real users. It can break, change or vanish at any time, and comes with no promises.</li>
     <li>Don't enter real passwords, names or anything private.</li>
-    <li>Don't attack it or try to stop it for others. To look for security holes, <a href="https://github.com/baronunread/blood-oath/tree/main/demo">run it yourself</a>. To report one, write to baronunreadts@gmail.com.</li>
+    <li>Don't attack it or try to stop it for others. To look for security holes, <a href="https://github.com/baronunread/blood-oath/tree/main/demo">run it yourself</a>. To report a vulnerability, <a href="https://github.com/baronunread/blood-oath/security/advisories/new">submit a private report on GitHub</a>.</li>
     <li>It is free, and wiped every night.</li>
   </ul>
   <a class="back" href="/">Back to the demo</a>

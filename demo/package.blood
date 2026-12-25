@@ -1,4 +1,7 @@
-/// The public demo at https://demo.blood-oath.dev. Run it with `blood run demo` after `bun run build` in demo/web.
+/// The public demo at https://demo.blood-oath.dev. Build the client first, then from the repository root:
+/// blood build demo/page --cdylib --target wasm32-unknown-unknown -o demo/web/surface.wasm
+/// (cd demo/web && bun install --frozen-lockfile && bun run build)
+/// blood run demo
 Package {
     name: "demo"
     version: "0.0.1"

@@ -1,0 +1,60 @@
+/// Lines of text. In the browser `ui` counts on letters of one width and draws each text on one line,
+/// so the page measures its letters in the browser (`Screen.faces`) and breaks the lines here.
+namespace demo.layout
+
+/// `widths` are those of the letters from space to `~`, in thousandths of the size.
+priv fn width_of(widths: Vec<i64>, byte: u8) -> f32 {
+    // Only the first byte of a letter counts.
+    if byte >= 0x80u8 && byte < 0xc0u8 { return 0.0 }
+    let at = byte.to_u64()
+    if at >= 32 && at - 32 < widths.len() { widths[at - 32].to_f32() / 1000.0 } else { 0.7 }
+}
+
+/// Breaks at spaces, and inside a word only when it is wider than a line.
+pub fn lines(text: str, widths: Vec<i64>, size: f32, most: f32) -> Vec<str> {
+    let bytes = std.bytes.of_str(text)
+    let found = Vec.new<str>()
+    let start: u64 = 0
+    // Where the last word starts, and how wide the line is up to there.
+    let word: u64 = 0
+    let before: f32 = 0.0
+    let width: f32 = 0.0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            found.push(text[start..i].clone())
+            start = i + 1
+            word = start
+            width = 0.0
+            continue
+        }
+        let step = width_of(widths, bytes[i]) * size
+        let blank = bytes[i] == ' '
+        if width + step > most && !blank && i > start && text.is_char_boundary(i) {
+            if word > start {
+                found.push(text[start..word - 1].clone())
+                start = word
+                width -= before
+            } else {
+                found.push(text[start..i].clone())
+                start = i
+                word = i
+                width = 0.0
+            }
+        }
+        width += step
+        if blank {
+            word = i + 1
+            before = width
+        }
+    }
+    found.push(text[start..].clone())
+    found
+}
+
+pub fn label_width(s: Screen, label: str) -> f32 {
+    let width: f32 = 0.0
+    for byte in std.bytes.of_str(label) {
+        width += width_of(s.faces[1], byte) * 14.0
+    }
+    width
+}

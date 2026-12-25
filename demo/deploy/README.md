@@ -8,10 +8,11 @@ The demo is one program and the folder that `demo/web` builds. Nothing is compil
 
 ## A new version
 
-Build on Linux with the same processor and a C library that isn't newer than the machine's, from the root of the repository:
+Install LLD for the WebAssembly build. Build on Linux with the same processor and a C library that isn't newer than the machine's, from the root of the repository:
 
 ```sh
 (cd client && bun install --frozen-lockfile && bun run build)
+blood build demo/page --cdylib --target wasm32-unknown-unknown -o demo/web/surface.wasm
 (cd demo/web && bun install --frozen-lockfile && bun run build)
 blood build demo -o demo-app
 ```

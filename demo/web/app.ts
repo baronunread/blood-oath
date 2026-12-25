@@ -9,9 +9,16 @@ import { drawLetters, readLink } from "./letters.ts"
 import { asPasskey, auth, call, must, onSecondStepRequired, passkeys, runtime } from "./oath.ts"
 import { setUpPanels } from "./panels.ts"
 import { empty, forgetAll, load, makePassword, nameOf, type Person, save } from "./people.ts"
+import { mount } from "./surface.ts"
 import { at, explain, say } from "./ui.ts"
 
-const DAY = 86_400_000
+// Keep the native forms available if the renderer fails or its download stalls.
+const revealForms = () => at("stage").removeAttribute("aria-busy")
+setTimeout(revealForms, 8000)
+void mount().catch((error) => {
+  revealForms()
+  console.error("Could not start Blood UI", error)
+})
 
 let saved = load()
 let mine: demo.Mine | undefined
@@ -118,7 +125,7 @@ const refresh = async () => {
   const known = saved.people.filter((person) => found.addresses.includes(person.address))
   if (saved.people.length > 0 && known.length === 0) {
     const overnight = mine !== undefined && Date.now() >= mine.wipeAt
-    news = overnight ? "It is a new day, and the server forgot everybody." : "The server has forgotten you."
+    news = overnight ? "The demo was reset." : "Your data was deleted."
     await startOver()
   } else {
     saved.people = known
@@ -516,7 +523,7 @@ onSubmit("out", async () => {
   if (!must(await auth((api) => api.signUp.email({ email, password: Redacted.make(password) })))) return
   remember()
   await refresh()
-  say("A letter is waiting for you.")
+  say("Open the email in your inbox and choose Confirm and sign in.")
   focusLetter()
 })
 
@@ -524,7 +531,7 @@ onClick("forgot", async () => {
   const person = chosen()
   if (!person || !must(await auth((api) => api.password.forgot({ email: person.address })))) return
   await refresh()
-  say("A letter is waiting for you.")
+  say("Check your inbox.")
   focusLetter()
 })
 
@@ -635,7 +642,7 @@ onClick("now", async () => {
   await demo.wipe()
   await startOver()
   await refresh()
-  say("You were never here.")
+  say("Your data was deleted.")
   focus("up")
 })
 
@@ -647,7 +654,6 @@ const tick = () => {
   const seconds = Math.floor(left / 1000)
   at("clock").textContent = [seconds / 3600, (seconds / 60) % 60, seconds % 60]
     .map((part) => String(Math.floor(part)).padStart(2, "0")).join(":")
-  at("vein").style.width = `${Math.min(100, (left / DAY) * 100)}%`
   if (left > 0 || asked === mine.wipeAt) return
   asked = mine.wipeAt
   // The restart takes a moment, and a timer may be a little late.

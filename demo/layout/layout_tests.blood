@@ -1,0 +1,20 @@
+namespace demo.layout
+
+test "page: wrap at spaces, hard breaks and complete characters" {
+    let words = lines("ab cd", [], 10.0, 25.0)
+    assert words.len() == 2 && words[0] == "ab" && words[1] == "cd"
+    let long = lines("é界ab", [], 10.0, 15.0)
+    assert long.len() == 2 && long[0] == "é界" && long[1] == "ab"
+    let split = lines("a\nb", [], 10.0, 100.0)
+    assert split.len() == 2 && split[1] == "b"
+    let blank = lines("", [], 10.0, 100.0)
+    assert blank.len() == 1 && blank[0].is_empty()
+}
+
+test "page: the form slot survives a screen round trip" {
+    let screen = Screen { dark: true, account: [Part { kind: .Field, text: "", slot: 7 }] }
+    let text = std.json.encode(screen)
+    let read = std.json.decode_bytes<Screen>(std.bytes.of_str(text))?
+    assert read.dark && read.account.len() == 1
+    assert read.account[0].kind == .Field && read.account[0].slot == 7
+}

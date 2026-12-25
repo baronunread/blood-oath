@@ -1,4 +1,4 @@
-// The letters the server would have sent, as paper with a wax seal.
+// The inbox: the letters the server would have sent.
 import type { Letter } from "./demo.ts"
 import { nameOf } from "./people.ts"
 import { at, make } from "./ui.ts"
@@ -28,9 +28,7 @@ const paragraphs = (letter: Letter) =>
 
 const draw = (letter: Letter, open: (letter: Letter) => void) => {
   const paper = make("article", { class: "letter", "data-id": String(letter.id) })
-  paper.style.setProperty("--tilt", letter.id % 2 ? "-.7deg" : ".5deg")
-  const seal = at<HTMLTemplateElement>("seal").content.firstElementChild!.cloneNode(true)
-  paper.append(seal, make("p", { class: "to" }, `to ${nameOf(letter.to)}`), make("h3", {}, letter.subject))
+  paper.append(make("p", { class: "to" }, `to ${nameOf(letter.to)}`), make("h3", {}, letter.subject))
   paper.append(...paragraphs(letter).map((text) => make("p", {}, text)))
   const label = letter.link === null ? "" : labels[readLink(letter.link).purpose]
   if (label) {
@@ -51,7 +49,7 @@ export const drawLetters = (
   // A letter that is on the page stays where it is, so only a new one falls in.
   for (const letter of [...letters].reverse()) if (!shown.has(letter.id)) box.prepend(draw(letter, open))
   box.querySelector(".empty")?.remove()
-  if (letters.length === 0) box.append(make("p", { class: "empty" }, "None yet. Sign up and one arrives."))
+  if (letters.length === 0) box.append(make("p", { class: "empty" }, "No e-mails yet."))
   for (const paper of box.querySelectorAll<HTMLElement>(".letter")) {
     const spent = used.includes(Number(paper.dataset.id))
     paper.classList.toggle("used", spent)
