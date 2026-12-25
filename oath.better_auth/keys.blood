@@ -16,6 +16,7 @@ priv struct OldKey {
     config_id: Option<str>
     name: Option<Chosen>
     start: Option<str>
+    prefix: Option<Chosen>
     reference_id: Option<str>
     stored_key: Option<str>
     enabled: Option<str>
@@ -35,7 +36,7 @@ priv struct OldKey {
 
 priv fn keys_after(t: ApiKeyTable, last: Option<str>) -> Vec<OldKey> needs { sql.Db } fails { sql.Error } {
     let d = sql.Db.dialect()
-    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.config_id, d)} AS config_id, ${chosen_of(t.name, d)} AS name, ${text_of(t.start, d)} AS start, CAST(t.${sql.ident(t.reference_id)} AS TEXT) AS reference_id, ${text_of(t.key, d)} AS stored_key, ${text_of(t.enabled, d)} AS enabled, ${text_of(t.expires_at, d)} AS expires, ${text_of(t.remaining, d)} AS remaining, ${text_of(t.refill_interval, d)} AS refill_interval, ${text_of(t.refill_amount, d)} AS refill_amount, ${text_of(t.rate_limit_enabled, d)} AS limited, ${text_of(t.rate_limit_time_window, d)} AS window_ms, ${text_of(t.rate_limit_max, d)} AS most, ${text_of(t.permissions, d)} AS permissions, ${text_of(t.metadata, d)} AS metadata, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${text_of(t.last_request, d)} AS used FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldKey>()?
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.config_id, d)} AS config_id, ${chosen_of(t.name, d)} AS name, ${text_of(t.start, d)} AS start, ${chosen_of(t.prefix, d)} AS prefix, CAST(t.${sql.ident(t.reference_id)} AS TEXT) AS reference_id, ${text_of(t.key, d)} AS stored_key, ${text_of(t.enabled, d)} AS enabled, ${text_of(t.expires_at, d)} AS expires, ${text_of(t.remaining, d)} AS remaining, ${text_of(t.refill_interval, d)} AS refill_interval, ${text_of(t.refill_amount, d)} AS refill_amount, ${text_of(t.rate_limit_enabled, d)} AS limited, ${text_of(t.rate_limit_time_window, d)} AS window_ms, ${text_of(t.rate_limit_max, d)} AS most, ${text_of(t.permissions, d)} AS permissions, ${text_of(t.metadata, d)} AS metadata, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${text_of(t.last_request, d)} AS used FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldKey>()?
 }
 
 /// Our hex for Better Auth's base64url of a SHA-256.
@@ -121,8 +122,23 @@ priv fn moved_key(from: Source, row: OldKey) -> oath.keys.MovedKey {
     }
 }
 
+/// Whether a key that starts with `prefix` can have one of the shapes. The table doesn't say how many
+/// letters follow.
+priv fn known_prefix(prefix: str, shapes: Vec<oath.keys.Moved>) -> bool {
+    for shape in shapes {
+        if !prefix.starts_with(shape.prefix) { continue }
+        let fits = true
+        for i in shape.prefix.len()..prefix.len() {
+            let b = prefix.byte(i)
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)) { fits = false }
+        }
+        if fits { return true }
+    }
+    false
+}
+
 /// Why a key stays behind, apart from what `oath.keys` refuses.
-priv fn why_key_left(run: Run, from: Source, row: OldKey, key: oath.keys.MovedKey) -> Option<Why> {
+priv fn why_key_left(run: Run, from: Source, row: OldKey, key: oath.keys.MovedKey, settings: oath.keys.Settings) -> Option<Why> {
     if owners_of(from, row.config_id) is .None { return .Some(.UnknownConfig) }
     if row.enabled is .Some(on) {
         if flag(on) != .Some(true) { return .Some(.Disabled) }
@@ -135,6 +151,7 @@ priv fn why_key_left(run: Run, from: Source, row: OldKey, key: oath.keys.MovedKe
     if time_of(row.created) is .None || time_of(row.updated) is .None || bad_end || bad_use { return .Some(.BadTime) }
     if key.hash.is_empty() { return .Some(.BadHash) }
     if permissions_of(row.permissions) is .None { return .Some(.BadPermissions) }
+    if !known_prefix(chosen(row.prefix) ?? "", settings.moved) { return .Some(.UnknownPrefix) }
     .None
 }
 
@@ -173,7 +190,7 @@ priv fn move_keys(mut run: Run, from: Source, table: ApiKeyTable, settings: oath
                 run.report.keys.there += 1
                 continue
             }
-            let why: Option<Why> = if result == .Refused(.BadId) { .Some(.BadId) } else { why_key_left(run, from, page[i], keys[i]) }
+            let why: Option<Why> = if result == .Refused(.BadId) { .Some(.BadId) } else { why_key_left(run, from, page[i], keys[i], settings) }
             if why is .Some(reason) {
                 leave(mut run.report, .Key, page[i].id, reason)
                 continue

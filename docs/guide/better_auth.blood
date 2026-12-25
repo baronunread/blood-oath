@@ -4,11 +4,12 @@ namespace guide
 
 // #region source
 /// The app's keys after the move. Better Auth's key is its prefix, then 64 letters, with nothing
-/// between. `notes_` is what this app had set as `defaultPrefix`.
+/// between. `notes_` is what this app had set as `defaultPrefix`, and the other shape is for keys
+/// without a prefix.
 fn moved_key_settings() -> oath.keys.Settings {
     oath.keys.Settings {
         prefix: "notes"
-        moved: [oath.keys.Moved { prefix: "notes_", chars: 64 }]
+        moved: [oath.keys.Moved { prefix: "notes_", chars: 64 }, oath.keys.Moved { prefix: "", chars: 64 }]
     }
 }
 
@@ -37,6 +38,8 @@ fn better_auth_source(two_factor: oath.twofactor.Settings, secret: str) -> oath.
         two_factor: .Some(oath.better_auth.TwoFactorTable {})
         two_factor_settings: .Some(two_factor.clone())
         secret: .Some(std.Redacted.new(secret.clone()))
+        // Only for an app with `BETTER_AUTH_SECRETS`. See "Second steps".
+        secrets: []
         // The passkey plugin. See "Passkeys" first: your site has to be your `rpID`.
         passkeys: .Some(oath.better_auth.PasskeyTable {})
     }
@@ -70,17 +73,23 @@ fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
 // #endregion
 
 // #region program
-/// The whole program. It moves only when `MOVE` is `yes`.
+/// It moves only when `MOVE` is `yes`.
 fn better_auth_program() -> ()
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio }
     fails { sql.Error, std.Malformed, oath.Error, oath.better_auth.Error }
 {
     let from = better_auth_source(two_factor()?, std.sys.Env.var("BETTER_AUTH_SECRET") ?? "")
-    let pool = sql.pg.Pool.open_url(std.sys.Env.var("PG_URL") ?? "")?
-    defer pool.close()
-    provide { sql.pg.Pooled(pool) } {
-        better_auth_run(from, std.sys.Env.var("MOVE") == .Some("yes"))?
-    }
+    better_auth_run(from, std.sys.Env.var("MOVE") == .Some("yes"))?
+}
+// #endregion
+
+// #region secrets
+/// `BETTER_AUTH_SECRETS=2:the newer one,1:the older one`, one variable for each.
+fn better_auth_secrets() -> Vec<oath.better_auth.OldSecret> needs { std.sys.Env } {
+    [
+        oath.better_auth.OldSecret { version: 2, secret: std.Redacted.new(std.sys.Env.var("BETTER_AUTH_SECRET_2") ?? "") }
+        oath.better_auth.OldSecret { version: 1, secret: std.Redacted.new(std.sys.Env.var("BETTER_AUTH_SECRET_1") ?? "") }
+    ]
 }
 // #endregion
 

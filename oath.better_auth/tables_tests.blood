@@ -139,7 +139,8 @@ fn old_hash(key: str) -> str {
 fn old_key(k: Old) -> () needs { sql.Db } fails { sql.Error } {
     let stored = k.stored.clone() ?? old_hash(k.key)
     let start = if k.key.len() > 6 { k.key[..6].clone() } else { k.key.clone() }
-    let _ = sql"INSERT INTO \"apikey\"(\"id\", \"configId\", \"name\", \"start\", \"referenceId\", \"key\", \"enabled\", \"remaining\", \"refillInterval\", \"refillAmount\", \"expiresAt\", \"rateLimitEnabled\", \"rateLimitTimeWindow\", \"rateLimitMax\", \"permissions\", \"metadata\", \"createdAt\", \"updatedAt\", \"lastRequest\") VALUES(${k.id}, ${k.config}, ${k.name}, $start, ${k.owner}, $stored, ${k.enabled}, ${k.remaining}, ${k.refill_interval}, ${k.refill_amount}, ${k.expires}, ${k.limited}, ${k.window}, ${k.most}, ${k.permissions}, ${k.metadata}, ${k.created}, ${k.created}, ${k.used})".exec()?
+    let prefix: Option<str> = if k.key.len() > 64 { .Some(k.key[..k.key.len() - 64].clone()) } else { .None }
+    let _ = sql"INSERT INTO \"apikey\"(\"id\", \"configId\", \"name\", \"start\", \"prefix\", \"referenceId\", \"key\", \"enabled\", \"remaining\", \"refillInterval\", \"refillAmount\", \"expiresAt\", \"rateLimitEnabled\", \"rateLimitTimeWindow\", \"rateLimitMax\", \"permissions\", \"metadata\", \"createdAt\", \"updatedAt\", \"lastRequest\") VALUES(${k.id}, ${k.config}, ${k.name}, $start, $prefix, ${k.owner}, $stored, ${k.enabled}, ${k.remaining}, ${k.refill_interval}, ${k.refill_amount}, ${k.expires}, ${k.limited}, ${k.window}, ${k.most}, ${k.permissions}, ${k.metadata}, ${k.created}, ${k.created}, ${k.used})".exec()?
 }
 
 @derive(sql.Row)

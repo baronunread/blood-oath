@@ -54,22 +54,26 @@ priv fn old_codes(from: Source, stored: Option<str>) -> Option<Vec<std.Redacted<
 }
 
 /// Fails when there are secrets and none opens: then `secret` or `secrets` is wrong, and going on
-/// would let every one of these people in with the password alone.
+/// would let every one of these people in with the password alone. Fails too when one was encrypted
+/// with a secret we weren't given, or the codes were, which another run would not bring back.
 priv fn try_secrets(from: Source) -> () needs { sql.Db } fails { Error, sql.Error } {
     let .Some(t) = from.two_factor else { return }
     let last: Option<str> = .None
     let seen = false
+    let opens = false
     loop {
         let page = sql"${step_columns(t)} WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldStep>()?
         if page.is_empty() { break }
         last = .Some(page[page.len() - 1].id.clone())
         for row in page {
+            has_secret(from, row.codes.clone() ?? "")?
             let .Some(stored) = row.secret else { continue }
-            if old_text(from, stored) is .Some(_) { return }
+            has_secret(from, stored)?
             seen = true
+            if !opens { opens = old_text(from, stored).is_some() }
         }
     }
-    if seen { fail Error.WrongSecret }
+    if seen && !opens { fail Error.WrongSecret }
 }
 
 /// The second steps of a page of users who have one, by the old tables. Lists those that stay

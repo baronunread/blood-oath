@@ -46,6 +46,9 @@ fn messy_keys() -> () needs { sql.Db } fails { sql.Error } {
     old_key(Old { id: "k-used", key: made("used"), used: .Some("infinity") })?
     old_key(Old { id: "k-bare", key: made("bare"), name: .None, metadata: .Some("null"), limited: false, expires: .Some(SOON.clone()) })?
     old_key(Old { id: "k-twice", key: made("twice"), metadata: .Some("\"{\\\"a\\\":1}\""), permissions: .Some("{}"), window: .Some(1), used: .Some(LATER.clone()) })?
+    // Whoever makes a key may choose its prefix. The settings have `` and `ba_`.
+    old_key(Old { id: "k-known", key: "ba_${made("known")}" })?
+    old_key(Old { id: "k-own", key: "sk-live_${made("own")}" })?
     old_key(Old { id: "k-team", key: made("team"), config: "team", owner: "org-acme", most: .None, metadata: .Some("\"words\"") })?
 }
 
@@ -70,6 +73,7 @@ fn expected_keys_left() -> str {
         "Key k-time BadTime",
         "Key k-end BadTime",
         "Key k-used BadTime",
+        "Key k-own UnknownPrefix",
     ])
 }
 
@@ -96,8 +100,8 @@ fn keys_left() -> ()
     messy_keys()?
     let report = check_then_move(everything_of())?
     assert left(report) == expected_keys_left()
-    // ok, same-1, bare, twice and team.
-    assert counts(report) == "1+0 0+0 0+0 1+0 1+0 0+0 5+0"
+    // ok, same-1, bare, twice, known and team.
+    assert counts(report) == "1+0 0+0 0+0 1+0 1+0 0+0 6+0"
 
     let bare = stored("k-bare")?
     assert (bare.name, bare.data, bare.permissions) == ("API key", .None, "")

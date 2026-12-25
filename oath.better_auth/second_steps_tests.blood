@@ -128,8 +128,16 @@ fn steps_refused() -> ()
 
     let wrong = with_steps()
     wrong.secret = .Some(std.Redacted.new("not the secret"))
-    wrong.secrets = []
+    wrong.secrets = [OldSecret { version: 2, secret: std.Redacted.new("nor this one") }]
     assert trying(wrong) == "wrong secret"
+
+    // Bob's authenticator is under version 2. The others would open.
+    let first_only = with_steps()
+    first_only.secrets = [OldSecret { version: 1, secret: std.Redacted.new(FIRST_SECRET.clone()) }]
+    assert trying(first_only) == "missing secret 2"
+    let versions_only = with_steps()
+    versions_only.secret = .None
+    assert trying(versions_only) == "missing secret 0"
 
     let none = with_steps()
     none.secret = .None
@@ -154,6 +162,13 @@ fn steps_refused() -> ()
     unverified.two_factor = .Some(table)
     assert trying(unverified) == "not named verified"
     assert snapshot()? == before
+
+    // Only the recovery codes are under the new version, as when somebody makes new ones after the
+    // secret was changed.
+    let _ = sql"UPDATE \"twoFactor\" SET \"secret\" = $SEALED, \"backupCodes\" = $SEALED_SECOND WHERE \"userId\" = 'bob'".exec()?
+    assert trying(first_only) == "missing secret 2"
+    assert checks.rows("oath_users")? == 0
+    let _ = sql"UPDATE \"twoFactor\" SET \"secret\" = $SEALED_SECOND, \"backupCodes\" = '[]' WHERE \"userId\" = 'bob'".exec()?
 
     // Without `two_factor` everybody moves, and nobody's step.
     let without = with_steps()

@@ -83,6 +83,8 @@ pub enum Why {
     OwnerNotMoved,
     /// The key's `configId` isn't in `key_configs`, so whose it is isn't known.
     UnknownConfig,
+    /// No shape in the `moved` of `key_settings` has the key's prefix, so the key would be refused.
+    UnknownPrefix,
     BadPermissions,
     BadData,
     /// A passkey's `credentialID` isn't base64url of 1 to 1023 bytes.

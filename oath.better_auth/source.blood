@@ -80,6 +80,7 @@ pub struct ApiKeyTable {
     pub config_id: str = "configId"
     pub name: str = "name"
     pub start: str = "start"
+    pub prefix: str = "prefix"
     pub reference_id: str = "referenceId"
     pub key: str = "key"
     pub enabled: str = "enabled"
@@ -163,7 +164,8 @@ pub struct Source {
     /// For roles whose name changes. Others keep theirs.
     pub roles: Vec<Role> = []
     /// What the app gives `oath.keys.Keys.With`. Needed with `apikey`, and its `moved` has to name
-    /// the shapes of the old keys.
+    /// the shapes of the old keys: one for each prefix, and an empty one for keys without. Keys with
+    /// another prefix are left.
     pub key_settings: Option<oath.keys.Settings> = .None
     /// Every `configId` in the table. Keys of one that isn't here are left. Only `default` can be
     /// missing, and then belongs to users.
@@ -198,6 +200,10 @@ pub enum Error {
     BadSettings,
     /// Not one of the second-step secrets opens with `secret` and `secrets`.
     WrongSecret,
+    /// A second-step secret or a list of recovery codes is encrypted with this version of the app's
+    /// secret, and `secrets` doesn't have it. Without a version it is `secret` that is missing. If
+    /// the old secret is lost, give any other text for it: what it encrypted is then left.
+    MissingSecret { version: Option<i64> },
     /// A table has this column of a plugin and the [[Source]] doesn't name it. Without that, banned
     /// users would come back, nobody would hear of a second step that is gone, or one that was never
     /// finished would be turned on.

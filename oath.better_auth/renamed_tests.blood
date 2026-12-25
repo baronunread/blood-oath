@@ -14,7 +14,7 @@ fn renamed_app() -> () needs { sql.Db } fails { sql.Error } {
         "CREATE TABLE teams(pk text PRIMARY KEY, title text, handle text, made bigint)",
         "CREATE TABLE seats(pk text PRIMARY KEY, team text, person text, job text, made bigint)",
         "CREATE TABLE asks(pk text PRIMARY KEY, team text, mail text, job text, state text, ends bigint, made bigint, sender text)",
-        "CREATE TABLE tokens(pk text PRIMARY KEY, setup text, label text, first_letters text, holder text, secret_hash text, is_on integer, ends bigint, uses integer, every_ms integer, top_up integer, limited integer, span integer, most integer, may text, extra text, made bigint, changed bigint, used bigint)",
+        "CREATE TABLE tokens(pk text PRIMARY KEY, setup text, label text, first_letters text, front text, holder text, secret_hash text, is_on integer, ends bigint, uses integer, every_ms integer, top_up integer, limited integer, span integer, most integer, may text, extra text, made bigint, changed bigint, used bigint)",
         "CREATE TABLE fingers(pk text PRIMARY KEY, person text, label text, cose text, cred text, seen integer, kind text, kept integer, made bigint)",
         "INSERT INTO fingers VALUES('f1', 'ada', 'Laptop', '${old_public_key(1)}', 'AQID', 3, 'multiDevice', 1, $made)",
         "INSERT INTO people VALUES('ada', 'Ada', 'ada@x.example', 1, 'https://img.example/ada.png', $made, $made)",
@@ -24,7 +24,7 @@ fn renamed_app() -> () needs { sql.Db } fails { sql.Error } {
         "INSERT INTO seats VALUES('s1', 'team-1', 'ada', 'owner', $made)",
         "INSERT INTO seats VALUES('s2', 'team-2', 'ada', 'owner', $made)",
         "INSERT INTO asks VALUES('ask-1', 'team-1', 'new@x.example', 'member', 'pending', $ends, $made, 'ada')",
-        "INSERT INTO tokens VALUES('t1', 'default', 'ci', 'abcdef', 'ada', '$digest', 1, $ends, NULL, NULL, NULL, 1, 60000, 7, NULL, NULL, $made, $made, $made)",
+        "INSERT INTO tokens VALUES('t1', 'default', 'ci', 'abcdef', NULL, 'ada', '$digest', 1, $ends, NULL, NULL, NULL, 1, 60000, 7, NULL, NULL, $made, $made, $made)",
     ])?
 }
 
@@ -36,7 +36,7 @@ fn renamed() -> Source {
         member: .Some(MemberTable { table: "seats", id: "pk", organization_id: "team", user_id: "person", role: "job", created_at: "made" })
         invitation: .Some(InvitationTable { table: "asks", id: "pk", organization_id: "team", email: "mail", role: "job", status: "state", expires_at: "ends", created_at: "made", inviter_id: "sender" })
         apikey: .Some(ApiKeyTable {
-            table: "tokens", id: "pk", config_id: "setup", name: "label", start: "first_letters", reference_id: "holder", key: "secret_hash", enabled: "is_on"
+            table: "tokens", id: "pk", config_id: "setup", name: "label", start: "first_letters", prefix: "front", reference_id: "holder", key: "secret_hash", enabled: "is_on"
             expires_at: "ends", remaining: "uses", refill_interval: "every_ms", refill_amount: "top_up", rate_limit_enabled: "limited"
             rate_limit_time_window: "span", rate_limit_max: "most", permissions: "may", metadata: "extra", created_at: "made", updated_at: "changed", last_request: "used"
         })
@@ -53,6 +53,7 @@ fn trying(from: Source) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
         Error.UnknownRole { role } => "role $role"
         Error.BadSettings => "settings"
         Error.WrongSecret => "wrong secret"
+        Error.MissingSecret { version } => "missing secret ${version ?? 0}"
         Error.NotNamed { column } => "not named $column"
         _ => "other"
     }

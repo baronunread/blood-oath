@@ -57,7 +57,7 @@ priv fn look_over(from: Source) -> () needs { sql.Db } fails { Error, sql.Error 
     }
     if from.apikey is .Some(k) {
         look_for(k.table, [
-            k.id.clone(), k.config_id.clone(), k.name.clone(), k.start.clone(), k.reference_id.clone(), k.key.clone(), k.enabled.clone()
+            k.id.clone(), k.config_id.clone(), k.name.clone(), k.start.clone(), k.prefix.clone(), k.reference_id.clone(), k.key.clone(), k.enabled.clone()
             k.expires_at.clone(), k.remaining.clone(), k.refill_interval.clone(), k.refill_amount.clone(), k.rate_limit_enabled.clone()
             k.rate_limit_time_window.clone(), k.rate_limit_max.clone(), k.permissions.clone(), k.metadata.clone(), k.created_at.clone()
             k.updated_at.clone(), k.last_request.clone()

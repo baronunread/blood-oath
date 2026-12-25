@@ -1,0 +1,8 @@
+// #region main
+/// Moves the app from Better Auth, on SQLite. `app.db` is the file your old server used.
+namespace mover_sqlite
+
+pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.better_auth.Error } {
+    provide { std.sys.Host, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } { guide.better_auth_program()? }
+}
+// #endregion

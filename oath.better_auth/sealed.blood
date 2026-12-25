@@ -50,6 +50,16 @@ priv fn opened(secret: str, hex: str) -> Option<str> {
     match (try std.text.from_utf8_slice(plain.view_of())) { .Ok(text) => .Some(text), .Err(_) => .None }
 }
 
+/// The version in front, and where the hex starts. `None` when it isn't written as Better Auth does.
+priv fn version_of(stored: str) -> Option<(i64, u64)> {
+    if !stored.starts_with(ENVELOPE) { return .None }
+    let start = ENVELOPE.len()
+    let end = digits_end(stored, start)
+    if end == stored.len() || stored.byte(end) != 36 { return .None }
+    let .Some(version) = digits(stored, start, end - start) else { return .None }
+    .Some((version, end + 1))
+}
+
 /// Opens with the secret Better Auth would use: the one whose version is written in front, and
 /// `BETTER_AUTH_SECRET` when there is none.
 priv fn old_text(from: Source, stored: str) -> Option<str> {
@@ -57,12 +67,23 @@ priv fn old_text(from: Source, stored: str) -> Option<str> {
         let .Some(secret) = from.secret else { return .None }
         return opened(secret.expose(), stored)
     }
-    let start = ENVELOPE.len()
-    let end = digits_end(stored, start)
-    if end == stored.len() || stored.byte(end) != 36 { return .None }
-    let .Some(version) = digits(stored, start, end - start) else { return .None }
+    let .Some(found) = version_of(stored) else { return .None }
     for old in from.secrets {
-        if old.version == version { return opened(old.secret.expose(), stored[end + 1..]) }
+        if old.version == found.0 { return opened(old.secret.expose(), stored[found.1..]) }
     }
     .None
+}
+
+/// Fails when the secret that `stored` was encrypted with isn't among those given. Text that nothing
+/// encrypted passes.
+priv fn has_secret(from: Source, stored: str) -> () fails { Error } {
+    if stored.starts_with(ENVELOPE) {
+        let .Some(found) = version_of(stored) else { return }
+        for old in from.secrets {
+            if old.version == found.0 { return }
+        }
+        fail Error.MissingSecret { version: .Some(found.0) }
+    }
+    if from.secret is .Some(_) || stored.len() < 2 * (NONCE + TAG) { return }
+    if (try std.enc.hex_decode_vec(stored)) is .Ok(_) { fail Error.MissingSecret { version: .None } }
 }

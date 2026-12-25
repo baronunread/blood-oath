@@ -2,11 +2,15 @@
 title: Move from Better Auth
 description: Keep your users, their passwords, second steps, organizations, API keys and passkeys when you switch from Better Auth to Blood Oath.
 ---
-import { Code, Steps } from "@astrojs/starlight/components"
+import { Code, Steps, TabItem, Tabs } from "@astrojs/starlight/components"
 import move from "../../../../guide/better_auth.blood?raw"
+import mover from "../../../../guide/mover.blood?raw"
+import moverSqlite from "../../../../guide/mover_sqlite.blood?raw"
+import twoFactor from "../../../../guide/two_factor.blood?raw"
 
-export const part = (name) =>
-  move.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+export const part = (name, file = move) =>
+  file.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+    .replace("namespace mover_sqlite", "namespace mover").replace("guide.better_auth_program", "app.better_auth_program")
 
 `oath.better_auth` reads Better Auth's tables and fills ours, in the same database. People keep their accounts, passwords, authenticator apps and passkeys. You stop your old server, run the move once, and start the new one.
 
@@ -14,7 +18,7 @@ export const part = (name) =>
 Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Try the move on a copy, and keep your app on Better Auth until [that changes](/before/).
 :::
 
-It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL.
+It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL. We ran it on real databases of 1.7.32 and 1.8.0-beta.13. The beta's tables are the same, but [its new passkeys may not move](#read-the-report).
 
 ## Passkeys: check your site first
 
@@ -65,6 +69,8 @@ Somebody whose passkey doesn't work signs in another way and adds a new one. If 
 | Sessions, verification tokens | Not moved. Everyone signs in again |
 | Your own columns on `user` | Not moved. [Copy them](#your-own-columns) |
 
+Names are cut without an entry in the report: those of users, organizations and passkeys to 100 characters, those of API keys to 64. Organizations, keys and passkeys lose control characters in them too, and a passkey without a name is called `Passkey`.
+
 Ids stay the same, so your own `user_id` columns stay right. Better Auth's tables are only read.
 
 Two users whose addresses become one once written our way (capitals, for example) are both left, and so is a user whose address somebody here has already. Nothing is ever joined.
@@ -89,25 +95,54 @@ Two users whose addresses become one once written our way (capitals, for example
    Grant { via: ["oath.passkeys", "passkey"], caps: [.Fs] }
    ```
 
-2. Say where your old tables are. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned`, `twoFactorEnabled` or `verified` column you didn't name. For passkeys, name `passkeys: .Some(oath.better_auth.PasskeyTable {})`, and [check your site](#passkeys-check-your-site-first).
+2. Say where your old tables are, in a new file in the namespace of your server. In these guides that is `app`, so `move.blood` starts with `namespace app`. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned`, `twoFactorEnabled` or `verified` column you didn't name. For passkeys, name `passkeys: .Some(oath.better_auth.PasskeyTable {})`, and [check your site](#passkeys-check-your-site-first).
 
    <Code code={part("source")} lang="blood" />
 
-3. Write the program that moves. Leave out the `migrate` lines for packages you don't use.
+   Your server needs `moved_key_settings()` too. [API keys](#api-keys) says which shapes to put in it.
+
+3. Write the move, in the same file. Leave out the `migrate` lines for packages you don't use.
 
    <Code code={part("move")} lang="blood" />
 
    <Code code={part("program")} lang="blood" />
 
-   Call `better_auth_program()?` from a `main` that provides `std.sys.Host`, and give `sql.pg` the grant from [Use PostgreSQL](/guides/postgres/). On SQLite, open the database as your server does.
+   `two_factor()` is what your new server has too, from [two-factor sign-in](/guides/two-factor/):
 
-4. **Copy your database**, and run the program against the copy. Without `MOVE=yes` it only calls `check`: it makes our tables, leaves Better Auth's alone, and says what `run` would do.
+   <Code code={part("key", twoFactor)} lang="blood" />
 
-5. Read what is left behind, fix what you want in the old data, and check again.
+4. Your server has a `main` already, so this program gets its own, in a file with another namespace.
 
-6. Stop your old server, take another copy, and run with `MOVE=yes`.
+   <Tabs syncKey="database">
+   <TabItem label="SQLite">
+   <Code code={part("main", moverSqlite)} lang="blood" title="mover.blood" />
+   </TabItem>
+   <TabItem label="PostgreSQL">
+   <Code code={part("main", mover)} lang="blood" title="mover.blood" />
 
-7. Start your new server.
+   `sql.pg` needs its two lines from [Use PostgreSQL](/guides/postgres/) in `package.blood`.
+   </TabItem>
+   </Tabs>
+
+   ```sh
+   blood build mover.main -o move
+   ```
+
+5. **Try it on a copy of your database.** Without `MOVE=yes` it only calls `check`: it makes our tables, leaves Better Auth's alone, and says what `run` would do. On PostgreSQL, `PG_URL` is the address of the copy.
+
+   ```sh
+   BETTER_AUTH_SECRET="..." TWO_FACTOR_KEY="..." ./move
+   ```
+
+   Read what is left behind, fix what you want in the old data, and check again. Then run it on the copy with `MOVE=yes`, start your new server on the copy, and sign in.
+
+6. **Move the real database.** Stop your old server, so that nobody signs up while you move. Make a backup. Then run the same program on the real database, with `MOVE=yes` and the same `TWO_FACTOR_KEY` as your new server:
+
+   ```sh
+   MOVE=yes BETTER_AUTH_SECRET="..." TWO_FACTOR_KEY="..." ./move
+   ```
+
+7. Start your new server on it.
 
 </Steps>
 
@@ -135,7 +170,7 @@ For `User`, `Password`, `Github`, `Provider`, `SecondStep` and `RecoveryCodes` t
 | `NoSecondStep` | The user moves, **and the password alone now signs them in** until they set up a second step. They had codes by mail or SMS, or you left `two_factor` out |
 | `BadSecret` | It doesn't open with the secrets you gave. For a `SecondStep` that means the password alone, as above. For `RecoveryCodes`, the authenticator moves without them |
 | `WeakCodes` | Some recovery codes are too short or have other characters, and are left |
-| `BadSlug`, `SlugTaken`, `BadName` | The organization's slug or name. It is left with everything in it |
+| `BadSlug`, `SlugTaken`, `BadName` | The organization's slug or name. A slug here is 3 to 48 of `a-z`, `0-9` and `-`, with no `-` at either end. The organization is left with everything in it, so change the slug in the old table first |
 | `NoOwner` | No member who moves has the owner's role |
 | `BadRole` | Your settings don't have the role, or the member has several |
 | `UserNotMoved` | The member or inviter didn't move |
@@ -143,8 +178,9 @@ For `User`, `Password`, `Github`, `Provider`, `SecondStep` and `RecoveryCodes` t
 | `AlreadyMember`, `InviterMayNot`, `Expired` | The invitation or key would not stand |
 | `Disabled`, `Counted`, `OwnerNotMoved` | A key that is off, that counts uses, or whose owner didn't move |
 | `UnknownConfig` | The key's `configId` isn't in `key_configs` |
+| `UnknownPrefix` | No shape in `moved` has the key's prefix. See [API keys](#api-keys) |
 | `BadPermissions`, `BadData` | The key's permissions aren't `resource:action` words, or its metadata is over 4096 bytes |
-| `BadCredential`, `BadKey` | A passkey's `credentialID` or `publicKey` isn't what Better Auth writes, or the key is of a kind we can't check. We take Ed25519, ES256 and RS256, which are Better Auth's defaults |
+| `BadCredential`, `BadKey` | A passkey's `credentialID` or `publicKey` isn't what Better Auth writes, or the key is of a kind we can't check. We take Ed25519, ES256 and RS256, which are the defaults of Better Auth 1.7. **The 1.8 beta asks for ML-DSA-44 first**, which Blood can't check yet. Those passkeys are left, and people add a new one |
 | `BadCounter`, `BadDevice` | A passkey's `counter` isn't a number of 32 bits, or its `deviceType` or `backedUp` isn't what Better Auth writes |
 | `TooMany` | The user has 25 passkeys already. The oldest 25 move |
 
@@ -160,7 +196,12 @@ The limits on members, invitations and organizations for each person don't apply
 
 Better Auth encrypts the secret of an authenticator app with your app's own secret. So the move needs the old one to open it, and a new key to encrypt it again:
 
-- **`secret`** is your `BETTER_AUTH_SECRET`. If you have `BETTER_AUTH_SECRETS`, put each of them in `secrets`, with its version. A wrong secret that opens nothing stops the move with `WrongSecret` before anything is written.
+- **`secret`** is your `BETTER_AUTH_SECRET`. If you have `BETTER_AUTH_SECRETS`, put each of them in `secrets`, with its version, and use `secrets: better_auth_secrets()` in the `Source`:
+
+  <Code code={part("secrets")} lang="blood" />
+
+  Add `secret` too if you had a `BETTER_AUTH_SECRET` before them: what it encrypted is still in the table.
+- **A wrong or missing secret stops the move** before anything is written: `WrongSecret` when nothing opens, and `MissingSecret` with the version when you didn't give one that the table names. If you lost that secret, give any other text for it. What it encrypted is then left with `BadSecret`.
 - **`two_factor_settings`** is what your new server gives `oath.twofactor.TwoFactor.With`. See [two-factor sign-in](/guides/two-factor/) for how to make the key.
 - Leave `two_factor` out if you changed `digits` or `period` in `totpOptions`. We take six digits and 30 seconds, so every code would be wrong.
 - Better Auth lets an app encrypt recovery codes with a function of its own. We can't open those, and people make new ones.
@@ -178,7 +219,7 @@ Better Auth encrypts the secret of an authenticator app with your app's own secr
 
 ## The browser
 
-Better Auth's client doesn't work with our server. Replace it with ours: see [your own pages](/guides/pages/), and for passkeys [the passkey guide](/guides/passkeys/). For example, `authClient.signIn.email({ email, password })` becomes:
+Better Auth's client doesn't work with our server. Replace it with ours: see [your own pages](/guides/pages/), and for passkeys [the passkey guide](/guides/passkeys/). Second steps, passkeys, organizations and API keys need a client newer than 0.0.1, which is not on npm yet. For example, `authClient.signIn.email({ email, password })` becomes:
 
 ```ts
 Auth.use((auth) => auth.signIn.email({ email, password: Redacted.make(password) }))
@@ -186,7 +227,20 @@ Auth.use((auth) => auth.signIn.email({ email, password: Redacted.make(password) 
 
 ## API keys
 
-Better Auth stores the SHA-256 of a key, as we do, so the keys themselves don't change. But they look different from ours, and `oath.keys` doesn't look up a key whose shape it doesn't know. Put the shape in `moved`: the prefix, then how many letters or digits follow it. A key made with Better Auth's defaults is 64 letters after the prefix. Give your server these settings too, not only the move:
+Better Auth stores the SHA-256 of a key, as we do, so the keys themselves don't change. But they look different from ours, and `oath.keys` doesn't look up a key whose shape it doesn't know. Put each shape in `moved`: the prefix, then how many letters or digits follow it.
+
+- **A key made with `apiKey()` alone** has no prefix and 64 letters: `Moved { prefix: "", chars: 64 }`.
+- With `defaultPrefix: "notes_"` it is `Moved { prefix: "notes_", chars: 64 }`.
+- With `defaultKeyLength`, that is the number in `chars`. The table doesn't say how long a key is, so the move can't check it, and keys of another length are refused by your new server.
+- Whoever makes a key may choose its prefix. This shows all there are:
+
+  ```sql
+  SELECT "prefix", count(*) FROM "apikey" GROUP BY "prefix";
+  ```
+
+  A key whose prefix isn't in `moved` is left with `UnknownPrefix`. `moved` takes 16 shapes.
+
+Give your server these settings too, not only the move:
 
 ```blood
 oath.keys.Keys.With(moved_key_settings())

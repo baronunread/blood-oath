@@ -8,7 +8,7 @@ fn id_tables(kind: str) -> () needs { sql.Db } fails { sql.Error } {
         "CREATE TABLE \"organization\"(\"id\" $kind PRIMARY KEY, \"name\" text, \"slug\" text, \"createdAt\" timestamptz)",
         "CREATE TABLE \"member\"(\"id\" $kind PRIMARY KEY, \"organizationId\" $kind, \"userId\" $kind, \"role\" text, \"createdAt\" timestamptz)",
         "CREATE TABLE \"invitation\"(\"id\" $kind PRIMARY KEY, \"organizationId\" $kind, \"email\" text, \"role\" text, \"status\" text, \"expiresAt\" timestamptz, \"createdAt\" timestamptz, \"inviterId\" $kind)",
-        "CREATE TABLE \"apikey\"(\"id\" $kind PRIMARY KEY, \"configId\" text, \"name\" text, \"start\" text, \"referenceId\" text, \"key\" text, \"enabled\" boolean, \"expiresAt\" timestamptz, \"remaining\" integer, \"refillInterval\" integer, \"refillAmount\" integer, \"rateLimitEnabled\" boolean, \"rateLimitTimeWindow\" integer, \"rateLimitMax\" integer, \"permissions\" text, \"metadata\" text, \"createdAt\" timestamptz, \"updatedAt\" timestamptz, \"lastRequest\" timestamptz)",
+        "CREATE TABLE \"apikey\"(\"id\" $kind PRIMARY KEY, \"configId\" text, \"name\" text, \"start\" text, \"prefix\" text, \"referenceId\" text, \"key\" text, \"enabled\" boolean, \"expiresAt\" timestamptz, \"remaining\" integer, \"refillInterval\" integer, \"refillAmount\" integer, \"rateLimitEnabled\" boolean, \"rateLimitTimeWindow\" integer, \"rateLimitMax\" integer, \"permissions\" text, \"metadata\" text, \"createdAt\" timestamptz, \"updatedAt\" timestamptz, \"lastRequest\" timestamptz)",
     ])?
 }
 
