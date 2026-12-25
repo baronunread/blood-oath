@@ -15,6 +15,8 @@ fn renamed_app() -> () needs { sql.Db } fails { sql.Error } {
         "CREATE TABLE seats(pk text PRIMARY KEY, team text, person text, job text, made bigint)",
         "CREATE TABLE asks(pk text PRIMARY KEY, team text, mail text, job text, state text, ends bigint, made bigint, sender text)",
         "CREATE TABLE tokens(pk text PRIMARY KEY, setup text, label text, first_letters text, holder text, secret_hash text, is_on integer, ends bigint, uses integer, every_ms integer, top_up integer, limited integer, span integer, most integer, may text, extra text, made bigint, changed bigint, used bigint)",
+        "CREATE TABLE fingers(pk text PRIMARY KEY, person text, label text, cose text, cred text, seen integer, kind text, kept integer, made bigint)",
+        "INSERT INTO fingers VALUES('f1', 'ada', 'Laptop', '${old_public_key(1)}', 'AQID', 3, 'multiDevice', 1, $made)",
         "INSERT INTO people VALUES('ada', 'Ada', 'ada@x.example', 1, 'https://img.example/ada.png', $made, $made)",
         "INSERT INTO logins VALUES('l1', 'ada', 'credential', 'ada', '$OLD_HASH', $made, $made)",
         "INSERT INTO teams VALUES('team-1', 'First', 'twins', $made)",
@@ -39,6 +41,7 @@ fn renamed() -> Source {
             rate_limit_time_window: "span", rate_limit_max: "most", permissions: "may", metadata: "extra", created_at: "made", updated_at: "changed", last_request: "used"
         })
         key_settings: .Some(key_settings())
+        passkeys: .Some(PasskeyTable { table: "fingers", id: "pk", user_id: "person", name: "label", public_key: "cose", credential_id: "cred", counter: "seen", device_type: "kind", backed_up: "kept", created_at: "made" })
     }
 }
 
@@ -91,6 +94,12 @@ priv fn names_are_checked() -> () needs { sql.Db, std.sys.Clock, std.sys.Random,
     let from = renamed()
     from.apikey = .Some(ApiKeyTable { table: "tokens", id: "pk" })
     assert trying(from) == "column tokens configId"
+    let from = renamed()
+    from.passkeys = .Some(PasskeyTable { table: "nothing" })
+    assert trying(from) == "table nothing"
+    let from = renamed()
+    from.passkeys = .Some(PasskeyTable { table: "fingers", id: "pk" })
+    assert trying(from) == "column fingers userId"
     // A name that isn't a name is no more a table than one that is missing.
     let from = renamed()
     from.user.table = "people; DROP TABLE logins"
@@ -142,6 +151,8 @@ fn renamed_moves() -> ()
     assert sql"SELECT image FROM oath_users".scalar<str>()? == "https://img.example/ada.png"
     assert sql"SELECT last_used_at FROM oath_keys".scalar<i64>()? == THEN_MS
     assert sql"SELECT ends_at FROM oath_keys".scalar<i64>()? == 1_798_761_600_000
+    assert report.passkeys.moved == 1
+    assert sql"SELECT credential_id || ' ' || sign_count || ' ' || backup || ' ' || name FROM oath_passkeys".scalar<str>()? == "AQID 3 backed_up Laptop"
 
     // Both say the same when nothing is there yet, too.
     fresh()?

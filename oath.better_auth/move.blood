@@ -69,6 +69,9 @@ priv fn look_over(from: Source) -> () needs { sql.Db } fails { Error, sql.Error 
         look_for(t.table, named)?
         if t.verified is .None && has_column(t.table, "verified")? { fail Error.NotNamed { column: "verified" } }
     }
+    if from.passkeys is .Some(p) {
+        look_for(p.table, [p.id.clone(), p.user_id.clone(), p.name.clone(), p.public_key.clone(), p.credential_id.clone(), p.counter.clone(), p.device_type.clone(), p.backed_up.clone(), p.created_at.clone()])?
+    }
 }
 
 priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
@@ -91,6 +94,7 @@ priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, s
     if from.apikey is .Some(table) {
         if from.key_settings is .Some(settings) { move_keys(mut run, from, table, settings)? }
     }
+    if from.passkeys is .Some(table) { move_passkeys(mut run, table)? }
     run.report.clone()
 }
 
@@ -99,8 +103,8 @@ pub fn check(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Rand
     go(from, false)?
 }
 
-/// Moves users with their passwords, GitHub accounts and second steps, then organizations, then API keys. Better
-/// Auth's tables stay as they are. No hooks run. Run it while the app's server is stopped.
+/// Moves users with their passwords, GitHub accounts and second steps, then organizations, API keys
+/// and passkeys. Better Auth's tables stay as they are. No hooks run. Run it while the app's server is stopped.
 ///
 /// A row whose id is here already is left as it is and counted as there, so a move that was cut off
 /// goes on when run again. Sessions don't move: people sign in again. `oath.Error` is only

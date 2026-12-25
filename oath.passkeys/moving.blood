@@ -1,0 +1,85 @@
+/// Adding passkeys that another system registered, for moving an app over to us. `oath.better_auth`
+/// uses it.
+///
+/// Nothing here asks who is calling, and the owner gets no letter. It is for a program that runs
+/// while the app's server is stopped, never for a request.
+///
+/// A passkey belongs to the domain it was made for, so a moved one works only when that is our
+/// [[Settings]]' `site`. Nothing here can check it: the passkey doesn't say.
+namespace oath.passkeys
+
+/// The most passkeys a user can have, moved ones and new ones together.
+pub const MOST_MOVED_PASSKEYS: i64 = MOST_PASSKEYS
+
+/// The longest credential id WebAuthn allows, in bytes.
+priv const MOST_CREDENTIAL_ID: u64 = 1_023
+/// An authenticator's counter is 32 bits.
+priv const MOST_SIGN_COUNT: i64 = 4_294_967_295
+
+pub struct MovedPasskey {
+    pub id: str
+    pub user_id: str
+    /// The bytes themselves, 1 to 1023 of them, not their base64url.
+    pub credential_id: Vec<u8>
+    /// The public key as COSE writes it, with Ed25519, ES256 or RS256.
+    pub public_key: Vec<u8>
+    pub sign_count: i64
+    /// Whether it can be on more than one device: the backup eligibility flag. It never changes, and
+    /// a passkey that says otherwise at sign-in is refused.
+    pub multi_device: bool
+    /// Whether it was backed up, as last seen. Only read when `multi_device`.
+    pub backed_up: bool
+    /// Cut to 100 characters, without hidden ones.
+    pub name: str
+    pub created_at: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum MoveProblem {
+    /// Empty, longer than `oath.MOST_MOVED_ID` bytes, or with a control character.
+    BadId,
+    /// Empty or longer than 1023 bytes.
+    BadCredentialId,
+    /// Not a public key we can check signatures with.
+    BadKey,
+    /// Below 0, or more than 32 bits.
+    BadCounter,
+    /// Another passkey has this credential id.
+    Duplicate,
+    /// The user has 25 passkeys.
+    TooMany,
+    /// There is no user with this id. It is looked at last, so with `write` false it means that
+    /// nothing else is wrong: a program that is about to add the user can count on the rest.
+    NoUser,
+}
+
+/// Adds one passkey inside the caller's transaction. `There` is one whose id is here already, and
+/// nothing about it is changed. It looks before it writes, so no unique rule fails, and with `write`
+/// false it only says what it would do.
+///
+/// The user handle the other system gave the authenticator is not asked for and not kept. Signing in
+/// doesn't need it: the credential id says whose passkey it is.
+pub fn add_moved(mut tx: sql.Tx, moved: MovedPasskey, write: bool = true) -> oath.Move<MoveProblem>
+    needs { sql.Db } fails { sql.Error }
+{
+    if !oath.moved_id_ok(moved.id) { return .Refused(.BadId) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_passkeys WHERE id = ${moved.id}")?.is_some() { return .There }
+    if moved.credential_id.is_empty() || moved.credential_id.len() > MOST_CREDENTIAL_ID { return .Refused(.BadCredentialId) }
+    let parsed = try passkey.PublicKey.from_cose(moved.public_key.view_of())
+    let .Ok(key) = parsed else { return .Refused(.BadKey) }
+    if moved.sign_count < 0 || moved.sign_count > MOST_SIGN_COUNT { return .Refused(.BadCounter) }
+    let credential_id = b64(moved.credential_id.view_of())
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_passkeys WHERE credential_id = $credential_id")?.is_some() { return .Refused(.Duplicate) }
+    // PostgreSQL would call a zero a broken query. Nobody has such an id.
+    if !oath.moved_id_ok(moved.user_id) { return .Refused(.NoUser) }
+    let have = tx.scalar<i64>(sql"SELECT count(*) FROM oath_passkeys WHERE user_id = ${moved.user_id}")?
+    if have >= MOST_PASSKEYS { return .Refused(.TooMany) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE id = ${moved.user_id}")?.is_none() { return .Refused(.NoUser) }
+    if write {
+        let public_key = b64(key.to_cose().view_of())
+        let backup = backup_text(if !moved.multi_device { .DeviceBound } else if moved.backed_up { .BackedUp } else { .Eligible })
+        let name = clean(moved.name)
+        let _ = tx.exec(sql"INSERT INTO oath_passkeys(id, user_id, credential_id, public_key, sign_count, backup, name, created_at) VALUES(${moved.id}, ${moved.user_id}, $credential_id, $public_key, ${moved.sign_count}, $backup, $name, ${moved.created_at})")?
+    }
+    .Added
+}

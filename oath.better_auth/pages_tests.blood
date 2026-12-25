@@ -76,12 +76,14 @@ priv fn numbered_tables() -> () needs { sql.Db } fails { sql.Error } {
         "DROP TABLE \"member\"",
         "DROP TABLE \"invitation\"",
         "DROP TABLE \"twoFactor\"",
+        "DROP TABLE \"passkey\"",
         "DROP TABLE \"user\"",
         "CREATE TABLE \"user\"(\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL, \"email\" text NOT NULL UNIQUE, \"emailVerified\" $yes NOT NULL, \"image\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL, \"role\" text, \"banned\" $yes, \"banReason\" text, \"banExpires\" $date, \"twoFactorEnabled\" $yes)",
         "CREATE TABLE \"account\"(\"id\" integer NOT NULL PRIMARY KEY, \"accountId\" text NOT NULL, \"providerId\" text NOT NULL, \"userId\" integer NOT NULL, \"password\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL)",
         "CREATE TABLE \"member\"(\"id\" integer NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL, \"userId\" integer NOT NULL, \"role\" text NOT NULL, \"createdAt\" $date NOT NULL)",
         "CREATE TABLE \"invitation\"(\"id\" integer NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL, \"email\" text NOT NULL, \"role\" text, \"status\" text NOT NULL, \"expiresAt\" $date NOT NULL, \"createdAt\" $date NOT NULL, \"inviterId\" integer NOT NULL)",
         "CREATE TABLE \"twoFactor\"(\"id\" integer NOT NULL PRIMARY KEY, \"secret\" text NOT NULL, \"backupCodes\" text NOT NULL, \"userId\" integer NOT NULL, \"verified\" $yes)",
+        "CREATE TABLE \"passkey\"(\"id\" integer NOT NULL PRIMARY KEY, \"name\" text, \"publicKey\" text NOT NULL, \"userId\" integer NOT NULL, \"credentialID\" text NOT NULL, \"counter\" integer NOT NULL, \"deviceType\" text NOT NULL, \"backedUp\" $yes NOT NULL, \"createdAt\" $date)",
     ])?
 }
 

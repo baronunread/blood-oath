@@ -157,3 +157,63 @@ test "PostgreSQL: no second step without the right names and secrets" {
         }
     }
 }
+
+test "SQLite: passkeys move" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { passkeys_move()? }
+}
+
+test "PostgreSQL: passkeys move" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_passkeys".exec()?
+            passkeys_move()?
+        }
+    }
+}
+
+test "SQLite: passkeys left behind" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { passkeys_left()? }
+}
+
+test "PostgreSQL: passkeys left behind" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys_left"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_passkeys_left".exec()?
+            passkeys_left()?
+        }
+    }
+}
+
+test "SQLite: passkeys of a move that goes on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { passkeys_go_on()? }
+}
+
+test "PostgreSQL: passkeys of a move that goes on" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys_on"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_passkeys_on".exec()?
+            passkeys_go_on()?
+        }
+    }
+}
+
+test "SQLite: more passkeys than a page" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { many_passkeys()? }
+}
+
+test "PostgreSQL: more passkeys than a page" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys_many"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_passkeys_many".exec()?
+            many_passkeys()?
+        }
+    }
+}

@@ -29,6 +29,7 @@ pub enum What {
     Member,
     Invitation,
     Key,
+    Passkey,
 }
 
 @derive(Copy, Eq, Show)
@@ -84,6 +85,16 @@ pub enum Why {
     UnknownConfig,
     BadPermissions,
     BadData,
+    /// A passkey's `credentialID` isn't base64url of 1 to 1023 bytes.
+    BadCredential,
+    /// A passkey's `publicKey` isn't base64 of a key we can check signatures with.
+    BadKey,
+    /// A passkey's counter is below 0 or more than 32 bits.
+    BadCounter,
+    /// A passkey's `deviceType` or `backedUp` isn't as Better Auth writes it.
+    BadDevice,
+    /// The user has 25 passkeys, which is the most.
+    TooMany,
 }
 
 @derive(Eq, Show)
@@ -104,6 +115,7 @@ pub struct Report {
     pub members: Tally = Tally {}
     pub invitations: Tally = Tally {}
     pub keys: Tally = Tally {}
+    pub passkeys: Tally = Tally {}
     /// What was left behind, at most 1000. Members and invitations of an organization that was left
     /// are not listed, and nothing about the accounts of a user who was left.
     pub left: Vec<Left> = []

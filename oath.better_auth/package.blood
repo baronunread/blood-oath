@@ -1,9 +1,9 @@
 /// Moves the people of an app that used Better Auth into Blood Oath. A rules package: it can reach
-/// only the clock and random numbers.
+/// only the clock, random numbers and, because `oath.passkeys` needs it, files.
 Package {
     name: "oath.better_auth"
     version: "0.0.1"
-    caps: [.Clock, .Random]
+    caps: [.Clock, .Fs, .Random]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
@@ -11,6 +11,7 @@ Package {
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
         Dep { name: "oath.keys", caps: [.Clock, .Random] }
         Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
+        Dep { name: "oath.passkeys", caps: [.Clock, .Fs, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     test_deps: [

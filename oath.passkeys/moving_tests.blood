@@ -1,0 +1,137 @@
+/// Passkeys that another system registered, on SQLite and on a real PostgreSQL (`PG_URL`).
+namespace oath.passkeys
+
+/// The key of `checks.passkey_device(seed)` as COSE writes it.
+priv fn cose_of(seed: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for b in [0xA4u8, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20] { out.push_byte(b) }
+    out.push_bytes(std.crypto.ed25519_public([seed; 32]))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn id_of(bytes: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..bytes { out.push(fill) }
+    out
+}
+
+/// A passkey with nothing wrong with it.
+priv fn moved(id: str, user_id: str, seed: u8) -> MovedPasskey {
+    MovedPasskey {
+        id: id.clone(), user_id: user_id.clone(), credential_id: id_of(16, seed), public_key: cose_of(seed)
+        sign_count: 0, multi_device: true, backed_up: true, name: "Phone", created_at: 1_000
+    }
+}
+
+priv fn adding(passkey: MovedPasskey, write: bool = true) -> oath.Move<MoveProblem> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> oath.Move<MoveProblem> { add_moved(mut tx, passkey, write)? })?
+}
+
+priv fn stored(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id || ' ' || sign_count || ' ' || backup || ' ' || name || ' ' || created_at || ' ' || coalesce(user_handle, '-') || ' ' || coalesce(last_used_at, 0) FROM oath_passkeys WHERE id = $id".scalar<str>()?
+}
+
+priv fn moving() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@x.example")?
+    let bob = person("bob@x.example")?
+    let letters = checks.Outbox.count()
+
+    // A dry run says what would happen and writes nothing.
+    assert adding(moved("one", ada.id, 1), false)? == .Added
+    assert checks.rows("oath_passkeys")? == 0
+    assert adding(moved("one", ada.id, 1))? == .Added
+    assert stored("one")? == "${ada.id} 0 backed_up Phone 1000 - 0"
+    // The same id again changes nothing, whatever else the row says now.
+    let other = moved("one", bob.id, 2)
+    assert adding(other)? == .There
+    assert stored("one")?.starts_with(ada.id)
+
+    for bad in ["", "x".repeat(65), "with\nline"] {
+        assert adding(moved(bad, ada.id, 3))? == .Refused(.BadId)
+    }
+    for bytes in [0u64, 1_024] {
+        let passkey = moved("long", ada.id, 3)
+        passkey.credential_id = id_of(bytes, 3)
+        assert adding(passkey)? == .Refused(.BadCredentialId)
+    }
+    let shortest = moved("short", ada.id, 3)
+    shortest.credential_id = id_of(1, 3)
+    assert adding(shortest)? == .Added
+    let longest = moved("longest", ada.id, 3)
+    longest.credential_id = id_of(1_023, 3)
+    assert adding(longest)? == .Added
+
+    let keyless = moved("key", ada.id, 4)
+    keyless.public_key = []
+    assert adding(keyless)? == .Refused(.BadKey)
+    let cut = moved("key", ada.id, 4)
+    cut.public_key = std.slice.to_vec(cose_of(4)[..41])
+    assert adding(cut)? == .Refused(.BadKey)
+
+    for count in [-1i64, 4_294_967_296] {
+        let passkey = moved("count", ada.id, 5)
+        passkey.sign_count = count
+        assert adding(passkey)? == .Refused(.BadCounter)
+    }
+    let most = moved("count", ada.id, 5)
+    most.sign_count = 4_294_967_295
+    most.multi_device = false
+    most.name = "\u{200B}"
+    assert adding(most)? == .Added
+    // A passkey of one device is never backed up.
+    assert stored("count")? == "${ada.id} 4294967295 device Passkey 1000 - 0"
+
+    assert adding(moved("copy", bob.id, 1))? == .Refused(.Duplicate)
+    assert adding(moved("copy", ada.id, 1))? == .Refused(.Duplicate)
+
+    for nobody in ["nobody", "", "a\u{0}b"] {
+        assert adding(moved("lost", nobody, 6))? == .Refused(.NoUser)
+        assert adding(moved("lost", nobody, 6), false)? == .Refused(.NoUser)
+    }
+    // Everything else is looked at first.
+    let wrong = moved("lost", "nobody", 6)
+    wrong.public_key = []
+    assert adding(wrong, false)? == .Refused(.BadKey)
+    assert adding(moved("lost", "nobody", 1), false)? == .Refused(.Duplicate)
+    assert checks.rows("oath_passkeys")? == 4
+
+    for i in 0..MOST_MOVED_PASSKEYS {
+        assert adding(moved("bob-$i", bob.id, (50 + i).to_u8()))? == .Added
+    }
+    assert adding(moved("bob-over", bob.id, 90), false)? == .Refused(.TooMany)
+    assert adding(moved("bob-over", bob.id, 90))? == .Refused(.TooMany)
+    assert adding(moved("bob-3", bob.id, 53))? == .There
+    assert checks.rows("oath_passkeys")? == 4 + MOST_MOVED_PASSKEYS
+    // Nobody hears of a move.
+    assert checks.Outbox.count() == letters
+}
+
+priv fn moving_check() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, SettingsError, Error, sql.Error }
+{
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { moving()? }
+}
+
+test "SQLite: moved passkeys" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { moving_check()? }
+}
+
+test "PostgreSQL: moved passkeys" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys_moving")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys_moving CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_passkeys_moving".exec()?
+            provide { std.sys.Clock.Test } { moving_check()? }
+        }
+    }
+}

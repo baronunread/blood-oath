@@ -1,0 +1,251 @@
+/// Passkeys move, and sign in here as they did there. Runs on any database.
+namespace oath.better_auth
+
+/// A user handle as Better Auth gave one to an authenticator: 32 random letters and digits, in
+/// base64url as the browser sends them back. We don't have it.
+const THEIR_HANDLE: str = "cTdrMm05eDRjMXY4YjVuM3o2YTBzMmQ0ZjZnOGgxajM"
+
+/// A sign-in of an ES256 and of an RS256 passkey, the kinds most devices make, signed with
+/// `openssl`. Each answers [[FIXED_CHALLENGE]] at `https://app.example`. The keys are the COSE ones
+/// as Better Auth keeps them.
+const FIXED_CHALLENGE: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+const ES256_CREDENTIAL: str = "ISEhISEhISEhISEhISEhISEhISE"
+const ES256_KEY: str = "pQECAyYgASFYIDkYMpOi7QN+zh6YTy7Lpnrc/iauLp5l0U6TB5tRvF3vIlgg/K6UZaGTMaTXxPKAxIsDt+2w9R8fHGQHfsHicN5cZ8I="
+const ES256_ANSWER: str = r#"{"id":"ISEhISEhISEhISEhISEhISEhISE","rawId":"ISEhISEhISEhISEhISEhISEhISE","type":"public-key","response":{"clientDataJSON":"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9","authenticatorData":"VtmCAS3hjt8Iz1fY2UtegalxmdPrFPI7fCt1xcdfVG0dAAAAAA","signature":"MEYCIQDSlLdX5mqffYiavlEbheOJ9imYasEQBXWhS5l1Pl8fVQIhAMI4T_YbkgO0lvvPu0w6zmv9vl9R8hV7-vwZqfd-zced","userHandle":"cTdrMm05eDRjMXY4YjVuM3o2YTBzMmQ0ZjZnOGgxajM"}}"#
+const RS256_CREDENTIAL: str = "IiIiIiIiIiIiIiIiIiIiIiIiIiI"
+const RS256_KEY: str = "pAEDAzkBACBZAQCo1yIGWRBYN+i1I9GBa/36UBW1VRUOwqzDybdFIPQwuJwSU+R3EjnDue5mix+xCfzbjMl3xcptRsVq1g1my7XNXgnb0qTj9Wds0kOhoME0snLn53CNLAraCpjlCQd2ws+GvS2x08DN8Jjd1r5c9b1uWyd1VaXTkLQb7PGb5nMSrDuR5EVLR7yJsFCDuKBxAci3S7JO/MWOjAWFzWcFWa2nV+IYrifnD8mbHHIL4+W0jKxCn4z83DECiNyXaf5j6Sv6t7vEcGdcRu8mBpi+GWimgOJHkEuVpfYCWdJesCCb0HCPXFXbKtJnDXHPovDfPKoa3HoCqJFNSR7gxTBCxjCVIUMBAAE="
+const RS256_ANSWER: str = r#"{"id":"IiIiIiIiIiIiIiIiIiIiIiIiIiI","rawId":"IiIiIiIiIiIiIiIiIiIiIiIiIiI","type":"public-key","response":{"clientDataJSON":"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwLmV4YW1wbGUiLCJjcm9zc09yaWdpbiI6ZmFsc2V9","authenticatorData":"VtmCAS3hjt8Iz1fY2UtegalxmdPrFPI7fCt1xcdfVG0FAAAACA","signature":"AsaxqB1pzulydNkLqZnVizFq3liFzZqeNod1RcKVNRquKQZ7UJPz_S4zP_kxWnm5uJbfXfSfMyfgj6sC4cVVKaokrJ8C69crvuq7pHEkXrQpYIulzcQcrgKYuI8SWbCl5r7BDCo_5dmQC2UuOYMlB3HcwFdpyZwMyjnNfwBUiwT2tVCy5GuNJQzRnwK9w2EUOIl1sJPpYkZnEUEj-b8z5J0g3BNbgaG_TP9d3b9M6xAUtcQv5sX7YsCqSrHZoxvmelzvP0sANRTmSmBlbf0wc9y378VtJSmacwgnuZ8VZ_RyFxWiI-3q8QKmST10Q3C2gkqkq5PgkVwB9VHKLSSlpw","userHandle":"cTdrMm05eDRjMXY4YjVuM3o2YTBzMmQ0ZjZnOGgxajM"}}"#
+
+fn with_passkeys() -> Source {
+    let from = with_steps()
+    from.passkeys = .Some(PasskeyTable {})
+    from
+}
+
+/// The Ed25519 key of `checks.passkey_device(seed)`, as `publicKey` holds it: COSE in base64.
+fn old_public_key(seed: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in [0xA4u8, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20] { out.push_byte(b) }
+    out.push_bytes(std.crypto.ed25519_public([seed; 32]))
+    std.enc.base64_str(std.bytes.Bytes.into_vec(move out).view_of(), .Standard)
+}
+
+struct Finger {
+    id: str
+    user: str = "ada"
+    /// The seed of the device whose passkey this is.
+    seed: u8 = 1
+    credential: Option<str> = .None
+    key: Option<str> = .None
+    counter: i64 = 0
+    device: str = "multiDevice"
+    backed_up: bool = true
+    name: Option<str> = .None
+    created: Option<str> = .Some(THEN)
+}
+
+fn old_passkey(f: Finger) -> () needs { sql.Db } fails { sql.Error } {
+    let credential = f.credential.clone() ?? checks.passkey_id(checks.passkey_device(f.seed))
+    let key = f.key.clone() ?? old_public_key(f.seed)
+    let _ = sql"INSERT INTO \"passkey\"(\"id\", \"name\", \"publicKey\", \"userId\", \"credentialID\", \"counter\", \"deviceType\", \"backedUp\", \"transports\", \"createdAt\", \"aaguid\") VALUES(${f.id}, ${f.name}, $key, ${f.user}, $credential, ${f.counter}, ${f.device}, ${f.backed_up}, 'internal,hybrid', ${f.created}, '00000000-0000-0000-0000-000000000000')".exec()?
+}
+
+/// Who the device signs in, or `no`.
+fn with_device(seed: u8, count: u32 = 0, flags: u8 = 0x1D) -> str needs { oath.passkeys.Passkeys, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    let options = oath.passkeys.Passkeys.start_sign_in()?
+    let how = checks.Shape { count, flags, handle: .Some(THEIR_HANDLE.clone()) }
+    signed_in_by(checks.passkey_assertion(checks.passkey_device(seed), options, how))
+}
+
+fn signed_in_by(answer: str) -> str needs { oath.passkeys.Passkeys } {
+    try {
+        oath.passkeys.Passkeys.finish_sign_in(answer, "", .None)?.current.user.id.clone()
+    } catch {
+        oath.passkeys.Error.Refused => "no"
+        _ => "other"
+    }
+}
+
+/// A sign-in with a fixed answer: its challenge is written as `start_sign_in` would have.
+fn with_answer(answer: str) -> str needs { oath.passkeys.Passkeys, sql.Db } fails { sql.Error } {
+    checks.no_limits()?
+    let hash = oath.token.hash_hex(FIXED_CHALLENGE)
+    let _ = sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, expires_at) VALUES($hash, 'sign_in', ${NOW_MS * 2})".exec()?
+    signed_in_by(answer)
+}
+
+/// The second step of a password sign-in, passed with the device.
+fn step_with_device(user: str, seed: u8) -> str needs { oath.Auth, oath.passkeys.Passkeys, sql.Db } fails { oath.Error, sql.Error } {
+    let handle = first_step(user)?
+    let options = oath.passkeys.Passkeys.start_second_step(handle)?
+    let answer = checks.passkey_assertion(checks.passkey_device(seed), options, checks.Shape { flags: 0x1D, handle: .Some(THEIR_HANDLE.clone()) })
+    try {
+        oath.Auth.finish_sign_in(handle, oath.Answer { kind: .Passkey, text: answer }, "", .None)?.current.user.id.clone()
+    } catch { oath.Error.InvalidAnswer => "no", _ => ? }
+}
+
+fn passkeys_app() -> () needs { sql.Db } fails { sql.Error } {
+    person("ada")?
+    old_password("ada")?
+    person("bob")?
+    old_password("bob")?
+    stepper("cat")?
+    old_step("cat", SEALED)?
+    old_passkey(Finger { id: "pk-ada", name: .Some("Ada's\u{202E} phone") })?
+    old_passkey(Finger { id: "pk-key", seed: 2, counter: 5, device: "singleDevice", backed_up: false })?
+    // Better Auth doesn't bring `backedUp` up to date.
+    old_passkey(Finger { id: "pk-late", user: "bob", seed: 3, backed_up: false })?
+    old_passkey(Finger { id: "pk-cat", user: "cat", seed: 4 })?
+    old_passkey(Finger { id: "pk-es", user: "bob", credential: .Some(ES256_CREDENTIAL.clone()), key: .Some(ES256_KEY.clone()) })?
+    old_passkey(Finger { id: "pk-rs", user: "bob", credential: .Some(RS256_CREDENTIAL.clone()), key: .Some(RS256_KEY.clone()), counter: 7, device: "singleDevice", backed_up: false })?
+}
+
+priv fn kept_as(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id || ' ' || sign_count || ' ' || backup || ' ' || name || ' ' || created_at || ' ' || coalesce(user_handle, '-') AS line FROM oath_passkeys WHERE id = $id".scalar<str>()?
+}
+
+fn passkeys_move() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, oath.ConfigError, oath.passkeys.SettingsError, oath.twofactor.SettingsError, sql.Error }
+{
+    fresh()?
+    passkeys_app()?
+    let report = check_then_move(with_passkeys())?
+    assert left(report) == ""
+    assert (report.passkeys.moved, report.passkeys.there) == (6, 0)
+    assert kept_as("pk-ada")? == "ada 0 backed_up Ada's phone $THEN_MS -"
+    assert kept_as("pk-key")? == "ada 5 device Passkey $THEN_MS -"
+    assert kept_as("pk-late")? == "bob 0 eligible Passkey $THEN_MS -"
+
+    let before = snapshot()?
+    let again = check_then_move(with_passkeys())?
+    assert (again.passkeys.moved, again.passkeys.there) == (0, 6)
+    assert left(again) == ""
+    assert snapshot()? == before
+
+    let settings = oath.passkeys.Settings { name: "App" }
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None } {
+        provide {
+            oath.SecondStep.None, oath.twofactor.Step(step_settings()), oath.passkeys.Step(settings, checks.config())
+            oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings)
+        } {
+            assert with_device(1)? == "ada"
+            // The counter goes on from where Better Auth left it.
+            assert with_device(2, 5, 0x05)? == "no"
+            assert with_device(2, 6, 0x05)? == "ada"
+            assert with_device(3)? == "bob"
+            assert kept_as("pk-late")?.starts_with("bob 0 backed_up ")
+            assert with_answer(ES256_ANSWER)? == "bob"
+            assert with_answer(RS256_ANSWER)? == "bob"
+            // Somebody with two-factor, whose passkey is now one way to pass it.
+            assert step_with_device("cat", 1)? == "no"
+            assert step_with_device("cat", 4)? == "cat"
+        }
+    }
+}
+
+/// 1023 and 1024 bytes of credential id, in base64url.
+priv fn long_credential(bytes: u64) -> str {
+    let id: Vec<u8> = []
+    for _ in 0..bytes { id.push(9) }
+    std.enc.base64_str(id.view_of(), .UrlNoPad)
+}
+
+priv fn messy_passkeys() -> () needs { sql.Db } fails { sql.Error } {
+    person("ada")?
+    person("bob")?
+    old_user("dan", "dan@x.example", false)?
+    person("eve")?
+
+    old_passkey(Finger { id: "ok" })?
+    old_passkey(Finger { id: "longest", seed: 2, credential: .Some(long_credential(1_023)) })?
+    old_passkey(Finger { id: "too-long", seed: 3, credential: .Some(long_credential(1_024)) })?
+    old_passkey(Finger { id: "no-credential", seed: 4, credential: .Some("") })?
+    old_passkey(Finger { id: "odd-credential", seed: 5, credential: .Some("not base64!") })?
+    old_passkey(Finger { id: "no-key", seed: 6, key: .Some("AAAA") })?
+    // Better Auth writes the `=`. Without it this is something else.
+    old_passkey(Finger { id: "unpadded-key", seed: 7, key: .Some(ES256_KEY.replace("=", "")) })?
+    old_passkey(Finger { id: "bad-counter", seed: 8, counter: -1 })?
+    old_passkey(Finger { id: "bad-device", seed: 9, device: "phone" })?
+    old_passkey(Finger { id: "no-time", seed: 10, created: .None })?
+    old_passkey(Finger { id: "bad-time", seed: 11, created: .Some("infinity") })?
+    old_passkey(Finger { id: LONG_ID.clone(), seed: 12 })?
+    old_passkey(Finger { id: "of-dan", user: "dan", seed: 13 })?
+    // One credential id twice. The older one keeps it, whatever the ids are.
+    old_passkey(Finger { id: "a-copy", user: "bob", seed: 14, created: .Some(LATER.clone()) })?
+    old_passkey(Finger { id: "z-first", seed: 14 })?
+
+    // Twenty-five and one. The newest stays behind, though its id comes first.
+    for i in 0..25 { old_passkey(Finger { id: "eve-${100 + i}", user: "eve", seed: (100 + i).to_u8() })? }
+    old_passkey(Finger { id: "eve-000", user: "eve", seed: 200, created: .Some(LATER.clone()) })?
+}
+
+priv fn passkeys_refused() -> str {
+    of([
+        "Passkey too-long BadCredential", "Passkey no-credential BadCredential", "Passkey odd-credential BadCredential"
+        "Passkey no-key BadKey", "Passkey unpadded-key BadKey", "Passkey bad-counter BadCounter", "Passkey bad-device BadDevice"
+        "Passkey no-time BadTime", "Passkey bad-time BadTime", "Passkey ${LONG_ID[..64]} BadId", "Passkey of-dan UserNotMoved"
+        "Passkey a-copy Duplicate", "Passkey eve-000 TooMany", "User dan Unconfirmed"
+    ])
+}
+
+fn passkeys_left() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    messy_passkeys()?
+    let report = check_then_move(with_passkeys())?
+    assert left(report) == passkeys_refused()
+    assert (report.passkeys.moved, report.passkeys.there) == (28, 0)
+    assert checks.rows("oath_passkeys")? == 28
+    assert kept_as("z-first")?.starts_with("ada ")
+
+    let before = snapshot()?
+    let again = check_then_move(with_passkeys())?
+    assert (again.passkeys.moved, again.passkeys.there) == (0, 28)
+    assert left(again) == passkeys_refused()
+    assert snapshot()? == before
+}
+
+/// A move that goes on: what an earlier run left there counts towards the 25.
+fn passkeys_go_on() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    person("eve")?
+    for i in 0..20 { old_passkey(Finger { id: "eve-${100 + i}", user: "eve", seed: (100 + i).to_u8() })? }
+    // Without `passkeys` they stay, and naming it later brings them to those who are there.
+    let without = with_passkeys()
+    without.passkeys = .None
+    let first = check_then_move(without)?
+    assert (first.users.moved, first.passkeys.moved, first.left_count) == (1, 0, 0)
+    assert checks.rows("oath_passkeys")? == 0
+    assert check_then_move(with_passkeys())?.passkeys.moved == 20
+
+    for i in 20..30 { old_passkey(Finger { id: "eve-${100 + i}", user: "eve", seed: (100 + i).to_u8(), created: .Some(LATER.clone()) })? }
+    let report = check_then_move(with_passkeys())?
+    assert (report.passkeys.moved, report.passkeys.there, report.left_count) == (5, 20, 5)
+}
+
+/// More than a page. One copy is a page after what it copies. The other has an id from the first
+/// page and was made last, so age has to decide across pages.
+fn many_passkeys() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    for user in 0..30 { person("u${10 + user}")? }
+    for i in 0..600 {
+        let id = "p${1_000 + i}"
+        let credential = std.enc.base64_str(id, .UrlNoPad)
+        old_passkey(Finger { id, user: "u${10 + i % 30}", credential: .Some(credential) })?
+    }
+    old_passkey(Finger { id: "copy", user: "u10", credential: .Some(std.enc.base64_str("p1000", .UrlNoPad)), created: .Some(LATER.clone()) })?
+    old_passkey(Finger { id: "a-copy", user: "u10", credential: .Some(std.enc.base64_str("p1599", .UrlNoPad)), created: .Some(LATER.clone()) })?
+    let report = check_then_move(with_passkeys())?
+    assert left(report) == of(["Passkey copy Duplicate", "Passkey a-copy Duplicate"])
+    assert report.passkeys.moved == 600
+}

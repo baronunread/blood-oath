@@ -4,8 +4,8 @@
 /// [[check]] says what would happen and changes nothing. [[run]] does it. Both take a [[Source]],
 /// which starts with Better Auth 1.7's names for the tables and columns, since apps can rename them.
 ///
-/// Call `oath.migrate` first, and `oath.orgs.migrate`, `oath.keys.migrate` and
-/// `oath.twofactor.migrate` when those are moved.
+/// Call `oath.migrate` first, and `oath.orgs.migrate`, `oath.keys.migrate`, `oath.twofactor.migrate`
+/// and `oath.passkeys.migrate` when those are moved.
 /// Stop the old server, run [[run]] once, then start the new one. A move that was cut off goes on
 /// when it is run again. Don't run it after people use the new server: it would bring back what they
 /// have deleted there.
@@ -108,6 +108,20 @@ pub struct TwoFactorTable {
     pub verified: Option<str> = .Some("verified")
 }
 
+/// The passkey plugin's `passkey`.
+pub struct PasskeyTable {
+    pub table: str = "passkey"
+    pub id: str = "id"
+    pub user_id: str = "userId"
+    pub name: str = "name"
+    pub public_key: str = "publicKey"
+    pub credential_id: str = "credentialID"
+    pub counter: str = "counter"
+    pub device_type: str = "deviceType"
+    pub backed_up: str = "backedUp"
+    pub created_at: str = "createdAt"
+}
+
 /// One of `BETTER_AUTH_SECRETS`, which is written `2:the secret,1:an older one`.
 pub struct OldSecret {
     pub version: i64
@@ -132,8 +146,8 @@ pub struct KeyConfig {
     pub owners: Owners
 }
 
-/// What to move. `organization`, `member`, `invitation` and `apikey` stay `None` unless the app has
-/// those tables. Names are letters, digits and `_`. A table outside the connection's schema needs
+/// What to move. `organization`, `member`, `invitation`, `apikey` and `passkeys` stay `None` unless
+/// the app has those tables. Names are letters, digits and `_`. A table outside the connection's schema needs
 /// its schema on the search path.
 pub struct Source {
     pub user: UserTable = UserTable {}
@@ -164,6 +178,8 @@ pub struct Source {
     pub secret: Option<std.Redacted<str>> = .None
     /// `BETTER_AUTH_SECRETS`, or `secrets` in Better Auth's options, if the app has them.
     pub secrets: Vec<OldSecret> = []
+    /// They work only when `oath.passkeys.Settings.site` is Better Auth's `rpID`.
+    pub passkeys: Option<PasskeyTable> = .None
 }
 
 /// Why nothing was done. A name that isn't there is found before anything is written.

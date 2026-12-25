@@ -1,0 +1,174 @@
+/// Passkeys of `@better-auth/passkey`. `publicKey` is the COSE key in base64 with `=`, and
+/// `credentialID` base64url without. `deviceType` is `singleDevice` or `multiDevice`. `counter` is
+/// the only column that changes at sign-in, so `backedUp` is as it was at registration.
+///
+/// The user handle it gave the authenticator was random and is not in the table. `transports` and
+/// `aaguid` are not read.
+namespace oath.better_auth
+
+@derive(sql.Row)
+priv struct OldPasskey {
+    id: str
+    user_id: Option<str>
+    name: Option<str>
+    public_key: Option<str>
+    credential_id: Option<str>
+    counter: Option<str>
+    device_type: Option<str>
+    backed_up: Option<str>
+    created: Option<str>
+}
+
+@derive(sql.Row)
+priv struct OldPasskeyTime { id: str, created: Option<str> }
+
+/// A row in the order it is moved in.
+priv struct Registered {
+    at: i64
+    id: str
+}
+
+priv fn passkey_times(t: PasskeyTable, last: Option<str>) -> Vec<OldPasskeyTime> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldPasskeyTime>()?
+}
+
+priv fn passkeys_with(t: PasskeyTable, ids: Vec<str>) -> Vec<OldPasskey> needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, CAST(t.${sql.ident(t.user_id)} AS TEXT) AS user_id, ${text_of(t.name, d)} AS name, ${text_of(t.public_key, d)} AS public_key, ${text_of(t.credential_id, d)} AS credential_id, ${text_of(t.counter, d)} AS counter, ${text_of(t.device_type, d)} AS device_type, ${text_of(t.backed_up, d)} AS backed_up, ${text_of(t.created_at, d)} AS created FROM ${sql.ident(t.table)} AS t WHERE t.${sql.ident(t.id)} IN ${sql.list(ids.view_of())}".query_as<OldPasskey>()?
+}
+
+/// Every row, the oldest first. Better Auth lets two rows have one credential id, and whoever
+/// registered it first has to keep it: someone else may have copied it since.
+priv fn registered(t: PasskeyTable) -> Vec<Registered> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Registered> = []
+    let last: Option<str> = .None
+    loop {
+        let page = passkey_times(t, last)?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        for row in page { out.push(Registered { at: time_of(row.created) ?? 0, id: row.id.clone() }) }
+    }
+    std.Vec.sort_by_key(mut out, |one| (one.at, one.id.clone()))
+    out
+}
+
+/// Empty for what can't be read, which `oath.passkeys` refuses.
+priv fn decoded(text: Option<str>, alphabet: std.enc.Base64) -> Vec<u8> {
+    match (try std.enc.base64_decode_vec_with(text.clone() ?? "", alphabet, std.enc.Base64Mode.Strict)) {
+        .Ok(bytes) => bytes,
+        .Err(_) => [],
+    }
+}
+
+priv fn multi_device(device_type: Option<str>) -> Option<bool> {
+    let text = device_type.clone() ?? ""
+    if text == "multiDevice" { return .Some(true) }
+    if text == "singleDevice" { return .Some(false) }
+    .None
+}
+
+priv fn moved_passkey(row: OldPasskey) -> oath.passkeys.MovedPasskey {
+    oath.passkeys.MovedPasskey {
+        id: row.id.clone()
+        user_id: row.user_id.clone() ?? ""
+        credential_id: decoded(row.credential_id, .UrlNoPad)
+        public_key: decoded(row.public_key, .Standard)
+        sign_count: number(row.counter ?? "") ?? -1
+        multi_device: multi_device(row.device_type) ?? false
+        backed_up: flag(row.backed_up ?? "") ?? false
+        name: row.name.clone() ?? ""
+        created_at: time_of(row.created) ?? 0
+    }
+}
+
+/// Why a passkey stays behind, apart from what `oath.passkeys` refuses.
+priv fn why_passkey_left(run: Run, row: OldPasskey, user_id: str) -> Option<Why> {
+    if !run.present.contains_str(user_id) { return .Some(.UserNotMoved) }
+    if time_of(row.created) is .None { return .Some(.BadTime) }
+    if multi_device(row.device_type) is .None || flag(row.backed_up ?? "") is .None { return .Some(.BadDevice) }
+    .None
+}
+
+priv fn why_passkey(problem: oath.passkeys.MoveProblem) -> Why {
+    match problem {
+        .BadId => .BadId,
+        .BadCredentialId => .BadCredential,
+        .BadKey => .BadKey,
+        .BadCounter => .BadCounter,
+        .Duplicate => .Duplicate,
+        .TooMany => .TooMany,
+        .NoUser => .UserNotMoved,
+    }
+}
+
+priv fn move_passkeys(mut run: Run, table: PasskeyTable) -> () needs { sql.Db } fails { sql.Error } {
+    let rows = registered(table)?
+    // What this run has moved or found there. A dry run writes nothing, so the tables don't say.
+    let credentials: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(run.secret)
+    let kept: std.SecureMap<str, i64> = std.SecureMap.with_key<str, i64>(run.secret)
+    let done: u64 = 0
+    while done < rows.len() {
+        let ids: Vec<str> = []
+        for i in done..std.num.min(done + PAGE.to_u64(), rows.len()) { ids.push(rows[i].id.clone()) }
+        done += ids.len()
+        let page = passkeys_with(table, ids)?
+        std.Vec.sort_by_key(mut page, |row| (time_of(row.created) ?? 0, row.id.clone()))
+        let passkeys: Vec<oath.passkeys.MovedPasskey> = []
+        for row in page { passkeys.push(moved_passkey(row)) }
+        let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<oath.Move<oath.passkeys.MoveProblem>> {
+            let out: Vec<oath.Move<oath.passkeys.MoveProblem>> = []
+            for passkey in passkeys { out.push(oath.passkeys.add_moved(mut tx, passkey, false)?) }
+            out
+        })?
+        // What the page is going to write. The others are done with.
+        let adding: Vec<oath.passkeys.MovedPasskey> = []
+        for i in 0..page.len() {
+            let result = looked[i]
+            let user_id = passkeys[i].user_id.clone()
+            let credential = std.enc.base64_str(passkeys[i].credential_id.view_of(), .UrlNoPad)
+            let has = kept.get_cloned_str(user_id) ?? 0
+            if result == .There {
+                run.report.passkeys.there += 1
+                let _ = credentials.insert(credential, true)
+                let _ = kept.insert(user_id, has + 1)
+                continue
+            }
+            let why: Option<Why> = if result == .Refused(.BadId) { .Some(.BadId) } else { why_passkey_left(run, page[i], user_id) }
+            if why is .Some(reason) {
+                leave(mut run.report, .Passkey, page[i].id, reason)
+                continue
+            }
+            if result is .Refused(problem) {
+                // In a dry run the user isn't added yet. `add_moved` looks for them last.
+                if run.write || problem != .NoUser {
+                    leave(mut run.report, .Passkey, page[i].id, why_passkey(problem))
+                    continue
+                }
+            }
+            if credentials.contains_str(credential) {
+                leave(mut run.report, .Passkey, page[i].id, .Duplicate)
+                continue
+            }
+            if has >= oath.passkeys.MOST_MOVED_PASSKEYS {
+                leave(mut run.report, .Passkey, page[i].id, .TooMany)
+                continue
+            }
+            let _ = credentials.insert(credential, true)
+            let _ = kept.insert(user_id, has + 1)
+            adding.push(passkeys[i].clone())
+        }
+        if !run.write {
+            run.report.passkeys.moved += adding.len()
+            continue
+        }
+        let moved = sql.tx_write(|mut tx: sql.Tx| -> Vec<oath.Move<oath.passkeys.MoveProblem>> {
+            let out: Vec<oath.Move<oath.passkeys.MoveProblem>> = []
+            for passkey in adding { out.push(oath.passkeys.add_moved(mut tx, passkey)?) }
+            out
+        })?
+        for i in 0..adding.len() {
+            if tally(mut run.report.passkeys, moved[i]) is .Some(problem) { leave(mut run.report, .Passkey, adding[i].id, why_passkey(problem)) }
+        }
+    }
+}

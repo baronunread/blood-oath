@@ -16,9 +16,11 @@ Package {
         Dep { name: "oath.keys.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
         Dep { name: "oath.orgs.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "oath.better_auth", caps: [.Clock, .Random] }
+        Dep { name: "oath.better_auth", caps: [.Clock, .Fs, .Random] }
         Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
         Dep { name: "oath.twofactor.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath.passkeys", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "oath.passkeys.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
