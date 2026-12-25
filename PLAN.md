@@ -404,3 +404,106 @@ Another new agent then attacked the fixes. It found no way into someone else's a
 | A stranger can keep an address from signing up; two people sharing a browser | Known limits, in the README |
 
 The first two were checked by running the attack again. For the others up to the waiting times, and for the zero, breaking the fix on purpose makes a test fail.
+
+## 15. After the MVP: what a real app needs
+
+The goal is that a multi-user product with teams, API keys and a command-line tool can be built on Blood Oath. Written on 2026-12-25. The order below replaces the "next" and "later" labels where they differ.
+
+**In:** hooks, account deletion, several addresses (#7, #6, #12), a mail queue (#4), organizations (#11), API keys and device login (#9), two-factor (#10), passkeys (#2), moving from Better Auth (#16).
+
+**Not now:** other sign-in providers (#8), admin functions (#12), leaked passwords and e-mail sign-in (#13), React hooks (#14), MongoDB (#1), a cookie shared between subdomains, sessions for devices.
+
+### Rules for every part
+
+- **A package for each feature.** `oath.orgs` has the rules, `oath.orgs.http` the routes. The rules package can reach only the clock and random numbers. An app that doesn't add a package gets none of its tables.
+- **Everything works from server code.** The routes are a thin layer over calls an app can make itself, so it can put its own routes around them.
+- **Only the core touches `oath_users`, `oath_accounts` and `oath_sessions`.** Other packages may refer to their ids and read them, never write them.
+- **Own tables, own counter.** `oath.migrate_package("orgs", steps)` counts in `oath_orgs_migrations`. A step that is on `main` never changes: add another.
+- **Secrets are stored as hashes.** What the server has to read again, such as a TOTP secret, is encrypted with a key the app supplies and never stores in the database.
+- **The usual checks:** every flow runs on SQLite and PostgreSQL, every race has a test in `checks/`, and a rule about the order of steps gets a model in `proofs/` that breaks without the rule.
+- **Refusals that people can cause again and again don't roll back** (#3785, see `refuse` in `oath/auth.blood`).
+- **An answer never says whether an address has an account.**
+- **Bounded lists.** Whatever a user can add to has a limit.
+
+Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` device login, `0x4F45` two-factor, `0x4F46` passkeys.
+
+### Core
+
+- **`oath.Hooks`**, a service next to `oath.Mailer`, with `oath.Hooks.None` for apps that need none:
+  - `may_sign_up(who)` can refuse. It gets the address, the name and how they sign up. It runs before the database is read, for known and unknown addresses alike, so a refusal says nothing about accounts. It runs again when the account is made, and for GitHub sign-up.
+  - `user_created(tx, user)` and `user_deleted(tx, user)` run inside the transaction and can undo it. An app's own rows about a user are made and removed here. They must not wait for anything outside the database.
+  - `signed_in(current, how)` runs afterwards and can't refuse.
+- **Extra user fields** are the app's own table with `user_id REFERENCES oath_users(id)`, filled in `user_created`. We add no columns for others.
+- **Refusal:** a new `Error.NotAllowed`, status 403.
+- **`Letter.App { subject, text }`** lets other packages and the app send letters through the same mailer. The text is redacted, because it can hold a link.
+- **Public limits:** other packages use the growing waiting times of `limits.blood`.
+- **`Auth.delete_account(token)`** needs a fresh sign-in, runs `user_deleted`, removes the user in one transaction and sends a last letter.
+- **`Config.shortest_password`**, 8 unless the app asks for more.
+- **Several addresses:** `Config.also`, a fixed list checked like `origin`. A request has to come from one of them. Links and the GitHub callback go back to the address the person used. For GitHub it is kept in the challenge, never read from `Host`.
+- **Second step:** `sign_in` and `github_return` answer either a session or a second step that is still open. The service `oath.SecondStep` says whether a user has one and checks an answer in the transaction that opens the session. `oath.SecondStep.None` for apps without it.
+  - The open step is a challenge of its own. It is bound to `credential_version`, lasts 5 minutes, takes 5 wrong answers and is used once.
+  - Wrong answers also count for the user, by browser as for passwords. Only someone with the right password can add to that count.
+  - A session knows when it last passed a second step, so an app can ask for a recent one before something risky.
+  - A password reset leaves two-factor on.
+
+### Mail
+
+`oath.mail`: a mailer that puts letters in a bounded queue **in memory** and returns at once, and a worker that sends them, retries and stops cleanly with the server. The secret link never reaches the database. The price is that a restart loses waiting letters, and people ask for another. Sending is a service of its own, `oath.mail.Sender`, so an app can supply any function. One ready-made sender uses an HTTP API. Apps can change the text of every letter.
+
+### Organizations
+
+- Tables: organizations with a unique URL name that can't be changed later, members with one role each, invitations, and the active organization of a session. Membership is checked again on every read of the active one.
+- The app lists its roles and what each may do, as `resource:action` strings. One role is the owner's. Nobody can give a role that may do more than their own, or touch a member who may do more than they do.
+- The last owner can't leave, be removed or lose the role. Changes to one organization's members lock its row first. This gets a model.
+- Invitations expire, can be cancelled and rejected, and can be accepted only by the user with that address. Our addresses are always confirmed.
+- The app can refuse a URL name, and set how many organizations a user can own. The count and the insert happen under the same lock.
+- Hooks before and after create, update and delete. Those before can refuse, those that change data run in the transaction.
+
+### API keys
+
+- `prefix_` and 256 random bits. Only the hash is stored, with the first characters so people recognize a key in a list. The key is shown once.
+- A key belongs to an owner, a kind and an id, such as a user or an organization. The package doesn't know organizations. The app deletes an owner's keys in its hooks.
+- Name, permissions, an optional end, and data of the app's own. The caller says which permissions are the most the new key can have, usually those of the person who makes it.
+- Checking a key is one read. The limit for each key is counted in memory by each server, because a write for every request would be the slowest part. The last use is written at most once a minute.
+- A key is only ever read from `Authorization`. A request with a key never counts as signed in with a cookie, and a cookie route never skips its cross-site check because a key is there.
+
+### Device login
+
+- RFC 8628: ask for a code, poll, approve or deny. The app sets which clients may ask, how long a code lasts and how often to poll.
+- Approving keeps who approved it and data of the app's own, such as the team they chose. The next poll takes the approval, once, and the app then makes what it wants, such as an API key. So no usable secret waits in the database. This gets a model.
+- Both codes are stored as hashes. Guessing user codes is limited for each signed-in user, and approving needs the cross-site check. The page has to show what is asking.
+
+### Two-factor
+
+- TOTP (RFC 6238), one step of clock difference either way. The last accepted step is stored, so a code works once.
+- The secret is encrypted with ChaCha20-Poly1305 under the app's key and bound to the user's id.
+- Ten recovery codes, stored as hashes, each works once.
+- Turning it on needs a fresh sign-in and a first code. Turning it off needs a fresh sign-in and a code. Both send a letter.
+- No trusted devices for now.
+
+### Passkeys
+
+`ericfode/blood-passkey` if its code passes our review, otherwise nothing yet. A passkey with user verification counts as sign-in and second step in one.
+
+### Moving from Better Auth
+
+- Passwords: Better Auth's scrypt hashes are stored as they are in a PHC string and replaced by Argon2id at the next sign-in.
+- Users, GitHub links, then organizations, keys, two-factor and passkeys, each once we have them. The app names its tables and columns, because Better Auth lets people rename them.
+- A dry run lists what can't be moved. People have to sign in again.
+- Better Auth can join accounts by e-mail address. Links that exist are moved. We still never make one by address.
+
+### Order
+
+| Step | What | Waits for |
+|---|---|---|
+| 1 | Core: packages, hooks, limits, letters, deletion | |
+| 1 | `oath.mail` | |
+| 1 | Better Auth's password hashes in `oath.phc` | |
+| 1 | TOTP and recovery codes as plain functions | |
+| 1 | Review of blood-passkey | |
+| 2 | Core: several addresses, second step | Core, step 1 |
+| 2 | Organizations, API keys, device login | Core, step 1 |
+| 3 | Two-factor, passkeys | Second step |
+| 3 | Routes in the browser client, example, docs | Each feature |
+| 4 | Moving from Better Auth | All of the above |
+| 4 | A security review by someone who wrote none of it | All of the above |
