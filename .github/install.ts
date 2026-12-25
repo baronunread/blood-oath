@@ -16,7 +16,7 @@ const block = (start: string) => {
 const commit = (await $`git -C ${repo} rev-parse HEAD`.text()).trim()
 const here = `url: "file://${repo}", rev: "${commit}"`
 const build = async (name: string, manifest: string, main: string) => {
-  const text = manifest.replaceAll(`url: "https://github.com/baronunread/blood-oath.git", branch: "main"`, here)
+  const text = manifest.replaceAll(/url: "https:\/\/github\.com\/baronunread\/blood-oath\.git", (branch|tag): "[^"]+"/g, here)
   if (!text.includes(here) || text.includes("github.com/baronunread")) throw new Error(`the package file of ${name} names its source in another way than this script expects`)
   const folder = await mkdtemp(join(tmpdir(), `${name}-`))
   await Bun.write(join(folder, "package.blood"), text)
