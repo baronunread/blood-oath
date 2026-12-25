@@ -72,6 +72,44 @@ fn with_two_factor() -> ()
     assert state()? == before && challenges("step")? == 0
 }
 
+/// Two-factor is turned on, or a second step gets old, while a browser is making a passkey.
+fn while_adding() -> ()
+    needs { oath.Auth, Passkeys, oath.twofactor.TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.twofactor.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    // Somebody who has only the password. They can't finish what they could start before.
+    let other = another_session(ada.email)?
+    let device = checks.passkey_device(1)
+    let answer = checks.passkey_registration(mut device, options_to_add(other)?, checks.Shape {})
+    let secret = two_factor(ada)?
+    let before = state()?
+    assert said(.Add { token: other.clone(), answer: answer.clone() }) == "SecondStepRequired"
+    assert state()? == before
+    // The options are still good for whoever passes it now.
+    pass_with_code(other, secret)?
+    assert said(.Add { token: other, answer }) == "ok"
+
+    // Asking for options to pass a second step clears expired ones away.
+    let _ = Passkeys.start_step_again(ada.token)?
+    checks.forward(6)
+    checks.no_limits()?
+    let _ = Passkeys.start_step_again(ada.token)?
+    assert challenges("step")? == 1
+
+    // A second step that was recent at the start and isn't at the end.
+    let bob = person("bob@example.com")?
+    let his = two_factor(bob)?
+    pass_with_code(bob.token, his)?
+    checks.forward(13)
+    let device = checks.passkey_device(2)
+    let answer = checks.passkey_registration(mut device, options_to_add(bob.token)?, checks.Shape {})
+    checks.forward(3)
+    assert said(.Risky { token: bob.token.clone() }) == "SecondStepRequired"
+    assert said(.Add { token: bob.token.clone(), answer }) == "ok"
+}
+
 /// The answer to a second step is wrong in one way. Nothing changes, and the challenge is gone.
 fn step_refused(token: str, device: checks.Device, how: checks.Shape) -> ()
     needs { oath.Auth, Passkeys, sql.Db, std.test.Asserts } fails { oath.Error, Error, sql.Error }
@@ -150,7 +188,8 @@ fn every_step_refusal() -> ()
     assert state()? == before
     let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
 
-    // Challenges of the other kinds.
+    // Challenges of the other kinds, in a session that may finish adding.
+    let _ = sql"UPDATE oath_sessions SET second_step_at = 1 WHERE user_id = ${ada.id}".exec()?
     let ask = Passkeys.start_sign_in()?
     let before = state()?
     checks.no_limits()?

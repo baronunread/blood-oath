@@ -50,7 +50,7 @@ class PasskeysApiGroup extends HttpApiGroup.make("passkeys")
     HttpApiEndpoint.post("addFinish", "/passkeys/add/finish", {
       payload: Schema.Struct({ name: Schema.optionalKey(Schema.String), answer: Secret }),
       success: Passkey,
-      error: [...signedIn, PasskeyRefused, TooManyPasskeys],
+      error: [...signedIn, Errors.SecondStepRequired, PasskeyRefused, TooManyPasskeys],
     }),
     HttpApiEndpoint.post("rename", "/passkeys/rename", {
       payload: Schema.Struct({ id: Schema.String, name: Schema.String }),

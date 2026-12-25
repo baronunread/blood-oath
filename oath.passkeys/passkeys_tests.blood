@@ -24,6 +24,8 @@ fn every_check() -> ()
     provide { checks.Memory, checks.FakeGithub, checks.Strict, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { with_two_factor()? }
     fresh()?
     provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { every_step_refusal()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { while_adding()? }
 }
 
 test "SQLite: every flow and refusal" {

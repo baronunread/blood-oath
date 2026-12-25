@@ -42,7 +42,8 @@ pub service Passkeys {
     /// stays through a password reset, so a stolen cookie must not be enough to add one.
     fn start_adding(token: str, password: Option<str>) -> str fails { oath.Error, Error, sql.Error }
     /// Keeps the new passkey and tells the owner. The answer is to options that this session asked
-    /// for in the last 5 minutes. `name` is what the person calls it.
+    /// for in the last 5 minutes. `name` is what the person calls it. It fails with
+    /// `SecondStepRequired` when the user has a second step by now and this session never passed one.
     fn finish_adding(token: str, name: str, answer: str) -> Passkey fails { oath.Error, Error, sql.Error }
     fn rename(token: str, id: str, name: str) -> Passkey fails { oath.Error, Error, sql.Error }
     /// Needs a sign-in from the last 15 minutes and a second step as recent from whoever has one. The
@@ -62,7 +63,8 @@ pub service Passkeys {
     fn start_step_again(token: str) -> str fails { oath.Error, sql.Error }
 
     /// Deletes some expired challenges and answers whether there may be more, as
-    /// `oath.Auth.clean_up` does. Call it every minute.
+    /// `oath.Auth.clean_up` does. Asking for options deletes some too, so the table stays small in an
+    /// app that never calls it.
     fn clean_up() -> bool fails { sql.Error }
 }
 
@@ -174,6 +176,7 @@ priv fn step_options(site: passkey.Site, user_id: str, kinds: Vec<oath.StepKind>
     let now = now_ms()
     let asked = new_challenge()?
     if has_passkey_kind(kinds) {
+        let _ = delete_expired(now)?
         let _ = sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, user_id, expires_at) VALUES(${asked.hash}, 'step', $user_id, ${now + CHALLENGE_MS})".exec()?
     }
     request_options(site, credential_ids(user_id)?, asked.random, now)
@@ -266,6 +269,10 @@ pub layer Passkeys.With(settings: Settings): Passkeys
 
     fn finish_adding(token: str, name: str, answer: str) -> Passkey fails { oath.Error, Error, sql.Error } {
         let me = oath.Auth.signed_in(token)?
+        // Two-factor may have been turned on since `start_adding`. Who only knows the password must not
+        // get in beside it. A second step that was passed too long ago is enough here: it was recent
+        // when this began, and the browser has made its passkey by now.
+        if me.session.second_step_at is .None && !oath.SecondStep.kinds(me.user.id)?.is_empty() { fail oath.Error.SecondStepRequired }
         let now = now_ms()
         let .Some(challenge) = challenge_in(answer) else { fail Error.Refused }
         // Committed before the answer is looked at, so it can be tried once.
@@ -314,6 +321,8 @@ pub layer Passkeys.With(settings: Settings): Passkeys
 
     fn start_sign_in() -> str fails { oath.Error, sql.Error } {
         let now = now_ms()
+        // A stranger can ask, and `oath.http.serve` cleans up only the core's tables.
+        let _ = delete_expired(now)?
         let asked = new_challenge()?
         let _ = sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, expires_at) VALUES(${asked.hash}, 'sign_in', ${now + CHALLENGE_MS})".exec()?
         // No list of passkeys: the browser offers those it has for the site.

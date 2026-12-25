@@ -196,7 +196,7 @@ const routes = (passkeys: Passkeys["Service"]): ReadonlyArray<{
     call: passkeys.add({}),
     errors: [...fresh, ["InvalidCredentials", 401], ["TooManyPasskeys", 409]],
   },
-  { path: "/passkeys/add/finish", call: passkeys.add({}), errors: [...signedIn, ["PasskeyRefused", 401], ["TooManyPasskeys", 409]] },
+  { path: "/passkeys/add/finish", call: passkeys.add({}), errors: [...signedIn, ["SecondStepRequired", 403], ["PasskeyRefused", 401], ["TooManyPasskeys", 409]] },
   { path: "/passkeys/rename", call: passkeys.rename({ id: "p1", name: "x" }), errors: [...signedIn, ["PasskeyNotFound", 404]] },
   { path: "/passkeys/remove", call: passkeys.remove({ id: "p1" }), errors: [...fresh, ["PasskeyNotFound", 404]] },
   { path: "/sign-in/passkey/start", call: passkeys.signIn, errors: posted },

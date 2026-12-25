@@ -155,18 +155,19 @@ fn endings() -> ()
     assert said(.SignIn { answer: checks.passkey_assertion(kept, ask, checks.Shape {}) }) == "Refused"
     assert checks.rows("oath_sessions")? == 0 && !waiting.is_empty()
 
-    // Expired challenges go, 200 at a time, and fresh ones stay.
+    // Expired challenges go, about 200 at a time, and fresh ones stay. Asking for new options does it
+    // too, for an app that never cleans up.
     let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
-    for _ in 0..205 {
+    for _ in 0..405 {
         let _ = Passkeys.start_sign_in()?
         checks.forward(0)
         std.sys.Clock.TestControl.advance(std.time.millis(1))
     }
     checks.forward(5)
     let _ = Passkeys.start_sign_in()?
-    assert challenges("sign_in")? == 206
+    assert challenges("sign_in")? == 205
     assert Passkeys.clean_up()?
-    assert challenges("sign_in")? < 206 && challenges("sign_in")? > 1
+    assert challenges("sign_in")? == 4
     assert !Passkeys.clean_up()?
     assert challenges("sign_in")? == 1
 }

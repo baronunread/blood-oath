@@ -68,7 +68,9 @@ In the same session. `name` is cut to 100 characters, and is `Passkey` when it i
 
 Answer `200`: the new passkey. The owner gets a letter.
 
-Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `PasskeyRefused`, `TooManyPasskeys`. Also `RateLimited` and `ServerError`.
+`SecondStepRequired` here means that the user has a second step by now and this session never passed one, for example because two-factor was turned on in between. An old one is enough. The options stay good.
+
+Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `SecondStepRequired`, `PasskeyRefused`, `TooManyPasskeys`. Also `RateLimited` and `ServerError`.
 
 ### POST /passkeys/rename
 
@@ -133,7 +135,7 @@ Errors: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `RateLimited`, `Se
 | `Unauthorized` | 401 | No valid session cookie, also when the session ended while the request was on its way |
 | `OriginNotAllowed` | 403 | Failed the Origin, Content-Type or Sec-Fetch-Site check on a POST |
 | `FreshSignInRequired` | 403 | The sign-in is older than 15 minutes |
-| `SecondStepRequired` | 403 | The user has a second step and this session hasn't passed it in the last 15 minutes |
+| `SecondStepRequired` | 403 | The user has a second step and this session hasn't passed it in the last 15 minutes, or for `add/finish` never |
 | `PasskeyNotFound` | 404 | The user has no passkey with this id |
 | `TooManyPasskeys` | 409 | The user has 25 already |
 | `RateLimited` | 429 | Too many attempts by this user, or too many requests from this client address |
