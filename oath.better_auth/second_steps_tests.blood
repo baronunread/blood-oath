@@ -1,0 +1,166 @@
+/// People who had a second step in Better Auth have it here. Runs on any database.
+namespace oath.better_auth
+
+fn step_settings() -> oath.twofactor.Settings {
+    let key: Vec<u8> = []
+    for _ in 0..32 { key.push(7) }
+    oath.twofactor.Settings { issuer: "App", key: oath.twofactor.Key { id: "k1", secret: std.Redacted.new(key) } }
+}
+
+fn with_steps() -> Source {
+    let from = with_secrets()
+    from.user = UserTable { two_factor_enabled: .Some("twoFactorEnabled"), banned: .Some("banned"), ban_expires: .Some("banExpires") }
+    from.two_factor = .Some(TwoFactorTable {})
+    from.two_factor_settings = .Some(step_settings())
+    from
+}
+
+fn old_step(user: str, secret: str, codes: str = "[]", verified: Option<bool> = .Some(true)) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO \"twoFactor\"(\"id\", \"userId\", \"secret\", \"backupCodes\", \"verified\") VALUES(${"step-$user"}, $user, $secret, $codes, $verified)".exec()?
+}
+
+/// Somebody with a password, who has or had two-factor.
+fn stepper(id: str, on: bool = true) -> () needs { sql.Db } fails { sql.Error } {
+    person(id)?
+    old_password(id)?
+    let _ = sql"UPDATE \"user\" SET \"twoFactorEnabled\" = $on WHERE \"id\" = $id".exec()?
+}
+
+fn steppers() -> () needs { sql.Db } fails { sql.Error } {
+    stepper("ada")?
+    old_step("ada", SEALED, SEALED_CODES)?
+    stepper("bob")?
+    // An app with `storeBackupCodes: "plain"` and codes of its own.
+    old_step("bob", SEALED_SECOND, "[\"ABCD-EFGH-JKMN-PQRS\", \"12345678\", \"with a dot.\", \"aaaaaaaaaa\"]", .None)?
+    stepper("cat")?
+    old_step("cat", SEALED_IMPORTED)?
+    stepper("unread")?
+    old_step("unread", SEALED_OTHER, SEALED_CODES)?
+    stepper("codeless")?
+    old_step("codeless", SEALED, SEALED_OTHER)?
+    stepper("unfinished")?
+    old_step("unfinished", SEALED, SEALED_CODES, .Some(false))?
+    stepper("by-mail")?
+    stepper("off", false)?
+    old_step("off", SEALED, SEALED_CODES)?
+    // Not moved, so neither is the step.
+    old_user("unconfirmed", "unconfirmed@x.example", false)?
+    old_step("unconfirmed", SEALED, SEALED_CODES)?
+}
+
+/// `in`, `no`, or the handle of the step that is left.
+fn first_step(id: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    match oath.Auth.sign_in("$id@x.example", OLD_PASSWORD, "", .None)? {
+        .Session(_) => "in"
+        .SecondStep(open) => open.handle.expose().to_owned()
+    }
+}
+
+/// The whole way in: whose session it is, or `no`.
+fn stepping_in(id: str, kind: oath.StepKind, text: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    let handle = first_step(id)?
+    try {
+        oath.Auth.finish_sign_in(handle, oath.Answer { kind, text: text.clone() }, "", .None)?.current.user.id.clone()
+    } catch { oath.Error.InvalidAnswer => "no", _ => ? }
+}
+
+priv fn left_steps() -> str {
+    of([
+        "SecondStep unread BadSecret", "RecoveryCodes codeless BadSecret", "SecondStep unfinished NoSecondStep"
+        "SecondStep by-mail NoSecondStep", "RecoveryCodes bob WeakCodes", "User unconfirmed Unconfirmed"
+    ])
+}
+
+fn second_steps_move() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, oath.ConfigError, oath.twofactor.SettingsError, sql.Error }
+{
+    fresh()?
+    steppers()?
+    let report = check_then_move(with_steps())?
+    assert left(report) == left_steps()
+    assert (report.users.moved, report.second_steps.moved, report.second_steps.there) == (8, 4, 0)
+    // The old secret and codes are nowhere in our tables.
+    let ours = lines("SELECT sealed || nonce || key_id AS line FROM oath_twofactor_secrets")?
+    assert !ours.contains(OLD_TOTP)
+    assert !lines("SELECT hash AS line FROM oath_twofactor_codes")?.contains("aB3dE")
+
+    let before = snapshot()?
+    let again = check_then_move(with_steps())?
+    assert (again.second_steps.moved, again.second_steps.there) == (0, 4)
+    assert snapshot()? == before
+
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None } {
+        provide { oath.SecondStep.None, oath.twofactor.Step(step_settings()), oath.Auth.With(checks.config()) } {
+            // Their authenticator shows the same code to both servers, and it works once.
+            assert stepping_in("ada", .Code, "000000")? == "no"
+            assert stepping_in("ada", .Code, OLD_TOTP_CODE)? == "ada"
+            assert stepping_in("ada", .Code, OLD_TOTP_CODE)? == "no"
+            assert stepping_in("bob", .Code, OLD_TOTP_CODE)? == "bob"
+            assert stepping_in("codeless", .Code, OLD_TOTP_CODE)? == "codeless"
+            let imported = "12345678901234567890"
+            assert stepping_in("cat", .Code, oath.twofactor.code(imported, NOW_MS / 30_000))? == "cat"
+
+            // Capitals count in a moved recovery code. Hyphens and spaces don't.
+            assert stepping_in("ada", .Recovery, "ab3de-fg7hj")? == "no"
+            assert stepping_in("ada", .Recovery, " aB3dEfG7hJ")? == "ada"
+            assert stepping_in("ada", .Recovery, "aB3dE-fG7hJ")? == "no"
+            assert stepping_in("cat", .Recovery, "Zz9Yy-8Xx7W")? == "no"
+            assert stepping_in("ada", .Recovery, "Zz9Yy-8Xx7W")? == "ada"
+            // One that could be ours by its letters, and one that is too short to be taken.
+            assert stepping_in("bob", .Recovery, "ABCD-EFGH-JKMN-PQRS")? == "bob"
+            assert stepping_in("bob", .Recovery, "ABCD-EFGH-JKMN-PQRS")? == "no"
+            assert stepping_in("bob", .Recovery, "12345678")? == "no"
+
+            for alone in ["unread", "unfinished", "by-mail", "off"] { assert first_step(alone)? == "in" }
+        }
+    }
+}
+
+fn steps_refused() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, oath.Error, sql.Error }
+{
+    fresh()?
+    steppers()?
+    let before = snapshot()?
+
+    let wrong = with_steps()
+    wrong.secret = .Some(std.Redacted.new("not the secret"))
+    wrong.secrets = []
+    assert trying(wrong) == "wrong secret"
+
+    let none = with_steps()
+    none.secret = .None
+    none.secrets = []
+    assert trying(none) == "incomplete"
+    let unsettled = with_steps()
+    unsettled.two_factor_settings = .None
+    assert trying(unsettled) == "incomplete"
+    let unnamed = with_steps()
+    unnamed.user.two_factor_enabled = .None
+    assert trying(unnamed) == "incomplete"
+
+    let bad = with_steps()
+    let settings = step_settings()
+    settings.issuer = ""
+    bad.two_factor_settings = .Some(settings)
+    assert trying(bad) == "settings"
+
+    let unverified = with_steps()
+    let table = TwoFactorTable {}
+    table.verified = .None
+    unverified.two_factor = .Some(table)
+    assert trying(unverified) == "not named verified"
+    assert snapshot()? == before
+
+    // Without `two_factor` everybody moves, and nobody's step.
+    let without = with_steps()
+    without.two_factor = .None
+    let report = check_then_move(without)?
+    assert (report.users.moved, report.second_steps.moved, report.left_count) == (8, 0, 8)
+    // Naming it later still brings the steps of those who are there.
+    assert trying(with_steps()) == "ok"
+    assert sql"SELECT count(*) FROM oath_twofactor_secrets WHERE turned_on_at IS NOT NULL".scalar<i64>()? == 4
+}

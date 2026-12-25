@@ -33,7 +33,7 @@ fn run_sql(statements: Vec<str>) -> () needs { sql.Db } fails { sql.Error } {
 }
 
 fn drop_all() -> () needs { sql.Db } fails { sql.Error } {
-    for table in ["oath_keys", "oath_keys_migrations", "oath_orgs_active", "oath_orgs_invitations", "oath_orgs_members", "oath_orgs", "oath_orgs_migrations", "oath_challenges", "oath_limits", "oath_sessions", "oath_browsers", "oath_accounts", "oath_users", "oath_migrations", "apikey", "invitation", "member", "organization", "account", "user", "people", "logins", "teams", "seats", "asks", "tokens"] {
+    for table in ["oath_twofactor_codes", "oath_twofactor_secrets", "oath_twofactor_migrations", "oath_keys", "oath_keys_migrations", "oath_orgs_active", "oath_orgs_invitations", "oath_orgs_members", "oath_orgs", "oath_orgs_migrations", "oath_challenges", "oath_limits", "oath_sessions", "oath_browsers", "oath_accounts", "oath_users", "oath_migrations", "twoFactor", "apikey", "invitation", "member", "organization", "account", "user", "people", "logins", "teams", "seats", "asks", "tokens"] {
         let _ = sql"DROP TABLE IF EXISTS ${sql.ident(table)}".exec()?
     }
 }
@@ -50,6 +50,7 @@ fn old_tables() -> () needs { sql.Db } fails { sql.Error } {
         "CREATE TABLE \"member\"(\"id\" text NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL REFERENCES \"organization\"(\"id\") ON DELETE CASCADE, \"userId\" text NOT NULL REFERENCES \"user\"(\"id\") ON DELETE CASCADE, \"role\" text NOT NULL, \"createdAt\" $date NOT NULL)",
         "CREATE TABLE \"invitation\"(\"id\" text NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL REFERENCES \"organization\"(\"id\") ON DELETE CASCADE, \"email\" text NOT NULL, \"role\" text, \"status\" text NOT NULL, \"expiresAt\" $date NOT NULL, \"createdAt\" $date NOT NULL, \"inviterId\" text NOT NULL REFERENCES \"user\"(\"id\") ON DELETE CASCADE)",
         "CREATE TABLE \"apikey\"(\"id\" text NOT NULL PRIMARY KEY, \"configId\" text NOT NULL, \"name\" text, \"start\" text, \"referenceId\" text NOT NULL, \"prefix\" text, \"key\" text NOT NULL, \"refillInterval\" integer, \"refillAmount\" integer, \"lastRefillAt\" $date, \"enabled\" $yes, \"rateLimitEnabled\" $yes, \"rateLimitTimeWindow\" integer, \"rateLimitMax\" integer, \"requestCount\" integer, \"remaining\" integer, \"lastRequest\" $date, \"expiresAt\" $date, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL, \"permissions\" text, \"metadata\" text)",
+        "CREATE TABLE \"twoFactor\"(\"id\" text NOT NULL PRIMARY KEY, \"secret\" text NOT NULL, \"backupCodes\" text NOT NULL, \"userId\" text NOT NULL REFERENCES \"user\"(\"id\") ON DELETE CASCADE, \"verified\" $yes, \"failedVerificationCount\" integer, \"lockedUntil\" $date)",
     ])?
 }
 
@@ -59,6 +60,7 @@ fn fresh() -> () needs { sql.Db, std.sys.Clock.TestControl } fails { sql.Error }
     let _ = oath.migrate()?
     let _ = oath.orgs.migrate()?
     let _ = oath.keys.migrate()?
+    let _ = oath.twofactor.migrate()?
     old_tables()?
     std.sys.Clock.TestControl.advance(std.time.millis(NOW_MS))
 }
@@ -160,6 +162,9 @@ fn snapshot() -> str needs { sql.Db } fails { sql.Error } {
         "SELECT organization_id || '|' || user_id || '|' || role AS line FROM oath_orgs_members ORDER BY organization_id, user_id",
         "SELECT id || '|' || email || '|' || role AS line FROM oath_orgs_invitations ORDER BY id",
         "SELECT id || '|' || token_hash || '|' || permissions AS line FROM oath_keys ORDER BY id",
+        "SELECT user_id || '|' || key_id || '|' || sealed AS line FROM oath_twofactor_secrets ORDER BY user_id",
+        "SELECT user_id || '|' || hash AS line FROM oath_twofactor_codes ORDER BY user_id, hash",
+        "SELECT \"id\" || '|' || \"secret\" || '|' || \"backupCodes\" AS line FROM \"twoFactor\" ORDER BY \"id\"",
         "SELECT \"id\" || '|' || \"email\" || '|' || CAST(\"updatedAt\" AS TEXT) AS line FROM \"user\" ORDER BY \"id\"",
         "SELECT \"id\" || '|' || coalesce(\"password\", '') AS line FROM \"account\" ORDER BY \"id\"",
         "SELECT \"id\" || '|' || \"slug\" AS line FROM \"organization\" ORDER BY \"id\"",

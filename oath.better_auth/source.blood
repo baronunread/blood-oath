@@ -4,7 +4,8 @@
 /// [[check]] says what would happen and changes nothing. [[run]] does it. Both take a [[Source]],
 /// which starts with Better Auth 1.7's names for the tables and columns, since apps can rename them.
 ///
-/// Call `oath.migrate` first, and `oath.orgs.migrate` and `oath.keys.migrate` when those are moved.
+/// Call `oath.migrate` first, and `oath.orgs.migrate`, `oath.keys.migrate` and
+/// `oath.twofactor.migrate` when those are moved.
 /// Stop the old server, run [[run]] once, then start the new one. A move that was cut off goes on
 /// when it is run again. Don't run it after people use the new server: it would bring back what they
 /// have deleted there.
@@ -22,8 +23,8 @@ pub struct UserTable {
     pub image: str = "image"
     pub created_at: str = "createdAt"
     pub updated_at: str = "updatedAt"
-    /// The two-factor plugin's `twoFactorEnabled`. The second step is not moved yet, so the report
-    /// lists who had one.
+    /// The two-factor plugin's `twoFactorEnabled`. Without [[Source]]'s `two_factor` nobody's second
+    /// step moves, and the report lists who had one.
     pub two_factor_enabled: Option<str> = .None
     /// The admin plugin's `banned`. Set it with that plugin: banned users are then not moved.
     pub banned: Option<str> = .None
@@ -96,6 +97,23 @@ pub struct ApiKeyTable {
     pub last_request: str = "lastRequest"
 }
 
+/// The two-factor plugin's `twoFactor`.
+pub struct TwoFactorTable {
+    pub table: str = "twoFactor"
+    pub id: str = "id"
+    pub user_id: str = "userId"
+    pub secret: str = "secret"
+    pub backup_codes: str = "backupCodes"
+    /// `None` when the table is from before this column.
+    pub verified: Option<str> = .Some("verified")
+}
+
+/// One of `BETTER_AUTH_SECRETS`, which is written `2:the secret,1:an older one`.
+pub struct OldSecret {
+    pub version: i64
+    pub secret: std.Redacted<str>
+}
+
 /// A role as Better Auth has it, and ours for it. `from` is the whole text of the column, so
 /// `admin,member` is one.
 pub struct Role {
@@ -136,6 +154,16 @@ pub struct Source {
     /// Every `configId` in the table. Keys of one that isn't here are left. Only `default` can be
     /// missing, and then belongs to users.
     pub key_configs: Vec<KeyConfig> = []
+    /// Needs `two_factor_enabled` in `user`, `two_factor_settings`, and the secrets the old app has.
+    /// Leave it out if the app set `totpOptions` to other than six digits or 30 seconds: the codes
+    /// would be wrong here.
+    pub two_factor: Option<TwoFactorTable> = .None
+    /// What the app gives `oath.twofactor.TwoFactor.With`.
+    pub two_factor_settings: Option<oath.twofactor.Settings> = .None
+    /// `BETTER_AUTH_SECRET`, or `secret` in Better Auth's options.
+    pub secret: Option<std.Redacted<str>> = .None
+    /// `BETTER_AUTH_SECRETS`, or `secrets` in Better Auth's options, if the app has them.
+    pub secrets: Vec<OldSecret> = []
 }
 
 /// Why nothing was done. A name that isn't there is found before anything is written.
@@ -144,13 +172,16 @@ pub enum Error {
     NoTable { table: str },
     NoColumn { table: str, column: str },
     /// `organization` and `member` go together, `invitation` needs them, and `apikey` needs
-    /// `key_settings` with a shape in `moved`.
+    /// `key_settings` with a shape in `moved`. `two_factor` needs what its own comment says.
     Incomplete,
     /// `roles` gives a role that `organization_settings` doesn't have.
     UnknownRole { role: str },
-    /// `organization_settings` or `key_settings` is refused by its own `check`.
+    /// `organization_settings`, `key_settings` or `two_factor_settings` is refused by its own `check`.
     BadSettings,
-    /// The user table has this column of a plugin and [[UserTable]] doesn't name it. Without that,
-    /// banned users would come back, or nobody would hear of a second step that is gone.
+    /// Not one of the second-step secrets opens with `secret` and `secrets`.
+    WrongSecret,
+    /// A table has this column of a plugin and the [[Source]] doesn't name it. Without that, banned
+    /// users would come back, nobody would hear of a second step that is gone, or one that was never
+    /// finished would be turned on.
     NotNamed { column: str },
 }

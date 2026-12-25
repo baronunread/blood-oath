@@ -1,0 +1,109 @@
+/// Authenticators and recovery codes of the two-factor plugin. They move together with their user,
+/// in the same transaction, so nobody is here without the second step they had.
+namespace oath.better_auth
+
+@derive(sql.Row)
+priv struct OldStep {
+    id: str
+    user_id: Option<str>
+    secret: Option<str>
+    codes: Option<str>
+    verified: Option<str>
+}
+
+/// The secret of somebody who moves, ready to be added.
+priv struct Step {
+    user_id: str
+    moved: oath.twofactor.MovedSecret
+}
+
+priv fn step_columns(t: TwoFactorTable) -> sql.Query needs { sql.Db } {
+    let d = sql.Db.dialect()
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, CAST(t.${sql.ident(t.user_id)} AS TEXT) AS user_id, ${text_of(t.secret, d)} AS secret, ${text_of(t.backup_codes, d)} AS codes, ${optional(t.verified, d)} AS verified FROM ${sql.ident(t.table)} AS t"
+}
+
+/// The bytes an authenticator app was given. Better Auth uses the letters of its own secrets as the
+/// bytes, and marks one that came from elsewhere with `base32:`.
+priv fn secret_bytes(text: str) -> Option<Vec<u8>> {
+    let mark = "base32:"
+    if !text.starts_with(mark) {
+        let out: Vec<u8> = []
+        for i in 0..text.len() { out.push(text.byte(i)) }
+        return .Some(out)
+    }
+    let rest = text[mark.len()..].clone()
+    let written = std.text.ascii_upper_str(rest).replace("=", "").replace(" ", "")
+    match (try std.enc.base32_decode_vec(written, std.enc.Base32.StandardNoPad)) { .Ok(bytes) => .Some(bytes), .Err(_) => .None }
+}
+
+/// The unused recovery codes: a JSON list, encrypted unless the app chose `plain`. `None` is one we
+/// can't read, such as what the app's own function encrypted.
+priv fn old_codes(from: Source, stored: Option<str>) -> Option<Vec<std.Redacted<str>>> {
+    let out: Vec<std.Redacted<str>> = []
+    let text = stored.clone() ?? ""
+    if text == "" { return .Some(out) }
+    let json = if text.starts_with("[") { text } else { old_text(from, text) ?? "" }
+    let list: std.json.Value = match (try std.json.Value.parse(json)) { .Ok(found) => found, .Err(_) => return .None }
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { return .None }
+        let .Some(code) = item.as_str() else { return .None }
+        out.push(std.Redacted.new(code.clone()))
+    }
+    .Some(out)
+}
+
+/// Fails when there are secrets and none opens: then `secret` or `secrets` is wrong, and going on
+/// would let every one of these people in with the password alone.
+priv fn try_secrets(from: Source) -> () needs { sql.Db } fails { Error, sql.Error } {
+    let .Some(t) = from.two_factor else { return }
+    let last: Option<str> = .None
+    let seen = false
+    loop {
+        let page = sql"${step_columns(t)} WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldStep>()?
+        if page.is_empty() { break }
+        last = .Some(page[page.len() - 1].id.clone())
+        for row in page {
+            let .Some(stored) = row.secret else { continue }
+            if old_text(from, stored) is .Some(_) { return }
+            seen = true
+        }
+    }
+    if seen { fail Error.WrongSecret }
+}
+
+/// The second steps of a page of users who have one, by the old tables. Lists those that stay
+/// behind.
+priv fn steps_of(mut run: Run, from: Source, users: Vec<str>) -> Vec<Step> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Step> = []
+    if users.is_empty() { return out }
+    let rows: Vec<OldStep> = match from.two_factor {
+        .Some(t) => sql"${step_columns(t)} WHERE t.${sql.ident(t.user_id)} IN ${sql.list(users.view_of())} ORDER BY t.${sql.ident(t.id)}".query_as<OldStep>()?
+        .None => []
+    }
+    for user in users {
+        let seen = false
+        let done = false
+        for row in rows {
+            // Without a code from the app it was never on. Rows from before the column have nothing.
+            if done || row.user_id != .Some(user.clone()) || flag(row.verified ?? "") == .Some(false) { continue }
+            seen = true
+            let .Some(text) = old_text(from, row.secret.clone() ?? "") else { continue }
+            let .Some(bytes) = secret_bytes(text) else { continue }
+            let codes = old_codes(from, row.codes)
+            if codes is .None { leave(mut run.report, .RecoveryCodes, user, .BadSecret) }
+            out.push(Step {
+                user_id: user.clone()
+                moved: oath.twofactor.MovedSecret { secret: std.Redacted.new(bytes), recovery_codes: codes ?? [] }
+            })
+            done = true
+        }
+        if !done { leave(mut run.report, .SecondStep, user, if seen { .BadSecret } else { .NoSecondStep }) }
+    }
+    out
+}
+
+priv fn count_step(mut run: Run, user_id: str, moved: oath.twofactor.SecretMoved) {
+    if tally(mut run.report.second_steps, moved.secret) is .Some(_) { leave(mut run.report, .SecondStep, user_id, .BadSecret) }
+    if moved.codes_refused > 0 { leave(mut run.report, .RecoveryCodes, user_id, .WeakCodes) }
+}

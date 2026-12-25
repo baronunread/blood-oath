@@ -24,7 +24,7 @@ Routes are relative to the path of the auth routes, whose default is `/api/auth`
 ## Values
 
 - **Code:** the six digits of the authenticator app, as a string. Spaces are ignored. It is accepted for the 30 seconds it is shown, the 30 before and the 30 after, and once: no code of the same or an earlier 30 seconds works again.
-- **Recovery code:** 16 characters, shown as `XXXX-XXXX-XXXX-XXXX`. Case, spaces and hyphens don't matter. Each works once.
+- **Recovery code:** 16 characters, shown as `XXXX-XXXX-XXXX-XXXX`. Case, spaces and hyphens don't matter. Each works once. One that was moved from another system has 10 to 64 letters and digits, and there case matters: send what the person typed as it is.
 - **Proof**, the body of the routes that end or replace something:
 
 ```json

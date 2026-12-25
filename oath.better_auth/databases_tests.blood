@@ -127,3 +127,33 @@ test "PostgreSQL: the packages check for themselves" {
         }
     }
 }
+
+test "SQLite: second steps move" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { second_steps_move()? }
+}
+
+test "PostgreSQL: second steps move" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_steps"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_steps".exec()?
+            second_steps_move()?
+        }
+    }
+}
+
+test "SQLite: no second step without the right names and secrets" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { steps_refused()? }
+}
+
+test "PostgreSQL: no second step without the right names and secrets" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_ba_secrets"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_ba_secrets".exec()?
+            steps_refused()?
+        }
+    }
+}

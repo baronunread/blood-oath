@@ -5,12 +5,15 @@ namespace guide
 fn better_auth_tables() -> () needs { sql.Db } fails { sql.Error } {
     for table in [
         "CREATE TABLE \"user\"(\"id\" text PRIMARY KEY, \"name\" text, \"email\" text UNIQUE, \"emailVerified\" integer, \"image\" text, \"createdAt\" date, \"updatedAt\" date, \"banned\" integer, \"banExpires\" date, \"twoFactorEnabled\" integer)",
+        "CREATE TABLE \"twoFactor\"(\"id\" text PRIMARY KEY, \"secret\" text, \"backupCodes\" text, \"userId\" text, \"verified\" integer)",
         "CREATE TABLE \"account\"(\"id\" text PRIMARY KEY, \"accountId\" text, \"providerId\" text, \"userId\" text, \"password\" text, \"createdAt\" date, \"updatedAt\" date)",
         "CREATE TABLE \"organization\"(\"id\" text PRIMARY KEY, \"name\" text, \"slug\" text UNIQUE, \"createdAt\" date)",
         "CREATE TABLE \"member\"(\"id\" text PRIMARY KEY, \"organizationId\" text, \"userId\" text, \"role\" text, \"createdAt\" date)",
         "CREATE TABLE \"invitation\"(\"id\" text PRIMARY KEY, \"organizationId\" text, \"email\" text, \"role\" text, \"status\" text, \"expiresAt\" date, \"createdAt\" date, \"inviterId\" text)",
         "CREATE TABLE \"apikey\"(\"id\" text PRIMARY KEY, \"configId\" text, \"name\" text, \"start\" text, \"referenceId\" text, \"key\" text, \"enabled\" integer, \"expiresAt\" date, \"remaining\" integer, \"refillInterval\" integer, \"refillAmount\" integer, \"rateLimitEnabled\" integer, \"rateLimitTimeWindow\" integer, \"rateLimitMax\" integer, \"permissions\" text, \"metadata\" text, \"createdAt\" date, \"updatedAt\" date, \"lastRequest\" date)",
-        "INSERT INTO \"user\"(\"id\", \"name\", \"email\", \"emailVerified\", \"createdAt\", \"updatedAt\") VALUES('ada', 'Ada', 'ada@example.com', 1, '2024-01-02T03:04:05.000Z', '2024-01-02T03:04:05.000Z')",
+        "INSERT INTO \"user\"(\"id\", \"name\", \"email\", \"emailVerified\", \"createdAt\", \"updatedAt\", \"twoFactorEnabled\") VALUES('ada', 'Ada', 'ada@example.com', 1, '2024-01-02T03:04:05.000Z', '2024-01-02T03:04:05.000Z', 1)",
+        // Encrypted by Better Auth with OLD_APP_SECRET.
+        "INSERT INTO \"twoFactor\" VALUES('t1', 'ff70aa754c6d53cf20a5cfb020011dbe4fbe9e7939c5c6ffa3af0e377f0c110f38865a6a829bad5a036c76b8230cd229cbced8c126e5801c4628bca74a999cee97c8d0424b568b3e', '[]', 'ada', 1)",
         "INSERT INTO \"organization\" VALUES('org-1', 'Acme', 'acme', '2024-01-02T03:04:05.000Z')",
         "INSERT INTO \"member\" VALUES('m1', 'org-1', 'ada', 'owner', '2024-01-02T03:04:05.000Z')",
     ] {
@@ -30,6 +33,7 @@ layer OldClientPages: http.Exchange needs { oath.keys.Keys, sql.Db } {
     }
 }
 
+const OLD_APP_SECRET: str = "an old secret of at least 32 letters"
 const OLD_CLIENT_KEY: str = "notes_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl"
 
 test "move from Better Auth: check, move, and an old client's key" {
@@ -39,11 +43,16 @@ test "move from Better Auth: check, move, and an old client's key" {
         let hash = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
         let _ = sql"INSERT INTO \"apikey\"(\"id\", \"configId\", \"referenceId\", \"key\", \"createdAt\", \"updatedAt\") VALUES('k1', 'default', 'ada', $hash, '2024-01-02T03:04:05.000Z', '2024-01-02T03:04:05.000Z')".exec()?
 
-        better_auth_run(better_auth_source(), false)?
+        let key: Vec<u8> = []
+        for _ in 0..32 { key.push(1) }
+        let settings = oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "k1", secret: std.Redacted.new(key) } }
+        let from = better_auth_source(settings, OLD_APP_SECRET)
+        better_auth_run(from, false)?
         assert sql"SELECT count(*) FROM oath_users".scalar<i64>()? == 0
-        better_auth_run(better_auth_source(), true)?
+        better_auth_run(from, true)?
         assert sql"SELECT count(*) FROM oath_users".scalar<i64>()? == 1
         assert sql"SELECT count(*) FROM oath_orgs".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM oath_twofactor_secrets".scalar<i64>()? == 1
 
         provide { oath.keys.Keys.With(moved_key_settings()) } {
             provide { OldClientPages } {

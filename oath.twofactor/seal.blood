@@ -2,7 +2,6 @@
 namespace oath.twofactor
 
 priv const NONCE_BYTES: u64 = 12
-priv const SECRET_BYTES: u64 = 20
 
 /// An encrypted secret, as the row keeps it.
 priv struct Sealed {
@@ -51,9 +50,9 @@ priv fn open_with(key: Key, user_id: str, what: Sealed) -> Vec<u8> fails { oath.
     let aad = bound_to(user_id)
     let plain = std.bytes.Bytes.new()
     try { std.crypto.chacha20_poly1305_open(bytes, nonce_bytes(nonce.view_of()), aad, sealed.view_of(), mut plain)? } catch { _ => fail oath.StepError.Failed }
-    if plain.len() != SECRET_BYTES { fail oath.StepError.Failed }
+    if !secret_length_ok(plain.len()) { fail oath.StepError.Failed }
     let out: Vec<u8> = []
-    for i in 0..SECRET_BYTES { out.push(plain.view_of()[i]) }
+    for i in 0..plain.len() { out.push(plain.view_of()[i]) }
     plain.truncate_zeroize(0)
     out
 }

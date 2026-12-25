@@ -53,9 +53,16 @@ priv fn use_code(mut tx: sql.Tx, settings: Settings, user_id: str, row: SecretRo
 priv fn use_recovery_code(mut tx: sql.Tx, settings: Settings, user_id: str, row: SecretRow, given: str) -> bool
     needs { sql.Db, std.sys.Random } fails { oath.StepError, sql.Error }
 {
-    let .Some(plain) = normalize(given) else { return false }
-    let used = tx.exec(sql"DELETE FROM oath_twofactor_codes WHERE user_id = $user_id AND hash = ${hash_hex(plain, user_id)}")?
-    if used != 1 { return false }
+    let hashes: Vec<str> = []
+    if normalize(given) is .Some(plain) { hashes.push(hash_hex(plain, user_id)) }
+    // One that another system made can have the length of ours too.
+    if moved_plain(given) is .Some(plain) { hashes.push(moved_hash(plain, user_id)) }
+    let found = false
+    for hash in hashes {
+        if found { break }
+        found = tx.exec(sql"DELETE FROM oath_twofactor_codes WHERE user_id = $user_id AND hash = $hash")? == 1
+    }
+    if !found { return false }
     // The row is in use, so it moves to the current key if the old one is still here.
     if row.key_id != settings.key.id {
         let was = sealed_of(row)

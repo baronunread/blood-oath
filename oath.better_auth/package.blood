@@ -10,6 +10,7 @@ Package {
         Dep { name: "oath", caps: [.Clock, .Random] }
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
         Dep { name: "oath.keys", caps: [.Clock, .Random] }
+        Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     test_deps: [

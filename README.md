@@ -38,7 +38,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.device` | Device login, RFC 8628 | Clock, random numbers |
 | `oath.device.http` | Its routes | What the server needs |
 | `client` | The browser client, `blood-oath` on npm | |
-| `oath.better_auth` | Moves users, organizations and API keys over from Better Auth. [How](https://oath.bloodpkgs.org/guides/better-auth/) | Clock, random numbers |
+| `oath.better_auth` | Moves users, second steps, organizations and API keys over from Better Auth. [How](https://oath.bloodpkgs.org/guides/better-auth/) | Clock, random numbers |
 | `example` | A whole small app | |
 | `checks` | Tests against both databases and over HTTP | |
 | `proofs` | [Models of the rules](proofs/README.md), checked in every order of events | |

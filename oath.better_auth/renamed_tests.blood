@@ -49,6 +49,7 @@ fn trying(from: Source) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
         Error.Incomplete => "incomplete"
         Error.UnknownRole { role } => "role $role"
         Error.BadSettings => "settings"
+        Error.WrongSecret => "wrong secret"
         Error.NotNamed { column } => "not named $column"
         _ => "other"
     }

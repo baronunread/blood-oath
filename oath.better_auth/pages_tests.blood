@@ -75,15 +75,18 @@ priv fn numbered_tables() -> () needs { sql.Db } fails { sql.Error } {
         "DROP TABLE \"account\"",
         "DROP TABLE \"member\"",
         "DROP TABLE \"invitation\"",
+        "DROP TABLE \"twoFactor\"",
         "DROP TABLE \"user\"",
         "CREATE TABLE \"user\"(\"id\" integer NOT NULL PRIMARY KEY, \"name\" text NOT NULL, \"email\" text NOT NULL UNIQUE, \"emailVerified\" $yes NOT NULL, \"image\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL, \"role\" text, \"banned\" $yes, \"banReason\" text, \"banExpires\" $date, \"twoFactorEnabled\" $yes)",
         "CREATE TABLE \"account\"(\"id\" integer NOT NULL PRIMARY KEY, \"accountId\" text NOT NULL, \"providerId\" text NOT NULL, \"userId\" integer NOT NULL, \"password\" text, \"createdAt\" $date NOT NULL, \"updatedAt\" $date NOT NULL)",
         "CREATE TABLE \"member\"(\"id\" integer NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL, \"userId\" integer NOT NULL, \"role\" text NOT NULL, \"createdAt\" $date NOT NULL)",
         "CREATE TABLE \"invitation\"(\"id\" integer NOT NULL PRIMARY KEY, \"organizationId\" text NOT NULL, \"email\" text NOT NULL, \"role\" text, \"status\" text NOT NULL, \"expiresAt\" $date NOT NULL, \"createdAt\" $date NOT NULL, \"inviterId\" integer NOT NULL)",
+        "CREATE TABLE \"twoFactor\"(\"id\" integer NOT NULL PRIMARY KEY, \"secret\" text NOT NULL, \"backupCodes\" text NOT NULL, \"userId\" integer NOT NULL, \"verified\" $yes)",
     ])?
 }
 
-/// 2000 who move and 1100 who never confirmed, in an organization of 600, with 600 keys.
+/// 2000 who move and 1100 who never confirmed, in an organization of 600, with 600 keys. Every
+/// fourth has a second step.
 fn many() -> ()
     needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
     fails { Error, oath.Error, sql.Error }
@@ -107,6 +110,13 @@ fn many() -> ()
     }
     insert(USERS, users)?
     insert(ACCOUNTS, accounts)?
+    let _ = sql"UPDATE \"user\" SET \"twoFactorEnabled\" = TRUE WHERE \"id\" % 4 = 0 AND \"id\" <= 2000".exec()?
+    let _ = sql"INSERT INTO \"twoFactor\"(\"id\", \"secret\", \"backupCodes\", \"userId\", \"verified\") SELECT 5000 - \"id\", $SEALED, '[]', \"id\", TRUE FROM \"user\" WHERE \"twoFactorEnabled\"".exec()?
+    let from = everything_of()
+    let steps = with_steps()
+    from.two_factor = steps.two_factor
+    from.two_factor_settings = steps.two_factor_settings
+    from.secret = steps.secret
 
     old_organization("org-acme", "acme")?
     let members: Vec<str> = []
@@ -122,14 +132,17 @@ fn many() -> ()
     }
     insert("INSERT INTO \"apikey\"(\"id\", \"configId\", \"referenceId\", \"key\", \"createdAt\", \"updatedAt\")", keys)?
 
-    let report = check_then_move(everything_of())?
+    let report = check_then_move(from)?
     // 1100 unconfirmed, two with one address, one GitHub account, one member and one key of theirs.
     assert report.left_count == 1_105
     assert report.left.len() == 1_000
     assert counts(report) == "1998+0 1998+0 665+0 1+0 600+0 0+0 599+0"
+    // Every fourth, without the two with one address.
+    assert tally_text(report.second_steps) == "498+0"
     assert checks.rows("oath_users")? == 1_998
     assert checks.rows("oath_keys")? == 599
 
-    let again = check_then_move(everything_of())?
+    let again = check_then_move(from)?
     assert counts(again) == "0+1998 0+1998 0+665 0+1 0+600 0+0 0+599"
+    assert tally_text(again.second_steps) == "0+498"
 }

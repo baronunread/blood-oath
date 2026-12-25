@@ -1,0 +1,68 @@
+/// Opening what Better Auth encrypted with the app's secret: XChaCha20-Poly1305 with the SHA-256 of
+/// the secret as the key, written as hex of the 24-byte nonce, the ciphertext and the 16-byte tag.
+/// With `BETTER_AUTH_SECRETS` it says first which of them it was: `$ba$2$` and then the hex.
+namespace oath.better_auth
+
+priv const NONCE: u64 = 24
+priv const TAG: u64 = 16
+/// Far more than a secret or a hundred recovery codes take.
+priv const MOST_SEALED: u64 = 65_536
+priv const ENVELOPE: str = "$$ba$$"
+
+/// The key and the 12-byte nonce for ChaCha20-Poly1305 that XChaCha20-Poly1305 makes of its own
+/// (draft-irtf-cfrg-xchacha-03, sections 2.2 and 2.3).
+///
+/// HChaCha20 runs ChaCha20's rounds with 16 bytes of the nonce where ChaCha20 has its counter and
+/// nonce, and answers words 0 to 3 and 12 to 15 as they are then. ChaCha20 adds the words it started
+/// with at the end, so taking them away again leaves HChaCha20, and `std` does the rounds.
+priv fn subkey(key: [u8; 32], nonce: [u8]) -> [u8; 32] requires nonce.len >= 16 {
+    let rest: [u8; 12] = [0; 12]
+    for i in 0..12 { rest[i] = nonce[i + 4] }
+    let block: [u8; 64] = [0; 64]
+    defer std.mem.volatile_zero(mut block)
+    std.crypto.chacha20_block(key, std.bytes.load_u32_le(nonce, 0), rest, mut block)
+    let constants: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 {
+        let first = std.bytes.load_u32_le(block, i * 4).wrapping_sub(constants[i])
+        let last = std.bytes.load_u32_le(block, 48 + i * 4).wrapping_sub(std.bytes.load_u32_le(nonce, i * 4))
+        std.bytes.store_u32_le_slice(mut out, i * 4, first)
+        std.bytes.store_u32_le_slice(mut out, 16 + i * 4, last)
+    }
+    out
+}
+
+/// The text in `hex`, or `None` when the secret isn't the one it was encrypted with, or it was
+/// changed.
+priv fn opened(secret: str, hex: str) -> Option<str> {
+    if hex.len() > MOST_SEALED { return .None }
+    let bytes = match (try std.enc.hex_decode_vec(hex)) { .Ok(found) => found, .Err(_) => return .None }
+    if bytes.len() < NONCE + TAG { return .None }
+    let key = std.crypto.sha256(secret)
+    defer std.mem.volatile_zero(mut key)
+    let all = bytes.view_of()
+    let inner = subkey(key, all[0..NONCE])
+    defer std.mem.volatile_zero(mut inner)
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..8 { nonce[i + 4] = all[16 + i] }
+    let plain = std.bytes.Bytes.new()
+    if (try std.crypto.chacha20_poly1305_open(inner, nonce, "", all[NONCE..], mut plain)) is .Err(_) { return .None }
+    match (try std.text.from_utf8_slice(plain.view_of())) { .Ok(text) => .Some(text), .Err(_) => .None }
+}
+
+/// Opens with the secret Better Auth would use: the one whose version is written in front, and
+/// `BETTER_AUTH_SECRET` when there is none.
+priv fn old_text(from: Source, stored: str) -> Option<str> {
+    if !stored.starts_with(ENVELOPE) {
+        let .Some(secret) = from.secret else { return .None }
+        return opened(secret.expose(), stored)
+    }
+    let start = ENVELOPE.len()
+    let end = digits_end(stored, start)
+    if end == stored.len() || stored.byte(end) != 36 { return .None }
+    let .Some(version) = digits(stored, start, end - start) else { return .None }
+    for old in from.secrets {
+        if old.version == version { return opened(old.secret.expose(), stored[end + 1..]) }
+    }
+    .None
+}

@@ -1,6 +1,6 @@
 ---
 title: Move from Better Auth
-description: Keep your users, their passwords, organizations and API keys when you switch from Better Auth to Blood Oath.
+description: Keep your users, their passwords, second steps, organizations and API keys when you switch from Better Auth to Blood Oath.
 ---
 import { Code, Steps } from "@astrojs/starlight/components"
 import move from "../../../../guide/better_auth.blood?raw"
@@ -8,7 +8,7 @@ import move from "../../../../guide/better_auth.blood?raw"
 export const part = (name) =>
   move.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
 
-`oath.better_auth` reads Better Auth's tables and fills ours, in the same database. People keep their accounts and passwords. You stop your old server, run the move once, and start the new one.
+`oath.better_auth` reads Better Auth's tables and fills ours, in the same database. People keep their accounts, passwords and authenticator apps. You stop your old server, run the move once, and start the new one.
 
 :::danger[Not for real users]
 Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Try the move on a copy, and keep your app on Better Auth until [that changes](/before/).
@@ -31,8 +31,10 @@ It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL.
 | Organization `logo`, `metadata`, teams | Not moved |
 | API keys | Moved, and the same keys go on working |
 | Keys that are disabled, expired, or count uses (`remaining`, refills) | Not moved |
+| Authenticator apps (two-factor plugin) | Moved. The app on the phone goes on showing the right codes |
+| Recovery codes | Those not used yet, with at least ten letters and digits |
+| Codes by mail or SMS as the second step, trusted devices, passkeys | Not moved |
 | Sessions, verification tokens | Not moved. Everyone signs in again |
-| Second-step secrets, recovery codes, passkeys | Not moved |
 | Your own columns on `user` | Not moved. [Copy them](#your-own-columns) |
 
 Ids stay the same, so your own `user_id` columns stay right. Better Auth's tables are only read.
@@ -43,13 +45,13 @@ Two users whose addresses become one once written our way (capitals, for example
 
 <Steps>
 
-1. Add the package, then run `blood pkg lock`. Add `oath.orgs` and `oath.keys` for what you use of them.
+1. Add the package, then run `blood pkg lock`. Add `oath.orgs`, `oath.keys` and `oath.twofactor` for what you use of them.
 
    ```blood
    Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.better_auth" }, caps: [.Clock, .Random] }
    ```
 
-2. Say where your old tables are. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned` or `twoFactorEnabled` column you didn't name.
+2. Say where your old tables are. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned`, `twoFactorEnabled` or `verified` column you didn't name.
 
    <Code code={part("source")} lang="blood" />
 
@@ -77,9 +79,9 @@ A move that stops halfway goes on when you run it again: what is there already i
 
 ## Read the report
 
-`check` and `run` answer the same `Report`: for users, passwords, GitHub accounts, organizations, members, invitations and keys, how many `moved` and how many were `there` already. `left` lists up to 1000 rows that stayed behind, and `left_count` counts all of them. An entry has ids only, never an address, a name, a hash or a key.
+`check` and `run` answer the same `Report`: for users, passwords, GitHub accounts, second steps, organizations, members, invitations and keys, how many `moved` and how many were `there` already. `left` lists up to 1000 rows that stayed behind, and `left_count` counts all of them. An entry has ids only, never an address, a name, a hash or a key.
 
-For `User`, `Password`, `Github`, `Provider` and `SecondStep` the id is the user's. For the others it is the row's.
+For `User`, `Password`, `Github`, `Provider`, `SecondStep` and `RecoveryCodes` the id is the user's. For the others it is the row's.
 
 | `why` | What it means |
 |---|---|
@@ -92,7 +94,9 @@ For `User`, `Password`, `Github`, `Provider` and `SecondStep` the id is the user
 | `BadHash` | The password isn't Better Auth's own kind of hash (your app used its own), or the key isn't stored as its SHA-256. The user moves without a password |
 | `BadGithubId`, `GithubTaken`, `SecondGithub` | Not GitHub's number for an account; the account is another user's; or this user has one already. The first by `createdAt` wins |
 | `OtherProvider` | A sign-in with another provider |
-| `NoSecondStep` | The user moves, **and the password alone now signs them in** until they set up a second step |
+| `NoSecondStep` | The user moves, **and the password alone now signs them in** until they set up a second step. They had codes by mail or SMS, or you left `two_factor` out |
+| `BadSecret` | It doesn't open with the secrets you gave. For a `SecondStep` that means the password alone, as above. For `RecoveryCodes`, the authenticator moves without them |
+| `WeakCodes` | Some recovery codes are too short or have other characters, and are left |
 | `BadSlug`, `SlugTaken`, `BadName` | The organization's slug or name. It is left with everything in it |
 | `NoOwner` | No member who moves has the owner's role |
 | `BadRole` | Your settings don't have the role, or the member has several |
@@ -109,13 +113,24 @@ Give `organization_settings` the settings your app gives `oath.orgs.Orgs.With`. 
 
 The limits on members, invitations and organizations for each person don't apply to the move, and neither does `keys_per_owner`. What is over a limit works, but nothing can be added until it is under it again. Our lists of members, invitations and a person's organizations stop at 1000, and the account of somebody in more than 1000 organizations can't be deleted.
 
+## Second steps
+
+Better Auth encrypts the secret of an authenticator app with your app's own secret. So the move needs the old one to open it, and a new key to encrypt it again:
+
+- **`secret`** is your `BETTER_AUTH_SECRET`. If you have `BETTER_AUTH_SECRETS`, put each of them in `secrets`, with its version. A wrong secret that opens nothing stops the move with `WrongSecret` before anything is written.
+- **`two_factor_settings`** is what your new server gives `oath.twofactor.TwoFactor.With`. See [two-factor sign-in](/guides/two-factor/) for how to make the key.
+- Leave `two_factor` out if you changed `digits` or `period` in `totpOptions`. We take six digits and 30 seconds, so every code would be wrong.
+- Better Auth lets an app encrypt recovery codes with a function of its own. We can't open those, and people make new ones.
+- Moved recovery codes keep their capitals: `aB3dE-fG7hJ` is not `ab3de-fg7hj`. They are shorter than ours. New ones replace them all.
+
 ## What people notice
 
 - **They sign in again**, with the same password or the same GitHub account.
 - Somebody whose only way in was another provider uses **Forgot password**: the letter lets them set a password.
 - A password with unusual characters, such as full-width letters or accents typed as two characters, may be refused: Better Auth rewrote such text before hashing it, and Blood can't yet. Forgot password fixes it.
 - While there are passwords that nobody has used since the move, **every sign-in takes longer**. Better Auth's hashes are slower than ours, and a stranger could tell from the time who has an account. The server looks for such passwords when it starts.
-- Those who had a second step have none until they [set one up](/guides/two-factor/) again. Ask them to.
+- **They are asked for the second step every time they sign in.** There are no trusted devices here.
+- Those whose second step was a code by mail or SMS have none until they [set up an app](/guides/two-factor/). Ask them to.
 - GitHub's callback address is the same as Better Auth's default, `/api/auth/callback/github`, so your GitHub OAuth app needs no change.
 
 ## The browser
@@ -165,4 +180,4 @@ A PostgreSQL time without a time zone is read as UTC.
 
 Stop the new server and start the old one. Its tables are as you left them. What happened on the new server, such as new accounts and changed passwords, is not in them.
 
-When you are sure, drop Better Auth's tables. Until then they hold password hashes and tokens, so guard them like ours.
+When you are sure, drop Better Auth's tables. Until then they hold password hashes, tokens and second-step secrets, so guard them like ours, and keep the old app's secret as safe as before.

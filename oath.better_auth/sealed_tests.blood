@@ -1,0 +1,73 @@
+/// What Better Auth 1.7.30 itself encrypted, with its `symmetricEncrypt`, and what we make of it.
+namespace oath.better_auth
+
+const OLD_SECRET: str = "an old secret of at least 32 letters"
+const FIRST_SECRET: str = "the first secret of 32 letters or so.."
+const SECOND_SECRET: str = "the second secret of 32 letters or so"
+/// The secret of an authenticator, as Better Auth makes one.
+const OLD_TOTP: str = "abcdefghijklmnopQRSTUVWXYZ012345"
+/// Its code at [[NOW_MS]], from Better Auth's `createOTP`.
+const OLD_TOTP_CODE: str = "112589"
+const SEALED: str = "ff70aa754c6d53cf20a5cfb020011dbe4fbe9e7939c5c6ffa3af0e377f0c110f38865a6a829bad5a036c76b8230cd229cbced8c126e5801c4628bca74a999cee97c8d0424b568b3e"
+/// `["aB3dE-fG7hJ","Zz9Yy-8Xx7W"]`.
+const SEALED_CODES: str = "54f16042a9ac2c633a0e53bd7e276e7389966175baca545bf39e246fe1c345457d33ab2ca38439f38765643049df79542306b6ecc51e18e8d300ee991658bde96009f1d70a"
+const SEALED_SECOND: str = "$$ba$$2$$7b88c49668f0ae802c79dc3696e87756353866096979d64e3acee00bd0aa7f500714020c45b422102bce48afbc4ca1407405b559f6a3c7a5337f60692bbeef155c78b291300c1195"
+const SEALED_FIRST: str = "$$ba$$1$$d1d35d47af3d240157869d85fd867bba4bff01b502634c2ef804ee21ed7374913e043de4f35a516e812f82823736bc006d7dfbb5e0bfe524d4f4c245baf5a009a7fb072cf2db8430"
+/// `base32:` and the twenty bytes `12345678901234567890`.
+const SEALED_IMPORTED: str = "730668688f1369404fc251804f7455fec59ad0a423ac04e0281f47c488c72de62a5c614183bd12a7a7ba28409d18035473d64c110baddf8e096e806a60ff2ae9bbaadf1a14e8c779f1a7039d995ec5"
+/// The secret of another app encrypted this.
+const SEALED_OTHER: str = "8b5fdc79dddf402fcdf9c26db00e7599e73700d3b08a9165df1928102d38879b07c04e192fb02925ea92be1e2fba525e980512a5fdd28b331762588aeb7788d2264d8eec7179decb"
+
+fn with_secrets() -> Source {
+    Source {
+        secret: .Some(std.Redacted.new(OLD_SECRET.clone()))
+        secrets: [
+            OldSecret { version: 2, secret: std.Redacted.new(SECOND_SECRET.clone()) }
+            OldSecret { version: 1, secret: std.Redacted.new(FIRST_SECRET.clone()) }
+        ]
+    }
+}
+
+test "HChaCha20 as in the draft" {
+    // draft-irtf-cfrg-xchacha-03, section 2.2.1.
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = i.to_u8() }
+    let nonce = std.enc.hex_decode_vec("000000090000004a0000000031415927")?
+    assert std.enc.hex_32(subkey(key, nonce.view_of())) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"
+}
+
+test "what Better Auth encrypted opens with its secret only" {
+    assert opened(OLD_SECRET, SEALED) == .Some(OLD_TOTP.clone())
+    assert opened(OLD_SECRET, SEALED_CODES) == .Some("[\"aB3dE-fG7hJ\",\"Zz9Yy-8Xx7W\"]")
+    assert opened(OLD_SECRET, SEALED_OTHER) == .None
+    assert opened("${OLD_SECRET}!", SEALED) == .None
+    // Each part counts: the nonce for the key, the nonce for the cipher, the text and the tag.
+    for at in [0u64, 31, 32, 47, 48, 111, 112, 143] {
+        let other: str = if SEALED[at..at + 1] == "0" { "1" } else { "0" }
+        assert opened(OLD_SECRET, "${SEALED[..at]}$other${SEALED[at + 1..]}") == .None
+    }
+    for short in ["", "ff", SEALED[..78], SEALED[..80], "not hex at all"] { assert opened(OLD_SECRET, short) == .None }
+}
+
+test "the version in front picks the secret" {
+    let from = with_secrets()
+    assert old_text(from, SEALED) == .Some(OLD_TOTP.clone())
+    assert old_text(from, SEALED_SECOND) == .Some(OLD_TOTP.clone())
+    assert old_text(from, SEALED_FIRST) == .Some(OLD_TOTP.clone())
+    let hex = SEALED_FIRST[6..].clone()
+    for wrong in ["$$ba$$2$$$hex", "$$ba$$3$$$hex", "$$ba$$$$$hex", "$$ba$$1", "$$ba$$-1$$$hex", "$$ba$$1x$$$hex", hex] {
+        assert old_text(from, wrong) == .None
+    }
+    // Without `BETTER_AUTH_SECRET`, only those with a version.
+    let versions = with_secrets()
+    versions.secret = .None
+    assert old_text(versions, SEALED) == .None
+    assert old_text(versions, SEALED_FIRST) == .Some(OLD_TOTP.clone())
+}
+
+test "the bytes of a secret" {
+    assert secret_bytes("aZ9") == .Some([97, 90, 57])
+    assert secret_bytes("base32:MZXW6YTBOI======") == .Some([102, 111, 111, 98, 97, 114])
+    assert secret_bytes("base32:mzxw6 ytboi") == .Some([102, 111, 111, 98, 97, 114])
+    assert secret_bytes("base32:M1") == .None
+}

@@ -34,6 +34,11 @@ priv fn look_over(from: Source) -> () needs { sql.Db } fails { Error, sql.Error 
             if !known(from, role.to) { fail Error.UnknownRole { role: role.to.clone() } }
         }
     }
+    if from.two_factor is .Some(_) {
+        let .Some(settings) = from.two_factor_settings else { fail Error.Incomplete }
+        try { settings.check()? } catch { _ => fail Error.BadSettings }
+        if from.user.two_factor_enabled is .None || (from.secret is .None && from.secrets.is_empty()) { fail Error.Incomplete }
+    }
     let u = from.user
     let columns: Vec<str> = [u.id.clone(), u.name.clone(), u.email.clone(), u.email_verified.clone(), u.image.clone(), u.created_at.clone(), u.updated_at.clone()]
     for column in [u.two_factor_enabled.clone(), u.banned.clone(), u.ban_expires.clone()] {
@@ -58,10 +63,17 @@ priv fn look_over(from: Source) -> () needs { sql.Db } fails { Error, sql.Error 
             k.updated_at.clone(), k.last_request.clone()
         ])?
     }
+    if from.two_factor is .Some(t) {
+        let named: Vec<str> = [t.id.clone(), t.user_id.clone(), t.secret.clone(), t.backup_codes.clone()]
+        if t.verified is .Some(name) { named.push(name.clone()) }
+        look_for(t.table, named)?
+        if t.verified is .None && has_column(t.table, "verified")? { fail Error.NotNamed { column: "verified" } }
+    }
 }
 
 priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
     look_over(from)?
+    try_secrets(from)?
     let secret = try { std.crypto.SipKey.random()? } catch { _ => fail oath.Error.Internal }
     let run = Run {
         write, now: std.sys.Clock.wall().ns / 1_000_000, secret, report: Report {}
@@ -87,7 +99,7 @@ pub fn check(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Rand
     go(from, false)?
 }
 
-/// Moves users with their passwords and GitHub accounts, then organizations, then API keys. Better
+/// Moves users with their passwords, GitHub accounts and second steps, then organizations, then API keys. Better
 /// Auth's tables stay as they are. No hooks run. Run it while the app's server is stopped.
 ///
 /// A row whose id is here already is left as it is and counted as there, so a move that was cut off

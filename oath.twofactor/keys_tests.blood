@@ -103,7 +103,7 @@ fn damaged() -> ()
     next_step()
     let good = kept(ada.id)?
     let other = kept(bob.id)?
-    let short = seal(plain(), ada.id, hers.secret.view_of()[0..19])?
+    let short = seal(plain(), ada.id, hers.secret.view_of()[0..9])?
     let nonce: [u8; 12] = [7; 12]
     let unbound = std.bytes.Bytes.new()
     try { std.crypto.chacha20_poly1305_seal(key_bytes(plain().key), nonce, ada.id, hers.secret.view_of(), mut unbound)? } catch { _ => fail oath.Error.Internal }

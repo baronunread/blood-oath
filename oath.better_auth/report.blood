@@ -14,7 +14,7 @@ pub struct Tally {
 }
 
 /// What an entry of `left` is about. The id is of the user for `User`, `Password`, `Github`,
-/// `Provider` and `SecondStep`, and of the row for the others.
+/// `Provider`, `SecondStep` and `RecoveryCodes`, and of the row for the others.
 @derive(Copy, Eq, Show)
 pub enum What {
     User,
@@ -23,6 +23,8 @@ pub enum What {
     /// A sign-in with another provider than GitHub.
     Provider,
     SecondStep,
+    /// The second step moves without them, or without some. The user can make new ones.
+    RecoveryCodes,
     Organization,
     Member,
     Invitation,
@@ -52,8 +54,14 @@ pub enum Why {
     SecondGithub,
     /// Only passwords and GitHub are moved.
     OtherProvider,
-    /// The user moves, without a second step until they set one up.
+    /// The user moves, and has no second step until they set one up: there was no authenticator, only
+    /// codes by mail, say, or `two_factor` isn't set.
     NoSecondStep,
+    /// It doesn't open with the secrets given, or isn't what Better Auth keeps there. A user whose
+    /// `SecondStep` it is has none until they set one up.
+    BadSecret,
+    /// Recovery codes shorter than ten letters and digits, or with other characters.
+    WeakCodes,
     BadSlug,
     SlugTaken,
     BadName,
@@ -90,6 +98,8 @@ pub struct Report {
     pub users: Tally = Tally {}
     pub passwords: Tally = Tally {}
     pub github: Tally = Tally {}
+    /// Authenticators, with their recovery codes.
+    pub second_steps: Tally = Tally {}
     pub organizations: Tally = Tally {}
     pub members: Tally = Tally {}
     pub invitations: Tally = Tally {}

@@ -1,0 +1,97 @@
+/// Adding an authenticator that another system set up, for moving an app over to us.
+/// `oath.better_auth` uses it.
+///
+/// Nothing here asks who is calling, and the owner gets no letter. It is for a program that runs
+/// while the app's server is stopped, never for a request.
+namespace oath.twofactor
+
+/// The lengths of a secret we take, in bytes. Ours have 20. Some systems still make ten.
+priv const LEAST_SECRET: u64 = 10
+priv const MOST_SECRET: u64 = 128
+/// The lengths of a moved recovery code, without its spaces and hyphens. Ten letters and digits are
+/// about 59 bits. With fewer, somebody who reads the database could find the code from its hash.
+priv const LEAST_MOVED_CODE: u64 = 10
+priv const MOST_MOVED_CODE: u64 = 64
+/// The most recovery codes one user can bring.
+priv const MOST_MOVED_CODES: u64 = 100
+
+/// What the person's authenticator app has, and their unused recovery codes. The app must show six
+/// digits that change every 30 seconds, with HMAC-SHA-1, as nearly all do.
+pub struct MovedSecret {
+    /// The bytes themselves, 10 to 128 of them, not their base32.
+    pub secret: std.Redacted<Vec<u8>>
+    /// 10 to 64 of `a` to `z`, `A` to `Z` and `0` to `9`. Spaces and hyphens don't count, and
+    /// capitals do.
+    pub recovery_codes: Vec<std.Redacted<str>>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SecretProblem {
+    /// Shorter than 10 bytes or longer than 128.
+    BadSecret,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SecretMoved {
+    pub secret: oath.Move<SecretProblem>
+    /// How many recovery codes were not taken: too short, too long, with other characters, or more
+    /// than 100 of them. The others are.
+    pub codes_refused: u64
+}
+
+priv fn secret_length_ok(bytes: u64) -> bool { bytes >= LEAST_SECRET && bytes <= MOST_SECRET }
+
+/// A moved recovery code as it is compared, from what the other system made or a person typed.
+priv fn moved_plain(text: str) -> Option<str> {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 32 || b == 45 { continue }
+        let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        let digit = b >= 48 && b <= 57
+        if (!letter && !digit) || out.len() == MOST_MOVED_CODE { return .None }
+        out.push(text[i..i + 1])
+    }
+    if out.len() < LEAST_MOVED_CODE { return .None }
+    .Some(out)
+}
+
+/// Never the hash of a code of ours, which has no space in it.
+priv fn moved_hash(plain: str, user_id: str) -> str { hash_hex("moved $plain", user_id) }
+
+/// Turns two-factor on for a user who is there already, or does so in this transaction. `There` is
+/// somebody who has it on, and nothing about it is changed. With `write` false it only looks.
+///
+/// Check `settings` first: this doesn't.
+pub fn add_moved_secret(mut tx: sql.Tx, settings: Settings, user_id: str, moved: MovedSecret, write: bool = true) -> SecretMoved
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+{
+    if !secret_length_ok(moved.secret.expose().len()) {
+        return SecretMoved { secret: .Refused(.BadSecret), codes_refused: 0 }
+    }
+    if read_row(mut tx, user_id)? is .Some(row) {
+        if row.turned_on_at is .Some(_) { return SecretMoved { secret: .There, codes_refused: 0 } }
+    }
+    let hashes: Vec<str> = []
+    let refused: u64 = 0
+    for code in moved.recovery_codes {
+        if moved_plain(code.expose()) is .Some(plain) {
+            if hashes.len() < MOST_MOVED_CODES {
+                hashes.push(moved_hash(plain, user_id))
+                continue
+            }
+        }
+        refused += 1
+    }
+    if write {
+        let what = try { seal(settings, user_id, moved.secret.expose().view_of())? } catch { oath.StepError.Failed => fail oath.Error.Internal }
+        let now = now_ms()
+        // One that was started here and never turned on gives way.
+        let _ = tx.exec(sql"DELETE FROM oath_twofactor_secrets WHERE user_id = $user_id")?
+        let _ = tx.exec(sql"INSERT INTO oath_twofactor_secrets(user_id, key_id, nonce, sealed, turned_on_at, expires_at) VALUES($user_id, ${what.key_id}, ${what.nonce}, ${what.sealed}, $now, $now)")?
+        for hash in hashes {
+            let _ = tx.exec(sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES($user_id, $hash) ON CONFLICT DO NOTHING")?
+        }
+    }
+    SecretMoved { secret: .Added, codes_refused: refused }
+}

@@ -229,6 +229,23 @@ priv fn count_user(mut run: Run, user_id: str, moved: oath.UserMoved) {
     }
 }
 
+priv struct BothMoved {
+    user: oath.UserMoved
+    step: Option<oath.twofactor.SecretMoved>
+}
+
+/// The second step of a user who is here now, if they had one.
+priv fn add_step(mut tx: sql.Tx, settings: Option<oath.twofactor.Settings>, steps: Vec<Step>, user_id: str, user: oath.UserMoved, write: bool) -> Option<oath.twofactor.SecretMoved>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+{
+    let .Some(settings) = settings else { return .None }
+    if user.user is .Refused(_) { return .None }
+    for step in steps {
+        if step.user_id == user_id { return .Some(oath.twofactor.add_moved_secret(mut tx, settings, user_id, step.moved, write)?) }
+    }
+    .None
+}
+
 /// Moves those [[choose]] picked, a page in each transaction.
 priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
     let last: Option<str> = .None
@@ -243,6 +260,7 @@ priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Cloc
         if ids.is_empty() { continue }
         let rows = accounts_of_users(from.account, ids)?
         let batch: Vec<oath.MovedUser> = []
+        let with_step: Vec<str> = []
         for user in page {
             if !run.present.contains_str(user.id) { continue }
             let one = moved_user(user)
@@ -250,19 +268,27 @@ priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Cloc
             one.github = run.github.get_cloned_str(user.id)
             if from.user.two_factor_enabled is .Some(_) {
                 if user.second_step is .Some(on) {
-                    if flag(on) != .Some(false) { leave(mut run.report, .SecondStep, user.id, .NoSecondStep) }
+                    if flag(on) != .Some(false) { with_step.push(user.id.clone()) }
                 }
             }
             batch.push(one)
         }
+        let steps = steps_of(mut run, from, with_step)?
+        let settings = from.two_factor_settings.clone()
         let write = run.write
         let mode = if write { sql.TxMode.Immediate } else { sql.TxMode.ReadOnly }
-        let moved = sql.tx_with(mode, |mut tx: sql.Tx| -> Vec<oath.UserMoved> {
-            let out: Vec<oath.UserMoved> = []
-            for one in batch { out.push(oath.add_moved_user(mut tx, one, write)?) }
+        let moved = sql.tx_with(mode, |mut tx: sql.Tx| -> Vec<BothMoved> {
+            let out: Vec<BothMoved> = []
+            for one in batch {
+                let user = oath.add_moved_user(mut tx, one, write)?
+                out.push(BothMoved { user, step: add_step(mut tx, settings, steps, one.id, user, write)? })
+            }
             out
         })?
-        for i in 0..batch.len() { count_user(mut run, batch[i].id, moved[i]) }
+        for i in 0..batch.len() {
+            count_user(mut run, batch[i].id, moved[i].user)
+            if moved[i].step is .Some(step) { count_step(mut run, batch[i].id, step) }
+        }
     }
 }
 

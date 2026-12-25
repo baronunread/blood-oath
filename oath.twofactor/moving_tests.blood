@@ -1,0 +1,66 @@
+/// Authenticators that another system set up.
+namespace oath.twofactor
+
+fn moved_of(bytes: u64, codes: Vec<str>) -> MovedSecret {
+    let secret: Vec<u8> = []
+    for i in 0..bytes { secret.push((i % 251).to_u8()) }
+    let all: Vec<std.Redacted<str>> = []
+    for code in codes { all.push(std.Redacted.new(code.clone())) }
+    MovedSecret { secret: std.Redacted.new(secret), recovery_codes: all }
+}
+
+fn adding(user_id: str, moved: MovedSecret, write: bool = true) -> SecretMoved needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> SecretMoved { add_moved_secret(mut tx, plain(), user_id, moved, write)? })?
+}
+
+test "which recovery codes can be moved" {
+    assert moved_plain("aB3dE-fG7hJ") == .Some("aB3dEfG7hJ")
+    assert moved_plain(" aB3dE fG7hJ ") == .Some("aB3dEfG7hJ")
+    assert moved_plain("aB3dEfG7h") == .None
+    assert moved_plain("aB3dE.fG7hJ") == .None
+    assert moved_plain("aB3dEfG7hé") == .None
+    let most = "x".repeat(64)
+    assert moved_plain(most) == .Some(most.clone())
+    assert moved_plain("${most}x") == .None
+    // The same letters as a code of ours and as a moved one are two codes.
+    assert moved_hash("ABCDEFGHJKMNPQRS", "u") != hash_hex("ABCDEFGHJKMNPQRS", "u")
+}
+
+test "a moved authenticator" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, checks.Memory, checks.FakeGithub, oath.Hooks.None } {
+        fresh()?
+        provide { oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            let ada = person("ada@x.example")?
+            for bytes in [0u64, 9, 129] {
+                assert adding(ada.id, moved_of(bytes, []))? == SecretMoved { secret: .Refused(.BadSecret), codes_refused: 0 }
+            }
+            assert adding(ada.id, moved_of(10, []), false)? == SecretMoved { secret: .Added, codes_refused: 0 }
+            assert checks.rows("oath_twofactor_secrets")? == 0
+
+            // One that was only started gives way, and one that is on stays.
+            let _ = TwoFactor.start(ada.token, .Some(checks.PASSWORD))?
+            let first = moved_of(128, ["aB3dE-fG7hJ", "aB3dEfG7hJ", "short"])
+            assert adding(ada.id, first)? == SecretMoved { secret: .Added, codes_refused: 1 }
+            assert adding(ada.id, moved_of(20, []))? == SecretMoved { secret: .There, codes_refused: 0 }
+            let status = TwoFactor.status(ada.token)?
+            assert status.on_since is .Some(_)
+            assert status.recovery_codes_left == 1
+
+            let secret = first.secret.expose().clone()
+            assert said(.Finish { handle: left_open(ada.email)?, answer: app(code_in(secret, 0)) }) == "ok"
+            assert said(.Again { token: ada.token.clone(), answer: spare("aB3dE-fG7hJ") }) == "ok"
+            // New ones are ours, and replace what is left.
+            next_step()
+            let codes = TwoFactor.new_recovery_codes(ada.token, app(code_in(secret, 0)))?
+            assert codes.len() == 10
+            assert checks.rows("oath_twofactor_codes")? == 10
+
+            // No more than a hundred.
+            let bob = person("bob@x.example")?
+            let many: Vec<str> = []
+            for i in 0..101 { many.push("${1_000_000_000 + i}") }
+            assert adding(bob.id, moved_of(20, many))? == SecretMoved { secret: .Added, codes_refused: 1 }
+            assert TwoFactor.status(bob.token)?.recovery_codes_left == 100
+        }
+    } }
+}
