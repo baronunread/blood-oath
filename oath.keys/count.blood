@@ -1,0 +1,61 @@
+/// The limit of requests for each key, counted in memory.
+///
+/// Each server counts for itself, so behind several servers a key can make up to its limit on each.
+/// A restart forgets every count. A write to the database for every request would be the slowest
+/// part of checking a key, and a limit that is a few times too generous does no harm.
+///
+/// Only keys that exist are counted, so made-up ones can't take room here.
+namespace oath.keys
+
+priv const MOST_COUNTED: u64 = 100_000
+
+/// One window: it starts with the first request and ends `window_ms` later.
+@derive(Copy)
+priv struct Window {
+    started: i64
+    window_ms: i64
+    count: i64
+}
+
+/// The map's order depends on a secret, as in `oath.http`'s gate, so nobody can choose keys that make
+/// it slow.
+priv struct Counts {
+    windows: std.SecureMap<str, Window>
+    secret: std.crypto.SipKey
+    most: u64
+}
+
+fn Counts.new(secret: std.crypto.SipKey, most: u64 = MOST_COUNTED) -> Counts {
+    Counts { windows: std.SecureMap.with_key<str, Window>(secret), secret, most }
+}
+
+/// Counts a request of the key `id` and answers 0, or refuses it and answers how many milliseconds
+/// to wait. A refused request isn't counted.
+priv fn charge(mut c: Counts, id: str, limit: Limit, now: i64) -> i64 {
+    let window = Window { started: now, window_ms: limit.window_ms, count: 0 }
+    if c.windows.get_cloned_str(id) is .Some(old) {
+        // A clock that was set back would otherwise keep a key waiting for as long.
+        if now >= old.started && now < old.started + limit.window_ms {
+            window.started = old.started
+            window.count = old.count
+        }
+    }
+    if window.count >= limit.requests { return window.started + limit.window_ms - now }
+    window.count += 1
+    if c.windows.len() >= c.most && !c.windows.contains_str(id) { make_room(mut c, now) }
+    let _ = c.windows.insert(id.clone(), window)
+    0
+}
+
+/// Drops the windows that have ended. If that doesn't free a tenth, drops them all: those keys start
+/// counting again, but the memory stays bounded and a full map isn't searched at every request.
+priv fn make_room(mut c: Counts, now: i64) {
+    let kept = std.SecureMap.with_key<str, Window>(c.secret)
+    for id in c.windows.keys_view() {
+        if c.windows.get_cloned_str(id) is .Some(w) {
+            if now < w.started + w.window_ms { let _ = kept.insert(id.clone(), w) }
+        }
+    }
+    let enough = kept.len() <= c.most - std.num.max(c.most / 10, 1)
+    c.windows = if enough { kept } else { std.SecureMap.with_key<str, Window>(c.secret) }
+}

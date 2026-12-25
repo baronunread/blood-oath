@@ -1,0 +1,126 @@
+/// The same calls from twelve threads at once. Runs on any database that they can share.
+namespace oath.keys
+
+const THREADS: u64 = 12
+
+/// A thread with a service of its own, as separate servers on one database would have.
+fn make_one(owner: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Keys.With(settings()) } {
+            match creating(request(owner)) {
+                "ok" => 1u64
+                "TooManyKeys" => 0u64
+                _ => 1_000u64
+            }
+        }
+    } catch { _ => 1_000u64 }
+}
+
+/// Makes a key and looks afterwards whether its owner is still there, as [[Keys.create]] says.
+fn make_and_look(owner: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Keys.With(settings()) } {
+            let made = Keys.create(request(owner))?
+            if sql"SELECT count(*) FROM owners WHERE id = $owner".scalar<i64>()? == 0 { Keys.delete(user(owner), made.info.id)? }
+        }
+        true
+    } catch { Error.TooManyKeys => true, Error.NotFound => true, _ => false }
+}
+
+/// Deletes an owner and their keys, as `oath.Hooks.user_deleted` would.
+fn leave(owner: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Keys.With(settings()) } {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                let _ = Keys.delete_all(mut tx, user(owner))?
+                let _ = tx.exec(sql"DELETE FROM owners WHERE id = $owner")?
+            })?
+        }
+        true
+    } catch { _ => false }
+}
+
+fn check_often(text: str, times: u64) -> Vec<str> needs { Keys } {
+    let out: Vec<str> = []
+    for _ in 0..times { out.push(said(text)) }
+    out
+}
+
+pub fn races() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { Error, sql.Error, SettingsError }
+{
+    // Twelve keys asked for at once by an owner who may have five.
+    for round in 0..5 {
+        let owner = "crowd$round"
+        let total: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { make_one(owner) }) }
+            for task in move tasks { total += task.join_ok() }
+        }
+        assert total == 5
+        assert count_of(owner)? == 5
+    }
+
+    // An owner deleted while keys are made for them leaves none behind.
+    let _ = sql"CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY)".exec()?
+    for round in 0..20 {
+        let owner = "leaving$round"
+        let _ = sql"INSERT INTO owners(id) VALUES($owner) ON CONFLICT(id) DO NOTHING".exec()?
+        let fine = true
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { make_and_look(owner) }) }
+            if !leave(owner) { fine = false }
+            for task in move tasks { if !task.join_ok() { fine = false } }
+        }
+        assert fine
+        assert count_of(owner)? == 0
+    }
+
+    // One server, twelve threads: the key's limit holds across them.
+    let many = settings()
+    many.default_limit = Limit { requests: 30, window_ms: 2_678_400_000 }
+    provide { Keys.With(many) } {
+        let text = key(Keys.create(request("limited"))?)
+        let through: u64 = 0
+        let waiting: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { check_often(text, 10) }) }
+            for task in move tasks {
+                for answer in task.join_ok() {
+                    if answer == "ok" { through += 1 }
+                    if answer.starts_with("wait ") { waiting += 1 }
+                }
+            }
+        }
+        assert through == 30 && waiting == 90
+    }
+
+    // A key deleted while it is being used: each answer is one of the two, and after the delete
+    // has returned there is only one.
+    let open = settings()
+    open.default_limit = Limit { requests: 1_000_000, window_ms: 60_000 }
+    provide { Keys.With(open) } {
+        for round in 0..5 {
+            let made = Keys.create(request("deleted$round"))?
+            let text = key(made)
+            assert said(text) == "ok"
+            let odd: u64 = 0
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+                for _ in 0..THREADS { tasks.push_linear(fork { check_often(text, 20) }) }
+                assert deleting(user("deleted$round"), made.info.id) == "ok"
+                assert said(text) == "unknown"
+                for task in move tasks {
+                    for answer in task.join_ok() {
+                        if answer != "ok" && answer != "unknown" { odd += 1 }
+                    }
+                }
+            }
+            assert odd == 0
+        }
+    }
+}

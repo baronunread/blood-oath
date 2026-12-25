@@ -1,0 +1,52 @@
+namespace oath.keys
+
+fn counts(most: u64) -> Counts { Counts.new(std.crypto.SipKey.from_bytes([7; 16]), most) }
+
+priv const THREE: Limit = Limit { requests: 3, window_ms: 10_000 }
+
+test "count: a window lets through its number and then says how long to wait" {
+    let c = counts(10)
+    for at in [5_000i64, 6_000, 7_000] { assert charge(mut c, "a", THREE, at) == 0 }
+    assert charge(mut c, "a", THREE, 7_000) == 8_000
+    assert charge(mut c, "b", THREE, 7_000) == 0
+    // Refused requests don't move the window, which ends ten seconds after its first request.
+    assert charge(mut c, "a", THREE, 14_999) == 1
+    for _ in 0..3 { assert charge(mut c, "a", THREE, 15_000) == 0 }
+    assert charge(mut c, "a", THREE, 15_000) == 10_000
+    // A changed limit applies to the window that is running.
+    assert charge(mut c, "a", Limit { requests: 4, window_ms: 10_000 }, 16_000) == 0
+    assert charge(mut c, "a", Limit { requests: 4, window_ms: 2_000 }, 17_000) == 0
+}
+
+test "count: a clock set back starts over" {
+    let c = counts(10)
+    for _ in 0..3 { assert charge(mut c, "a", THREE, 100_000) == 0 }
+    assert charge(mut c, "a", THREE, 100_000) > 0
+    assert charge(mut c, "a", THREE, 1_000) == 0
+}
+
+test "count: a full map drops the windows that have ended" {
+    let c = counts(10)
+    for i in 0..5u64 { assert charge(mut c, "old$i", THREE, 0) == 0 }
+    for i in 0..3 { assert charge(mut c, "live", THREE, 9_000) == 0 }
+    for i in 0..4u64 { assert charge(mut c, "mid$i", THREE, 9_000) == 0 }
+    assert c.windows.len() == 10
+    // One that is there already needs no room.
+    assert charge(mut c, "mid0", THREE, 12_000) == 0 && c.windows.len() == 10
+    assert charge(mut c, "new", THREE, 12_000) == 0
+    assert c.windows.len() == 6
+    assert charge(mut c, "live", THREE, 12_000) > 0
+}
+
+test "count: a full map of running windows is emptied, so it can't grow" {
+    let c = counts(10)
+    for i in 0..3 { assert charge(mut c, "live", THREE, 0) == 0 }
+    for i in 0..9u64 { assert charge(mut c, "x$i", THREE, 0) == 0 }
+    assert c.windows.len() == 10
+    assert charge(mut c, "one more", THREE, 1) == 0
+    assert c.windows.len() == 1
+    for i in 0..100u64 {
+        assert charge(mut c, "y$i", THREE, 2) == 0
+        assert c.windows.len() <= 10
+    }
+}

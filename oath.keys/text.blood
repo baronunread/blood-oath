@@ -1,0 +1,113 @@
+/// The shape of a key, and what we accept from the app.
+namespace oath.keys
+
+priv const MOST_PREFIX: u64 = 32
+priv const MOST_KIND: u64 = 64
+priv const MOST_ID: u64 = 200
+priv const MOST_NAME: u64 = 64
+priv const MOST_PERMISSIONS: u64 = 64
+/// Bytes of one side of `resource:action`.
+priv const MOST_WORD: u64 = 64
+priv const MOST_DATA: u64 = 4_096
+/// Characters of the random part that are stored and shown, so people can tell their keys apart.
+/// Four of them are 24 of the 256 bits. That leaves 232, far beyond guessing, and is enough that
+/// two keys of one owner almost never look the same.
+priv const SHOWN: u64 = 4
+
+priv fn letter_or_digit(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+priv fn prefix_ok(prefix: str) -> bool {
+    if prefix.is_empty() || prefix.len() > MOST_PREFIX { return false }
+    for i in 0..prefix.len() {
+        if !letter_or_digit(prefix.byte(i)) && prefix.byte(i) != 95 { return false }
+    }
+    true
+}
+
+/// Whether `text` is a key of this app: `<prefix>_` and 32 random bytes as `oath.token` writes them.
+/// A session token is too short to be one.
+priv fn shaped(text: str, prefix: str) -> bool {
+    let head = prefix.len() + 1
+    if text.len() != head + oath.token.CHARS || !text.starts_with("${prefix}_") { return false }
+    oath.token.parse(text[head..].clone()).is_some()
+}
+
+/// The key in the text of an `Authorization` header, `Bearer <key>` and nothing else. `None` for
+/// anything that isn't a key with this app's prefix, session tokens among them. It says nothing
+/// about whether the key exists: ask [[Keys.check]].
+pub fn from_authorization(header: str, prefix: str) -> Option<std.Redacted<str>> {
+    if !header.starts_with("Bearer ") { return .None }
+    let key = header[7..].clone()
+    if !shaped(key, prefix) { return .None }
+    .Some(std.Redacted.new(key))
+}
+
+/// Text with a length in bytes and without control characters. PostgreSQL refuses a zero.
+priv fn plain(text: str, most: u64) -> bool {
+    if text.is_empty() || text.len() > most { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn owner_ok(owner: Owner) -> bool { plain(owner.kind, MOST_KIND) && plain(owner.id, MOST_ID) }
+
+priv fn name_ok(name: str) -> bool {
+    let chars: u64 = 0
+    for _ in name.chars() { chars += 1 }
+    chars <= MOST_NAME && plain(name, MOST_NAME * 4)
+}
+
+priv fn data_ok(data: Option<str>) -> bool {
+    let .Some(text) = data else { return true }
+    text.len() <= MOST_DATA && !text.contains("\u{0}")
+}
+
+priv fn limit_ok(limit: Limit) -> bool {
+    limit.requests >= 1 && limit.requests <= 1_000_000 && limit.window_ms >= 1_000 && limit.window_ms <= 2_678_400_000
+}
+
+/// `resource:action`, each of letters, digits, `_`, `-` and `.`. No wildcards: a permission is
+/// only ever compared whole.
+priv fn permission_ok(text: str) -> bool {
+    let colons: u64 = 0
+    let word: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 58 {
+            if word == 0 { return false }
+            colons += 1
+            word = 0
+        } else {
+            if !letter_or_digit(b) && b != 95 && b != 45 && b != 46 { return false }
+            word += 1
+            if word > MOST_WORD { return false }
+        }
+    }
+    colons == 1 && word > 0
+}
+
+/// The permissions asked for, each once. One that the maker may not give refuses all of them, so
+/// nobody gets a key that quietly does less than they asked for.
+priv fn granted(asked: Vec<str>, most_allowed: Vec<str>) -> Vec<str> fails { Error } {
+    if asked.len() > MOST_PERMISSIONS { fail Error.InvalidRequest }
+    let out: Vec<str> = []
+    for p in asked {
+        if !permission_ok(p) { fail Error.InvalidRequest }
+        if !most_allowed.contains(p) { fail Error.NotAllowed }
+        if !out.contains(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn stored(permissions: Vec<str>) -> str { std.text.join(permissions, " ") }
+
+priv fn read_back(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    for p in text.split(" ") { out.push(p.clone()) }
+    out
+}

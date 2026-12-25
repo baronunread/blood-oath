@@ -1,0 +1,395 @@
+/// Every flow and every refusal. Runs on any database.
+namespace oath.keys
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS oath_keys; DROP TABLE IF EXISTS oath_keys_migrations")?
+    checks.fresh_tables()?
+    let _ = migrate()?
+}
+
+fn settings() -> Settings { Settings { prefix: "my_app", keys_per_owner: 5, default_limit: Limit { requests: 4, window_ms: 60_000 } } }
+
+fn user(id: str) -> Owner { Owner { kind: "user", id: id.clone() } }
+
+fn request(owner: str) -> New { New { owner: user(owner), name: "ci", created_by: "ada" } }
+
+fn wait(ms: i64) -> () needs { std.sys.Clock.TestControl } { std.sys.Clock.TestControl.advance(std.time.millis(ms)) }
+
+fn now() -> i64 needs { std.sys.Clock } { now_ms() }
+
+fn key(made: Made) -> str { made.key.expose().to_owned() }
+
+/// `ok`, or why the key opens nothing.
+fn said(text: str) -> str needs { Keys } {
+    try { let _ = Keys.check(text)?; "ok" } catch {
+        Refusal.Unknown => "unknown"
+        Refusal.Expired => "expired"
+        Refusal.RateLimited { retry_after_seconds } => "wait $retry_after_seconds"
+        _ => "database"
+    }
+}
+
+fn why(e: Error) -> str {
+    match e {
+        .InvalidRequest => "InvalidRequest"
+        .NotAllowed => "NotAllowed"
+        .TooManyKeys => "TooManyKeys"
+        .NotFound => "NotFound"
+        .Expired => "Expired"
+        .Internal => "Internal"
+    }
+}
+
+fn creating(new: New) -> str needs { Keys } {
+    try { let _ = Keys.create(new)?; "ok" } catch {
+        Error.InvalidRequest => why(.InvalidRequest)
+        Error.NotAllowed => why(.NotAllowed)
+        Error.TooManyKeys => why(.TooManyKeys)
+        _ => "other"
+    }
+}
+
+fn getting(owner: Owner, id: str) -> str needs { Keys } {
+    try { let _ = Keys.get(owner, id)?; "ok" } catch { Error.NotFound => why(.NotFound), _ => "other" }
+}
+
+fn changing(owner: Owner, id: str, changes: Changes) -> str needs { Keys } {
+    try { let _ = Keys.update(owner, id, changes)?; "ok" } catch {
+        Error.InvalidRequest => why(.InvalidRequest)
+        Error.NotAllowed => why(.NotAllowed)
+        Error.NotFound => why(.NotFound)
+        Error.Expired => why(.Expired)
+        _ => "other"
+    }
+}
+
+fn deleting(owner: Owner, id: str) -> str needs { Keys } {
+    try { Keys.delete(owner, id)?; "ok" } catch { Error.NotFound => why(.NotFound), _ => "other" }
+}
+
+fn count_of(owner: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'user' AND owner_id = $owner".scalar<i64>()?
+}
+
+/// Needs [[settings]].
+pub fn flows() -> ()
+    needs { Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, Refusal, sql.Error, std.os.Errno }
+{
+    wait(1_000_000_000)
+    assert migrate()? == 0
+
+    // Create. The key is answered once and only its hash is stored.
+    let asked = request("u1")
+    asked.permissions = ["posts:read", "posts:write", "posts:read"]
+    asked.most_allowed = ["posts:read", "posts:write", "posts:delete"]
+    asked.data = .Some("{\"team\":1}")
+    let made = Keys.create(asked)?
+    let text = key(made)
+    assert text.starts_with("my_app_") && text.len() == 50
+    assert "${made.key}" == "<REDACTED>"
+    assert made.info.start == text[..11] && made.info.owner == user("u1") && made.info.name == "ci"
+    assert made.info.permissions == ["posts:read", "posts:write"] && made.info.data == .Some("{\"team\":1}")
+    assert made.info.limit == settings().default_limit && made.info.ends_at == .None && made.info.created_by == "ada"
+    assert made.info.created_at == now() && made.info.last_used_at == .None
+    assert sql"SELECT count(*) FROM oath_keys WHERE token_hash = ${oath.token.hash_hex(text)}".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM oath_keys WHERE token_hash = $text OR start = $text OR data = $text".scalar<i64>()? == 0
+    assert Keys.get(user("u1"), made.info.id)? == made.info
+    let listed = Keys.list(user("u1"))?
+    assert listed.len() == 1 && listed[0] == made.info
+
+    // Check, and the header it comes in.
+    let header = "Bearer $text"
+    let read = from_authorization(header, "my_app")
+    let .Some(read) = read else { fail Error.Internal }
+    assert read.expose().to_owned() == text
+    let found = Keys.check(text)?
+    assert found.id == made.info.id && found.owner == user("u1") && found.permissions == ["posts:read", "posts:write"]
+    assert found.last_used_at == .Some(now())
+
+    // Anything else is one answer.
+    let random = oath.token.generate()?
+    for bad in ["", "my_app_", "my_app_$random", "other_$random", random.clone(), text[..49].clone(), "${text}a", "my_app_${random[..42]}!", std.text.repeat("é", 25)] {
+        assert said(bad) == "unknown"
+    }
+
+    // Names, owners, data and permissions that we don't take.
+    let refused: Vec<New> = []
+    let bad = request("u2")
+    bad.name = ""
+    refused.push(bad)
+    for name in [std.text.repeat("é", 65), "a\u{0}b", "a\nb"] {
+        let bad = request("u2")
+        bad.name = name.clone()
+        refused.push(bad)
+    }
+    for owner in [Owner { kind: "", id: "u2" }, Owner { kind: "user", id: "" }, Owner { kind: "us\u{0}er", id: "u2" }, Owner { kind: "user", id: std.text.repeat("i", 201) }, Owner { kind: std.text.repeat("k", 65), id: "u2" }] {
+        let bad = request("u2")
+        bad.owner = Owner { kind: owner.kind.clone(), id: owner.id.clone() }
+        refused.push(bad)
+    }
+    let bad = request("u2")
+    bad.created_by = ""
+    refused.push(bad)
+    for data in [std.text.repeat("d", 4097), "a\u{0}"] {
+        let bad = request("u2")
+        bad.data = .Some(data.clone())
+        refused.push(bad)
+    }
+    for p in ["", "posts", ":read", "posts:", "posts:read:all", "posts:*", "posts :read", "${std.text.repeat("r", 65)}:read"] {
+        let bad = request("u2")
+        bad.permissions = [p.clone()]
+        bad.most_allowed = [p.clone()]
+        refused.push(bad)
+    }
+    let many: Vec<str> = []
+    for i in 0..65u64 { many.push("p:a$i") }
+    let bad = request("u2")
+    bad.permissions = many.clone()
+    bad.most_allowed = many.clone()
+    refused.push(bad)
+    for limit in [Limit { requests: 0, window_ms: 1_000 }, Limit { requests: 1_000_001, window_ms: 1_000 }, Limit { requests: 1, window_ms: 999 }, Limit { requests: 1, window_ms: 2_678_400_001 }] {
+        let bad = request("u2")
+        bad.limit = .Some(limit)
+        refused.push(bad)
+    }
+    let bad = request("u2")
+    bad.ends_at = .Some(now())
+    refused.push(bad)
+    for new in move refused { assert creating(new) == "InvalidRequest" }
+    let long = request("u2")
+    long.name = std.text.repeat("é", 64)
+    assert creating(long) == "ok"
+
+    // A key can't do more than whoever makes it may give. It is refused, not cut down.
+    let greedy = request("u2")
+    greedy.permissions = ["posts:read", "posts:delete"]
+    greedy.most_allowed = ["posts:read"]
+    assert creating(greedy) == "NotAllowed"
+    let unbounded = request("u2")
+    unbounded.permissions = ["posts:read"]
+    assert creating(unbounded) == "NotAllowed"
+    assert count_of("u2")? == 1
+
+    // An owner has at most so many.
+    for _ in 0..4 { assert creating(request("u2")) == "ok" }
+    assert creating(request("u2")) == "TooManyKeys"
+    assert count_of("u2")? == 5 && creating(request("u3")) == "ok"
+    let team = request("u2")
+    team.owner.kind = "team"
+    assert creating(team) == "ok"
+
+    // Another owner's key is not there, whatever is done with it.
+    let id = made.info.id.clone()
+    for other in [user("u2"), Owner { kind: "team", id: "u1" }, Owner { kind: "user", id: "" }] {
+        assert getting(other, id) == "NotFound"
+        assert changing(other, id, Changes { name: .Some("mine") }) == "NotFound"
+        assert deleting(other, id) == "NotFound"
+    }
+    for odd in ["", "x", "\u{0}"] { assert getting(user("u1"), odd) == "NotFound" && deleting(user("u1"), odd) == "NotFound" }
+    assert Keys.get(user("u1"), id)?.name == "ci" && said(text) == "ok"
+
+    // Update what is given and leave the rest.
+    wait(5)
+    let changed = Keys.update(user("u1"), id, Changes { name: .Some("deploy") })?
+    assert changed.name == "deploy" && changed.updated_at == now() && changed.created_at == made.info.created_at
+    assert changed.permissions == made.info.permissions && changed.data == made.info.data && changed.limit == made.info.limit
+    let end = now() + 100_000
+    let changed = Keys.update(user("u1"), id, Changes {
+        permissions: .Some(["posts:delete"]), most_allowed: ["posts:delete"]
+        limit: .Some(Limit { requests: 7, window_ms: 1_000 }), ends_at: .Some(.Some(end)), data: .Some(.Some("new"))
+    })?
+    assert changed.permissions == ["posts:delete"] && changed.limit == Limit { requests: 7, window_ms: 1_000 }
+    assert changed.ends_at == .Some(end) && changed.data == .Some("new") && changed.name == "deploy"
+    assert Keys.check(text)?.permissions == ["posts:delete"]
+    let changed = Keys.update(user("u1"), id, Changes { permissions: .Some([]), ends_at: .Some(.None), data: .Some(.None) })?
+    assert changed.permissions.is_empty() && changed.ends_at == .None && changed.data == .None
+    assert changing(user("u1"), id, Changes { permissions: .Some(["posts:read", "posts:write"]), most_allowed: ["posts:read"] }) == "NotAllowed"
+    assert changing(user("u1"), id, Changes { permissions: .Some(["posts"]), most_allowed: ["posts"] }) == "InvalidRequest"
+    assert changing(user("u1"), id, Changes { name: .Some("") }) == "InvalidRequest"
+    assert changing(user("u1"), id, Changes { limit: .Some(Limit { requests: 0, window_ms: 1_000 }) }) == "InvalidRequest"
+    assert changing(user("u1"), id, Changes { data: .Some(.Some(std.text.repeat("d", 4097))) }) == "InvalidRequest"
+    assert changing(user("u1"), id, Changes { ends_at: .Some(.Some(now())) }) == "InvalidRequest"
+    assert Keys.get(user("u1"), id)? == changed
+
+    // The limit: four requests a minute by default.
+    let busy = Keys.create(request("u4"))?
+    for _ in 0..4 { assert said(key(busy)) == "ok" }
+    assert said(key(busy)) == "wait 60"
+    wait(58_999)
+    assert said(key(busy)) == "wait 2"
+    wait(1)
+    assert said(key(busy)) == "wait 1"
+    wait(1_000)
+    for _ in 0..4 { assert said(key(busy)) == "ok" }
+    assert said(key(busy)) == "wait 60"
+
+    // The last use is written once a minute at most.
+    let used = Keys.create(request("u5"))?
+    let first = now()
+    assert Keys.check(key(used))?.last_used_at == .Some(first)
+    wait(59_999)
+    assert Keys.check(key(used))?.last_used_at == .Some(first)
+    assert Keys.get(user("u5"), used.info.id)?.last_used_at == .Some(first)
+    // Another request that read the row before it was written doesn't write again.
+    assert !touch(used.info.id, now())?
+    wait(1)
+    assert Keys.check(key(used))?.last_used_at == .Some(now())
+    assert Keys.get(user("u5"), used.info.id)?.last_used_at == .Some(now())
+
+    // An end. From that moment the key is refused, and it stays in the list.
+    let short = request("u6")
+    short.ends_at = .Some(now() + 1_000)
+    let short = Keys.create(short)?
+    wait(999)
+    assert said(key(short)) == "ok"
+    wait(1)
+    assert said(key(short)) == "expired"
+    assert Keys.list(user("u6"))?.len() == 1
+    assert changing(user("u6"), short.info.id, Changes { ends_at: .Some(.None) }) == "Expired"
+    assert said(key(short)) == "expired"
+    // It still counts until someone deletes it.
+    for _ in 0..4 { assert creating(request("u6")) == "ok" }
+    assert creating(request("u6")) == "TooManyKeys"
+
+    // Deleted keys answer like keys that never were.
+    assert deleting(user("u1"), id) == "ok"
+    assert said(text) == "unknown" && getting(user("u1"), id) == "NotFound" && deleting(user("u1"), id) == "NotFound"
+    assert Keys.list(user("u1"))?.is_empty()
+
+    // All of an owner's, inside the caller's transaction.
+    let gone = sql.tx_write(|mut tx: sql.Tx| -> u64 { Keys.delete_all(mut tx, user("u2"))? })?
+    assert gone == 5 && count_of("u2")? == 0 && count_of("u3")? == 1 && rows_of_kind("team")? == 1
+    let nobody = sql.tx_write(|mut tx: sql.Tx| -> u64 { Keys.delete_all(mut tx, user("\u{0}"))? })?
+    assert nobody == 0
+    // What the caller rolls back stays.
+    let undone = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            assert Keys.delete_all(mut tx, user("u3"))? == 1
+            fail Error.Internal
+        })?
+        false
+    } catch { _ => true }
+    assert undone && count_of("u3")? == 1
+    for odd in [Owner { kind: "user", id: "\u{0}" }, Owner { kind: "", id: "u1" }] {
+        let listed = try { let _ = Keys.list(odd)?; "ok" } catch { Error.InvalidRequest => "InvalidRequest", _ => "other" }
+        assert listed == "InvalidRequest"
+    }
+}
+
+fn rows_of_kind(kind: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_keys WHERE owner_kind = $kind".scalar<i64>()?
+}
+
+/// Needs [[settings]] with `longest_life_ms` of an hour.
+pub fn longest_life() -> ()
+    needs { Keys, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { Error, sql.Error }
+{
+    wait(1_000_000_000)
+    let made_at = now()
+    let most = made_at + 3_600_000
+    // A key without an end gets the latest one.
+    let made = Keys.create(request("u1"))?
+    assert made.info.ends_at == .Some(most)
+    let beyond = request("u1")
+    beyond.ends_at = .Some(most + 1)
+    assert creating(beyond) == "InvalidRequest"
+    let within = request("u1")
+    within.ends_at = .Some(most)
+    assert creating(within) == "ok"
+
+    // Updates can't push it past that, however late they come.
+    wait(1_800_000)
+    let id = made.info.id.clone()
+    assert changing(user("u1"), id, Changes { ends_at: .Some(.Some(most + 1)) }) == "InvalidRequest"
+    assert Keys.update(user("u1"), id, Changes { ends_at: .Some(.Some(now() + 1)) })?.ends_at == .Some(now() + 1)
+    assert Keys.update(user("u1"), id, Changes { ends_at: .Some(.None) })?.ends_at == .Some(most)
+    wait(1_800_000)
+    assert said(key(made)) == "expired"
+}
+
+/// Needs [[settings]] with a thousand keys for each owner.
+pub fn cleaning() -> ()
+    needs { Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { Error, sql.Error }
+{
+    wait(1_000_000_000)
+    let short = request("u1")
+    short.ends_at = .Some(now() + 1_000)
+    let short = Keys.create(short)?
+    let lasting = Keys.create(request("u1"))?
+    wait(1_000 + 2_592_000_000 - 1)
+    assert !Keys.clean_up()?
+    assert said(key(short)) == "expired" && count_of("u1")? == 2
+    wait(1)
+    assert !Keys.clean_up()?
+    assert said(key(short)) == "unknown" && said(key(lasting)) == "ok" && count_of("u1")? == 1
+
+    // In steps.
+    for i in 0..450 {
+        let end = now() + i.to_i64()
+        let _ = sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at) VALUES(${"old$i"}, 'user', 'u2', 'old', ${"old$i"}, 'x', '', 1, 1000, $end, 'ada', 0, 0)".exec()?
+    }
+    wait(1_000 + 2_592_000_000)
+    assert Keys.clean_up()?
+    assert count_of("u2")? == 249
+    assert Keys.clean_up()?
+    assert !Keys.clean_up()?
+    assert count_of("u2")? == 0 && count_of("u1")? == 1
+}
+
+/// The database refuses to write the last use. The key still works.
+pub fn unwritable(forbid: str, allow: str) -> ()
+    needs { Keys, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { Error, Refusal, sql.Error }
+{
+    let made = Keys.create(request("u1"))?
+    sql.exec_script(forbid)?
+    let refused = try { let _ = touch(made.info.id, now())?; false } catch { _ => true }
+    assert refused
+    assert Keys.check(key(made))?.last_used_at == .None
+    sql.exec_script(allow)?
+}
+
+test "keys: settings are checked at the start" {
+    let fine = settings()
+    fine.check()?
+    let bad: Vec<Settings> = []
+    for prefix in ["", "a-b", "a b", "é", std.text.repeat("a", 33)] {
+        let s = settings()
+        s.prefix = prefix.clone()
+        bad.push(s)
+    }
+    for life in [0i64, 3_153_600_000_001] {
+        let s = settings()
+        s.longest_life_ms = .Some(life)
+        bad.push(s)
+    }
+    for most in [0u64, 1_001u64] {
+        let s = settings()
+        s.keys_per_owner = most
+        bad.push(s)
+    }
+    let s = settings()
+    s.default_limit = Limit { requests: 0, window_ms: 1_000 }
+    bad.push(s)
+    for s in bad {
+        let refused = try { s.check()?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "keys: an Authorization header holds a key or nothing" {
+    provide { std.sys.Random.Live } {
+        let random = oath.token.generate()?
+        let key = "my_app_$random"
+        assert from_authorization("Bearer $key", "my_app") is .Some(_)
+        for bad in [
+            "", "Bearer", "Bearer ", key.clone(), "bearer $key", "Basic $key", "Bearer  $key", "Bearer $key ", " Bearer $key", "Bearer $key, Bearer $key"
+            "Bearer $random", "Bearer my_app$random", "Bearer my_ap_$random", "Bearer my_app_${random[1..]}", "Bearer my_app_${random}a", "Bearer my_app_${random[..42]}+", "Bearer ${std.text.repeat("é", 25)}"
+        ] {
+            assert from_authorization(bad, "my_app") is .None
+        }
+    }
+}

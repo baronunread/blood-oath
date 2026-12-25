@@ -1,0 +1,361 @@
+/// API keys: `<prefix>_` and 256 random bits, of which we keep only the hash.
+///
+/// Blood is pre-alpha and its cryptography is unaudited. Not for real users.
+namespace oath.keys
+
+/// A key's last use is written at most this often, not on every request.
+priv const TOUCH_MS: i64 = 60_000
+/// How long an expired key stays in its owner's list, so people can see why something stopped.
+priv const KEEP_EXPIRED_MS: i64 = 2_592_000_000
+/// Rows deleted at a time by [[Keys.clean_up]].
+priv const STEP: i64 = 200
+priv const MOST_LIFE_MS: i64 = 3_153_600_000_000
+
+/// So many requests in so long.
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Limit {
+    pub requests: i64
+    pub window_ms: i64
+}
+
+pub struct Settings {
+    /// What every key of the app starts with, before a `_`: letters, digits and `_`, at most 32.
+    pub prefix: str
+    /// How long after it was made a key may work. A key made without an end then ends that late.
+    /// `None` lets keys work for ever.
+    pub longest_life_ms: Option<i64> = .None
+    /// Keys one owner may have, expired ones that are still listed included. At most 1000.
+    pub keys_per_owner: u64 = 100
+    /// For a key made without a limit of its own.
+    pub default_limit: Limit = Limit { requests: 600, window_ms: 60_000 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError { Prefix, LongestLife, KeysPerOwner, DefaultLimit }
+
+pub fn Settings.check(s: Settings) fails { SettingsError } {
+    if !prefix_ok(s.prefix) { fail .Prefix }
+    if s.longest_life_ms is .Some(ms) {
+        if ms < 1 || ms > MOST_LIFE_MS { fail .LongestLife }
+    }
+    if s.keys_per_owner < 1 || s.keys_per_owner > 1_000 { fail .KeysPerOwner }
+    if !limit_ok(s.default_limit) { fail .DefaultLimit }
+}
+
+/// Who a key belongs to, such as `user` and the user's id. Both are the app's own words.
+@derive(Eq, std.Json)
+pub struct Owner {
+    pub kind: str
+    pub id: str
+}
+
+/// What we know about a key. The key itself is not here: we don't have it.
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Key {
+    /// Safe to show.
+    pub id: str
+    pub owner: Owner
+    pub name: str
+    /// The first characters of the key, so people know which one this is.
+    pub start: str
+    pub permissions: Vec<str>
+    pub ends_at: Option<i64>
+    pub limit: Limit
+    pub data: Option<str>
+    pub created_by: str
+    pub created_at: i64
+    pub updated_at: i64
+    /// Written at most once a minute.
+    pub last_used_at: Option<i64>
+}
+
+pub struct New {
+    pub owner: Owner
+    /// 1 to 64 characters.
+    pub name: str
+    /// `resource:action`, at most 64 of them.
+    pub permissions: Vec<str> = []
+    /// Everything the person who makes the key may give to it, usually their own permissions. A key
+    /// that asks for anything else is refused.
+    pub most_allowed: Vec<str> = []
+    pub ends_at: Option<i64> = .None
+    /// `None` for [[Settings]]' `default_limit`.
+    pub limit: Option<Limit> = .None
+    /// The app's own, at most 4096 bytes.
+    pub data: Option<str> = .None
+    /// Who made the key, in the app's words.
+    pub created_by: str
+}
+
+/// What to change. `None` leaves a thing as it is.
+pub struct Changes {
+    pub name: Option<str> = .None
+    pub permissions: Option<Vec<str>> = .None
+    /// As in [[New]]. Read only when `permissions` is given.
+    pub most_allowed: Vec<str> = []
+    pub limit: Option<Limit> = .None
+    /// `.Some(.None)` takes the end away, which under `longest_life_ms` gives the latest one.
+    pub ends_at: Option<Option<i64>> = .None
+    /// `.Some(.None)` removes the data.
+    pub data: Option<Option<str>> = .None
+}
+
+/// The only time the key exists in the clear. Show it once.
+pub struct Made {
+    pub key: std.Redacted<str>
+    pub info: Key
+}
+
+/// Why managing a key was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidRequest,
+    /// It asks for a permission that isn't in `most_allowed`.
+    NotAllowed,
+    TooManyKeys,
+    /// No such key of this owner.
+    NotFound,
+    /// An expired key can't be changed, so it can't come back to life. Delete it.
+    Expired,
+    /// Random numbers failed.
+    Internal,
+}
+
+/// Why a key doesn't open anything.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// Never made, deleted, or not a key at all.
+    Unknown,
+    Expired,
+    RateLimited { retry_after_seconds: u64 },
+}
+
+/// For server code only. Nothing here asks who is calling: before calling, the app has decided that
+/// this person may manage this owner's keys. Every call takes the owner, so an id of another owner's
+/// key answers `NotFound`. [[check]] is different: it takes what a stranger sent.
+pub service Keys {
+    /// The owner may be deleted while this runs. So look afterwards whether they still exist, and
+    /// [[delete]] the key if they don't; `NotFound` then means it is gone already. With
+    /// [[delete_all]] in the transaction that deletes them, no key is left behind in any order.
+    fn create(new: New) -> Made fails { Error, sql.Error }
+    /// Counts against the key's limit. The app decides what the key's permissions open.
+    fn check(key: str) -> Key fails { Refusal, sql.Error }
+    /// Newest first, expired ones included.
+    fn list(owner: Owner) -> Vec<Key> fails { Error, sql.Error }
+    fn get(owner: Owner, id: str) -> Key fails { Error, sql.Error }
+    fn update(owner: Owner, id: str, changes: Changes) -> Key fails { Error, sql.Error }
+    fn delete(owner: Owner, id: str) -> () fails { Error, sql.Error }
+    /// Deletes every key of an owner inside the caller's transaction, for `oath.Hooks.user_deleted`
+    /// and the like. Answers how many. It holds back [[create]] for this owner until the
+    /// transaction ends.
+    fn delete_all(mut tx: sql.Tx, owner: Owner) -> u64 fails { sql.Error }
+    /// Deletes some keys that ended 30 days ago or more and answers whether there may be more.
+    /// Expired keys are refused without it; this only frees space.
+    fn clean_up() -> bool fails { sql.Error }
+}
+
+@derive(sql.Row)
+priv struct KeyRow {
+    id: str
+    owner_kind: str
+    owner_id: str
+    name: str
+    start: str
+    permissions: str
+    data: Option<str>
+    limit_requests: i64
+    limit_window_ms: i64
+    ends_at: Option<i64>
+    created_by: str
+    created_at: i64
+    updated_at: i64
+    last_used_at: Option<i64>
+}
+
+priv fn KeyRow.key(r: KeyRow) -> Key {
+    Key {
+        id: r.id.clone(), owner: Owner { kind: r.owner_kind.clone(), id: r.owner_id.clone() }, name: r.name.clone()
+        start: r.start.clone(), permissions: read_back(r.permissions), ends_at: r.ends_at
+        limit: Limit { requests: r.limit_requests, window_ms: r.limit_window_ms }, data: r.data.clone()
+        created_by: r.created_by.clone(), created_at: r.created_at, updated_at: r.updated_at, last_used_at: r.last_used_at
+    }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn ended(ends_at: Option<i64>, now: i64) -> bool {
+    let .Some(end) = ends_at else { return false }
+    end <= now
+}
+
+/// The end of a key made at `created_at` for which `asked` was wanted.
+priv fn end_for(asked: Option<i64>, longest: Option<i64>, created_at: i64, now: i64) -> Option<i64> fails { Error } {
+    let latest: Option<i64> = match longest { .Some(ms) => .Some(created_at + ms), .None => .None }
+    if asked is .Some(end) {
+        if latest is .Some(most) {
+            if end > most { fail Error.InvalidRequest }
+        }
+    }
+    let end: Option<i64> = if asked is .None { latest } else { asked }
+    if ended(end, now) { fail Error.InvalidRequest }
+    end
+}
+
+/// The row, if the key is this owner's. A zero would be a broken query on PostgreSQL.
+priv fn owned(owner: Owner, id: str) -> KeyRow needs { sql.Db } fails { Error, sql.Error } {
+    if !owner_ok(owner) || !plain(id, MOST_ID) { fail Error.NotFound }
+    let found = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE id = $id AND owner_kind = ${owner.kind} AND owner_id = ${owner.id}".query_opt<KeyRow>()?
+    let .Some(found) = found else { fail Error.NotFound }
+    found
+}
+
+/// Holds back others that make keys for this owner, or delete all, until the transaction ends. There is no
+/// row of the owner's to lock. tx_write already holds SQLite's only write lock.
+priv fn lock_owner(mut tx: sql.Tx, owner: Owner, postgres: bool) -> () needs { sql.Db } fails { sql.Error } {
+    if !postgres { return }
+    let name = "oath_keys ${owner.kind.len()}:${owner.kind}${owner.id}"
+    let _ = tx.exec(sql"SELECT pg_advisory_xact_lock(hashtextextended($name, 0))")?
+}
+
+/// Writes the last use, unless that was done less than a minute ago by another request. Answers
+/// whether it wrote.
+priv fn touch(id: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE oath_keys SET last_used_at = $now WHERE id = $id AND (last_used_at IS NULL OR last_used_at <= ${now - TOUCH_MS})".exec()? == 1
+}
+
+priv fn new_counts(settings: Settings) -> std.sync.Shared<std.sync.Mutex<Counts>>
+    needs { std.sys.Random } fails { SettingsError, Error }
+{
+    settings.check()?
+    let secret = try { std.crypto.SipKey.random()? } catch { _ => fail Error.Internal }
+    std.sync.Shared.new_mutex<Counts>(Counts.new(secret))
+}
+
+pub layer Keys.With(settings: Settings): Keys
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { SettingsError, Error }
+{
+    let counts: std.sync.Shared<std.sync.Mutex<Counts>> = new_counts(settings)?
+
+    fn create(new: New) -> Made fails { Error, sql.Error } {
+        let now = now_ms()
+        if !owner_ok(new.owner) || !name_ok(new.name) || !data_ok(new.data) || !plain(new.created_by, MOST_ID) { fail Error.InvalidRequest }
+        let limit = new.limit ?? settings.default_limit
+        if !limit_ok(limit) { fail Error.InvalidRequest }
+        let permissions = granted(new.permissions, new.most_allowed)?
+        let ends_at = end_for(new.ends_at, settings.longest_life_ms, now, now)?
+        let random = try { oath.token.generate()? } catch { _ => fail Error.Internal }
+        let id = try { std.Uuid.v7()? } catch { _ => fail Error.Internal }
+        let text = "${settings.prefix}_$random"
+        let info = Key {
+            id: id.text(), owner: Owner { kind: new.owner.kind.clone(), id: new.owner.id.clone() }, name: new.name.clone()
+            start: text[..settings.prefix.len() + 1 + SHOWN].clone(), permissions, ends_at, limit, data: new.data.clone()
+            created_by: new.created_by.clone(), created_at: now, updated_at: now, last_used_at: .None
+        }
+        let hashed = oath.token.hash_hex(text)
+        let joined = stored(info.permissions)
+        let most = settings.keys_per_owner.to_i64()
+        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+        // A full owner can be asked again and again, so that leaves without a rollback: see
+        // `refuse` in `oath/auth.blood`.
+        let added = sql.tx_write(|mut tx: sql.Tx| -> bool {
+            // Without the lock, two of these could each count one key too few.
+            lock_owner(mut tx, info.owner, postgres)?
+            let have = tx.scalar<i64>(sql"SELECT count(*) FROM oath_keys WHERE owner_kind = ${info.owner.kind} AND owner_id = ${info.owner.id}")?
+            if have >= most { return false }
+            let _ = tx.exec(sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at) VALUES(${info.id}, ${info.owner.kind}, ${info.owner.id}, ${info.name}, $hashed, ${info.start}, $joined, ${info.data}, ${info.limit.requests}, ${info.limit.window_ms}, ${info.ends_at}, ${info.created_by}, $now, $now)")?
+            true
+        })?
+        if !added { fail Error.TooManyKeys }
+        Made { key: std.Redacted.new(text), info }
+    }
+
+    fn check(key: str) -> Key fails { Refusal, sql.Error } {
+        // Nothing else reaches the database.
+        if !shaped(key, settings.prefix) { fail Refusal.Unknown }
+        let found = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE token_hash = ${oath.token.hash_hex(key)}".query_opt<KeyRow>()?
+        let .Some(found) = found else { fail Refusal.Unknown }
+        let now = now_ms()
+        if ended(found.ends_at, now) { fail Refusal.Expired }
+        let info = found.key()
+        let wait = std.sync.Shared.with_mutex(counts, { mut c => charge(mut c, info.id, info.limit, now) })
+        if wait > 0 { fail Refusal.RateLimited { retry_after_seconds: ((wait + 999) / 1000).to_u64() } }
+        let stale = match info.last_used_at { .Some(at) => now - at >= TOUCH_MS, .None => true }
+        if stale {
+            // A database that can't be written to still knows who may come in.
+            match (try touch(info.id, now)) {
+                .Ok(wrote) => { if wrote { info.last_used_at = .Some(now) } },
+                .Err(_) => (),
+            }
+        }
+        info
+    }
+
+    fn list(owner: Owner) -> Vec<Key> fails { Error, sql.Error } {
+        if !owner_ok(owner) { fail Error.InvalidRequest }
+        let rows = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id} ORDER BY created_at DESC, id DESC".query_as<KeyRow>()?
+        let out: Vec<Key> = []
+        for r in rows { out.push(r.key()) }
+        out
+    }
+
+    fn get(owner: Owner, id: str) -> Key fails { Error, sql.Error } {
+        owned(owner, id)?.key()
+    }
+
+    fn update(owner: Owner, id: str, changes: Changes) -> Key fails { Error, sql.Error } {
+        let now = now_ms()
+        if changes.name is .Some(name) {
+            if !name_ok(name) { fail Error.InvalidRequest }
+        }
+        if changes.limit is .Some(limit) {
+            if !limit_ok(limit) { fail Error.InvalidRequest }
+        }
+        if changes.data is .Some(data) {
+            if !data_ok(data) { fail Error.InvalidRequest }
+        }
+        let permissions: Option<str> = match changes.permissions {
+            .Some(asked) => .Some(stored(granted(asked, changes.most_allowed)?)),
+            .None => .None,
+        }
+        let found = owned(owner, id)?
+        if ended(found.ends_at, now) { fail Error.Expired }
+        // `created_at` never changes, so this can be worked out before the transaction.
+        let new_end: Option<Option<i64>> = match changes.ends_at {
+            .Some(asked) => .Some(end_for(asked, settings.longest_life_ms, found.created_at, now)?),
+            .None => .None,
+        }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            // First, so the row is locked and two updates don't mix.
+            let _ = tx.exec(sql"UPDATE oath_keys SET updated_at = $now WHERE id = $id")?
+            if changes.name is .Some(name) { let _ = tx.exec(sql"UPDATE oath_keys SET name = $name WHERE id = $id")? }
+            if permissions is .Some(joined) { let _ = tx.exec(sql"UPDATE oath_keys SET permissions = $joined WHERE id = $id")? }
+            if changes.limit is .Some(limit) { let _ = tx.exec(sql"UPDATE oath_keys SET limit_requests = ${limit.requests}, limit_window_ms = ${limit.window_ms} WHERE id = $id")? }
+            if new_end is .Some(end) { let _ = tx.exec(sql"UPDATE oath_keys SET ends_at = $end WHERE id = $id")? }
+            if changes.data is .Some(data) { let _ = tx.exec(sql"UPDATE oath_keys SET data = $data WHERE id = $id")? }
+        })?
+        // Answers `NotFound` if it was deleted meanwhile.
+        owned(owner, id)?.key()
+    }
+
+    fn delete(owner: Owner, id: str) -> () fails { Error, sql.Error } {
+        if !owner_ok(owner) || !plain(id, MOST_ID) { fail Error.NotFound }
+        let gone = sql"DELETE FROM oath_keys WHERE id = $id AND owner_kind = ${owner.kind} AND owner_id = ${owner.id}".exec()?
+        if gone == 0 { fail Error.NotFound }
+    }
+
+    fn delete_all(mut tx: sql.Tx, owner: Owner) -> u64 fails { sql.Error } {
+        // Nothing else can have keys, and a zero would break the query on PostgreSQL.
+        if !owner_ok(owner) { return 0 }
+        lock_owner(mut tx, owner, sql.Db.dialect() == sql.Dialect.Postgres)?
+        tx.exec(sql"DELETE FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id}")?.to_u64()
+    }
+
+    fn clean_up() -> bool fails { sql.Error } {
+        let long_ago = now_ms() - KEEP_EXPIRED_MS
+        // Up to the end of the last row in the step, as `clean_up` in `oath/auth.blood` does.
+        let step = sql"SELECT ends_at FROM oath_keys WHERE ends_at <= $long_ago ORDER BY ends_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
+        let _ = sql"DELETE FROM oath_keys WHERE ends_at <= ${step ?? long_ago}".exec()?
+        step.is_some()
+    }
+}

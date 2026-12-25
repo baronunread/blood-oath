@@ -1,0 +1,74 @@
+namespace oath.keys
+
+fn roomy() -> Settings { Settings { prefix: "my_app", keys_per_owner: 1_000 } }
+
+fn hourly() -> Settings {
+    let s = settings()
+    s.longest_life_ms = .Some(3_600_000)
+    s
+}
+
+fn everything() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts } fails { Error, Refusal, SettingsError, sql.Error, std.os.Errno } {
+    fresh()?
+    provide { Keys.With(settings()) } { flows()? }
+    fresh()?
+    provide { Keys.With(hourly()) } { longest_life()? }
+    fresh()?
+    provide { Keys.With(roomy()) } { cleaning()? }
+}
+
+test "SQLite: keys" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        everything()?
+        fresh()?
+        provide { Keys.With(settings()) } {
+            unwritable("CREATE TRIGGER no_use BEFORE UPDATE ON oath_keys BEGIN SELECT RAISE(ABORT, 'no'); END", "DROP TRIGGER no_use")?
+        }
+    }
+}
+
+test "SQLite: keys under twelve threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-keys")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            races()?
+        }
+    }
+}
+
+/// A schema for each test, so they can run side by side with the others.
+fn address(schema: str) -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("PG_URL") ?? ""
+    let sep: str = if url.contains("?") { "&" } else { "?" }
+    "${url}${sep}options=-c%20search_path%3D$schema"
+}
+
+test "PostgreSQL: keys" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_keys"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys".exec()?
+            everything()?
+            fresh()?
+            sql.exec_script("CREATE OR REPLACE FUNCTION no_use() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''no''; END'")?
+            provide { Keys.With(settings()) } {
+                unwritable("CREATE TRIGGER no_use BEFORE UPDATE ON oath_keys FOR EACH ROW EXECUTE FUNCTION no_use()", "DROP TRIGGER no_use ON oath_keys")?
+            }
+        }
+    }
+}
+
+test "PostgreSQL: keys under twelve threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(address("oath_keys_races"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_races".exec()?
+            fresh()?
+            races()?
+        }
+    }
+}
