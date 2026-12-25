@@ -41,13 +41,14 @@ priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token:
     let kind = if known { "nothing" } else { "new_email" }
     let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, email, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(link_token)}, $kind, ${me.user_id}, ${me.credential_version}, $email, 0, $now, ${now + LINK_MS})".exec()?
     let link = std.Redacted.new("$address${config.new_email_path}#token=$link_token")
-    send(Mail { to: email, letter: if known { .EmailInUse } else { .ConfirmEmail { link } } })?
-    // While the owner can still stop it.
+    // While the owner can still stop it. First, so that no link leaves without it when the queue is full.
     tell(me.email, .EmailChanging)
+    send(Mail { to: email, letter: if known { .EmailInUse } else { .ConfirmEmail { link } } })?
 }
 
-/// Answers the session with its new token. Everybody starts over, as after a new password. A reset link on its way to the old mailbox carries
-/// the old version, so it opens nothing, however late it was asked for.
+/// Answers the session with its new token. Everybody starts over, as after a new password. A reset link
+/// on its way to the old mailbox carries the old version, so it opens nothing, however late it was
+/// asked for.
 priv fn take_new_email(token: str, link: str) -> (SessionUser, str)
     needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer } fails { Error, sql.Error }
 {
@@ -57,6 +58,8 @@ priv fn take_new_email(token: str, link: str) -> (SessionUser, str)
     let hashed = oath.token.hash_hex(link)
     let waiting = sql"SELECT email FROM oath_challenges WHERE token_hash = $hashed AND kind = 'new_email' AND user_id = ${me.user_id} AND expires_at > $now".query_opt<NewEmailRow>()?
     let .Some(waiting) = waiting else { fail Error.InvalidToken }
+    // The app may refuse below, which takes a rollback. See [[refuse]] for why those are rationed.
+    count_attempt(PASSWORD_LIMIT, limit_key("take_email", me.user_id), now)?
     let old = me.email.clone()
     let user = User { id: me.user_id.clone(), email: old.clone(), name: me.name.clone(), image: me.image.clone(), created_at: me.user_created_at, updated_at: me.user_updated_at }
     // The app may have changed its mind since the letter was sent.
@@ -70,7 +73,7 @@ priv fn take_new_email(token: str, link: str) -> (SessionUser, str)
     refuse(try {
         sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             lock_user(mut tx, user.id, postgres)?
-            if !still_open(mut tx, session_id)? { return .Some(Error.Unauthorized) }
+            if !still_open(mut tx, session_id, version)? { return .Some(Error.Unauthorized) }
             // Only the request whose delete removed the link goes on. See proofs/link.blood.
             let taken = tx.exec(sql"DELETE FROM oath_challenges WHERE token_hash = $hashed AND credential_version = $version")?
             if taken == 0 { return .Some(Error.InvalidToken) }

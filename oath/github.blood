@@ -112,7 +112,7 @@ priv fn add_github(me: SessionUser, person: GithubUser, now: i64) -> ()
     let added = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
         // A password reset takes the same lock and ends the session. After it, nothing is added.
         lock_user(mut tx, me.user_id, postgres)?
-        if !still_open(mut tx, me.id)? { return .None }
+        if !still_open(mut tx, me.id, me.credential_version)? { return .None }
         // Both unique rules may refuse: this GitHub account has a user, or this user has a GitHub account.
         .Some(tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, ${me.user_id}, 'github', $subject, $now, $now) ON CONFLICT DO NOTHING")?)
     })?

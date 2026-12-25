@@ -114,6 +114,19 @@ fn flows() -> ()
 
     // Leaving.
     join(ada, acme.id, bob, "member")?
+    // Before that, he moves to an address that was invited too. He is a member already, and stays one.
+    checks.no_limits()?
+    let future = Orgs.invite(ada.token, acme.id, "bob@new.example", "admin")?
+    let present = Orgs.invite(ada.token, acme.id, "carol@example.com", "member")?
+    oath.Auth.change_email(bob.token, "bob@new.example", checks.PASSWORD, checks.HOME)?
+    let text = checks.Outbox.last_for("bob@new.example")
+    let at = text.find("#token=") ?? 0
+    let moved = oath.Auth.confirm_email(bob.token, text[at + 7..at + 7 + oath.token.CHARS].clone())?
+    bob = Person { token: checks.key(moved), id: bob.id.clone(), email: "bob@new.example" }
+    assert said(.Accept { token: bob.token.clone(), invitation: present.id.clone() }) == "InvitationNotFound"
+    assert Orgs.accept(bob.token, future.id)?.role == "member" && role_of(bob, acme.id)? == "member"
+    assert Orgs.received(bob.token)?.is_empty()
+    Orgs.cancel_invitation(ada.token, acme.id, present.id)?
     Orgs.leave(bob.token, acme.id)?
     assert role_of(bob, acme.id)? == "none" && Orgs.members(ada.token, acme.id)?.len() == 1
 

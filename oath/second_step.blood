@@ -152,7 +152,7 @@ priv fn answer_again(token: str, answer: Answer) -> SessionUser
     let postgres = sql.Db.dialect() == sql.Dialect.Postgres
     refuse_answer(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
         lock_user(mut tx, me.user_id, postgres)?
-        if !still_open(mut tx, me.id)? { return .Some(Error.Unauthorized) }
+        if !still_open(mut tx, me.id, me.credential_version)? { return .Some(Error.Unauthorized) }
         if !check_answer(mut tx, me.user_id, answer)? { return .Some(Error.InvalidAnswer) }
         let kept = tx.exec(sql"UPDATE oath_sessions SET second_step_at = $now WHERE id = ${me.id}")?
         // On PostgreSQL it can end between the look and here. Then the code is not used up.

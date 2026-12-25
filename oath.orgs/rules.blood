@@ -405,16 +405,20 @@ pub layer Orgs.With(settings: Settings): Orgs
         let me = oath.Auth.signed_in(token)?
         if !plain(invitation) { fail Error.InvitationNotFound }
         let now = now_ms()
-        // Whose it is never changes, so it is settled here, together with which organization to lock.
-        // Everything else is read under the lock.
+        // Only to know which organization to lock. Everything is read again under the lock.
         let found = sql"SELECT organization_id FROM oath_orgs_invitations WHERE id = $invitation AND email = ${me.user.email}".scalar_opt<str>()?
         let .Some(organization) = found else { fail Error.InvitationNotFound }
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Membership, No> {
             if !lock_user(mut tx, me.user.id, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
             let .Some(joining) = lock_organization(mut tx, organization, postgres)? else { return .Err(.Orgs(Error.InvitationNotFound)) }
-            let sent = tx.query_opt<SentRow>(sql"SELECT role, inviter_id FROM oath_orgs_invitations WHERE id = $invitation AND expires_at > $now")?
+            let sent = tx.query_opt<SentRow>(sql"SELECT i.role, i.inviter_id FROM oath_orgs_invitations i JOIN oath_users u ON u.email = i.email WHERE i.id = $invitation AND u.id = ${me.user.id} AND i.expires_at > $now")?
             let .Some(sent) = sent else { return .Err(.Orgs(Error.InvitationNotFound)) }
+            // Somebody can invite a member at the address they change to later. They keep their role.
+            if role_in(mut tx, organization, me.user.id)? is .Some(role) {
+                let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation")?
+                return .Ok(Membership { organization: joining, role })
+            }
             // What the inviter has lost since no longer counts.
             if !stands(rules, role_in(mut tx, organization, sent.inviter_id)?, sent.role) { return .Err(.Orgs(Error.InvitationNotFound)) }
             if members_in(mut tx, organization)? >= rules.members { return .Err(.Orgs(Error.TooManyMembers)) }

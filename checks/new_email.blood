@@ -7,7 +7,7 @@ fn asked(token: str, email: str, password: str = PASSWORD) -> str needs { oath.A
 
 fn taking(token: str, link: str) -> str needs { oath.Auth } { attempt(.ConfirmEmail { token: token.clone(), link: link.clone() }) }
 
-/// Asks, and answers the token that went to the new address. The old address gets the last letter.
+/// Asks, and answers the token that went to the new address.
 fn link_of(token: str, email: str, password: str = PASSWORD) -> str needs { oath.Auth, Outbox } fails { oath.Error, sql.Error } {
     oath.Auth.change_email(token, email, password, HOME)?
     token_in(Outbox.last_for(email))
@@ -40,8 +40,9 @@ pub fn new_email() -> ()
     assert asked(me, "  Ada@New.example ") == "ok"
     assert Outbox.last_for("ada@new.example").contains("${HOME}/new-email#token=")
     let link = token_in(Outbox.last_for("ada@new.example"))
-    assert Outbox.last_to() == "ada@example.com" && Outbox.last_subject() == "Somebody asked to change the address of your account"
-    assert !Outbox.last().contains("#token=") && !Outbox.last().contains("new.example")
+    let warning = Outbox.last_for("ada@example.com")
+    assert warning.starts_with("Somebody who knows your password asked to change the address")
+    assert !warning.contains("#token=") && !warning.contains("new.example")
     assert sql"SELECT count(*) FROM oath_challenges WHERE token_hash = $link".scalar<i64>()? == 0
     assert oath.Auth.signed_in(me)?.user.email == "ada@example.com"
     assert attempt(.SignIn { email: "ada@new.example", password: PASSWORD }) == "InvalidCredentials"

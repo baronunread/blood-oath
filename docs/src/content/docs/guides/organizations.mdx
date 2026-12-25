@@ -76,7 +76,9 @@ An invitation letter goes to the address the inviter typed, through your `oath.M
 <origin><invitation_path>#id=<invitation id>
 ```
 
-The default page is `/invitation`; the example sets `/accept-invitation`. The invited person signs in, or signs up first with that address, then their page reads the id from the hash. It can show `GET /org/invitations/received` and call `POST /org/invitations/accept` or `POST /org/invitations/reject`. Only the user with that address can see or accept it, it works once, and it expires after `invitation_ms`. Cancelling an invitation removes it before it is used.
+The default page is `/invitation`; the example sets `/accept-invitation`. The invited person signs in, or signs up first with that address, then their page reads the id from the hash. It can show `GET /org/invitations/received` and call `POST /org/invitations/accept` or `POST /org/invitations/reject`. Only the user with that address can see or accept it, it works once, and it expires after `invitation_ms`. Cancelling an invitation removes it before it is used. A member who accepts one, because it went to an address they changed to, keeps the role they have.
+
+An invitation belongs to its address, not to a person. When somebody changes the address of their account, the invitations to the old one stay open until they expire, for whoever proves that address is theirs.
 
 **Creating an organization or accepting an invitation does not make it active.** The active organization belongs to one session, and it starts as none. Read it with `GET /org/active`, which answers `null` when there is none. Set or clear it with `POST /org/active`:
 

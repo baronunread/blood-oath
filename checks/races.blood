@@ -95,6 +95,22 @@ pub fn races() -> ()
     // when both links are opened at once.
     for round in 0..5 {
         no_limits()?
+        // One session changes the address and deletes the account, or changes the password. Whichever
+        // comes second was sent with what no longer holds.
+        for other in ["delete", "password"] {
+            no_limits()?
+            let token = key(account("$other$round@example.com")?)
+            let link = link_of(token, "$other-new$round@example.com")?
+            let both: u64 = 0
+            scope {
+                let first = fork { once(.ConfirmEmail { token: token.clone(), link: link.clone() }) }
+                let second = fork { once(if other == "delete" { .DeleteAccount { token: token.clone() } } else { .Change { token: token.clone(), old: PASSWORD, new: "a new password" } }) }
+                both = first.join_ok() + second.join_ok()
+            }
+            assert both == 1
+        }
+
+        no_limits()?
         let ann = key(account("ann$round@example.com")?)
         let ben = key(account("ben$round@example.com")?)
         let goal = "goal$round@example.com"

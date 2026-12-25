@@ -273,9 +273,10 @@ priv fn refuse(why: Option<Error>) -> () fails { Error } {
     if why is .Some(e) { fail e }
 }
 
-/// Whether the session is still there. It may have ended while this request was on its way to the lock.
-priv fn still_open(mut tx: sql.Tx, session_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let open = tx.scalar<i64>(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = $session_id")?
+/// Whether the session is still what it was when the request read it. On the way to the lock it may have
+/// ended, or the password or the address may have changed, and then what we read is somebody else's now.
+priv fn still_open(mut tx: sql.Tx, session_id: str, version: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let open = tx.scalar<i64>(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = $session_id AND s.credential_version = $version")?
     open == 1
 }
 
@@ -483,7 +484,8 @@ pub layer Auth.With(config: Config): Auth
         // One count for all of the user's sessions. Only someone signed in can add to it.
         let limit = limit_key("change", me.user_id)
         count_attempt(PASSWORD_LIMIT, limit, now)?
-        let .Some(user) = user_with_password(me.email)? else { fail Error.Unauthorized }
+        // Not by address: it may have become somebody else's since we read the session.
+        let .Some(user) = user_by_id(me.user_id)? else { fail Error.Unauthorized }
         let right = password_matches(turns, old, user.password_hash.clone() ?? decoy.clone())?
         if !right || user.password_hash is .None { fail Error.InvalidCredentials }
         let hash = hash_password(turns, config.hash, new)?
@@ -492,7 +494,7 @@ pub layer Auth.With(config: Config): Auth
         refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             lock_user(mut tx, user.id, postgres)?
             // The user may have signed out while we were hashing.
-            if !still_open(mut tx, me.id)? { return .Some(Error.Unauthorized) }
+            if !still_open(mut tx, me.id, me.credential_version)? { return .Some(Error.Unauthorized) }
             let changed = tx.exec(sql"UPDATE oath_users SET credential_version = credential_version + 1, updated_at = $now WHERE id = ${user.id} AND credential_version = ${user.credential_version}")?
             if changed == 0 { return .Some(Error.InvalidCredentials) }
             let _ = tx.exec(sql"UPDATE oath_accounts SET password_hash = $hash, updated_at = $now WHERE user_id = ${user.id} AND provider = 'password'")?
@@ -570,7 +572,7 @@ pub layer Auth.With(config: Config): Auth
         refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             // Without the lock two of these could each count two methods.
             lock_user(mut tx, me.user_id, postgres)?
-            if !still_open(mut tx, me.id)? { return .Some(Error.Unauthorized) }
+            if !still_open(mut tx, me.id, me.credential_version)? { return .Some(Error.Unauthorized) }
             let had = tx.scalar<i64>(sql"SELECT count(*) FROM oath_accounts WHERE user_id = ${me.user_id} AND provider = ${provider.text()}")?
             if had == 0 { return .Some(Error.AccountNotFound) }
             let all = tx.scalar<i64>(sql"SELECT count(*) FROM oath_accounts WHERE user_id = ${me.user_id}")?
@@ -587,11 +589,12 @@ pub layer Auth.With(config: Config): Auth
         // The app may refuse below, which takes a rollback. See [[refuse]] for why those are rationed.
         count_attempt(PASSWORD_LIMIT, limit_key("delete", me.user_id), now)?
         let session_id = me.id.clone()
+        let version = me.credential_version
         let user = me.current().user
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
             lock_user(mut tx, user.id, postgres)?
-            if !still_open(mut tx, session_id)? { return .Some(Error.Unauthorized) }
+            if !still_open(mut tx, session_id, version)? { return .Some(Error.Unauthorized) }
             user_deleted(mut tx, user)?
             // A sign-up link for the address would make the account again. They go before the user: a
             // confirmation that holds one must not have to wait for us while we wait for it.
