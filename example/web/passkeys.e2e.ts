@@ -72,8 +72,56 @@ const withoutAuthenticator = async (browser: Browser) => {
   console.log(`skipped: the rest of the passkey checks, Playwright has no virtual authenticator for ${browser.browserType().name()}`)
 }
 
+/** Keys on USB, as Chromium simulates them. One is plugged in at a time, and somebody touches it. */
+const securityKeys = async (browser: Browser) => {
+  const { context, page, errors } = await person(browser, "Uma")
+  const cdp = await context.newCDPSession(page)
+  await cdp.send("WebAuthn.enable")
+  const plugIn = async (can: { hasResidentKey: boolean; hasUserVerification: boolean }) =>
+    (await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: { protocol: "ctap2", transport: "usb", ...can, isUserVerified: can.hasUserVerification, automaticPresenceSimulation: true },
+    })).authenticatorId
+  const unplug = (authenticatorId: string) => cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId })
+  const stored = async (authenticatorId: string) => (await cdp.send("WebAuthn.getCredentials", { authenticatorId })).credentials.length
+  const add = (name: string, text: string) => does(page, submit(page, "passkey-add", { name, password }), text)
+  const rows = () => page.locator("#passkeys li")
+  await page.locator("#passkey-password").waitFor()
+
+  // A touch alone proves that somebody is there, not who. A key without a PIN or a fingerprint makes
+  // no passkey, and neither does one that can't keep it.
+  for (const [what, can] of [
+    ["without a PIN", { hasResidentKey: true, hasUserVerification: false }],
+    ["that keeps no passkeys", { hasResidentKey: false, hasUserVerification: true }],
+  ] as const) {
+    const old = await plugIn(can)
+    await add("Old key", nothingUsed)
+    check(`a security key ${what} makes no passkey`, await rows().count() === 0 && await stored(old) === 0)
+    await unplug(old)
+  }
+
+  const key = await plugIn({ hasResidentKey: true, hasUserVerification: true })
+  await add("Security key", "Passkey added.")
+  await has(page, "#passkeys li", "Security key (added ")
+  await add("Again", "This device already has a passkey for you.")
+  check("a security key keeps one passkey", await rows().count() === 1 && await stored(key) === 1)
+
+  // Signing out without it: it is touched all the time, so it could answer the offer in the e-mail
+  // field at once.
+  const [credential] = (await cdp.send("WebAuthn.getCredentials", { authenticatorId: key })).credentials
+  await unplug(key)
+  await does(page, () => page.click("#sign-out"), "Signed out.")
+  const again = await plugIn({ hasResidentKey: true, hasUserVerification: true })
+  await cdp.send("WebAuthn.addCredential", { authenticatorId: again, credential: credential! })
+  await does(page, () => page.click("#passkey-sign-in"), "Signed in.")
+  check("a security key signs in, and counts as a second step", await passedSecondStep(page))
+  await has(page, "#passkeys li", "last used ")
+  check(`no script errors ${errors.join(" ")}`, errors.length === 0)
+  await context.close()
+}
+
 export const passkeys = async (browser: Browser) => {
   if (browser.browserType().name() !== "chromium") return withoutAuthenticator(browser)
+  await securityKeys(browser)
 
   const { context, page, email, errors, sent, refused, fleeting } = await person(browser, "Pia")
   const cdp = await context.newCDPSession(page)

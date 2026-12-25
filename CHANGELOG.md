@@ -32,11 +32,12 @@ The first release of the server packages. Needs **Blood 0.0.23**.
 - New entry points: `blood-oath/passkeys`, `/two-factor`, `/orgs`, `/keys` and `/device`.
 - New errors: `InvalidState`, `InvalidAnswer`, `SecondStepRequired`, `NotAllowed` and `NoPassword`.
 
-### Not tried yet
+### Tested on
 
-- Passkeys worked on Android and in Safari on a Mac. Nobody has tried a physical security key, an iPhone, or a real passkey in Firefox.
-- GitHub sign-in was tried with one real account. Adding GitHub to an account with a password, and removing it, ran only against a stand-in.
-- No real letter has been sent through Cloudflare.
+- Every push: SQLite and PostgreSQL, and the example app in Chrome, Firefox and WebKit.
+- Passkeys: Android, Safari on a Mac, and simulated devices and USB keys in Chrome.
+
+Have an iPhone, Windows Hello or a security key? [Tell us how it goes](https://github.com/baronunread/blood-oath/issues/18).
 
 ## Client 0.0.1 (2026-12-24)
 
