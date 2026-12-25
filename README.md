@@ -4,6 +4,8 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 
 **Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
 
+*Came here to prove theorems and found a login form? You're probably looking for [komplexkonjugat/blood-oath](https://github.com/komplexkonjugat/blood-oath). It proves that Blood functions keep their contracts.*
+
 ## What works
 
 - Sign up with e-mail and password, confirm the address, sign in, sign out.
