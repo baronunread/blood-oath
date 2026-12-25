@@ -1,0 +1,112 @@
+/// TOTP for authenticator apps: RFC 6238 with HMAC-SHA-1, 30-second steps and six digits.
+namespace oath.twofactor
+
+priv const DIGITS: str = "0123456789"
+priv const STEP_MS: i64 = 30_000i64
+priv const MODULUS: u32 = 1_000_000u32
+
+/// Twenty random bytes for a new TOTP secret.
+pub fn new_secret() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(20u64)?
+}
+
+/// The 30-second step that contains `now_ms`, rounding down for times before 1970.
+priv fn step_at(now_ms: i64) -> i64 {
+    let quotient: i64 = now_ms / STEP_MS
+    if now_ms % STEP_MS < 0i64 { quotient - 1i64 } else { quotient }
+}
+
+/// The six ASCII digits of the RFC 4226 code for `step`.
+priv fn code_bytes(secret: [u8], step: i64) -> [u8; 6] {
+    let message: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_be_slice(mut message, 0u64, step.to_u64())
+    let mac: [u8; 20] = std.crypto.hmac_sha1(secret, message)
+    let offset: u64 = (mac[19u64] & 0x0fu8).to_u64()
+    let binary: u32 = ((mac[offset].to_u32() & 0x7fu32) << 24u32)
+        | (mac[offset + 1u64].to_u32() << 16u32)
+        | (mac[offset + 2u64].to_u32() << 8u32)
+        | mac[offset + 3u64].to_u32()
+    let value: u32 = binary % MODULUS
+    let out: [u8; 6] = [48u8; 6]
+    let at: u64 = 6u64
+    let n: u32 = value
+    while at > 0u64 {
+        at -= 1u64
+        out[at] = 48u8 + (n % 10u32).to_u8()
+        n = n / 10u32
+    }
+    out
+}
+
+/// Six-digit code for `step`, with leading zeros.
+pub fn code(secret: [u8], step: i64) -> str {
+    let digits: [u8; 6] = code_bytes(secret, step)
+    let out: str = ""
+    for i in 0..6u64 {
+        let digit: u64 = digits[i].to_u64() - 48u64
+        out.push(DIGITS[digit..digit + 1u64])
+    }
+    out
+}
+
+/// Reads six ASCII digits, ignoring ASCII spaces typed between or around them.
+priv fn digits_of(given: str) -> Option<[u8; 6]> {
+    let out: [u8; 6] = [48u8; 6]
+    let count: u64 = 0u64
+    for i in 0..given.len() {
+        let b: u8 = given.byte(i)
+        if b == 32u8 { continue }
+        if count == 6u64 || b < 48u8 || b > 57u8 { return .None }
+        out[count] = b
+        count += 1u64
+    }
+    if count != 6u64 { return .None }
+    .Some(out)
+}
+
+/// The step whose code matches `given`: the current step, one before, or one after `now_ms`.
+/// A step at or below `last_step` is never returned, so a code works once. All three codes are
+/// computed and compared in constant time before any answer is chosen.
+pub fn accepted_step(secret: [u8], given: str, now_ms: i64, last_step: Option<i64>) -> Option<i64> {
+    let parsed: Option<[u8; 6]> = digits_of(given)
+    let valid: bool = parsed is .Some(_)
+    let given_digits: [u8; 6] = parsed ?? [48u8; 6]
+
+    let current: i64 = step_at(now_ms)
+    let previous: i64 = current - 1i64
+    let next: i64 = current + 1i64
+
+    let same_current: bool = std.crypto.ct_eq_fixed(code_bytes(secret, current), given_digits)
+    let same_previous: bool = std.crypto.ct_eq_fixed(code_bytes(secret, previous), given_digits)
+    let same_next: bool = std.crypto.ct_eq_fixed(code_bytes(secret, next), given_digits)
+
+    let has_last: bool = last_step is .Some(_)
+    let last: i64 = last_step ?? 0i64
+    let usable_current: bool = !has_last || current > last
+    let usable_previous: bool = !has_last || previous > last
+    let usable_next: bool = !has_last || next > last
+
+    if valid && same_current && usable_current {
+        .Some(current)
+    } else if valid && same_previous && usable_previous {
+        .Some(previous)
+    } else if valid && same_next && usable_next {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+/// The `otpauth://totp/` address for a QR code. The secret is unpadded base32, and the issuer and
+/// account are percent-encoded as UTF-8 so colons, slashes and query characters stay data.
+pub fn address(secret: [u8], issuer: str, account: str) -> str {
+    let out: str = "otpauth://totp/"
+    std.enc.push_percent(mut out, issuer, std.enc.PercentSet.Component)
+    out.push(":")
+    std.enc.push_percent(mut out, account, std.enc.PercentSet.Component)
+    out.push("?secret=")
+    out.push(std.enc.base32_str(secret, std.enc.Base32.StandardNoPad))
+    out.push("&issuer=")
+    std.enc.push_percent(mut out, issuer, std.enc.PercentSet.Component)
+    out
+}

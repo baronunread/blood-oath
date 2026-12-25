@@ -1,0 +1,148 @@
+namespace oath.twofactor
+
+fn lower_ascii(text: str) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    std.bytes.to_str(b.view_of())?
+}
+
+test "new_codes makes ten grouped codes from the alphabet without 0 O 1 I L" {
+    provide { std.sys.Random.Fixed } {
+        let codes: Vec<str> = new_codes()?
+        assert codes.len() == 10u64
+        for code in codes {
+            assert code.len() == 19u64
+            assert code.byte(4u64) == 45u8
+            assert code.byte(9u64) == 45u8
+            assert code.byte(14u64) == 45u8
+            let plain: str = std.text.replace(code, "-", "")
+            assert plain.len() == 16u64
+            for forbidden in ["0", "1", "O", "I", "L"] {
+                assert !plain.contains(forbidden)
+            }
+            let plain_again: str = normalize(code) ?? ""
+            assert plain_again == plain
+            assert normalize(plain_again) == Option.Some(plain_again)
+        }
+    }
+}
+
+test "every alphabet character appears in recovery codes" {
+    provide { std.sys.Random.Live } {
+        let seen: [bool; 128] = [false; 128]
+        let found: u64 = 0u64
+        for _ in 0..100u64 {
+            let codes: Vec<str> = new_codes()?
+            for code in codes {
+                for i in 0..code.len() {
+                    let b: u8 = code.byte(i)
+                    if b != 45u8 && !seen[b.to_u64()] {
+                        seen[b.to_u64()] = true
+                        found += 1u64
+                    }
+                }
+            }
+        }
+        assert found == ALPHABET.len()
+        for i in 0..ALPHABET.len() {
+            assert seen[ALPHABET.byte(i).to_u64()]
+        }
+    }
+}
+
+test "normalize accepts lowercase, spaces and hyphens and round-trips" {
+    let good: str = "ABCD2345EFGH6789"
+    assert normalize(good) == Option.Some(good.clone())
+    assert normalize("abcd-2345-efgh-6789") == Option.Some(good.clone())
+    assert normalize("  abcd 2345 efgh 6789  ") == Option.Some(good.clone())
+    assert normalize("abcd - 2345 - efgh - 6789") == Option.Some(good.clone())
+    assert normalize("abcd2345efgh6789") == Option.Some(good.clone())
+
+    provide { std.sys.Random.Fixed } {
+        let codes: Vec<str> = new_codes()?
+        for code in codes {
+            let plain: str = std.text.replace(code, "-", "")
+            let lower_plain: str = lower_ascii(plain)?
+            let spaced: str = std.text.replace(code, "-", " ")
+            let lower_spaced: str = lower_ascii(spaced)?
+            let mixed: str = std.text.replace(lower_spaced, " ", " - ")
+            let padded: str = "  ${lower_plain}  "
+            assert normalize(code) == Option.Some(plain.clone())
+            assert normalize(plain) == Option.Some(plain.clone())
+            assert normalize(lower_plain) == Option.Some(plain.clone())
+            assert normalize(spaced) == Option.Some(plain.clone())
+            assert normalize(lower_spaced) == Option.Some(plain.clone())
+            assert normalize(mixed) == Option.Some(plain.clone())
+            assert normalize(padded) == Option.Some(plain.clone())
+            let again: str = normalize(normalize(code) ?? "") ?? ""
+            assert again == plain
+        }
+    }
+}
+
+test "normalize refuses wrong length and other characters" {
+    let good: str = "ABCD2345EFGH6789"
+    assert normalize("").is_none()
+    assert normalize("   ").is_none()
+    assert normalize("----").is_none()
+    assert normalize(good[0..15]).is_none()
+    assert normalize("${good}A").is_none()
+
+    for bad in [
+        "0BCD2345EFGH6789",
+        "1BCD2345EFGH6789",
+        "OBCD2345EFGH6789",
+        "IBCD2345EFGH6789",
+        "LBCD2345EFGH6789",
+        "oBCD2345EFGH6789",
+        "iBCD2345EFGH6789",
+        "lBCD2345EFGH6789",
+        "ABCD2345EFGH678!",
+        "ABCD2345EFGH678_",
+        "ABCD2345EFGH678/",
+        "ABCD2345EFGH678é",
+        "ABCD2345EFGH678\t9",
+        "ABCD2345EFGH6789\n",
+    ] {
+        assert normalize(bad).is_none()
+    }
+}
+
+test "hash_hex is SHA-256 of the code and user id" {
+    let good: str = "ABCD2345EFGH6789"
+    let hashed: str = hash_hex(good, "user-1")
+    assert hashed == "f82773a7a28395755129a864cbaa69b0cd00f7603aaaa747ae7ef2b093832f24"
+    assert hashed.len() == 64u64
+    assert std.enc.is_lower_hex(hashed)
+    assert hash_hex(good, "user-1") == hashed
+    assert hash_hex(normalize("abcd 2345 efgh 6789") ?? "", "user-1") == hashed
+
+    let other: str = hash_hex(good, "user-2")
+    assert other.len() == 64u64
+    assert std.enc.is_lower_hex(other)
+    assert other != hashed
+}
+
+test "ten thousand codes contain no duplicates" {
+    provide { std.sys.Random.Live } {
+        let seen: std.Map<str, bool> = std.Map.with_capacity<str, bool>(10_000u64)
+        let total: u64 = 0u64
+        for _ in 0..1000u64 {
+            let codes: Vec<str> = new_codes()?
+            for code in codes {
+                assert !std.Map.contains_str(seen, code)
+                std.Map.insert(mut seen, move code.clone(), true)
+                total += 1u64
+            }
+        }
+        assert total == 10_000u64
+        assert std.Map.len(seen) == 10_000u64
+    }
+}

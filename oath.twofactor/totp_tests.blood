@@ -1,0 +1,148 @@
+namespace oath.twofactor
+
+test "new_secret returns 20 random bytes from Random" {
+    provide { std.sys.Random.Fixed } {
+        let secret: Vec<u8> = new_secret()?
+        assert secret.len() == 20u64
+        assert secret == std.rand.stream_bytes(0u64, 20u64)
+        // The secret from new_secret passes as the byte slice the other calls take.
+        let at: str = code(secret, 1i64)
+        assert at.len() == 6u64
+        assert accepted_step(secret, at, 30_000i64, Option.None) == Option.Some(1i64)
+        let uri: str = address(secret, "Example", "ada")
+        assert uri.starts_with("otpauth://totp/Example:ada?secret=")
+        assert uri.ends_with("&issuer=Example")
+    }
+}
+
+test "RFC 6238 appendix B SHA-1 rows match in the last six digits" {
+    // RFC 6238 prints eight digits; six-digit TOTP is the last six of the same value.
+    let secret: str = "12345678901234567890"
+    for (time, expected) in [
+        (59i64, "94287082"),
+        (1111111109i64, "07081804"),
+        (1111111111i64, "14050471"),
+        (1234567890i64, "89005924"),
+        (2000000000i64, "69279037"),
+        (20000000000i64, "65353130"),
+    ] {
+        let step: i64 = time / 30i64
+        assert code(secret, step) == expected[2..8]
+    }
+}
+
+test "RFC 4226 appendix D HOTP codes" {
+    let secret: str = "12345678901234567890"
+    for (counter, expected) in [
+        (0i64, "755224"),
+        (1i64, "287082"),
+        (2i64, "359152"),
+        (3i64, "969429"),
+        (4i64, "338314"),
+        (5i64, "254676"),
+        (6i64, "287922"),
+        (7i64, "162583"),
+        (8i64, "399871"),
+        (9i64, "520489"),
+    ] {
+        assert code(secret, counter) == expected
+    }
+}
+
+test "accepted_step takes the current step and one step either side" {
+    let secret: str = "12345678901234567890"
+    let base: i64 = 1000i64
+    let now: i64 = base * 30_000i64
+    let before: str = code(secret, base - 1i64)
+    let at: str = code(secret, base)
+    let after: str = code(secret, base + 1i64)
+
+    assert accepted_step(secret, at, now, Option.None) == Option.Some(base)
+    assert accepted_step(secret, before, now, Option.None) == Option.Some(base - 1i64)
+    assert accepted_step(secret, after, now, Option.None) == Option.Some(base + 1i64)
+    assert accepted_step(secret, code(secret, base - 2i64), now, Option.None).is_none()
+    assert accepted_step(secret, code(secret, base + 2i64), now, Option.None).is_none()
+
+    // The last millisecond of a step and the first millisecond of the next.
+    assert accepted_step(secret, before, now - 1i64, Option.None) == Option.Some(base - 1i64)
+    assert accepted_step(secret, at, now - 1i64, Option.None) == Option.Some(base)
+    assert accepted_step(secret, after, now - 1i64, Option.None).is_none()
+    assert accepted_step(secret, before, now + 29_999i64, Option.None) == Option.Some(base - 1i64)
+    assert accepted_step(secret, at, now + 29_999i64, Option.None) == Option.Some(base)
+    assert accepted_step(secret, after, now + 29_999i64, Option.None) == Option.Some(base + 1i64)
+    assert accepted_step(secret, at, now + 30_000i64, Option.None) == Option.Some(base)
+    assert accepted_step(secret, after, now + 30_000i64, Option.None) == Option.Some(base + 1i64)
+    assert accepted_step(secret, before, now + 30_000i64, Option.None).is_none()
+    assert accepted_step(secret, code(secret, base + 2i64), now + 30_000i64, Option.None) == Option.Some(base + 2i64)
+
+    // Step zero starts at the epoch; before it, steps round down too.
+    assert accepted_step(secret, code(secret, 0i64), 0i64, Option.None) == Option.Some(0i64)
+    assert accepted_step(secret, code(secret, 1i64), 29_999i64, Option.None) == Option.Some(1i64)
+    assert accepted_step(secret, code(secret, 1i64), 30_000i64, Option.None) == Option.Some(1i64)
+    assert accepted_step(secret, code(secret, -1i64), -1i64, Option.None) == Option.Some(-1i64)
+}
+
+test "a used step is refused even while its code is still in the window" {
+    let secret: str = "12345678901234567890"
+    let base: i64 = 2000i64
+    let now: i64 = base * 30_000i64
+    let before: str = code(secret, base - 1i64)
+    let at: str = code(secret, base)
+    let after: str = code(secret, base + 1i64)
+
+    assert accepted_step(secret, at, now, Option.Some(base)).is_none()
+    assert accepted_step(secret, before, now, Option.Some(base)).is_none()
+    assert accepted_step(secret, at, now, Option.Some(base - 1i64)) == Option.Some(base)
+    assert accepted_step(secret, after, now, Option.Some(base + 1i64)).is_none()
+    assert accepted_step(secret, after, now, Option.Some(base)) == Option.Some(base + 1i64)
+
+    let later: i64 = now + 30_000i64
+    assert accepted_step(secret, at, later, Option.Some(base)).is_none()
+    assert accepted_step(secret, after, later, Option.Some(base)) == Option.Some(base + 1i64)
+    assert accepted_step(secret, after, later, Option.Some(base + 1i64)).is_none()
+}
+
+test "accepted_step allows spaces and refuses wrong shape or other characters" {
+    let secret: str = "12345678901234567890"
+    let now: i64 = 59_000i64
+    assert code(secret, 1i64) == "287082"
+
+    assert accepted_step(secret, "287082", now, Option.None) == Option.Some(1i64)
+    assert accepted_step(secret, "287 082", now, Option.None) == Option.Some(1i64)
+    assert accepted_step(secret, " 287082 ", now, Option.None) == Option.Some(1i64)
+    assert accepted_step(secret, "28 70 82", now, Option.None) == Option.Some(1i64)
+
+    // Leading zeros are kept: RFC 6238's 1111111109 row has the code 081804.
+    assert accepted_step(secret, "081804", 1111111109_000i64, Option.None) == Option.Some(37037036i64)
+    assert accepted_step(secret, "081 804", 1111111109_000i64, Option.None) == Option.Some(37037036i64)
+
+    for bad in [
+        "",
+        " ",
+        "28708",
+        "2870820",
+        "28708a",
+        "287-082",
+        "287_082",
+        "287\t082",
+        "287082\n",
+        "\n287082",
+        "２８７０８２",
+        "٨٨٧٠٨٢",
+        "28708é",
+    ] {
+        assert accepted_step(secret, bad, now, Option.None).is_none()
+    }
+}
+
+test "address is otpauth with base32 and percent-encoded issuer and account" {
+    let secret: str = "12345678901234567890"
+    let secret32: str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+    assert address(secret, "Example", "alice@example.com")
+        == "otpauth://totp/Example:alice%40example.com?secret=${secret32}&issuer=Example"
+    assert address(secret, "Acme Corp", "ada@example.com")
+        == "otpauth://totp/Acme%20Corp:ada%40example.com?secret=${secret32}&issuer=Acme%20Corp"
+    assert address(secret, "a:b/c&d#e😀", "x:y/z&w#q😀")
+        == "otpauth://totp/a%3Ab%2Fc%26d%23e%F0%9F%98%80:x%3Ay%2Fz%26w%23q%F0%9F%98%80?secret=${secret32}&issuer=a%3Ab%2Fc%26d%23e%F0%9F%98%80"
+}

@@ -1,0 +1,80 @@
+/// Recovery codes: ten random codes, normalization of typed input, and per-user hashes.
+namespace oath.twofactor
+
+/// Digits 2 to 9 and letters except I, L and O: no 0, O, 1, I or L can be confused.
+priv const ALPHABET: str = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+priv const COUNT: u64 = 10u64
+priv const LENGTH: u64 = 16u64
+priv const GROUP: u64 = 4u64
+
+/// Ten recovery codes, printed as four groups of four symbols separated by hyphens.
+///
+/// Each symbol is chosen from the 31-letter alphabet without bias. One random byte has 256
+/// values; 31 * 8 = 248, so bytes 0 to 247 divide evenly into 31 equal groups. Bytes below 248
+/// are taken modulo 31 and bytes 248 to 255 are rejected and replaced by the next byte in the
+/// stream. Every symbol is therefore equally likely. Sixteen symbols hold about 79 bits.
+pub fn new_codes() -> Vec<str> needs { std.sys.Random } fails { std.os.Errno } {
+    let batch: u64 = COUNT * LENGTH * 4u64
+    let raw: Vec<u8> = std.sys.Random.bytes(batch)?
+    let at: u64 = 0u64
+    let codes: Vec<str> = Vec.new<str>()
+    for _ in 0..COUNT {
+        let code: str = ""
+        let filled: u64 = 0u64
+        while filled < LENGTH {
+            if filled > 0u64 && filled % GROUP == 0u64 {
+                code.push("-")
+            }
+            let picked: bool = false
+            while !picked {
+                if at == raw.len() {
+                    raw = std.sys.Random.bytes(batch)?
+                    at = 0u64
+                }
+                let b: u8 = raw.byte(at)
+                at += 1u64
+                if b < 248u8 {
+                    let index: u64 = b.to_u64() % ALPHABET.len()
+                    code.push(ALPHABET[index..index + 1u64])
+                    filled += 1u64
+                    picked = true
+                }
+            }
+        }
+        codes.push(code)
+    }
+    codes
+}
+
+priv fn symbol_index(upper: u8) -> Option<u64> {
+    for i in 0..ALPHABET.len() {
+        if ALPHABET.byte(i) == upper { return .Some(i) }
+    }
+    .None
+}
+
+/// The plain form of a recovery code: sixteen uppercase symbols with no spaces or hyphens.
+/// Accepts lowercase letters, ASCII spaces and hyphens as people type them; refuses anything
+/// else and any other number of symbols.
+pub fn normalize(text: str) -> Option<str> {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 32u8 || b == 45u8 { continue }
+        let upper: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        let at: u64 = match symbol_index(upper) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if out.len() == LENGTH { return .None }
+        out.push(ALPHABET[at..at + 1u64])
+    }
+    if out.len() != LENGTH { return .None }
+    .Some(out)
+}
+
+/// SHA-256 of `code` and the user's id joined as `code:user_id`, in lowercase hex. The id makes
+/// two users with the same recovery code store different hashes.
+pub fn hash_hex(code: str, user_id: str) -> str {
+    std.enc.hex_32(std.crypto.sha256("${code}:${user_id}"))
+}

@@ -1,0 +1,6 @@
+/// TOTP and recovery codes as plain functions. Knows nothing about HTTP or storage.
+Package {
+    name: "oath.twofactor"
+    version: "0.0.1"
+    caps: [.Random]
+}
