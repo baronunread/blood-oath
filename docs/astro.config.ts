@@ -35,7 +35,7 @@ export default defineConfig({
           label: "Do one thing",
           items: ["guides/protect", "guides/pages", "guides/account", "guides/letters", "guides/email", "guides/github", "guides/postgres", "guides/proxy"],
         },
-        { label: "Add a feature", items: ["guides/organizations", "guides/device-login"] },
+        { label: "Add a feature", items: ["guides/organizations", "guides/api-keys", "guides/device-login"] },
         { label: "Look something up", items: ["reference/errors", "reference/routes", "reference/options"] },
         { label: "Behind it", items: ["checked", "speed"] },
       ],

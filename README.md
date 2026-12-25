@@ -16,6 +16,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - A second step after the password or GitHub, for a package to build on. Two-factor itself is not done yet.
 - A letter to the owner when their password or a way to sign in changes.
 - Organizations, with roles and permissions of your own, and invitations. [How to add them](https://oath.bloodpkgs.org/guides/organizations/).
+- API keys for people and organizations, with permissions, an end and a request limit. [How to add them](https://oath.bloodpkgs.org/guides/api-keys/).
 - Device login: a command line tool shows a code, and its user approves it in the browser. [How to add it](https://oath.bloodpkgs.org/guides/device-login/).
 - Hooks for your app when an account is made, used or deleted, and it can refuse.
 - SQLite and PostgreSQL, next to your own tables.
@@ -30,6 +31,8 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 | `oath.mail.cloudflare` | The request to Cloudflare Email Sending | Network |
 | `oath.orgs` | Organizations: members, roles, invitations | Clock, random numbers |
 | `oath.orgs.http` | Their routes | What the server needs |
+| `oath.keys` | API keys. Stores only their hash | Clock, random numbers |
+| `oath.keys.http` | Their routes | What the server needs |
 | `oath.device` | Device login, RFC 8628 | Clock, random numbers |
 | `oath.device.http` | Its routes | What the server needs |
 | `client` | The browser client, `blood-oath` on npm | |

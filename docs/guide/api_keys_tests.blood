@@ -1,0 +1,175 @@
+/// Tests for the code that the API keys guide shows.
+namespace guide
+
+const KEYS_JSON: str = "application/json"
+
+shareable service KeysLetters {
+    /// The token in the latest letter.
+    fn token() -> str
+}
+
+layer KeysKept: oath.Mailer, KeysLetters {
+    let last: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+
+    fn send(mail: oath.Mail) -> () fails { oath.MailError } {
+        let text = mail.text()
+        std.sync.Shared.with_mutex(last, { mut stored => stored = text.clone() })
+    }
+
+    fn token() -> str {
+        let text = std.sync.Shared.with_mutex(last, { stored => stored.clone() })
+        for i in 0..text.len() {
+            if text[i..].starts_with("#token=") { return text[i + 7..i + 7 + oath.token.CHARS].clone() }
+        }
+        ""
+    }
+}
+
+fn keys_session_token(s: oath.NewSession) -> str { s.token.expose().to_owned() }
+
+fn keys_account(email: str) -> oath.NewSession needs { oath.Auth, KeysLetters } fails { oath.Error, sql.Error } {
+    oath.Auth.sign_up(email, "correct horse", .None, KEYS_ORIGIN)?
+    oath.Auth.confirm(KeysLetters.token(), "correct horse", .None)?
+}
+
+fn keys_cookie(token: str) -> str { "__Host-blood_oath_session=$token" }
+
+fn keys_post(path: str, body: str, cookie: str = "", origin: str = KEYS_ORIGIN, kind: str = KEYS_JSON) -> http.TestReq {
+    let r = http.TestReq.post(path).body_text(body)
+    if kind != "" { r = r.header("Content-Type", kind) }
+    if origin != "" { r = r.header("Origin", origin) }
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+fn keys_get(path: str, cookie: str = "") -> http.TestReq {
+    let r = http.TestReq.get(path)
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+fn keys_said(r: http.TestRes) -> str {
+    let tag = try { std.json.Cursor.new(r.body).opt_str("_tag")? ?? "" } catch { _ => "" }
+    if tag == "" { "${r.status}" } else { "${r.status} $tag" }
+}
+
+fn keys_text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+@derive(std.Json)
+priv struct KeysMadeBody { key: str, info: oath.keys.Key }
+
+fn keys_made_body(r: http.TestRes) -> KeysMadeBody fails { std.json.Bad } {
+    std.json.decode<KeysMadeBody>(keys_text(r))?
+}
+
+/// Your own exchange with a page that takes an API key.
+layer KeysPages: http.Exchange needs { oath.keys.Keys } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/posts", 1)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 1 {
+            let answer = try { read_posts_with_key(req)? } catch { _ => http.Response.status(500) }
+            return .Reply(answer)
+        }
+        .Reply(http.Response.status(404))
+    }
+}
+
+test "people manage their own keys and a handler checks one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        keys_migrate()?
+        provide { KeysKept, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.keys.Keys.With(keys_settings()), oath.keys.http.Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
+            provide { oath.http.Mount.At("/api/auth") } {
+                let ada = keys_account("ada@example.com")?
+                let ada_id = ada.current.user.id.clone()
+                let token = keys_session_token(ada)
+                let jar = keys_cookie(token.clone())
+
+                let created = http.call_exchange(keys_post("/api/auth/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}", jar))
+                assert created.status == 200
+                let made = keys_made_body(created)?
+                assert made.key.starts_with("notes_")
+                assert made.info.owner == oath.keys.Owner { kind: "user", id: ada_id } && made.info.permissions == ["posts:read"]
+
+                let listed = std.json.decode<Vec<oath.keys.Key>>(keys_text(http.call_exchange(keys_get("/api/auth/api-key/list", jar))))?
+                assert listed.len() == 1 && listed[0].id == made.info.id && !keys_text(http.call_exchange(keys_get("/api/auth/api-key/list", jar))).contains(made.key)
+
+                // The handler takes the key from Authorization and checks it.
+                let read = http.call_exchange(http.TestReq.get("/posts").header("Authorization", "Bearer ${made.key}"))
+                assert read.status == 200 && keys_text(read).contains("\"id\":\"${made.info.id}\"")
+                let empty = keys_made_body(http.call_exchange(keys_post("/api/auth/api-key/create", "{\"name\":\"none\",\"permissions\":[]}", jar)))?
+                assert http.call_exchange(http.TestReq.get("/posts").header("Authorization", "Bearer ${empty.key}")).status == 403
+                assert http.call_exchange(http.TestReq.get("/posts").header("Authorization", "Bearer notes_wrong")).status == 401
+                assert http.call_exchange(http.TestReq.get("/posts")).status == 401
+
+                // A key in Authorization never signs a request in to a cookie route.
+                assert keys_said(http.call_exchange(http.TestReq.get("/api/auth/api-key/list").header("Authorization", "Bearer ${made.key}"))) == "401 Unauthorized"
+                assert keys_said(http.call_exchange(http.TestReq.get("/api/auth/session").header("Authorization", "Bearer ${made.key}"))) == "401 Unauthorized"
+                // Nor does it skip the cross-site check for a cookie.
+                let cross = keys_post("/api/auth/api-key/delete", "{\"id\":\"${made.info.id}\"}", jar, "https://evil.example").header("Authorization", "Bearer ${made.key}")
+                assert keys_said(http.call_exchange(cross)) == "403 OriginNotAllowed"
+                assert http.call_exchange(keys_post("/api/auth/api-key/delete", "{\"id\":\"${made.info.id}\"}", jar)).status == 204
+            }
+        }
+    }
+}
+
+test "organization keys through roles, and keys removed with their owner" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        keys_migrate()?
+        provide { KeysKept, oath.Github.None, KeysOrgHooks, KeysAppHooks, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.orgs.Orgs.With(keys_org_settings()), oath.keys.Keys.With(keys_settings()), KeysOrgManagers(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
+            provide { oath.http.Mount.At("/api/auth") } {
+                let ada = keys_account("ada@example.com")?
+                let ada_id = ada.current.user.id.clone()
+                let ada_token = keys_session_token(ada)
+                let ada_jar = keys_cookie(ada_token.clone())
+                let bob = keys_account("bob@example.com")?
+                let bob_id = bob.current.user.id.clone()
+                let bob_token = keys_session_token(bob)
+                let bob_jar = keys_cookie(bob_token.clone())
+                let eve = keys_account("eve@example.com")?
+                let eve_jar = keys_cookie(keys_session_token(eve))
+
+                let acme = oath.orgs.Orgs.create(ada_token.clone(), "Acme", "acme")?
+                let invitation = oath.orgs.Orgs.invite(ada_token.clone(), acme.id.clone(), "bob@example.com", "member")?
+                let _ = oath.orgs.Orgs.accept(bob_token.clone(), invitation.id)?
+
+                let org_body = "{\"owner\":{\"kind\":\"organization\",\"id\":\"${acme.id}\"},\"name\":\"ci\",\"permissions\":[\"posts:read\"]}"
+                let owner_made = keys_made_body(http.call_exchange(keys_post("/api/auth/api-key/create", org_body.clone(), ada_jar)))?
+                assert owner_made.info.owner == oath.keys.Owner { kind: "organization", id: acme.id.clone() }
+                assert owner_made.info.created_by == ada_id && owner_made.info.permissions == ["posts:read"]
+
+                let listed = std.json.decode<Vec<oath.keys.Key>>(keys_text(http.call_exchange(keys_get("/api/auth/api-key/list?kind=organization&owner=${acme.id}", bob_jar))))?
+                assert listed.len() == 1 && listed[0].id == owner_made.info.id
+
+                // A member may list keys, not change them. Even a bad body only says not found.
+                assert keys_said(http.call_exchange(keys_post("/api/auth/api-key/create", org_body.clone(), bob_jar))) == "404 KeyNotFound"
+                assert keys_said(http.call_exchange(keys_post("/api/auth/api-key/create", "{\"owner\":{\"kind\":\"organization\",\"id\":\"${acme.id}\"}}", bob_jar))) == "404 KeyNotFound"
+                // Someone outside the organization learns nothing either.
+                assert keys_said(http.call_exchange(keys_get("/api/auth/api-key/list?kind=organization&owner=${acme.id}", eve_jar))) == "404 KeyNotFound"
+                assert keys_said(http.call_exchange(keys_post("/api/auth/api-key/create", org_body.clone(), eve_jar))) == "404 KeyNotFound"
+
+                // With key:change, an admin makes keys too.
+                let _ = oath.orgs.Orgs.change_role(ada_token.clone(), acme.id.clone(), bob_id.clone(), "admin")?
+                let admin_made = keys_made_body(http.call_exchange(keys_post("/api/auth/api-key/create", "{\"owner\":{\"kind\":\"organization\",\"id\":\"${acme.id}\"},\"name\":\"bob-key\",\"permissions\":[\"posts:read\"]}", bob_jar)))?
+                assert admin_made.info.created_by == bob_id && admin_made.info.owner == oath.keys.Owner { kind: "organization", id: acme.id.clone() }
+                let own = keys_made_body(http.call_exchange(keys_post("/api/auth/api-key/create", "{\"name\":\"mine\",\"permissions\":[\"posts:read\"]}", bob_jar)))?
+                assert own.info.owner == oath.keys.Owner { kind: "user", id: bob_id.clone() }
+
+                assert sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'organization' AND owner_id = ${acme.id}".scalar<i64>()? == 2
+                assert sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'user' AND owner_id = ${bob_id}".scalar<i64>()? == 1
+
+                // The organization's deleted hook removes its keys.
+                oath.orgs.Orgs.delete(ada_token.clone(), acme.id.clone())?
+                assert sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'organization' AND owner_id = ${acme.id}".scalar<i64>()? == 0
+                assert sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'user' AND owner_id = ${bob_id}".scalar<i64>()? == 1
+
+                // user_deleted removes the user's own keys, and the organization cleanup runs too.
+                oath.Auth.delete_account(bob_token.clone())?
+                assert sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'user' AND owner_id = ${bob_id}".scalar<i64>()? == 0
+            }
+        }
+    }
+}

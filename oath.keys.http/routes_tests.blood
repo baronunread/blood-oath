@@ -1,0 +1,547 @@
+/// The API key routes through Blood's HTTP parser, on SQLite and on PostgreSQL.
+namespace oath.keys.http
+
+const JSON: str = "application/json"
+
+fn key_settings() -> oath.keys.Settings {
+    oath.keys.Settings {
+        prefix: "test_app"
+        keys_per_owner: 10
+        default_limit: oath.keys.Limit { requests: 7, window_ms: 60_000 }
+    }
+}
+
+fn one_at_a_time() -> oath.keys.Settings {
+    let s = key_settings()
+    s.keys_per_owner = 1
+    s
+}
+
+/// Empty tables, the core's and the keys'.
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS oath_keys; DROP TABLE IF EXISTS oath_keys_migrations")?
+    checks.fresh_tables()?
+    let _ = oath.keys.migrate()?
+}
+
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn session_cookie(token: str) -> str { "__Host-blood_oath_session=$token" }
+
+fn post(path: str, body: str, cookie: str = "", origin: str = checks.HOME, kind: str = JSON) -> http.TestReq {
+    let r = http.TestReq.post("/api/auth$path").body_text(body)
+    if kind != "" { r = r.header("Content-Type", kind) }
+    if origin != "" { r = r.header("Origin", origin) }
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+fn get(path: str, cookie: str = "") -> http.TestReq {
+    let r = http.TestReq.get("/api/auth$path")
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+/// `status _tag`, or only the status when there is no error body.
+fn said(r: http.TestRes) -> str {
+    let tag = try { std.json.Cursor.new(r.body).opt_str("_tag")? ?? "" } catch { _ => "" }
+    if tag == "" { "${r.status}" } else { "${r.status} $tag" }
+}
+
+fn text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+@derive(std.Json)
+priv struct MadeBody { key: str, info: oath.keys.Key }
+
+fn made_body(r: http.TestRes) -> MadeBody fails { std.json.Bad } {
+    std.json.decode<MadeBody>(text(r))?
+}
+
+fn key_of(r: http.TestRes) -> oath.keys.Key fails { std.json.Bad } {
+    std.json.decode<oath.keys.Key>(text(r))?
+}
+
+/// A manager that lets every person do everything to every owner.
+layer Anything: Managers {
+    fn may(_current: oath.Current, _owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { sql.Error } {
+        .Some(["posts:read".clone(), "posts:write".clone()])
+    }
+}
+
+/// Says yes to the first question and no to every one after it.
+layer Twice: Managers {
+    let asked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn may(_current: oath.Current, _owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { sql.Error } {
+        let times = std.sync.Shared.with_mutex(asked, { mut n => let was = n; n += 1; was })
+        if times == 0 { .Some(["posts:read".clone(), "posts:write".clone()]) } else { .None }
+    }
+}
+
+/// Says yes to the first question, then allows only `posts:read`.
+layer Narrowed: Managers {
+    let asked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn may(_current: oath.Current, _owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { sql.Error } {
+        let times = std.sync.Shared.with_mutex(asked, { mut n => let was = n; n += 1; was })
+        if times == 0 { .Some(["posts:read".clone(), "posts:write".clone()]) } else { .Some(["posts:read".clone()]) }
+    }
+}
+
+/// Says yes, and ends every session before the key is made.
+layer Leaving: Managers needs { sql.Db } {
+    fn may(_current: oath.Current, _owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { sql.Error } {
+        let _ = sql"DELETE FROM oath_sessions".exec()?
+        .Some(["posts:read"])
+    }
+}
+
+/// Says yes to the first question and fails on every one after it.
+layer Broken: Managers needs { sql.Db } {
+    let asked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn may(_current: oath.Current, _owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { sql.Error } {
+        let times = std.sync.Shared.with_mutex(asked, { mut n => let was = n; n += 1; was })
+        if times > 0 { let _ = sql"DELETE FROM no_such_table".exec()? }
+        .Some(["posts:read"])
+    }
+}
+
+/// The app's own exchange under the auth routes.
+priv layer Pages: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.status(404))
+    }
+}
+
+test "every refusal has its own status, tag and message" {
+    assert refusal(.InvalidRequest).status == 400 && refusal(.InvalidRequest).tag == "InvalidRequest"
+    assert refusal(.NotAllowed).status == 403 && refusal(.NotAllowed).tag == "NotAllowed"
+    assert refusal(.TooManyKeys).status == 409 && refusal(.TooManyKeys).tag == "TooManyKeys"
+    assert refusal(.NotFound).status == 404 && refusal(.NotFound).tag == "KeyNotFound"
+    assert refusal(.Expired).status == 409 && refusal(.Expired).tag == "KeyExpired"
+    assert refusal(.Internal).status == 500 && refusal(.Internal).tag == "ServerError"
+    assert refusal(.InvalidRequest).message == "The request is not what this route expects"
+    assert refusal(.NotAllowed).message == "A key can't have permissions you don't have"
+    assert refusal(.TooManyKeys).message == "This owner has as many keys as it can have"
+    assert refusal(.NotFound).message == "No such key"
+    assert refusal(.Expired).message == "This key has expired"
+    assert refusal(.Internal).message == "Something went wrong"
+}
+
+/// One key through every route, with an update that leaves fields and one that takes them away.
+fn main_flows() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let who = ada.current.user.id.clone()
+    let jar = session_cookie(checks.key(ada))
+    let end = now() + 100_000
+
+    let first = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"],\"endsAt\":$end,\"data\":\"old\"}", jar))
+    assert first.status == 200 && first.header("Cache-Control") == .Some("no-store")
+    let made = made_body(first)?
+    assert made.key.starts_with("test_app_") && made.key.len() == "test_app_".len() + oath.token.CHARS
+    assert made.info.name == "ci" && made.info.permissions == ["posts:read"]
+    assert made.info.owner == oath.keys.Owner { kind: "user", id: who.clone() }
+    assert made.info.ends_at == .Some(end) && made.info.data == .Some("old")
+    assert made.info.limit == key_settings().default_limit && made.info.created_by == who
+    let id = made.info.id.clone()
+
+    let listed = http.call_exchange(get("/api-key/list", jar))
+    assert listed.status == 200
+    let keys = std.json.decode<Vec<oath.keys.Key>>(text(listed))?
+    assert keys.len() == 1 && keys[0] == made.info
+    // The full key is only in the answer to create.
+    assert !text(listed).contains(made.key) && !text(listed).contains("token")
+
+    // Fields left out stay.
+    let stayed = http.call_exchange(post("/api-key/update", "{\"id\":\"$id\"}", jar))
+    assert stayed.status == 200
+    let kept = key_of(stayed)?
+    assert kept.name == "ci" && kept.permissions == ["posts:read"]
+    assert kept.ends_at == .Some(end) && kept.data == .Some("old")
+
+    // null takes an end and data away, and absent leaves the other.
+    let no_end = http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"endsAt\":null}", jar))
+    assert no_end.status == 200
+    let ended = key_of(no_end)?
+    assert ended.ends_at == .None && ended.data == .Some("old") && ended.name == "ci"
+
+    let other = http.call_exchange(post("/api-key/create", "{\"name\":\"deploy\",\"permissions\":[\"posts:write\"],\"endsAt\":$end,\"data\":\"old\"}", jar))
+    assert other.status == 200
+    let second = made_body(other)?
+    let other_id = second.info.id.clone()
+    let no_data = http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"data\":null}", jar))
+    assert no_data.status == 200
+    let cleared = key_of(no_data)?
+    assert cleared.data == .None && cleared.ends_at == .Some(end) && cleared.name == "deploy"
+
+    // Both back, and then left alone while another field changes.
+    let set = http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"endsAt\":${end + 5},\"data\":\"new\",\"permissions\":[\"posts:write\",\"posts:read\"]}", jar))
+    assert set.status == 200
+    let changed = key_of(set)?
+    assert changed.ends_at == .Some(end + 5) && changed.data == .Some("new")
+    assert changed.permissions == ["posts:write", "posts:read"]
+    let renamed = http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"name\":\"staging\"}", jar))
+    assert renamed.status == 200
+    let after = key_of(renamed)?
+    assert after.name == "staging" && after.ends_at == .Some(end + 5) && after.data == .Some("new")
+
+    // Delete one, and the other stays.
+    let gone = http.call_exchange(post("/api-key/delete", "{\"id\":\"$other_id\"}", jar))
+    assert gone.status == 204 && text(gone).is_empty() && gone.header("Cache-Control") == .Some("no-store")
+    assert said(http.call_exchange(post("/api-key/delete", "{\"id\":\"$other_id\"}", jar))) == "404 KeyNotFound"
+    let left = std.json.decode<Vec<oath.keys.Key>>(text(http.call_exchange(get("/api-key/list", jar))))?
+    assert left.len() == 1 && left[0].id == id
+    assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$other_id\",\"name\":\"x\"}", jar))) == "404 KeyNotFound"
+}
+
+test "SQLite: list, create, update and delete" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } { main_flows()? }
+        }
+    }
+}
+
+fn address(schema: str) -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("PG_URL") ?? ""
+    let sep: str = if url.contains("?") { "&" } else { "?" }
+    "${url}${sep}options=-c%20search_path%3D$schema"
+}
+
+test "PostgreSQL: list, create, update and delete" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_keys_http"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, std.sys.Random.Live } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_http".exec()?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+                provide { Pages, oath.http.Mount.At("/api/auth") } { main_flows()? }
+            }
+        }
+    }
+}
+
+test "SQLite: the limit and mostAllowed never come from the request" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let who = ada.current.user.id.clone()
+                let jar = session_cookie(checks.key(ada))
+                let created = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\",\"posts:write\"],\"mostAllowed\":[\"posts:read\"],\"limit\":{\"requests\":1000000,\"windowMs\":1000},\"extra\":{\"a\":[1,2]}}", jar))
+                assert created.status == 200
+                let made = made_body(created)?
+                assert made.info.permissions == ["posts:read", "posts:write"]
+                assert made.info.limit == key_settings().default_limit && made.info.created_by == who
+                let id = made.info.id.clone()
+
+                // A request can't widen its permissions by naming its own mostAllowed.
+                let greedy = http.call_exchange(post("/api-key/create", "{\"name\":\"bad\",\"permissions\":[\"posts:delete\"],\"mostAllowed\":[\"posts:delete\"]}", jar))
+                assert said(greedy) == "403 NotAllowed"
+                assert checks.rows("oath_keys")? == 1
+
+                let raised = http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"name\":\"ci2\",\"limit\":{\"requests\":1000000,\"windowMs\":60000},\"extra\":\"ignored\"}", jar))
+                assert raised.status == 200
+                let updated = key_of(raised)?
+                assert updated.name == "ci2" && updated.limit == key_settings().default_limit
+
+                let deleted = http.call_exchange(post("/api-key/delete", "{\"id\":\"$id\",\"limit\":{\"requests\":1,\"windowMs\":1000},\"extra\":1}", jar))
+                assert deleted.status == 204 && checks.rows("oath_keys")? == 0
+            }
+        }
+    }
+}
+
+test "SQLite: people without rights learn nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let ada_id = ada.current.user.id.clone()
+                let ada_jar = session_cookie(checks.key(ada))
+                let made = made_body(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}", ada_jar)))?
+                let key_id = made.info.id.clone()
+                let bob = checks.account("bob@example.com")?
+                let bob_id = bob.current.user.id.clone()
+                let bob_jar = session_cookie(checks.key(bob))
+
+                let other = http.call_exchange(get("/api-key/list?kind=user&owner=$ada_id", bob_jar))
+                let missing = http.call_exchange(get("/api-key/list?kind=user&owner=nobody", bob_jar))
+                assert said(other) == "404 KeyNotFound" && said(missing) == "404 KeyNotFound"
+                assert text(other) == text(missing) && text(other) == "{\"_tag\":\"KeyNotFound\",\"message\":\"No such key\"}"
+
+                // Without rights the body is not looked at, so a bad one still says only not found.
+                let steal = http.call_exchange(post("/api-key/create", "{\"owner\":{\"kind\":\"user\",\"id\":\"$ada_id\"},\"name\":\"mine\",\"permissions\":[\"posts:read\"]}", bob_jar))
+                let empty = http.call_exchange(post("/api-key/create", "{\"owner\":{\"kind\":\"user\",\"id\":\"$ada_id\"}}", bob_jar))
+                assert said(steal) == "404 KeyNotFound" && text(steal) == text(other)
+                assert said(empty) == "404 KeyNotFound" && text(empty) == text(other)
+                assert checks.rows("oath_keys")? == 1
+
+                let theirs = http.call_exchange(post("/api-key/update", "{\"owner\":{\"kind\":\"user\",\"id\":\"$ada_id\"},\"id\":\"$key_id\",\"name\":\"stolen\"}", bob_jar))
+                let own_missing = http.call_exchange(post("/api-key/update", "{\"owner\":{\"kind\":\"user\",\"id\":\"$bob_id\"},\"id\":\"nope\",\"name\":\"x\"}", bob_jar))
+                assert said(theirs) == "404 KeyNotFound" && text(theirs) == text(own_missing)
+                let theirs_delete = http.call_exchange(post("/api-key/delete", "{\"owner\":{\"kind\":\"user\",\"id\":\"$ada_id\"},\"id\":\"$key_id\"}", bob_jar))
+                let bad_delete = http.call_exchange(post("/api-key/delete", "{\"owner\":{\"kind\":\"user\",\"id\":\"$ada_id\"}}", bob_jar))
+                assert said(theirs_delete) == "404 KeyNotFound" && text(theirs_delete) == text(other)
+                assert said(bad_delete) == "404 KeyNotFound" && text(bad_delete) == text(other)
+
+                // His own are his.
+                assert text(http.call_exchange(get("/api-key/list", bob_jar))) == "[]"
+                assert checks.rows("oath_keys")? == 1
+                let still = std.json.decode<Vec<oath.keys.Key>>(text(http.call_exchange(get("/api-key/list", ada_jar))))?
+                assert still.len() == 1 && still[0].name == "ci"
+            }
+        }
+    }
+}
+
+test "SQLite: check order, guards and a key is not a session" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                // Nobody signed in comes first, even before a bad body or query.
+                assert said(http.call_exchange(get("/api-key/list"))) == "401 Unauthorized"
+                assert said(http.call_exchange(get("/api-key/list?kind=user"))) == "401 Unauthorized"
+                assert said(http.call_exchange(post("/api-key/create", "{bad"))) == "401 Unauthorized"
+                assert said(http.call_exchange(post("/api-key/update", "{bad"))) == "401 Unauthorized"
+                assert said(http.call_exchange(post("/api-key/delete", "{bad"))) == "401 Unauthorized"
+
+                let ada = checks.account("ada@example.com")?
+                let who = ada.current.user.id.clone()
+                let jar = session_cookie(checks.key(ada))
+                let ok_create = "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}"
+                let ok_update = "{\"id\":\"x\"}"
+                let ok_delete = "{\"id\":\"x\"}"
+
+                // Another site can't use the cookie, for any POST.
+                for origin in ["", "https://evil.example", "http://app.example"] {
+                    assert said(http.call_exchange(post("/api-key/create", ok_create, jar, origin))) == "403 OriginNotAllowed"
+                    assert said(http.call_exchange(post("/api-key/update", ok_update, jar, origin))) == "403 OriginNotAllowed"
+                    assert said(http.call_exchange(post("/api-key/delete", ok_delete, jar, origin))) == "403 OriginNotAllowed"
+                }
+                assert said(http.call_exchange(post("/api-key/create", ok_create, jar, checks.HOME, "text/plain"))) == "403 OriginNotAllowed"
+                assert said(http.call_exchange(post("/api-key/update", ok_update, jar).header("Sec-Fetch-Site", "cross-site"))) == "403 OriginNotAllowed"
+                assert checks.rows("oath_keys")? == 0
+
+                // The key header opens nothing by itself; a request with a key never becomes a session.
+                let made = made_body(http.call_exchange(post("/api-key/create", ok_create, jar)))?
+                let with_key = http.TestReq.get("/api/auth/api-key/list").header("Authorization", "Bearer ${made.key}")
+                assert said(http.call_exchange(with_key)) == "401 Unauthorized"
+                let updating_with_key = http.TestReq.post("/api/auth/api-key/update").body_text("{\"id\":\"${made.info.id}\",\"name\":\"x\"}").header("Content-Type", JSON).header("Origin", checks.HOME).header("Authorization", "Bearer ${made.key}")
+                assert said(http.call_exchange(updating_with_key)) == "401 Unauthorized"
+                // Nor does it skip the cross-site check for a cookie.
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"${made.info.id}\",\"name\":\"x\"}", jar, "https://evil.example").header("Authorization", "Bearer ${made.key}"))) == "403 OriginNotAllowed"
+                assert std.json.decode<Vec<oath.keys.Key>>(text(http.call_exchange(get("/api-key/list?kind=user&owner=$who", jar))))?[0].name == "ci"
+            }
+        }
+    }
+}
+
+test "SQLite: create needs a fresh sign-in, the others only a session" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let jar = session_cookie(checks.key(ada))
+                let made = made_body(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}", jar)))?
+                let id = made.info.id.clone()
+                checks.forward(16)
+                assert said(http.call_exchange(post("/api-key/create", "{\"name\":\"later\",\"permissions\":[\"posts:read\"]}", jar))) == "403 FreshSignInRequired"
+                assert said(http.call_exchange(post("/api-key/create", "{bad", jar))) == "403 FreshSignInRequired"
+                assert http.call_exchange(get("/api-key/list", jar)).status == 200
+                assert http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"name\":\"ci2\"}", jar)).status == 200
+                assert http.call_exchange(post("/api-key/delete", "{\"id\":\"$id\"}", jar)).status == 204
+            }
+        }
+    }
+}
+
+test "SQLite: create needs the second step, the others do not" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        checks.step_tables()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let who = ada.current.user.id.clone()
+                let token = checks.key(ada)
+                let jar = session_cookie(token.clone())
+                let seeded = oath.keys.Keys.create(oath.keys.New {
+                    owner: oath.keys.Owner { kind: "user", id: who.clone() }
+                    name: "seed"
+                    permissions: ["posts:read"]
+                    most_allowed: ["posts:read"]
+                    created_by: who.clone()
+                })?
+                let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($who, 'code', '123456')".exec()?
+
+                let refused = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}", jar))
+                assert said(refused) == "403 SecondStepRequired"
+                assert http.call_exchange(get("/api-key/list", jar)).status == 200
+                assert http.call_exchange(post("/api-key/update", "{\"id\":\"${seeded.info.id}\",\"name\":\"seed2\"}", jar)).status == 200
+                assert said(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}", jar))) == "403 SecondStepRequired"
+
+                checks.no_limits()?
+                let _ = oath.Auth.pass_second_step(token, oath.Answer { kind: .Code, text: "123456" })? 
+                let created = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}", jar))
+                assert created.status == 200
+                assert http.call_exchange(post("/api-key/delete", "{\"id\":\"${seeded.info.id}\"}", jar)).status == 204
+            }
+        }
+    }
+}
+
+test "SQLite: a key is deleted when the manager says no after it is made" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Twice, std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let jar = session_cookie(checks.key(ada))
+                let refused = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\",\"posts:write\"]}", jar))
+                assert said(refused) == "404 KeyNotFound" && text(refused) == "{\"_tag\":\"KeyNotFound\",\"message\":\"No such key\"}"
+                assert checks.rows("oath_keys")? == 0
+            }
+        }
+    }
+}
+
+test "SQLite: a key is deleted when the manager allows fewer permissions after it is made" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Narrowed, std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let jar = session_cookie(checks.key(ada))
+                let greedy = http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\",\"posts:write\"]}", jar))
+                assert said(greedy) == "404 KeyNotFound"
+                assert checks.rows("oath_keys")? == 0
+            }
+        }
+    }
+}
+
+test "SQLite: a key is deleted when the session ends or the manager fails after it is made" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        let body = "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}"
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), std.Log.Null } {
+            checks.forward(1_000)
+            let jar = session_cookie(checks.key(checks.account("ada@example.com")?))
+            provide { Broken, oath.http.Routes.None, Routes, Pages, oath.http.Mount.At("/api/auth") } {
+                assert said(http.call_exchange(post("/api-key/create", body, jar))) == "500 ServerError"
+                assert checks.rows("oath_keys")? == 0
+            }
+            provide { Leaving, oath.http.Routes.None, Routes, Pages, oath.http.Mount.At("/api/auth") } {
+                assert said(http.call_exchange(post("/api-key/create", body, jar))) == "401 Unauthorized"
+                assert checks.rows("oath_keys")? == 0
+            }
+        }
+    }
+}
+
+test "SQLite: list for another owner, with both kind and owner or neither" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Anything, std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let who = ada.current.user.id.clone()
+                let jar = session_cookie(checks.key(ada))
+                let own = made_body(http.call_exchange(post("/api-key/create", "{\"name\":\"mine\",\"permissions\":[\"posts:read\"]}", jar)))?
+                let org = made_body(http.call_exchange(post("/api-key/create", "{\"owner\":{\"kind\":\"organization\",\"id\":\"org-1\"},\"name\":\"team\",\"permissions\":[\"posts:read\"]}", jar)))?
+                assert own.info.owner == oath.keys.Owner { kind: "user", id: who.clone() } && org.info.owner == oath.keys.Owner { kind: "organization", id: "org-1" }
+
+                let none = std.json.decode<Vec<oath.keys.Key>>(text(http.call_exchange(get("/api-key/list", jar))))?
+                assert none.len() == 1 && none[0].id == own.info.id
+                let mine = std.json.decode<Vec<oath.keys.Key>>(text(http.call_exchange(get("/api-key/list?kind=user&owner=$who", jar))))?
+                assert mine.len() == 1 && mine[0].id == own.info.id
+                let team = std.json.decode<Vec<oath.keys.Key>>(text(http.call_exchange(get("/api-key/list?kind=organization&owner=org-1&limit=5", jar))))?
+                assert team.len() == 1 && team[0].id == org.info.id && team[0].name == "team"
+                assert text(http.call_exchange(get("/api-key/list?kind=organization&owner=org-2", jar))) == "[]"
+                assert said(http.call_exchange(get("/api-key/list?kind=user", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(get("/api-key/list?owner=$who", jar))) == "400 InvalidRequest"
+            }
+        }
+    }
+}
+
+test "SQLite: a database failure is a 500 without details" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let jar = session_cookie(checks.key(ada))
+                sql.exec_script("DROP TABLE oath_keys")?
+                let broken = http.call_exchange(get("/api-key/list", jar))
+                assert said(broken) == "500 ServerError"
+                assert text(broken) == "{\"_tag\":\"ServerError\",\"message\":\"Something went wrong\"}"
+                assert broken.header("Cache-Control") == .Some("no-store")
+            }
+        }
+    }
+}
+
+test "SQLite: refusals from the rules and from the body" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(one_at_a_time()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+            provide { Pages, oath.http.Mount.At("/api/auth") } {
+                checks.forward(1_000)
+                let ada = checks.account("ada@example.com")?
+                let jar = session_cookie(checks.key(ada))
+                assert said(http.call_exchange(post("/api-key/create", "{bad", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/create", "[]", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/create", "{\"permissions\":[]}", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/create", "{\"name\":\"\",\"permissions\":[]}", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts\"]}", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:delete\"]}", jar))) == "403 NotAllowed"
+                assert said(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[],\"endsAt\":${now() - 1}}", jar))) == "400 InvalidRequest"
+                assert checks.rows("oath_keys")? == 0
+
+                let made = made_body(http.call_exchange(post("/api-key/create", "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}", jar)))?
+                let id = made.info.id.clone()
+                assert said(http.call_exchange(post("/api-key/create", "{\"name\":\"two\",\"permissions\":[]}", jar))) == "409 TooManyKeys"
+
+                assert said(http.call_exchange(post("/api-key/update", "{}", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"\"}", jar))) == "404 KeyNotFound"
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"name\":\"\"}", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"permissions\":[\"posts:delete\"]}", jar))) == "403 NotAllowed"
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"endsAt\":\"soon\"}", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"data\":5}", jar))) == "400 InvalidRequest"
+                assert http.call_exchange(post("/api-key/update", "{\"id\":\"$id\"}", jar)).status == 200
+                assert said(http.call_exchange(post("/api-key/delete", "{}", jar))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/api-key/delete", "{\"id\":\"nope\"}", jar))) == "404 KeyNotFound"
+
+                // An expired key can't change, and can be deleted.
+                let short = key_of(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"endsAt\":${now() + 1_000}}", jar)))?
+                assert short.ends_at == .Some(now() + 1_000)
+                std.sys.Clock.TestControl.advance(std.time.millis(2_000))
+                assert said(http.call_exchange(post("/api-key/update", "{\"id\":\"$id\",\"name\":\"late\"}", jar))) == "409 KeyExpired"
+                assert http.call_exchange(post("/api-key/delete", "{\"id\":\"$id\"}", jar)).status == 204
+            }
+        }
+    }
+}

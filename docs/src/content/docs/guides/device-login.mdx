@@ -8,7 +8,7 @@ import device from "../../../../guide/device_login.blood?raw"
 export const part = (name) =>
   device.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
 
-A command line tool, a TV or a small device has no good place to type a password. With device login ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) it shows a short code. A person opens a page of your app, where they are signed in already, checks who is asking and approves. The tool then gets a token. What the token is, you decide. Here it is an API key.
+A command line tool, a TV or a small device has no good place to type a password. With device login ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)) it shows a short code. A person opens a page of your app, where they are signed in already, checks who is asking and approves. The tool then gets a token. What the token is, you decide. Here it is an [API key](/guides/api-keys/).
 
 ## Set it up
 

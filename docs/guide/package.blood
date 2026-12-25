@@ -13,6 +13,7 @@ Package {
         Dep { name: "oath.device", caps: [.Clock, .Random] }
         Dep { name: "oath.device.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "oath.keys", caps: [.Clock, .Random] }
+        Dep { name: "oath.keys.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
         Dep { name: "oath.orgs.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

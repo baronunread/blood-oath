@@ -1,0 +1,289 @@
+/// The routes for managing API keys, for `oath.http.Routes`.
+///
+/// `oath.keys` never asks who is calling. This package does, through [[Managers]]: whether this
+/// person may list or change the keys of an owner, and which permissions they may put in one.
+namespace oath.keys.http
+
+priv const ID_LIST: u32 = 0x4F43_0001
+priv const ID_CREATE: u32 = 0x4F43_0002
+priv const ID_UPDATE: u32 = 0x4F43_0003
+priv const ID_DELETE: u32 = 0x4F43_0004
+
+/// What a person may do with an owner's keys.
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    /// List the owner's keys.
+    Read,
+    /// Create, update or delete one of the owner's keys.
+    Change,
+}
+
+/// Who may do what with an owner's keys. The app writes it, or provides [[Managers.Own]].
+pub service Managers {
+    /// Everything this person may put in a key of this owner, or `None` when they may not do this.
+    fn may(current: oath.Current, owner: oath.keys.Owner, deed: Deed) -> Option<Vec<str>> fails { sql.Error }
+}
+
+/// People manage their own keys, of the owner `user` and their id, with these permissions.
+pub layer Managers.Own(permissions: Vec<str>): Managers {
+    fn may(current: oath.Current, owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { sql.Error } {
+        if owner.kind == "user" && owner.id == current.user.id { .Some(permissions.clone()) } else { .None }
+    }
+}
+
+/// Why a key request was refused, before it becomes an [[oath.http.Refusal]].
+@derive(Copy, Eq, Show)
+priv enum Problem {
+    InvalidRequest,
+    NotAllowed,
+    TooManyKeys,
+    NotFound,
+    Expired,
+    Internal,
+}
+
+/// The one place a key refusal gets its status, `_tag` and message. No user data and no secret.
+priv fn refusal(why: Problem) -> oath.http.Refusal {
+    match why {
+        .InvalidRequest => oath.http.Refusal { status: 400, tag: "InvalidRequest", message: "The request is not what this route expects" },
+        .NotAllowed => oath.http.Refusal { status: 403, tag: "NotAllowed", message: "A key can't have permissions you don't have" },
+        .TooManyKeys => oath.http.Refusal { status: 409, tag: "TooManyKeys", message: "This owner has as many keys as it can have" },
+        .NotFound => oath.http.Refusal { status: 404, tag: "KeyNotFound", message: "No such key" },
+        .Expired => oath.http.Refusal { status: 409, tag: "KeyExpired", message: "This key has expired" },
+        .Internal => oath.http.Refusal { status: 500, tag: "ServerError", message: "Something went wrong" },
+    }
+}
+
+@derive(std.Json)
+priv struct OwnerBody {
+    kind: str
+    id: str
+}
+
+/// Only the owner, so `may` is asked before the rest of the body is checked.
+@derive(std.Json)
+priv struct OwnerPeek {
+    owner: Option<OwnerBody>
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct CreateBody {
+    owner: Option<OwnerBody>
+    name: str
+    permissions: Vec<str>
+    ends_at: Option<i64>
+    data: Option<str>
+}
+
+/// `endsAt` and `data` are read again through a cursor, so an absent field and `null` differ.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct UpdateBody {
+    owner: Option<OwnerBody>
+    id: str
+    name: Option<str>
+    permissions: Option<Vec<str>>
+    ends_at: Option<i64>
+    data: Option<str>
+}
+
+@derive(std.Json)
+priv struct DeleteBody {
+    owner: Option<OwnerBody>
+    id: str
+}
+
+@derive(std.Json)
+priv struct Shown {
+    key: str
+    info: oath.keys.Key
+}
+
+priv fn own(current: oath.Current) -> oath.keys.Owner {
+    oath.keys.Owner { kind: "user", id: current.user.id.clone() }
+}
+
+priv fn owner_of(current: oath.Current, picked: Option<OwnerBody>) -> oath.keys.Owner {
+    match picked {
+        .Some(owner) => oath.keys.Owner { kind: owner.kind.clone(), id: owner.id.clone() },
+        .None => own(current),
+    }
+}
+
+/// Whether `again` still lets a key keep every permission in `wanted`.
+priv fn allows_all(again: Option<Vec<str>>, wanted: Vec<str>) -> bool {
+    let .Some(allowed) = again else { return false }
+    for permission in wanted {
+        if !allowed.contains(permission) { return false }
+    }
+    true
+}
+
+/// Deletes a key that nobody will hear of. If this fails too, the key stays, but only as a hash.
+priv fn take_back(owner: oath.keys.Owner, id: str) -> () needs { oath.keys.Keys } {
+    try { oath.keys.Keys.delete(owner, id)? } catch { _ => () }
+}
+
+priv fn list_keys(req: http.Request) -> Result<http.Response, Problem>
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error }
+{
+    let me = oath.Auth.signed_in(oath.http.session_token(req))?
+    let kind = oath.http.query(req, "kind")
+    let id = oath.http.query(req, "owner")
+    let owner = match (kind, id) {
+        (.None, .None) => own(me.clone()),
+        (.Some(kind), .Some(id)) => oath.keys.Owner { kind: kind.clone(), id: id.clone() },
+        _ => return .Err(.InvalidRequest),
+    }
+    let allowed = Managers.may(me, owner.clone(), .Read)?
+    if allowed is .None { return .Err(.NotFound) }
+    let listed = try { oath.keys.Keys.list(owner)? } catch {
+        oath.keys.Error.InvalidRequest => return .Err(.InvalidRequest),
+        oath.keys.Error.NotAllowed => return .Err(.NotAllowed),
+        oath.keys.Error.TooManyKeys => return .Err(.TooManyKeys),
+        oath.keys.Error.NotFound => return .Err(.NotFound),
+        oath.keys.Error.Expired => return .Err(.Expired),
+        oath.keys.Error.Internal => return .Err(.Internal),
+        _ => ?,
+    }
+    .Ok(http.Response.json(200, listed))
+}
+
+priv fn create_key(req: http.Request) -> Result<http.Response, Problem>
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error, oath.http.Refusal }
+{
+    let token = oath.http.session_token(req)
+    let _ = oath.Auth.signed_in_recently(token.clone())?
+    let me = oath.Auth.signed_in_with_second_step(token.clone())?
+    let who = me.user.id.clone()
+    let peek = oath.http.body<OwnerPeek>(req)?
+    let owner = owner_of(me.clone(), peek.owner)
+    let allowed = match Managers.may(me, owner.clone(), .Change)? {
+        .Some(allowed) => allowed,
+        .None => return .Err(.NotFound),
+    }
+    let body = oath.http.body<CreateBody>(req)?
+    let new = oath.keys.New {
+        owner: owner.clone(),
+        name: body.name,
+        permissions: body.permissions,
+        most_allowed: allowed,
+        ends_at: body.ends_at,
+        limit: .None,
+        data: body.data,
+        created_by: who,
+    }
+    let made = try { oath.keys.Keys.create(new)? } catch {
+        oath.keys.Error.InvalidRequest => return .Err(.InvalidRequest),
+        oath.keys.Error.NotAllowed => return .Err(.NotAllowed),
+        oath.keys.Error.TooManyKeys => return .Err(.TooManyKeys),
+        oath.keys.Error.NotFound => return .Err(.NotFound),
+        oath.keys.Error.Expired => return .Err(.Expired),
+        oath.keys.Error.Internal => return .Err(.Internal),
+        _ => ?,
+    }
+    // The session, the user or the right may have gone while the key was being made. Then nobody
+    // hears of the key, so it must not stay.
+    let id = made.info.id.clone()
+    errdefer take_back(owner, id)
+    let still = oath.Auth.signed_in(token)?
+    let again = Managers.may(still, owner.clone(), .Change)?
+    if !allows_all(again, made.info.permissions.clone()) { fail refusal(.NotFound) }
+    .Ok(http.Response.json(200, Shown { key: made.key.expose().to_owned(), info: made.info }))
+}
+
+priv fn update_key(req: http.Request) -> Result<http.Response, Problem>
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error }
+{
+    let me = oath.Auth.signed_in(oath.http.session_token(req))?
+    let peek = oath.http.body<OwnerPeek>(req)?
+    let owner = owner_of(me.clone(), peek.owner)
+    let allowed = match Managers.may(me, owner.clone(), .Change)? {
+        .Some(allowed) => allowed,
+        .None => return .Err(.NotFound),
+    }
+    let body = oath.http.body<UpdateBody>(req)?
+    let bytes = req.body_bytes()
+    let cursor = std.json.Cursor.new(bytes)
+    let ends_at: Option<Option<i64>> = try {
+        match cursor.get_field("endsAt")? {
+            .None => .None,
+            .Some(value) => if value.kind()? is .Null { .Some(.None) } else { .Some(.Some(value.as_i64()?)) },
+        }
+    } catch { _ => return .Err(.InvalidRequest) }
+    let data: Option<Option<str>> = try {
+        match cursor.get_field("data")? {
+            .None => .None,
+            .Some(value) => if value.kind()? is .Null { .Some(.None) } else { .Some(.Some(value.as_str()?)) },
+        }
+    } catch { _ => return .Err(.InvalidRequest) }
+    let changes = oath.keys.Changes {
+        name: body.name,
+        permissions: body.permissions,
+        most_allowed: allowed,
+        limit: .None,
+        ends_at,
+        data,
+    }
+    let key = try { oath.keys.Keys.update(owner, body.id, changes)? } catch {
+        oath.keys.Error.InvalidRequest => return .Err(.InvalidRequest),
+        oath.keys.Error.NotAllowed => return .Err(.NotAllowed),
+        oath.keys.Error.TooManyKeys => return .Err(.TooManyKeys),
+        oath.keys.Error.NotFound => return .Err(.NotFound),
+        oath.keys.Error.Expired => return .Err(.Expired),
+        oath.keys.Error.Internal => return .Err(.Internal),
+        _ => ?,
+    }
+    .Ok(http.Response.json(200, key))
+}
+
+priv fn delete_key(req: http.Request) -> Result<http.Response, Problem>
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error }
+{
+    let me = oath.Auth.signed_in(oath.http.session_token(req))?
+    let peek = oath.http.body<OwnerPeek>(req)?
+    let owner = owner_of(me.clone(), peek.owner)
+    let allowed = Managers.may(me, owner.clone(), .Change)?
+    if allowed is .None { return .Err(.NotFound) }
+    let body = oath.http.body<DeleteBody>(req)?
+    try { oath.keys.Keys.delete(owner, body.id)? } catch {
+        oath.keys.Error.InvalidRequest => return .Err(.InvalidRequest),
+        oath.keys.Error.NotAllowed => return .Err(.NotAllowed),
+        oath.keys.Error.TooManyKeys => return .Err(.TooManyKeys),
+        oath.keys.Error.NotFound => return .Err(.NotFound),
+        oath.keys.Error.Expired => return .Err(.Expired),
+        oath.keys.Error.Internal => return .Err(.Internal),
+        _ => ?,
+    }
+    .Ok(http.Response.no_content())
+}
+
+priv fn answered(move outcome: Result<http.Response, Problem>) -> http.Response fails { oath.http.Refusal } {
+    match outcome {
+        .Ok(response) => response,
+        .Err(why) => fail refusal(why),
+    }
+}
+
+/// The routes for managing API keys: list, create, update and delete.
+pub layer Routes: oath.http.Routes
+    needs { oath.http.Routes, oath.Auth, oath.keys.Keys, Managers }
+{
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.get("/api-key/list", ID_LIST))
+        all.push(oath.http.Route.post("/api-key/create", ID_CREATE))
+        all.push(oath.http.Route.post("/api-key/update", ID_UPDATE))
+        all.push(oath.http.Route.post("/api-key/delete", ID_DELETE))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        match id {
+            ID_LIST => answered(list_keys(req)?)?,
+            ID_CREATE => answered(create_key(req)?)?,
+            ID_UPDATE => answered(update_key(req)?)?,
+            ID_DELETE => answered(delete_key(req)?)?,
+            _ => oath.http.Routes.answer(id, req)?
+        }
+    }
+}

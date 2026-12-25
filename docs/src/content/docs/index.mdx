@@ -24,6 +24,7 @@ New here? [Get started](/start/) goes from an empty folder to a signed-in user.
 - Delete an account.
 - Write to the owner when their password or a way to sign in changes.
 - Let people share an app in [organizations](/guides/organizations/), with roles and invitations.
+- Give people and organizations [API keys](/guides/api-keys/), with permissions, an end and a request limit.
 - Sign in a [command line tool](/guides/device-login/) with a code the person approves in their browser.
 - Tell your app when an account is made, used or deleted, and let it refuse.
 - Work with SQLite and PostgreSQL, next to your own tables.
@@ -38,6 +39,7 @@ There is no e-mail change, two-factor sign-in or passkeys yet. [What is planned]
 | `oath.http` | Routes, cookies and cross-site checks for Blood's HTTP server | Your server |
 | `oath.github` | The three requests to GitHub. Leave it out if you don't need it | Your server |
 | `oath.orgs`, `oath.orgs.http` | [Organizations](/guides/organizations/). Leave them out if you don't need them | Your server |
+| `oath.keys`, `oath.keys.http` | [API keys](/guides/api-keys/) | Your server |
 | `oath.device`, `oath.device.http` | [Device login](/guides/device-login/) | Your server |
 | `blood-oath` on npm | A client for your pages, written for [Effect](https://effect.website) | The browser |
 

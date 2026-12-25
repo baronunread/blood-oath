@@ -1,0 +1,114 @@
+---
+title: Add API keys
+description: Let people and organizations call your API with keys that have permissions, an end and a request limit.
+---
+import { Code, Steps } from "@astrojs/starlight/components"
+import keys from "../../../../guide/api_keys.blood?raw"
+
+export const part = (name) =>
+  keys.split(`// #region ${name}\n`)[1].split("// #endregion")[0].trim()
+
+API keys are for programs. They are not sessions: a key opens what your own handlers decide, and never signs a request in to the pages and auth routes.
+
+<Steps>
+
+1. Add `oath.keys` and `oath.keys.http` to `deps` in `package.blood`, then run `blood pkg lock`. Add `oath.orgs` too if organizations manage keys.
+
+   ```blood
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.keys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   ```
+
+2. Migrate at your start, after `oath.migrate()`:
+
+   <Code code={part("migrate")} lang="blood" />
+
+3. Remove a person's keys when their account is deleted. Without this their keys go on working:
+
+   <Code code={part("people_hooks")} lang="blood" />
+
+4. Provide the key service, a manager, and the `Routes` layer after `oath.http.Routes.None`:
+
+   <Code code={part("layers")} lang="blood" />
+
+</Steps>
+
+`Keys.With` takes the key prefix, how long a key may work, how many keys an owner may have and the default limit. The limit of a key is never taken from a request.
+
+The routes are under your `oath.http` path (default `/api/auth`):
+
+| Route | What it does |
+|---|---|
+| `GET /api-key/list?kind=&owner=` | Lists the keys of one owner. Without either parameter, your own. `kind` without `owner`, or the other way round, is `400 InvalidRequest` |
+| `POST /api-key/create` | Makes a key. `{ "name", "permissions", "owner"?, "endsAt"?, "data"? }`. Answers `{ "key", "info" }` and is the only time the full key is shown |
+| `POST /api-key/update` | Changes `{ "id", "owner"?, "name"?, "permissions"?, "endsAt"?, "data"? }`. A field left out stays. `null` for `endsAt` or `data` removes it |
+| `POST /api-key/delete` | Deletes `{ "id", "owner"? }`, answers `204` |
+
+`owner` is `{ "kind", "id" }`, such as `user` and its id, or `organization` and its id.
+
+## People and their own keys
+
+`oath.keys.http.Managers.Own(permissions)` lets people list, create, update and delete the keys of the owner `user` with their own id. `permissions` is everything they may put in a key.
+
+```blood
+oath.keys.http.Managers.Own(["posts:read", "posts:write"])
+```
+
+- `POST /api-key/create` needs a sign-in from the last 15 minutes, and a second step passed in the last 15 minutes for somebody who has one. The other routes need only a valid session.
+- The key's `limit` comes from your settings. `most_allowed` comes from `Managers.may`. `created_by` is the signed-in user's id.
+- A requested permission outside `most_allowed` answers `403 NotAllowed`.
+- The manager is asked again right after the key is made. If the person has lost the right meanwhile, the key is deleted and the answer is `404 KeyNotFound`.
+
+## Keys for an organization
+
+A manager for organizations asks `oath.orgs.Orgs.access_of` what the signed-in user's role includes. Put permissions such as `key:read` and `key:change` in your roles:
+
+<Code code={part("org_roles")} lang="blood" />
+
+Then write a `Managers` layer. `Read` covers `GET /api-key/list` and needs `key:read`; `Change` covers create, update and delete and needs `key:change`. `Some(access.may)` is everything the person may put in a key:
+
+<Code code={part("org_managers")} lang="blood" />
+
+The layer above also lets people manage their own keys with the `own` list. Provide it in place of `Managers.Own`, and put `owner` in the body or query:
+
+```json
+{ "owner": { "kind": "organization", "id": "org-01" }, "name": "ci", "permissions": ["posts:read"] }
+```
+
+No such owner, no such key, and a person with no right to the owner all answer `404 KeyNotFound` with the same body. Someone without `key:read` or `key:change` learns nothing about the organization's keys.
+
+## Remove an organization's keys with it
+
+Nothing deletes the keys of an organization by itself. Do it inside the transaction that deletes the organization, in your `oath.orgs.Hooks`:
+
+<Code code={part("org_deleted")} lang="blood" />
+
+And in `oath.Hooks`, in place of the layer from step 3:
+
+<Code code={part("user_deleted")} lang="blood" />
+
+`oath.orgs.user_deleted` removes the user's memberships and runs the organization's `deleted` hook for any organization that goes with the account, so its keys go too. Provide the two layers and `oath.orgs` together:
+
+<Code code={part("org_layers")} lang="blood" />
+
+Without these calls the keys of a deleted organization or account go on working.
+
+## Check a key in your own handler
+
+A key comes only from `Authorization: Bearer <key>`. `from_authorization` takes the key and your prefix and answers `None` for anything else. `Keys.check` counts the request against the key's limit and answers the key's `Key`:
+
+<Code code={part("read_posts")} lang="blood" />
+
+- `info.permissions` says what the key may do. Compare whole permissions such as `posts:read`.
+- `RateLimited` has `retry_after_seconds` and `429` with `Retry-After` is the matching answer.
+- Never log the key or keep it in the clear. The database holds only its hash, and `start` is safe to show in a list.
+
+**A request with a key is never signed in with a cookie.** Our key routes read only the session cookie, and a key in `Authorization` changes nothing for them. On your own pages, read either the session or the key, never both. A POST with a cookie still needs `oath.http.from_our_pages`, even when `Authorization` carries a key.
+
+## What to know
+
+- The full key is shown once, by `POST /api-key/create`. A list shows `start`, its first characters.
+- Request limits are counted in memory by each server. A restart forgets the counts, and several servers count for themselves.
+- An expired key stays in the list and can't be changed: updating it answers `409 KeyExpired`. Call `oath.keys.Keys.clean_up()` now and then to delete those that ended 30 days ago.
+- A key belongs to its owner's kind and id. Use `data` for anything of your own, up to 4096 bytes.

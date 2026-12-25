@@ -1,0 +1,131 @@
+/// The code of the guide "API keys": adding keys to an app, a managers layer over organizations,
+/// hooks that remove keys with their owner, and checking a key in a handler.
+namespace guide
+
+const KEYS_ORIGIN: str = "https://app.example.com"
+const KEYS_PREFIX: str = "notes"
+
+// #region migrate
+fn keys_migrate() needs { sql.Db } fails { sql.Error } {
+    let _ = oath.migrate()?
+    let _ = oath.keys.migrate()?
+    let _ = oath.orgs.migrate()?
+}
+// #endregion
+
+fn keys_settings() -> oath.keys.Settings {
+    oath.keys.Settings {
+        prefix: KEYS_PREFIX
+        default_limit: oath.keys.Limit { requests: 600, window_ms: 60_000 }
+    }
+}
+
+// #region org_roles
+fn keys_org_settings() -> oath.orgs.Settings {
+    let roles = oath.orgs.default_roles()
+    for i in 0..roles.len() {
+        if roles[i].name == "owner" || roles[i].name == "admin" {
+            roles[i].may.push("key:read".clone())
+            roles[i].may.push("key:change".clone())
+            roles[i].may.push("posts:read".clone())
+        }
+        if roles[i].name == "member" {
+            roles[i].may.push("key:read".clone())
+            roles[i].may.push("posts:read".clone())
+        }
+    }
+    oath.orgs.Settings { roles }
+}
+// #endregion
+
+// #region org_managers
+/// People manage their own keys with `own`. Members manage an organization's keys when their role
+/// has `key:read` to list them, or `key:change` to create, update and delete them. They may give a
+/// key the permissions they have.
+layer KeysOrgManagers(own: Vec<str>): oath.keys.http.Managers needs { oath.orgs.Orgs } {
+    fn may(current: oath.Current, owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { sql.Error } {
+        if owner.kind == "user" {
+            if owner.id == current.user.id { return .Some(own.clone()) } else { return .None }
+        }
+        if owner.kind != "organization" { return .None }
+        let .Some(access) = oath.orgs.Orgs.access_of(current.user.id, owner.id.clone())? else { return .None }
+        let needed = if deed is .Read { "key:read" } else { "key:change" }
+        if access.may.contains(needed) { .Some(access.may) } else { .None }
+    }
+}
+// #endregion
+
+layer KeysOrgHooks: oath.orgs.Hooks needs { oath.keys.Keys } {
+    fn may_create(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
+    fn created(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn after_create(_organization: oath.orgs.Organization, _owner: oath.User) {}
+    fn may_update(_actor: oath.User, _organization: oath.orgs.Organization, _name: str) -> () fails { oath.HookError } {}
+    fn may_delete(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
+    // #region org_deleted
+    fn deleted(mut tx: sql.Tx, organization: oath.orgs.Organization) -> () fails { oath.HookError, sql.Error } {
+        let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "organization", id: organization.id.clone() })?
+    }
+    // #endregion
+}
+
+layer KeysAppHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks, oath.keys.Keys } {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    // #region user_deleted
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
+        oath.orgs.user_deleted(mut tx, user, keys_org_settings())?
+    }
+    // #endregion
+    fn signed_in(_current: oath.Current, _how: oath.Provider) {}
+}
+
+// #region people_hooks
+/// Removes a person's keys with their account.
+layer KeysPeopleHooks: oath.Hooks needs { oath.keys.Keys } {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+        let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) {}
+}
+// #endregion
+
+// #region read_posts
+/// Your own handler that takes an API key, never a session cookie.
+fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Keys } fails { sql.Error } {
+    let header = req.header("authorization") ?? ""
+    let .Some(key) = oath.keys.from_authorization(header, KEYS_PREFIX) else { return http.Response.status(401) }
+    let info = try { oath.keys.Keys.check(key.expose().to_owned())? } catch {
+        oath.keys.Refusal.RateLimited { retry_after_seconds } => return http.Response.status(429).with_header("Retry-After", "$retry_after_seconds"),
+        oath.keys.Refusal.Unknown => return http.Response.status(401),
+        oath.keys.Refusal.Expired => return http.Response.status(401),
+        _ => ?,
+    }
+    if !info.permissions.contains("posts:read") { return http.Response.status(403) }
+    http.Response.json(200, info)
+}
+// #endregion
+
+fn keys_serve_people(config: oath.Config) -> ()
+    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.keys.SettingsError, oath.keys.Error, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    // #region layers
+    provide { Queue, http.ClientFetch(http.ClientFetchConfig.default()), oath.Github.None, KeysPeopleHooks, oath.SecondStep.None, oath.Auth.With(config), oath.keys.Keys.With(keys_settings()), oath.keys.http.Managers.Own(["posts:read", "posts:write"]), oath.http.Routes.None, oath.keys.http.Routes, Pages } {
+        oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+    }
+    // #endregion
+}
+
+fn keys_serve_orgs(config: oath.Config) -> ()
+    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.keys.SettingsError, oath.keys.Error, oath.orgs.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    // #region org_layers
+    provide { Queue, http.ClientFetch(http.ClientFetchConfig.default()), oath.Github.None, KeysOrgHooks, KeysAppHooks, oath.SecondStep.None, oath.Auth.With(config), oath.orgs.Orgs.With(keys_org_settings()), oath.keys.Keys.With(keys_settings()), KeysOrgManagers(["posts:read", "posts:write"]), oath.http.Routes.None, oath.keys.http.Routes, Pages } {
+        oath.http.serve(3000, oath.http.Options { client_header: .Some("CF-Connecting-IP") })?
+    }
+    // #endregion
+}
