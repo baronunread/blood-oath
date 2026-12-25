@@ -1,14 +1,14 @@
 /// Every flow and every refusal, one step after another. Runs on any database.
 namespace checks
 
-const PASSWORD: str = "correct horse"
+pub const PASSWORD: str = "correct horse"
 
-fn forward(minutes: i64) -> () needs { std.sys.Clock.TestControl } {
+pub fn forward(minutes: i64) -> () needs { std.sys.Clock.TestControl } {
     std.sys.Clock.TestControl.advance(std.time.seconds(minutes * 60))
 }
 
 /// Makes an account and answers its first session.
-fn account(email: str) -> oath.NewSession
+pub fn account(email: str) -> oath.NewSession
     needs { oath.Auth, Outbox } fails { oath.Error, sql.Error }
 {
     oath.Auth.sign_up(email, PASSWORD, .Some("Ada"))?
@@ -16,7 +16,7 @@ fn account(email: str) -> oath.NewSession
 }
 
 /// The session token itself, which a browser would keep in its cookie.
-fn key(s: oath.NewSession) -> str { s.token.expose().to_owned() }
+pub fn key(s: oath.NewSession) -> str { s.token.expose().to_owned() }
 
 fn opens(token: str) -> bool needs { oath.Auth } fails { sql.Error } { oath.Auth.current(token)?.is_some() }
 
