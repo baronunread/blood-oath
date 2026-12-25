@@ -10,8 +10,10 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - Forgot, reset and change password.
 - See where you are signed in. End one session, or all the others.
 - GitHub sign-in, and adding or removing it. It never joins accounts by e-mail address.
+- Several addresses, such as `www` and the bare name. Links and GitHub lead back to the one the person used.
 - Growing waiting times after wrong passwords. A stranger can't use them to keep someone out: a browser that has signed in since the last password change, or that used a mailed reset link, has a count of its own.
 - Deleting an account, with a last letter.
+- A second step after the password or GitHub, for a package to build on. Two-factor itself is not done yet.
 - A letter to the owner when their password or a way to sign in changes.
 - Hooks for your app when an account is made, used or deleted, and it can refuse.
 - SQLite and PostgreSQL, next to your own tables.
@@ -87,7 +89,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oat
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
         let _ = oath.migrate()?
         let config = oath.Config { origin: "http://localhost:3000" }
-        provide { log.Stderr(log.Stderr.Config {}), Letters, oath.Github.None, oath.Hooks.None, oath.Auth.With(config), Pages } {
+        provide { log.Stderr(log.Stderr.Config {}), Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.http.Routes.None, Pages } {
             oath.http.serve(3000, oath.http.Options {})?
         }
     }
@@ -116,14 +118,14 @@ blood build example -o example-app && ./example-app
 
 Open http://localhost:3000. Letters are printed in the terminal instead of sent.
 
-For GitHub sign-in, make an OAuth app under [github.com/settings/developers](https://github.com/settings/developers) with the callback address `http://localhost:3000/api/auth/callback/github`, and set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
+For GitHub sign-in, make an OAuth app under [github.com/settings/developers](https://github.com/settings/developers) with the callback address `http://localhost:3000/api/auth/callback/github` (GitHub takes up to 10, one for each address of your app), and set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
 
 ## Set it up
 
 This is the setup block of [example/example.blood](example/example.blood), which also has GitHub and pages of its own:
 
 ```blood
-provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Hooks.None, oath.Auth.With(config()), Pages(html, script) } {
+provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()), oath.http.Routes.None, Pages(html, script) } {
     oath.http.serve(PORT, options)?
 }
 ```
@@ -132,7 +134,9 @@ provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.Clie
 |---|---|
 | `Terminal` | Your `oath.Mailer`. Put the letter in a queue and return at once. Sending it there and then makes known and unknown addresses take different times |
 | `Pages` | Your own pages, an `http.Exchange`. Our routes are added under `/api/auth` |
-| `config()` | `oath.Config`. Only `origin` is required: the address people use, such as `https://app.example.com` |
+| `config()` | `oath.Config`. Only `origin` is required: the address people use, such as `https://app.example.com`. List any others in `also` |
+| `oath.http.Routes.None` | The routes of other packages, or none. A package brings a layer that goes after this one |
+| `oath.SecondStep.None` | No [second step](client/CONTRACT.md#second-step). A package such as two-factor will bring its own |
 | `oath.Hooks.None` | Your say in what happens to accounts, or none. Write an `oath.Hooks` to refuse sign-ups, to make and remove your own rows with the user, and to hear of sign-ins |
 | `github()` | `oath.github.Config`. To leave GitHub out, provide `oath.Github.None` and drop the HTTP client |
 | `options` | `oath.http.Options`. **Set `client_header`** to the header in which your proxy writes the client's address, such as `CF-Connecting-IP` |
@@ -145,7 +149,7 @@ let .Some(now) = oath.http.session(req)? else { return http.Response.status(401)
 // now.user.id, now.user.email
 ```
 
-For server code that has the session token, `oath.Auth.signed_in(token)` answers the same, and `oath.Auth.signed_in_recently(token)` also asks for a sign-in from the last 15 minutes. `oath.http.session_token(req)` reads the token from the cookie.
+For server code that has the session token, `oath.Auth.signed_in(token)` answers the same, and `oath.Auth.signed_in_recently(token)` also asks for a sign-in from the last 15 minutes. `signed_in_with_second_step(token)` asks whoever has a second step to have passed it that recently. `oath.http.session_token(req)` reads the token from the cookie.
 
 - In a handler that changes something, check `oath.http.from_our_pages(req)` too. Without it another site could send the request for your user.
 - Your page needs routes for `/confirm`, `/reset`, and errors from GitHub (`/?error=...`). `oath.Config` can change all three.
@@ -156,7 +160,7 @@ For server code that has the session token, `oath.Auth.signed_in(token)` answers
 ## What to know
 
 - **Put it behind a proxy.** Blood's HTTP server doesn't tell a handler who is calling. With `client_header` each address gets 60 auth requests at once and one a second after that. Without it one computer can use up every thread, try one password on many addresses, send many letters or fill the disk. The proxy must replace the header, and nobody may reach the server around the proxy. Blood's server also stops accepting anyone at about 11,000 open connections, which only a proxy can prevent.
-- **A stolen cookie is powerful for 15 minutes after sign-in.** Its thief can remove one of two ways to sign in, or delete the account. The owner gets a letter. A deleted account is gone. Otherwise a password reset lets them back in and ends the thief's session.
+- **A stolen cookie is powerful for 15 minutes after sign-in.** Without a second step, its thief can remove one of two ways to sign in, or delete the account. The owner gets a letter. A deleted account is gone. Otherwise a password reset lets them back in and ends the thief's session.
 - **GitHub can be added only when its primary address is the user's.** Otherwise that thief could add a GitHub account of their own and keep it.
 - **Avoid failed transactions on a big SQLite file.** After a rollback, Blood's SQLite can read a whole table and its index again before the next write to it. With 420 MB that took 0.4 seconds in a small test, and we saw 3 seconds in ours. [Reported](https://github.com/anomalyco/blood/issues/3785). We avoid it where people can cause it. Your own code may not.
 - **A stranger can stop someone from signing up.** The limit on letters to one mailbox is shared by everyone who asks. They would have to keep asking, and GitHub sign-up still works.
@@ -164,7 +168,7 @@ For server code that has the session token, `oath.Auth.signed_in(token)` answers
 - **A user has at most 100 sessions.** A new one ends the one unused for longest.
 - **SQLite can forget the last moment.** After a power cut, a session ended just before may be back.
 - **GitHub sign-in was tried with one real account.** Adding GitHub to an account that has a password, and removing it, ran only against a stand-in.
-- One origin per server and no e-mail change yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
+- No e-mail change yet. [What is planned](https://github.com/baronunread/blood-oath/issues).
 - [client/CONTRACT.md](client/CONTRACT.md) has every route, cookie and error.
 
 ## Tests

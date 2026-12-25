@@ -32,12 +32,12 @@ pub fn field(url: str, name: str) -> str {
 
 /// The way to GitHub and back as one step, for [[attempt]].
 fn there_and_back(d: oath.Departure, who: str, token: str) -> oath.Arrival needs { oath.Auth } fails { oath.Error, sql.Error } {
-    oath.Auth.github_return(d.handle.expose().to_owned(), field(d.url, "state"), "${field(d.url, "challenge")}~$who", CALLBACK, token, .None)?
+    oath.Auth.github_return(d.handle.expose().to_owned(), field(d.url, "state"), "${field(d.url, "challenge")}~$who", token, .None)?
 }
 
 fn enter_with_github(who: str) -> str needs { oath.Auth } fails { oath.Error, sql.Error } {
     let back = there_and_back(oath.Auth.github_sign_in(.None, CALLBACK)?, who, "")?
-    match back.made { .Some(m) => key(m), .None => "" }
+    match back.made { .Some(m) => key(opened(m)?), .None => "" }
 }
 
 fn link_github(token: str, who: str) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
@@ -114,10 +114,10 @@ pub fn github() -> ()
     oath.Auth.sign_out(bob)?
     assert attempt(.Return { handle: again.handle.expose().to_owned(), state: field(again.url, "state"), code: "${field(again.url, "challenge")}~11~", token: bob.clone() }) == "Unauthorized"
     assert attempt(.LinkGithub { token: "", who: "11~" }) == "Unauthorized"
-    let gone = key(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)
+    let gone = key(opened(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)?)
     assert attempt(.LinkGithub { token: gone, who: "11~meanwhile" }) == "Unauthorized"
     assert rows("oath_accounts")? == 3
-    let old = oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?
+    let old = opened(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)?
     forward(16)
     assert attempt(.LinkGithub { token: key(old), who: "11~" }) == "FreshSignInRequired"
 
@@ -127,7 +127,7 @@ pub fn github() -> ()
     }
 
     // Someone who only has GitHub can get a password through a reset link.
-    oath.Auth.forgot_password("octo@example.com", "")?
+    oath.Auth.forgot_password("octo@example.com", "", HOME)?
     assert attempt(.Reset { token: mailed_token(), password: "a new password" }) == "ok"
     assert attempt(.SignIn { email: "octo@example.com", password: "a new password" }) == "ok"
 }

@@ -1,0 +1,235 @@
+/// Routes of other packages: a pretend one that keeps notes, and another on top of it.
+namespace checks
+
+const NOTES_LIST: u32 = 0x4F4E_0001
+const NOTES_ADD: u32 = 0x4F4E_0002
+const TAGS: u32 = 0x4F4F_FFFF
+const TAGS_ASK: u32 = 0x4F4F_FFFE
+
+const NOTES_TABLE: str = "CREATE TABLE check_notes(user_id TEXT NOT NULL, text TEXT NOT NULL, agent TEXT NOT NULL)"
+
+@derive(std.Json)
+struct NewNote { text: str }
+
+@derive(std.Json, sql.Row)
+struct KeptNote { text: str, agent: str }
+
+@derive(std.Json)
+struct Echo { said: str }
+
+layer Notes: oath.http.Routes needs { oath.http.Routes, oath.Auth, sql.Db } {
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.get("/notes", NOTES_LIST))
+        all.push(oath.http.Route.post("/notes/add", NOTES_ADD))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        match id {
+            NOTES_LIST => {
+                let me = oath.Auth.signed_in(oath.http.session_token(req))?
+                http.Response.json(200, sql"SELECT text, agent FROM check_notes WHERE user_id = ${me.user.id} ORDER BY text".query_as<KeptNote>()?)
+            }
+            NOTES_ADD => {
+                let new = oath.http.body<NewNote>(req)?
+                if new.text == "no" { fail oath.http.Refusal { status: 409, tag: "NoteRefused", message: "Not that one" } }
+                if new.text == "later" { fail oath.http.Refusal { status: 429, tag: "NotYet", message: "Wait", retry_after: .Some(7) } }
+                if new.text == "break" { let _ = sql"SELECT * FROM check_nothing".exec()? }
+                let me = oath.Auth.signed_in(oath.http.session_token(req))?
+                let agent = oath.http.user_agent(req) ?? ""
+                let _ = sql"INSERT INTO check_notes(user_id, text, agent) VALUES(${me.user.id}, ${new.text}, $agent)".exec()?
+                http.Response.no_content()
+            }
+            _ => oath.http.Routes.answer(id, req)?
+        }
+    }
+}
+
+/// A second package, which knows nothing about the first.
+layer Tags: oath.http.Routes needs { oath.http.Routes } {
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.get("/tags", TAGS))
+        all.push(oath.http.Route.post_for_tools("/tags/ask", TAGS_ASK))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        if id == TAGS_ASK { return http.Response.json(200, Echo { said: "asked" }) }
+        if id != TAGS { return oath.http.Routes.answer(id, req)? }
+        http.Response.json(200, Echo { said: oath.http.query(req, "say") ?? "nothing" })
+    }
+}
+
+/// One more route, wherever it is told to put it.
+layer Extra(path: str, id: u32): oath.http.Routes needs { oath.http.Routes } {
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.get(path, id))
+        all
+    }
+
+    fn answer(asked: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        oath.http.Routes.answer(asked, req)?
+    }
+}
+
+/// What the server says about all the routes together, at its start.
+fn routes_fit() -> str needs { http.Exchange } {
+    try { let _ = http.compile_exchange()?; "ok" } catch {
+        http.RouteConflict.DuplicateRouteId { .. } => "same id"
+        http.RouteConflict.Duplicate { .. } => "same path"
+        http.RouteConflict.InvalidPattern { .. } => "invalid"
+        _ => "other"
+    }
+}
+
+fn with_extra(path: str, id: u32) -> str needs { oath.Auth, sql.Db } {
+    provide { Pages, std.Log.Null, oath.http.Routes.None, Notes, Tags, Extra(path, id) } {
+        provide { oath.http.Mount.At("/api/auth") } { routes_fit() }
+    }
+}
+
+test "HTTP: the routes of other packages" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        sql.exec_script(NOTES_TABLE)?
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Notes, Tags } { provide { oath.http.Mount.At("/api/auth") } {
+                forward(1_000)
+                let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
+
+                // A POST and a GET, and the other package's GET. The app's own routes and ours stay.
+                let added = http.call_exchange(post("/notes/add", "{\"text\":\"mine\",\"extra\":1}", cookie).header("User-Agent", "Firefox"))
+                assert added.status == 204 && added.header("Cache-Control") == .Some("no-store") && added.header("X-Frame-Options") == .Some("DENY")
+                let listed = http.call_exchange(get("/api/auth/notes", cookie))
+                assert listed.status == 200 && listed.header("Cache-Control") == .Some("no-store")
+                assert text(listed) == "[{\"text\":\"mine\",\"agent\":\"Firefox\"}]"
+                assert text(http.call_exchange(get("/api/auth/tags?say=hello%20there"))) == "{\"said\":\"hello there\"}"
+                assert http.call_exchange(get("/api/auth/session", cookie)).status == 200
+                assert text(http.call_exchange(get("/hello"))) == "hello"
+
+                // Another site can't use the POST, and the package never hears of it.
+                let body = "{\"text\":\"theirs\"}"
+                for origin in ["", "https://evil.example", "http://app.example"] {
+                    assert said(http.call_exchange(post("/notes/add", body, cookie, origin))) == "403 OriginNotAllowed"
+                }
+                assert said(http.call_exchange(post("/notes/add", body, cookie, HOME, "text/plain"))) == "403 OriginNotAllowed"
+                assert said(http.call_exchange(post("/notes/add", body, cookie).header("Sec-Fetch-Site", "cross-site"))) == "403 OriginNotAllowed"
+                assert http.call_exchange(get("/api/auth/notes/add", cookie)).status == 405
+                assert rows("check_notes")? == 1
+
+                // A program sends no Origin, and may send a form. That works only where the package says
+                // so, and never with a cookie of ours, whoever sent it.
+                assert text(http.call_exchange(post("/tags/ask", "a=b", "", "", "application/x-www-form-urlencoded"))) == "{\"said\":\"asked\"}"
+                assert http.call_exchange(post("/tags/ask", "{}", "theme=dark", "")).status == 200
+                assert said(http.call_exchange(post("/notes/add", body, "", ""))) == "403 OriginNotAllowed"
+                assert said(http.call_exchange(post("/sign-out", "{}", "", ""))) == "403 OriginNotAllowed"
+                for name in ["session", "browser", "step", "oauth"] {
+                    assert said(http.call_exchange(post("/tags/ask", "{}", "theme=dark; __Host-blood_oath_$name=x", ""))) == "403 OriginNotAllowed"
+                }
+                assert said(http.call_exchange(post("/tags/ask", "{}", "blood_oath_session=x", "https://evil.example"))) == "403 OriginNotAllowed"
+                assert http.call_exchange(post("/tags/ask", "{}", cookie)).status == 200
+
+                // Refusals of its own, ours, and a broken database.
+                let refused = http.call_exchange(post("/notes/add", "{\"text\":\"no\"}", cookie))
+                assert said(refused) == "409 NoteRefused" && text(refused) == "{\"_tag\":\"NoteRefused\",\"message\":\"Not that one\"}"
+                assert refused.header("Cache-Control") == .Some("no-store") && refused.header("Retry-After") is .None
+                let waiting = http.call_exchange(post("/notes/add", "{\"text\":\"later\"}", cookie))
+                assert said(waiting) == "429 NotYet" && waiting.header("Retry-After") == .Some("7") && text(waiting).contains("\"retryAfterSeconds\":7")
+                assert said(http.call_exchange(post("/notes/add", "{\"text\":1}", cookie))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/notes/add", body))) == "401 Unauthorized"
+                assert said(http.call_exchange(get("/api/auth/notes"))) == "401 Unauthorized"
+                assert said(http.call_exchange(post("/notes/add", "{\"text\":\"break\"}", cookie))) == "500 ServerError"
+                assert http.call_exchange(post("/notes/add", "{\"x\":\"${std.text.repeat("a", 17_000)}\"}", cookie)).status == 413
+            } }
+
+            // Routes that don't fit stop the server from starting.
+            assert with_extra("/more", 0x4F4E_0003) == "ok"
+            assert with_extra("/more", NOTES_LIST) == "same id"
+            assert with_extra("/session", 0x4F4E_0003) == "same path"
+            for outside in [1u32, 0x4F41_0002, 0x4F41_FFFF, 0x4F50_0000] { assert with_extra("/more", outside) == "invalid" }
+        }
+    }
+}
+
+const PORT: u16 = 41_857
+
+shareable service Switch {
+    fn off()
+}
+
+/// Stops the server when told to.
+layer UntilOff: http.Ticker, Switch {
+    let done: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn off() { std.sync.Shared.with_mutex(done, { mut d => d = true }) }
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if std.sync.Shared.with_mutex(done, { d => d }) { .Stop } else { .Continue }
+    }
+}
+
+/// The status of one request to the served app, or 0 when nobody answers.
+fn status_of(move r: http.ClientRequest) -> u16 needs { http.Client } {
+    try { http.Client.execute(r)?.status } catch { _ => 0 }
+}
+
+/// A GET from the client at `address`, as the proxy would name it.
+fn ask_from(path: str, address: str, cookie: str) -> u16 needs { http.Client } {
+    try {
+        let r = http.ClientRequest.get("http://127.0.0.1:$PORT$path").with_header("X-Client", address)?.with_header("Cookie", cookie)?
+        status_of(r)
+    } catch { _ => 0 }
+}
+
+fn serving() -> str
+    needs { oath.Auth, oath.http.Routes, http.Exchange, http.Ticker, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    try {
+        provide { http.WorkerHandler.None, http.SseHub.None, http.PipeLane.None } {
+            oath.http.serve_with(PORT, oath.http.Options { client_header: .Some("X-Client"), http: http.ServeOptions { tick_ms: .Some(20) } })?
+        }
+        "stopped"
+    } catch { _ => "failed" }
+}
+
+/// `call_exchange` skips the threads and the limit, so this one serves for real.
+test "HTTP: routes of a package, on the threads and under the limit for each client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let dir = std.r#test.TempDir.with_prefix("oath-routes")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh_tables()?
+            sql.exec_script(NOTES_TABLE)?
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+                let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Notes, Tags, UntilOff } {
+                    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                        scope {
+                            let server = fork { serving() }
+                            let up: u16 = 0
+                            for _ in 0..200 {
+                                up = ask_from("/hello", "10.0.0.1", "")
+                                if up != 0 { break }
+                                std.tasks.sleep(std.time.millis(20)) ?? ()
+                            }
+                            // The first failing assert must still end the server, so look first.
+                            let listed = ask_from("/api/auth/notes", "10.0.0.1", cookie)
+                            let tags = ask_from("/api/auth/tags", "10.0.0.1", "")
+                            let flood: u16 = 0
+                            for _ in 0..80 {
+                                if ask_from("/api/auth/tags", "10.0.0.2", "") == 429 { flood += 1 }
+                            }
+                            let other = ask_from("/api/auth/tags", "10.0.0.3", "")
+                            Switch.off()
+                            assert server.join_ok() == "stopped"
+                            assert up == 200 && listed == 200 && tags == 200
+                            assert flood > 0 && flood < 30 && other == 200
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

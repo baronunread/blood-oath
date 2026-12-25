@@ -2,7 +2,6 @@
 namespace checks
 
 const JSON: str = "application/json"
-const HOME: str = "https://app.example"
 
 /// An app with two pages of its own and a header it puts on every answer.
 layer Pages: http.Exchange needs { oath.Auth } {
@@ -51,7 +50,7 @@ fn cookie_of(r: http.TestRes) -> str {
     line[..line.find(";") ?? line.len()].clone()
 }
 
-const POSTS: [(str, str); 13] = [
+const POSTS: [(str, str); 15] = [
     ("/sign-up/email", "{\"email\":\"eve@example.com\",\"password\":\"correct horse\"}"),
     ("/sign-up/confirm", "{\"token\":\"x\",\"password\":\"correct horse\"}"),
     ("/sign-in/email", "{\"email\":\"eve@example.com\",\"password\":\"correct horse\"}"),
@@ -65,13 +64,15 @@ const POSTS: [(str, str); 13] = [
     ("/sign-in/github", "{\"redirectTo\":\"/\"}"),
     ("/accounts/link/github", "{\"redirectTo\":\"/\"}"),
     ("/account/delete", "{}"),
+    ("/second-step", "{\"kind\":\"code\",\"answer\":\"100001\"}"),
+    ("/second-step/again", "{\"kind\":\"code\",\"answer\":\"100001\"}"),
 ]
 
 test "HTTP: sign up, confirm, use the session, sign out" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let up = http.call_exchange(post("/sign-up/email", "{\"email\":\"ada@example.com\",\"password\":\"correct horse\",\"name\":\"Ada\",\"extra\":1}"))
                 assert up.status == 204 && up.body.is_empty()
@@ -152,8 +153,8 @@ test "HTTP: sign up, confirm, use the session, sign out" {
 test "HTTP: only the app's own pages may change anything" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
                 let letters = Outbox.count()
@@ -167,7 +168,8 @@ test "HTTP: only the app's own pages may change anything" {
                     for from in ["cross-site", "same-site", "none"] {
                         assert said(http.call_exchange(post(path, body, cookie).header("Sec-Fetch-Site", from))) == "403 OriginNotAllowed"
                     }
-                    assert http.call_exchange(get("/api/auth$path", cookie)).status == 405
+                    // `/second-step` can also be read.
+                    if path != "/second-step" { assert http.call_exchange(get("/api/auth$path", cookie)).status == 405 }
                 }
                 assert Outbox.count() == letters && rows("oath_sessions")? == 1
                 let fine = post("/sign-out", "{}", cookie, HOME, "Application/JSON; charset=utf-8").header("Sec-Fetch-Site", "same-origin")
@@ -180,8 +182,8 @@ test "HTTP: only the app's own pages may change anything" {
 test "HTTP: bad bodies, limits and a broken database" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let long = std.text.repeat("a", 17_000)
                 for (path, body) in POSTS {
@@ -214,8 +216,8 @@ test "HTTP: localhost gets a cookie without Secure" {
     local.origin = "http://localhost:3000"
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(local) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(local) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 let out = http.call_exchange(post("/sign-out", "{}", "", "http://localhost:3000"))
                 assert set_cookie(out) == "blood_oath_session=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly"
             } }
@@ -234,8 +236,8 @@ fn went_to(r: http.TestRes) -> str { "${r.status} ${r.header("Location") ?? ""}"
 test "HTTP: GitHub, there and back" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let left = http.call_exchange(post("/sign-in/github", "{\"redirectTo\":\"/settings?tab=1\"}"))
                 let trip = cookie_of(left)
@@ -245,9 +247,9 @@ test "HTTP: GitHub, there and back" {
                 let back = way_back(left, "7~octo%40example.com")
 
                 // Another browser gets nowhere, and spends nothing.
-                assert went_to(http.call_exchange(get(back))) == "302 https://app.example/?error=InvalidState"
+                assert went_to(http.call_exchange(get(back))) == "302 /?error=InvalidState"
                 let home = http.call_exchange(get(back, trip))
-                assert went_to(home) == "302 https://app.example/settings?tab=1"
+                assert went_to(home) == "302 /settings?tab=1"
                 assert home.header("Cache-Control") == .Some("no-store") && home.header("Referrer-Policy") == .Some("no-referrer")
                 let cookies = home.headers_all("Set-Cookie")
                 assert cookies.len() == 2
@@ -255,12 +257,12 @@ test "HTTP: GitHub, there and back" {
                 assert cookies[1].starts_with("__Host-blood_oath_session=") && cookies[1].ends_with("; Path=/; Max-Age=2592000; SameSite=Lax; Secure; HttpOnly")
                 let cookie = cookies[1][..cookies[1].find(";") ?? 0].clone()
                 assert text(http.call_exchange(get("/me", cookie))) == "octo@example.com"
-                assert went_to(http.call_exchange(get(back, trip))) == "302 https://app.example/?error=InvalidState"
+                assert went_to(http.call_exchange(get(back, trip))) == "302 /?error=InvalidState"
 
                 // Whatever goes wrong, the person lands on a page of the app without a session.
                 for (query, error) in [("", "InvalidRequest"), ("?error=access_denied&state=x", "InvalidRequest"), ("?code=x", "InvalidRequest"), ("?code=x&state=%ff", "InvalidState")] {
                     let lost = http.call_exchange(get("/api/auth/callback/github$query", trip))
-                    assert went_to(lost) == "302 https://app.example/?error=$error" && lost.headers_all("Set-Cookie").len() == 1
+                    assert went_to(lost) == "302 /?error=$error" && lost.headers_all("Set-Cookie").len() == 1
                 }
                 assert said(http.call_exchange(post("/sign-in/github", "{\"redirectTo\":\"https://evil.example\"}"))) == "400 InvalidRequest"
 
@@ -268,15 +270,15 @@ test "HTTP: GitHub, there and back" {
                 assert said(http.call_exchange(post("/accounts/link/github", "{}"))) == "401 Unauthorized"
                 let ada = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
                 let stealing = http.call_exchange(post("/accounts/link/github", "{}", ada))
-                assert went_to(http.call_exchange(get(way_back(stealing, "8~thief%40example.com"), "${cookie_of(stealing)}; $ada"))) == "302 https://app.example/?error=GithubEmailMismatch"
+                assert went_to(http.call_exchange(get(way_back(stealing, "8~thief%40example.com"), "${cookie_of(stealing)}; $ada"))) == "302 /?error=GithubEmailMismatch"
                 let adding = http.call_exchange(post("/accounts/link/github", "{}", ada))
                 let added = http.call_exchange(get(way_back(adding, "9~ada%40example.com"), "${cookie_of(adding)}; $ada"))
-                assert went_to(added) == "302 https://app.example/" && added.headers_all("Set-Cookie").len() == 1
+                assert went_to(added) == "302 /" && added.headers_all("Set-Cookie").len() == 1
                 assert text(http.call_exchange(get("/api/auth/accounts", ada))).contains("\"provider\":\"github\"")
             } }
         }
-        provide { Memory, oath.Github.None, oath.Hooks.None, oath.Auth.With(config()) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 assert said(http.call_exchange(post("/sign-in/github", "{}"))) == "503 GithubNotConfigured"
             } }
         }

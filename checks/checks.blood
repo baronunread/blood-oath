@@ -1,6 +1,9 @@
 /// What the checks share: a cheap configuration and a mailer that keeps what it was given.
 namespace checks
 
+/// Where the app of the checks is.
+pub const HOME: str = "https://app.example"
+
 pub fn config() -> oath.Config {
     oath.Config { origin: "https://app.example", hash: oath.phc.Params { memory_kib: 64, iterations: 1, parallelism: 1 }, hashes_at_once: 4 }
 }
@@ -43,6 +46,14 @@ pub fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
 }
 
+/// The session of a sign-in that asked for no second step.
+pub fn opened(move made: oath.SignIn) -> oath.NewSession fails { oath.Error } {
+    match move made {
+        .Session(session) => session
+        .SecondStep(_) => fail oath.Error.Internal
+    }
+}
+
 /// One operation, so every refusal can be compared in one place.
 pub enum Try {
     SignUp { email: str, password: str },
@@ -64,15 +75,19 @@ pub enum Try {
     LinkGithub { token: str, who: str },
     Leave { redirect_to: str },
     Return { handle: str, state: str, code: str, token: str },
+    /// The answer to an open second step, a code from an app.
+    Finish { handle: str, code: str },
+    /// The second step once more, for a session.
+    StepAgain { token: str, code: str },
 }
 
 priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
     match t {
-        .SignUp { email, password } => oath.Auth.sign_up(email, password, .None)?,
+        .SignUp { email, password } => oath.Auth.sign_up(email, password, .None, HOME)?,
         .Confirm { token, password } => { let _ = oath.Auth.confirm(token, password, .None)? },
         .SignIn { email, password } => { let _ = oath.Auth.sign_in(email, password, "", .None)? },
         .SignInFrom { browser, email, password } => { let _ = oath.Auth.sign_in(email, password, browser, .None)? },
-        .Forgot { email } => oath.Auth.forgot_password(email, "")?,
+        .Forgot { email } => oath.Auth.forgot_password(email, "", HOME)?,
         .Reset { token, password } => { let _ = oath.Auth.reset_password(token, password)? },
         .Change { token, old, new } => { let _ = oath.Auth.change_password(token, old, new)? },
         .Sessions { token } => { let _ = oath.Auth.sessions(token)? },
@@ -84,7 +99,9 @@ priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
         .WithGithub { who } => { let _ = enter_with_github(who)? },
         .LinkGithub { token, who } => { link_github(token, who)? },
         .Leave { redirect_to } => { let _ = oath.Auth.github_sign_in(.Some(redirect_to.clone()), CALLBACK)? },
-        .Return { handle, state, code, token } => { let _ = oath.Auth.github_return(handle, state, code, CALLBACK, token, .None)? },
+        .Return { handle, state, code, token } => { let _ = oath.Auth.github_return(handle, state, code, token, .None)? },
+        .Finish { handle, code } => { let _ = oath.Auth.finish_sign_in(handle, oath.Answer { kind: .Code, text: code.clone() }, "", .None)? },
+        .StepAgain { token, code } => { let _ = oath.Auth.pass_second_step(token, oath.Answer { kind: .Code, text: code.clone() })? },
     }
 }
 
@@ -97,6 +114,8 @@ pub fn attempt(t: Try) -> str needs { oath.Auth } {
         oath.Error.InvalidCredentials => "InvalidCredentials"
         oath.Error.Unauthorized => "Unauthorized"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.SecondStepRequired => "SecondStepRequired"
+        oath.Error.InvalidAnswer => "InvalidAnswer"
         oath.Error.NotAllowed => "NotAllowed"
         oath.Error.SessionNotFound => "SessionNotFound"
         oath.Error.AccountNotFound => "AccountNotFound"

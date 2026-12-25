@@ -14,7 +14,7 @@ Blood Oath writes the letters, and your app sends them. It gives each one to you
 It uses the `letters` table from [Protect a page](/guides/protect/#your-own-tables). Provide it in `main` in place of the one that prints:
 
 ```blood
-provide { Queue, oath.Github.None, oath.Hooks.None, oath.Auth.With(config), Pages } {
+provide { Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.http.Routes.None, Pages } {
 ```
 
 Something else then reads the table, sends each letter and deletes its row: a small program next to your app, or a thread in it. If you don't want to write that, use `oath.mail`, which [keeps the queue in memory and sends for you](/guides/email/).

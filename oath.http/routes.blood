@@ -1,0 +1,77 @@
+/// Routes of other packages. They are served under the same path as ours, on the same threads, with
+/// the same cross-site check for POST, the same limit for each client, the same errors and `no-store`.
+namespace oath.http
+
+/// Packages have the ids from `0x4F42_0000` to `0x4F4F_FFFF`, a block of 65536 each: `0x4F42_0000`
+/// organizations, `0x4F43_0000` API keys, `0x4F44_0000` device login, `0x4F45_0000` two-factor,
+/// `0x4F46_0000` passkeys.
+priv const FIRST_PACKAGE_ID: u32 = 0x4F42_0000
+priv const LAST_ID: u32 = 0x4F4F_FFFF
+
+/// One route of a package. There is only GET and POST, so whatever changes something gets the
+/// cross-site check. A GET must change nothing.
+pub struct Route {
+    priv method: http.Method
+    priv path: str
+    priv id: u32
+    priv for_tools: bool
+}
+
+/// `path` is under ours, such as `/org/list`.
+pub fn Route.get(path: str, id: u32) -> Route { Route { method: .Get, path: path.clone(), id, for_tools: false } }
+/// The body is JSON of at most 16 KiB. Read it with [[body]].
+pub fn Route.post(path: str, id: u32) -> Route { Route { method: .Post, path: path.clone(), id, for_tools: false } }
+/// A POST that a program may send too, such as a command-line tool asking for a code. It has no
+/// `Origin` and any `Content-Type`. A request with one of our cookies gets the cross-site check all
+/// the same, so nobody can use this route as somebody else.
+pub fn Route.post_for_tools(path: str, id: u32) -> Route { Route { method: .Post, path: path.clone(), id, for_tools: true } }
+
+/// Why a request was refused, as the client reads it. A package fails with one for what
+/// `oath.Error` has no name for. `tag` arrives as `_tag`. No user data and no secrets in either text.
+pub struct Refusal {
+    pub status: u16
+    pub tag: str
+    pub message: str
+    /// Seconds, for `Retry-After`.
+    pub retry_after: Option<u64> = .None
+}
+
+/// The routes of other packages. Each has a layer that wraps this service: it adds its routes to
+/// those under it, answers its own ids and passes the others on. So packages stack, in any order:
+/// `provide { oath.http.Routes.None, orgs.Routes, keys.Routes }`. An app with none provides
+/// `oath.http.Routes.None`.
+pub service Routes {
+    fn list() -> Vec<Route>
+    /// Answers one of the routes in [[list]], on the threads that answer ours, so it can use the
+    /// database. A POST has passed the cross-site check by now, or carries none of our cookies: see
+    /// [[Route.post_for_tools]].
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, Refusal }
+}
+
+pub layer Routes.None: Routes {
+    fn list() -> Vec<Route> { [] }
+    fn answer(_id: u32, _req: http.Request) -> http.Response fails { oath.Error, sql.Error, Refusal } { fail oath.Error.Internal }
+}
+
+/// Whether a POST may skip the cross-site check: a program sent it, to a route that is for them.
+priv fn from_a_tool(id: u32, req: http.Request) -> bool needs { Routes } {
+    // Also inside `__Host-blood_oath_...`. A browser sends ours along without being asked.
+    if id < FIRST_PACKAGE_ID || (req.header("cookie") ?? "").contains("blood_oath_") { return false }
+    for r in Routes.list() {
+        if r.id == id { return r.for_tools }
+    }
+    false
+}
+
+/// Adds the packages' routes to the router, all of them for the threads: a GET of a package may read
+/// a lot, and the limit for each client is there.
+priv fn add_packages(mut b: http.RouterBuilder) needs { Routes } fails { http.RouteConflict } {
+    for r in Routes.list() {
+        // Outside the block a request would not reach those threads.
+        if r.id < FIRST_PACKAGE_ID || r.id > LAST_ID {
+            fail http.RouteConflict.InvalidPattern { index: r.id.to_u64(), path: r.path.clone(), reason: "a package's route ids are from 0x4F42_0000 to 0x4F4F_FFFF" }
+        }
+        let most: u64 = if r.method == .Get { 0 } else { MAX_BODY }
+        b.add_with_plan(r.method, r.path, r.id, http.BodyPlan.Worker { max_bytes: .Some(most) })?
+    }
+}

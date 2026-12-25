@@ -1,0 +1,59 @@
+namespace checks
+
+test "SQLite: several addresses" {
+    address_config()
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, EchoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } { addresses()? }
+    }
+}
+
+test "SQLite: a database from step 1 is brought up to date" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        forward(1_000)
+        upgrade()?
+    }
+}
+
+/// The token of the cookie a browser got.
+fn session_of(r: http.TestRes) -> str {
+    for line in r.headers_all("Set-Cookie") {
+        if line.starts_with("__Host-blood_oath_session=") { return line[..line.find(";") ?? line.len()].clone() }
+    }
+    ""
+}
+
+test "HTTP: several addresses" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, EchoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
+                forward(1_000)
+                let sign_up = "{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"
+                // The address comes from `Origin`, never from `Host`.
+                for (origin, host) in [(WWW, "app.example"), (HOME, "www.app.example"), (WWW, "evil.example")] {
+                    assert http.call_exchange(post("/sign-up/email", sign_up, "", origin).header("Host", host)).status == 204
+                    assert Outbox.last().contains("\n$origin/confirm#token=")
+                }
+                assert said(http.call_exchange(post("/sign-up/confirm", "{\"token\":\"${mailed_token()}\",\"password\":\"correct horse\"}", "", WWW))) == "200"
+                assert said(http.call_exchange(post("/password/forgot", "{\"email\":\"ada@example.com\"}", "", WWW))) == "204"
+                assert Outbox.last().contains("\n$WWW/reset#token=")
+                for origin in ["https://evil.example", "http://www.app.example", "https://www.app.example.evil.example"] {
+                    assert said(http.call_exchange(post("/sign-up/email", sign_up, "", origin))) == "403 OriginNotAllowed"
+                }
+
+                // GitHub returns to the address the person left from. The return has no `Origin`.
+                let left = http.call_exchange(post("/sign-in/github", "{\"redirectTo\":\"/settings\"}", "", WWW))
+                let url = std.json.Cursor.new(left.body).opt_str("url")? ?? ""
+                assert field(url, "callback") == "$WWW/api/auth/callback/github"
+                let back = http.call_exchange(get("/api/auth/callback/github?code=5&state=${field(url, "state")}", cookie_of(left)))
+                assert went_to(back) == "302 /settings"
+                assert text(http.call_exchange(get("/api/auth/session", session_of(back)))).contains("\"name\":\"$WWW/api/auth/callback/github\"")
+
+                let adding = http.call_exchange(post("/accounts/link/github", "{}", session_of(back), WWW))
+                let more = std.json.Cursor.new(adding.body).opt_str("url")? ?? ""
+                assert field(more, "callback") == "$WWW/api/auth/callback/github"
+            } }
+        }
+    }
+}

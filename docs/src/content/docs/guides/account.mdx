@@ -36,3 +36,5 @@ Send `POST /api/auth/account/delete` with `{}`, as for [any change](/reference/r
 ## When the sign-in is too old
 
 These calls then fail with `FreshSignInRequired`. Ask for the password, call `signIn.email`, and try again. For somebody without a password, `signIn.github` does the same.
+
+Somebody with a [second step](/reference/options/#oathsecondstep) also has to have passed it in the last 15 minutes, or these calls fail with `SecondStepRequired`.

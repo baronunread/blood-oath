@@ -45,7 +45,7 @@ fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.
 /// A new session for someone who has an account.
 fn again(who: Person) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
     checks.no_limits()?
-    checks.key(oath.Auth.sign_in(who.email, checks.PASSWORD, "", .None)?)
+    checks.key(checks.opened(oath.Auth.sign_in(who.email, checks.PASSWORD, "", .None)?)?)
 }
 
 /// The invitation the latest letter is about, or an empty string.
@@ -144,6 +144,8 @@ fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } fails { sql.Error } 
         oath.Error.InvalidRequest => "InvalidRequest"
         oath.Error.Unauthorized => "Unauthorized"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.SecondStepRequired => "SecondStepRequired"
+        oath.Error.InvalidAnswer => "InvalidAnswer"
         oath.Error.NotAllowed => "NotAllowed"
         oath.Error.RateLimited { .. } => "RateLimited"
         oath.Error.Internal => "Internal"

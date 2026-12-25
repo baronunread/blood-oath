@@ -1,0 +1,394 @@
+/// The second step, with a made-up one in place of two-factor: what a user has set up is rows in a
+/// table, and a code is used up by deleting its row.
+namespace checks
+
+/// The made-up second step. Some answers are special: `lasting` is right and never used up, so a check
+/// can see what the core itself allows once, `broken` fails, and `leave` is right but ends the user's
+/// sessions, as another request could on PostgreSQL while this one is on its way.
+pub layer Codes: oath.SecondStep needs { sql.Db } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
+        let found = sql"SELECT DISTINCT kind FROM check_codes WHERE user_id = $user_id ORDER BY kind".query_as<KindRow>()?
+        let out: Vec<oath.StepKind> = []
+        for row in move found { out.push(if row.kind == "recovery" { .Recovery } else { .Code }) }
+        out
+    }
+    fn check(mut tx: sql.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } {
+        if answer.text == "lasting" { return true }
+        if answer.text == "broken" { fail oath.StepError.Failed }
+        if answer.text == "leave" {
+            let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = $user_id")?
+            return true
+        }
+        let kind = if answer.kind == .Recovery { "recovery" } else { "code" }
+        let used = tx.exec(sql"DELETE FROM check_codes WHERE user_id = $user_id AND kind = $kind AND code = ${answer.text}")?
+        used == 1
+    }
+}
+
+@derive(sql.Row)
+struct KindRow { kind: str }
+
+/// Writes a row each time `signed_in` is told of a session.
+layer Told: oath.Hooks needs { sql.Db } {
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_deleted(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn signed_in(current: oath.Current, how: oath.Provider) -> () {
+        let word = if how == .Github { "github" } else { "password" }
+        let _ = sql"INSERT INTO check_told(session_id, how) VALUES(${current.session.id}, $word)".exec() ?? 0
+    }
+}
+
+pub fn step_tables() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS check_codes; DROP TABLE IF EXISTS check_told; CREATE TABLE check_codes(user_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL); CREATE TABLE check_told(session_id TEXT NOT NULL, how TEXT NOT NULL)")?
+}
+
+fn give(user_id: str, code: str, kind: str = "code") -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($user_id, $kind, $code)".exec()?
+}
+
+fn unused(code: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM check_codes WHERE code = $code".scalar<i64>()? > 0
+}
+
+fn told(how: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM check_told WHERE how = $how".scalar<i64>()?
+}
+
+/// The handle of the step a sign-in left open, or an empty string if it gave a session.
+fn handle_of(made: oath.SignIn) -> str {
+    match made {
+        .Session(_) => ""
+        .SecondStep(open) => open.handle.expose().to_owned()
+    }
+}
+
+fn left_open(email: str, browser: str = "") -> str needs { oath.Auth } fails { oath.Error, sql.Error } {
+    handle_of(oath.Auth.sign_in(email, PASSWORD, browser, .None)?)
+}
+
+fn answered(handle: str, code: str, browser: str = "") -> oath.NewSession needs { oath.Auth } fails { oath.Error, sql.Error } {
+    oath.Auth.finish_sign_in(handle, oath.Answer { kind: .Code, text: code.clone() }, browser, .None)?
+}
+
+fn finish(handle: str, code: str) -> str needs { oath.Auth } {
+    attempt(.Finish { handle: handle.clone(), code: code.clone() })
+}
+
+/// [[finish]] from a browser.
+fn finish_from(browser: str, handle: str, code: str) -> str needs { oath.Auth } {
+    try { let _ = answered(handle, code, browser)?; "ok" } catch {
+        oath.Error.InvalidState => "InvalidState"
+        oath.Error.InvalidAnswer => "InvalidAnswer"
+        oath.Error.RateLimited { .. } => "RateLimited"
+        _ => "other"
+    }
+}
+
+fn risky(token: str) -> str needs { oath.Auth } {
+    try { let _ = oath.Auth.signed_in_with_second_step(token)?; "ok" } catch {
+        oath.Error.SecondStepRequired => "SecondStepRequired"
+        oath.Error.Unauthorized => "Unauthorized"
+        _ => "other"
+    }
+}
+
+fn passed(token: str) -> Option<i64> needs { oath.Auth } fails { oath.Error, sql.Error } {
+    oath.Auth.signed_in(token)?.session.second_step_at
+}
+
+fn browser_of(s: oath.NewSession) -> str {
+    match s.browser { .Some(b) => b.expose().to_owned(), .None => "" }
+}
+
+pub fn second_step() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    // Without a second step nothing changes.
+    let ada = account("ada@example.com")?
+    let user = ada.current.user.id.clone()
+    assert ada.current.session.second_step_at is .None
+    assert risky(key(ada)) == "ok"
+    assert handle_of(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?) == ""
+    assert told("password")? == 2
+
+    // From the moment she has one, what is risky asks for it, however new the sign-in.
+    for code in ["100001", "100002", "100003", "100004", "100005"] { give(user, code.clone())? }
+    assert oath.Auth.signed_in(key(ada))?.user.id == user
+    assert oath.Auth.signed_in_recently(key(ada))?.user.id == user
+    assert risky(key(ada)) == "SecondStepRequired"
+    assert attempt(.DeleteAccount { token: key(ada) }) == "SecondStepRequired"
+    assert attempt(.Change { token: key(ada), old: PASSWORD, new: "a new password" }) == "SecondStepRequired"
+    assert attempt(.Unlink { token: key(ada), provider: .Password }) == "SecondStepRequired"
+    assert attempt(.LinkGithub { token: key(ada), who: "7~ada@example.com" }) == "SecondStepRequired"
+    assert rows("oath_users")? == 1 && rows("oath_challenges")? == 0
+
+    // Asked again, for the session that is open.
+    assert attempt(.StepAgain { token: key(ada), code: "999999" }) == "InvalidAnswer"
+    assert passed(key(ada))? is .None
+    assert attempt(.StepAgain { token: key(ada), code: "100001" }) == "ok"
+    assert !unused("100001")?
+    let when = passed(key(ada))?
+    assert when.is_some()
+    assert risky(key(ada)) == "ok"
+    let listed = oath.Auth.sessions(key(ada))?
+    let shown: u64 = 0
+    for s in listed { if s.second_step_at == when { shown += 1 } }
+    assert shown == 1 && listed.len() == 2
+    assert attempt(.StepAgain { token: key(ada), code: "100001" }) == "InvalidAnswer"
+    assert attempt(.StepAgain { token: "nobody", code: "100002" }) == "Unauthorized"
+    // A session that ends on the way is not passed, and nothing of the answer is kept.
+    let open_now = rows("oath_sessions")?
+    assert attempt(.StepAgain { token: key(ada), code: "leave" }) == "Unauthorized"
+    assert rows("oath_sessions")? == open_now
+    // It is recent for 15 minutes.
+    forward(15)
+    assert risky(key(ada)) == "ok"
+    std.sys.Clock.TestControl.advance(std.time.millis(1))
+    assert risky(key(ada)) == "SecondStepRequired"
+
+    // The password is only the first step: no session, nothing for the browser, nothing told.
+    no_limits()?
+    let sessions = rows("oath_sessions")?
+    let browsers = rows("oath_browsers")?
+    let made = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    assert made is .SecondStep(open) && open.kinds == [.Code]
+    let handle = handle_of(made)
+    assert handle.len() == oath.token.CHARS
+    assert rows("oath_sessions")? == sessions && rows("oath_browsers")? == browsers && told("password")? == 2
+    // The handle is not a session.
+    assert oath.Auth.current(handle)? is .None
+    let step = oath.Auth.open_step(handle)?
+    assert step.user_id == user && step.kinds == [.Code] && step.redirect_to is .None
+    // A wrong password says what it always says.
+    assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
+
+    // Five wrong answers and the step is over, also for the right one.
+    for _ in 0..5 { assert finish(handle, "999999") == "InvalidAnswer" }
+    assert finish(handle, "100002") == "InvalidState"
+    assert unused("100002")?
+    assert attempt(.Finish { handle: "made up", code: "100002" }) == "InvalidState"
+
+    // Five minutes.
+    no_limits()?
+    let slow = left_open("ada@example.com")?
+    forward(5)
+    assert finish(slow, "100002") == "InvalidState"
+    let quick = left_open("ada@example.com")?
+    forward(4)
+    std.sys.Clock.TestControl.advance(std.time.millis(59_999))
+    assert oath.Auth.open_step(quick)?.user_id == user
+
+    // Used once: the handle, and the code.
+    no_limits()?
+    let first = left_open("ada@example.com")?
+    let second = left_open("ada@example.com")?
+    let session = answered(first, "100002")?
+    assert opens(key(session))?
+    assert session.current.session.second_step_at == .Some(session.current.session.signed_in_at)
+    assert risky(key(session)) == "ok"
+    assert told("password")? == 3
+    assert finish(first, "100003") == "InvalidState"
+    assert finish(second, "100002") == "InvalidAnswer"
+    let laptop = browser_of(session)
+    assert laptop.len() == oath.token.CHARS
+    assert unused("100003")?
+
+    // Each kind of answer is its own.
+    give(user, "kept-safe", "recovery")?
+    assert oath.Auth.open_step(second)?.kinds == [.Code, .Recovery]
+    assert finish(second, "kept-safe") == "InvalidAnswer"
+    let _ = oath.Auth.finish_sign_in(second, oath.Answer { kind: .Recovery, text: "kept-safe" }, "", .None)?
+    assert !unused("kept-safe")?
+
+    // A second step that fails is no answer at all.
+    no_limits()?
+    let again = left_open("ada@example.com")?
+    for _ in 0..5 { assert finish(again, "broken") == "Internal" }
+    no_limits()?
+    assert finish(again, "100003") == "ok"
+
+    // The code is used exactly when the session is made: if that can't be written, it is not.
+    no_limits()?
+    let _ = sql"DELETE FROM oath_sessions WHERE id <> ${ada.current.session.id}".exec()?
+    sql.exec_script("CREATE UNIQUE INDEX check_one_session ON oath_sessions(user_id)")?
+    let held = left_open("ada@example.com")?
+    let before = told("password")?
+    assert finish(held, "100004").starts_with("database")
+    assert unused("100004")? && rows("oath_sessions")? == 1 && told("password")? == before
+    sql.exec_script("DROP INDEX check_one_session")?
+    assert finish(held, "100004") == "ok"
+
+    // A password change between the two steps ends the first one.
+    no_limits()?
+    assert attempt(.StepAgain { token: key(ada), code: "lasting" }) == "ok"
+    // Signing in anew, because this takes a fresh sign-in too.
+    let owner = answered(left_open("ada@example.com")?, "lasting")?
+    let waiting = left_open("ada@example.com")?
+    let changed = oath.Auth.change_password(key(owner), PASSWORD, "a new password")?
+    assert finish(waiting, "100005") == "InvalidState"
+    // The session keeps what it had passed.
+    assert risky(key(changed)) == "ok"
+    let back = oath.Auth.change_password(key(changed), "a new password", PASSWORD)?
+
+    // So does a reset, which also leaves the second step on.
+    let waiting_again = left_open("ada@example.com")?
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    let reset_browser = oath.Auth.reset_password(mailed_token(), PASSWORD)?.expose().to_owned()
+    assert finish(waiting_again, "100005") == "InvalidState"
+    assert !opens(key(back))?
+    assert left_open("ada@example.com")? != ""
+
+    // The step is bound to the password it began with, also when nothing deletes it: a change can
+    // land after the password was checked and before the step is written down.
+    no_limits()?
+    let stale = left_open("ada@example.com")?
+    let _ = sql"UPDATE oath_users SET credential_version = credential_version + 1 WHERE id = $user".exec()?
+    assert finish(stale, "100005") == "InvalidState"
+    assert unused("100005")?
+
+    // Guesses at the second step are counted for the user. Only someone with the password has a
+    // handle, so a stranger has nothing to add with.
+    no_limits()?
+    for _ in 0..12 { assert finish(std.text.repeat("A", oath.token.CHARS), "999999") == "InvalidState" }
+    assert rows("oath_limits")? == 0
+    // A browser that has passed a second step keeps a count of its own. The password reset above
+    // forgot the laptop, so it passes one again.
+    let laptop_again = browser_of(answered(left_open("ada@example.com")?, "lasting")?)
+    let phone_reset = reset_browser.clone()
+    // That one counted for everybody, and the shared count is not forgotten.
+    no_limits()?
+    let mine = left_open("ada@example.com", laptop_again)?
+    let other = left_open("ada@example.com")?
+    let third = left_open("ada@example.com")?
+    for _ in 0..5 { assert finish(other, "999999") == "InvalidAnswer" }
+    assert finish(third, "999999") == "InvalidAnswer"
+    assert finish(third, "lasting") == "RateLimited"
+    assert finish_from(laptop_again, mine, "lasting") == "ok"
+
+    // A browser from a reset link has none. Otherwise whoever reads the mail could get a new count
+    // with each reset.
+    no_limits()?
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    let fresh_reset = oath.Auth.reset_password(mailed_token(), PASSWORD)?.expose().to_owned()
+    let spent = left_open("ada@example.com")?
+    let last = left_open("ada@example.com", fresh_reset)?
+    let spare = left_open("ada@example.com", fresh_reset)?
+    for _ in 0..5 { assert finish(spent, "999999") == "InvalidAnswer" }
+    assert finish_from(fresh_reset, last, "999999") == "InvalidAnswer"
+    assert finish_from(fresh_reset, spare, "lasting") == "RateLimited"
+    // And the older one, forgotten by that reset, is a stranger.
+    assert finish_from(phone_reset, spare, "lasting") == "RateLimited"
+    forward(1)
+    assert finish_from(fresh_reset, spare, "lasting") == "ok"
+
+    // Asking again counts apart, so a stolen cookie can't keep the owner from signing in.
+    no_limits()?
+    let stolen = answered(left_open("ada@example.com")?, "lasting")?
+    for _ in 0..6 { assert attempt(.StepAgain { token: key(stolen), code: "999999" }) == "InvalidAnswer" }
+    assert attempt(.StepAgain { token: key(stolen), code: "lasting" }) == "RateLimited"
+    let in_again = answered(left_open("ada@example.com")?, "lasting")?
+    forward(1)
+    // A right answer forgets the count.
+    assert attempt(.StepAgain { token: key(in_again), code: "lasting" }) == "ok"
+    assert attempt(.StepAgain { token: key(in_again), code: "999999" }) == "InvalidAnswer"
+
+    // GitHub is a first step too.
+    no_limits()?
+    link_github(key(in_again), "7~ada@example.com")?
+    let gone = oath.Auth.github_sign_in(.Some("/x"), CALLBACK)?
+    let sessions_before = rows("oath_sessions")?
+    let came = oath.Auth.github_return(gone.handle.expose().to_owned(), field(gone.url, "state"), "${field(gone.url, "challenge")}~7~ada@example.com", "", .None)?
+    assert came.redirect_to == "/x" && came.made is .Some(how) && how is .SecondStep(_)
+    assert rows("oath_sessions")? == sessions_before && told("github")? == 0
+    let from_github = match came.made { .Some(m) => handle_of(m), .None => "" }
+    assert oath.Auth.open_step(from_github)?.redirect_to == .Some("/x")
+    let by_github = answered(from_github, "lasting")?
+    assert opens(key(by_github))? && told("github")? == 1
+
+    // What is risky works once the step is recent.
+    assert attempt(.Unlink { token: key(by_github), provider: .Github }) == "ok"
+    assert attempt(.DeleteAccount { token: key(by_github) }) == "ok"
+    assert rows("oath_users")? == 0
+}
+
+/// One answer from a thread with services of its own. 1 when it got through, 1000 when it went wrong.
+fn answer_once(t: Try) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let said = try { provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { attempt(t) } } catch { _ => "setup" }
+    if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
+}
+
+/// How many of the answers got through, all given at once, and how many went wrong.
+fn at_once(tries: Vec<Try>) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for i in 0..tries.len() { tasks.push_linear(fork { answer_once(tries[i]) }) }
+        for task in move tasks { total += task.join_ok() }
+    }
+    Crowd { through: total % 1_000, broken: total / 1_000 }
+}
+
+/// The token of the session an answer opened, or an empty string.
+fn step_in(handle: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { key(answered(handle, "lasting")?) } } catch { _ => "" }
+}
+
+pub fn step_races() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    let ada = account("ada@example.com")?
+    let user = ada.current.user.id.clone()
+    give(user, "kept")?
+    let owner = key(ada)
+    assert attempt(.StepAgain { token: owner.clone(), code: "lasting" }) == "ok"
+    for round in 0..5 {
+        // One step, twelve right answers: one session. The answer itself is never used up here.
+        no_limits()?
+        let handle = left_open("ada@example.com")?
+        let sessions = rows("oath_sessions")?
+        let tries: Vec<Try> = []
+        for _ in 0..THREADS { tries.push(.Finish { handle: handle.clone(), code: "lasting" }) }
+        assert at_once(tries) == Crowd { through: 1, broken: 0 }
+        assert rows("oath_sessions")? == sessions + 1
+
+        // Twelve steps, one code: one session.
+        let code = "once$round"
+        give(user, code.clone())?
+        let others: Vec<Try> = []
+        for _ in 0..THREADS {
+            no_limits()?
+            others.push(.Finish { handle: left_open("ada@example.com")?, code: code.clone() })
+        }
+        no_limits()?
+        assert at_once(others) == Crowd { through: 1, broken: 0 }
+        assert rows("oath_sessions")? == sessions + 2
+
+        // And the same code for a session that is open.
+        no_limits()?
+        let more = "again$round"
+        give(user, more.clone())?
+        let asked: Vec<Try> = []
+        for _ in 0..THREADS { asked.push(.StepAgain { token: owner.clone(), code: more.clone() }) }
+        assert at_once(asked) == Crowd { through: 1, broken: 0 }
+
+        // The password changes while the second step is answered. A session that came of it is closed
+        // by the change, or there never was one.
+        no_limits()?
+        let racing = left_open("ada@example.com")?
+        let before = owner.clone()
+        let came = ""
+        scope {
+            let answering = fork { step_in(racing) }
+            let changing = fork { change(before, PASSWORD, "in between") }
+            came = answering.join_ok()
+            owner = changing.join_ok()
+        }
+        assert owner != "" && !opens(came)?
+        owner = change(owner, "in between", PASSWORD)
+        assert owner != "" && opens(owner)?
+    }
+}

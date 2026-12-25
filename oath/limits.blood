@@ -81,14 +81,32 @@ priv fn limited_by(what: str, email: str, browser: str, now: i64) -> (str, bool)
     if known { (limit_key("$what by browser", browser), true) } else { (limit_key(what, email), false) }
 }
 
-/// Lets this browser count for itself from now on. Answers the value for its cookie.
-priv fn remember_browser(user_id: str, known: Option<str>, now: i64) -> std.Redacted<str>
+@derive(sql.Row)
+priv struct BrowserRow { second_step_at: Option<i64> }
+
+/// What counts against an answer to an open step, and whether this browser is the user's already.
+///
+/// A browser gets a count of its own only after it has passed a second step. One from a reset link
+/// doesn't: whoever reads the mail could reset the password again and again, for a new count each time.
+priv fn step_limited_by(user_id: str, browser: str, now: i64) -> (str, bool, bool) needs { sql.Db } fails { sql.Error } {
+    let shared = limit_key("step", user_id)
+    if oath.token.parse(browser) is .None { return (shared, false, false) }
+    let found = sql"SELECT second_step_at FROM oath_browsers WHERE token_hash = ${oath.token.hash_hex(browser)} AND user_id = $user_id AND expires_at > $now".query_opt<BrowserRow>()?
+    let .Some(found) = found else { return (shared, false, false) }
+    if found.second_step_at is .None { return (shared, true, false) }
+    (limit_key("step by browser", browser), true, true)
+}
+
+/// Lets this browser count for itself from now on, at the second step too when `stepped` says it
+/// has passed one. Answers the value for its cookie.
+priv fn remember_browser(user_id: str, known: Option<str>, stepped: bool, now: i64) -> std.Redacted<str>
     needs { sql.Db, std.sys.Random } fails { Error, sql.Error }
 {
     let token = match known { .Some(t) => t.clone(), .None => new_token()? }
     let hashed = oath.token.hash_hex(token)
     let until = now + BROWSER_MS
-    let _ = sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at) VALUES($hashed, $user_id, $until) ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at".exec()?
+    let second_step_at: Option<i64> = if stepped { .Some(now) } else { .None }
+    let _ = sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at, second_step_at) VALUES($hashed, $user_id, $until, $second_step_at) ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at, second_step_at = COALESCE(excluded.second_step_at, oath_browsers.second_step_at)".exec()?
     if known is .None {
         let old = sql"SELECT token_hash AS id FROM oath_browsers WHERE user_id = $user_id AND token_hash <> $hashed ORDER BY expires_at DESC, token_hash LIMIT 100 OFFSET ${MOST_PER_USER - 1}".query_as<IdRow>()?
         for o in old { let _ = sql"DELETE FROM oath_browsers WHERE token_hash = ${o.id}".exec()? }

@@ -22,19 +22,26 @@ priv const GITHUB_SIGN_IN: u32 = 0x4F41_000E
 priv const GITHUB_LINK: u32 = 0x4F41_000F
 priv const GITHUB_RETURN: u32 = 0x4F41_0010
 priv const DELETE_ACCOUNT: u32 = 0x4F41_0011
+priv const OPEN_STEP: u32 = 0x4F41_0012
+priv const FINISH_STEP: u32 = 0x4F41_0013
+priv const STEP_AGAIN: u32 = 0x4F41_0014
 
 priv const MAX_BODY: u64 = 16_384
 priv const SESSION_SECONDS: u64 = 2_592_000
 priv const GITHUB_SECONDS: u64 = 600
 priv const BROWSER_SECONDS: u64 = 15_552_000
+priv const STEP_SECONDS: u64 = 300
 priv const SESSION_COOKIE: str = "blood_oath_session"
 priv const GITHUB_COOKIE: str = "blood_oath_oauth"
 priv const BROWSER_COOKIE: str = "blood_oath_browser"
+/// The handle of a sign-in that still waits for its second step.
+priv const STEP_COOKIE: str = "blood_oath_step"
 
-priv fn is_ours(id: u32) -> bool { id >= FIRST_ROUTE_ID && id <= DELETE_ACCOUNT }
+/// Ours and the packages'. All of them are answered here.
+priv fn is_ours(id: u32) -> bool { id >= FIRST_ROUTE_ID && id <= LAST_ID }
 
 /// The app's own `http.Exchange` with the auth routes added under `path`, such as `/api/auth`.
-pub layer Mount.At(path: str): http.Exchange needs { http.Exchange, oath.Auth, std.Log } {
+pub layer Mount.At(path: str): http.Exchange needs { http.Exchange, oath.Auth, Routes, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.push_prefix(path)?
@@ -59,6 +66,10 @@ pub layer Mount.At(path: str): http.Exchange needs { http.Exchange, oath.Auth, s
         b.add_with_plan(.Post, "/accounts/link/github", GITHUB_LINK, post)?
         b.add_with_plan(.Get, "/callback/github", GITHUB_RETURN, http.BodyPlan.Worker { max_bytes: .Some(0) })?
         b.add_with_plan(.Post, "/account/delete", DELETE_ACCOUNT, post)?
+        b.add_with_plan(.Get, "/second-step", OPEN_STEP, get)?
+        b.add_with_plan(.Post, "/second-step", FINISH_STEP, post)?
+        b.add_with_plan(.Post, "/second-step/again", STEP_AGAIN, post)?
+        add_packages(mut b)?
         let _ = b.pop_prefix()
     }
 
@@ -88,6 +99,10 @@ pub fn session(req: http.Request) -> Option<oath.Current> needs { oath.Auth } fa
 /// The token in the session cookie, or an empty string, for calls such as `oath.Auth.signed_in`. In a
 /// handler that changes something, check [[from_our_pages]] first.
 pub fn session_token(req: http.Request) -> str needs { oath.Auth } { cookie(req, SESSION_COOKIE) }
+
+/// The handle of the sign-in that waits for its second step, or an empty string, for
+/// `oath.Auth.open_step`.
+pub fn step_handle(req: http.Request) -> str needs { oath.Auth } { cookie(req, STEP_COOKIE) }
 
 priv fn cookie(req: http.Request, name: str) -> str needs { oath.Auth } {
     let .Some(all) = req.header("cookie") else { return "" }
@@ -130,9 +145,18 @@ priv struct Target { redirect_to: Option<str> }
 priv struct SendTo { url: str }
 @derive(std.Json)
 priv struct Revoked { revoked: u64 }
+@derive(std.Json)
+priv struct StepAnswer { kind: oath.StepKind, answer: str }
+@derive(std.Json)
+priv struct Asked { kinds: Vec<oath.StepKind> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct NotYet { second_step: Asked }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct Pending { kinds: Vec<oath.StepKind>, redirect_to: Option<str> }
 
-/// Whether a request that changes something comes from the app's own pages: JSON, with the right
-/// `Origin`. Another site can make a browser send a request with our cookie, but it can't fake these.
+/// Whether a request that changes something comes from the app's own pages: JSON, with the `Origin`
+/// of one of its addresses. Another site can make a browser send a request with our cookie, but it
+/// can't fake these.
 ///
 /// Our routes check it themselves. Call it in every handler of yours that changes something for the
 /// user in [[session]].
@@ -140,19 +164,17 @@ pub fn from_our_pages(req: http.Request) -> bool needs { oath.Auth } {
     let kind = req.header("content-type") ?? ""
     let end = kind.find(";") ?? kind.len()
     if !kind[..end].trim().eq_ignore_ascii_case("application/json") { return false }
-    if (req.header("origin") ?? "") != oath.Auth.config().origin { return false }
+    if !oath.Auth.config().listed(req.header("origin") ?? "") { return false }
     (req.header("sec-fetch-site") ?? "same-origin") == "same-origin"
 }
 
-priv fn body<T: std.Json>(req: http.Request) -> T fails { oath.Error } {
+/// The JSON body of a POST, or `InvalidRequest`. Unknown fields are ignored.
+pub fn body<T: std.Json>(req: http.Request) -> T fails { oath.Error } {
     try { std.json.decode_bytes<T>(req.body_bytes())? } catch { _ => fail .InvalidRequest }
 }
 
-/// Why a request was refused, as the client reads it.
-priv struct Refusal { status: u16, tag: str, message: str, retry_after: Option<u64> = .None }
-
 /// `path` is where the routes are mounted.
-priv fn answer(id: u32, req: http.Request, path: str) -> http.Response needs { oath.Auth, std.Log } {
+priv fn answer(id: u32, req: http.Request, path: str) -> http.Response needs { oath.Auth, Routes, std.Log } {
     match attempt(id, req, path) {
         .Ok(response) => response.with_header("Cache-Control", "no-store")
         .Err(why) => if id == GITHUB_RETURN { back_with_error(why.tag) } else { refuse(why) }
@@ -160,11 +182,12 @@ priv fn answer(id: u32, req: http.Request, path: str) -> http.Response needs { o
 }
 
 /// The one place where failures become refusals.
-priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, Refusal> needs { oath.Auth, std.Log } {
-    if req.method() == .Post && !from_our_pages(req) {
+priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, Refusal> needs { oath.Auth, Routes, std.Log } {
+    if req.method() == .Post && !from_our_pages(req) && !from_a_tool(id, req) {
         return .Err(Refusal { status: 403, tag: "OriginNotAllowed", message: "The request did not come from the app's own pages" })
     }
     try { .Ok(run(id, req, path)?) } catch {
+        Refusal { status, tag, message, retry_after } => .Err(Refusal { status, tag: tag.clone(), message: message.clone(), retry_after })
         oath.Error.InvalidRequest => .Err(Refusal { status: 400, tag: "InvalidRequest", message: "The request is not what this route expects" })
         oath.Error.WeakPassword => .Err(Refusal { status: 400, tag: "WeakPassword", message: "Use ${oath.Auth.config().shortest_password} to ${oath.phc.MAX_PASSWORD_CHARS} characters" })
         oath.Error.InvalidToken => .Err(Refusal { status: 400, tag: "InvalidToken", message: "The link is wrong, used or expired" })
@@ -172,6 +195,8 @@ priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, 
         oath.Error.InvalidCredentials => .Err(Refusal { status: 401, tag: "InvalidCredentials", message: "Wrong e-mail or password" })
         oath.Error.Unauthorized => .Err(Refusal { status: 401, tag: "Unauthorized", message: "Not signed in" })
         oath.Error.FreshSignInRequired => .Err(Refusal { status: 403, tag: "FreshSignInRequired", message: "Sign in again first" })
+        oath.Error.SecondStepRequired => .Err(Refusal { status: 403, tag: "SecondStepRequired", message: "Pass your second step again first" })
+        oath.Error.InvalidAnswer => .Err(Refusal { status: 401, tag: "InvalidAnswer", message: "That is wrong or used" })
         oath.Error.NotAllowed => .Err(Refusal { status: 403, tag: "NotAllowed", message: "This is not allowed" })
         oath.Error.SessionNotFound => .Err(Refusal { status: 404, tag: "SessionNotFound", message: "No such session" })
         oath.Error.AccountNotFound => .Err(Refusal { status: 404, tag: "AccountNotFound", message: "No such sign-in method" })
@@ -211,13 +236,22 @@ priv fn refuse(move r: Refusal) -> http.Response {
     match wait { .Some(seconds) => out.with_header("Retry-After", "$seconds"), .None => out }
 }
 
-priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath.Auth } fails { oath.Error, sql.Error } {
-    let agent = req.header("user-agent")
-    let callback = "${oath.Auth.config().origin}$path/callback/github"
+/// The address of the app that the request came from, for links in letters: its `Origin` when that
+/// is `Config.origin` or one of `Config.also`, and `Config.origin` otherwise. A POST that passed
+/// [[from_our_pages]] always has one of them.
+pub fn address(req: http.Request) -> str needs { oath.Auth } {
+    let config = oath.Auth.config()
+    let origin = req.header("origin") ?? ""
+    if config.listed(origin) { origin } else { config.origin.clone() }
+}
+
+priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath.Auth, Routes } fails { oath.Error, sql.Error, Refusal } {
+    let agent = user_agent(req)
+    let callback = "${address(req)}$path/callback/github"
     match id {
         SIGN_UP => {
             let b = body<SignUp>(req)?
-            oath.Auth.sign_up(b.email, b.password, b.name)?
+            oath.Auth.sign_up(b.email, b.password, b.name, address(req))?
             http.Response.no_content()
         }
         CONFIRM => {
@@ -226,7 +260,27 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
         }
         SIGN_IN => {
             let b = body<Credentials>(req)?
-            signed_in(oath.Auth.sign_in(b.email, b.password, cookie(req, BROWSER_COOKIE), agent)?)
+            match oath.Auth.sign_in(b.email, b.password, cookie(req, BROWSER_COOKIE), agent)? {
+                .Session(made) => signed_in(made)
+                .SecondStep(open) => not_yet(open)
+            }
+        }
+        OPEN_STEP => {
+            let open = oath.Auth.open_step(step_handle(req))?
+            http.Response.json(200, Pending { kinds: open.kinds.clone(), redirect_to: open.redirect_to.clone() })
+        }
+        FINISH_STEP => {
+            let b = body<StepAnswer>(req)?
+            let answer = oath.Answer { kind: b.kind, text: b.answer.clone() }
+            let made = oath.Auth.finish_sign_in(step_handle(req), answer, cookie(req, BROWSER_COOKIE), agent)?
+            let cookies: Vec<str> = [bake(STEP_COOKIE, "", 0), bake(SESSION_COOKIE, made.token.expose().to_owned(), SESSION_SECONDS)]
+            if made.browser is .Some(b) { cookies.push(browser_cookie(b)) }
+            with_cookies(http.Response.json(200, made.current), cookies)
+        }
+        STEP_AGAIN => {
+            let b = body<StepAnswer>(req)?
+            let answer = oath.Answer { kind: b.kind, text: b.answer.clone() }
+            http.Response.json(200, oath.Auth.pass_second_step(session_token(req), answer)?)
         }
         SIGN_OUT => {
             let _ = body<Nothing>(req)?
@@ -238,7 +292,7 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
             http.Response.json(200, now)
         }
         FORGOT => {
-            oath.Auth.forgot_password(body<Address>(req)?.email, cookie(req, BROWSER_COOKIE))?
+            oath.Auth.forgot_password(body<Address>(req)?.email, cookie(req, BROWSER_COOKIE), address(req))?
             http.Response.no_content()
         }
         RESET => {
@@ -275,10 +329,10 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
         GITHUB_RETURN => {
             let .Some(code) = query(req, "code") else { fail oath.Error.InvalidRequest }
             let .Some(state) = query(req, "state") else { fail oath.Error.InvalidRequest }
-            let back = oath.Auth.github_return(cookie(req, GITHUB_COOKIE), state, code, callback, session_token(req), agent)?
+            let back = oath.Auth.github_return(cookie(req, GITHUB_COOKIE), state, code, session_token(req), agent)?
             arriving(back.redirect_to, back.made)
         }
-        _ => fail oath.Error.Internal
+        _ => Routes.answer(id, req)?
     }
 }
 
@@ -294,6 +348,13 @@ priv fn with_cookies(move r: http.Response, cookies: Vec<str>) -> http.Response 
     r.with_headers(move headers)
 }
 
+/// The first step is passed. No session yet, only the cookie that leads to the second.
+priv fn not_yet(open: oath.OpenStep) -> http.Response needs { oath.Auth } {
+    http.Response.json(202, NotYet { second_step: Asked { kinds: open.kinds.clone() } }).with_header("Set-Cookie", step_cookie(open.handle))
+}
+
+priv fn step_cookie(handle: std.Redacted<str>) -> str needs { oath.Auth } { bake(STEP_COOKIE, handle.expose().to_owned(), STEP_SECONDS) }
+
 /// Leaves for GitHub. The cookie ties the return to this browser.
 priv fn departing(d: oath.Departure) -> http.Response needs { oath.Auth } {
     http.Response.json(200, SendTo { url: d.url.clone() }).with_header("Set-Cookie", bake(GITHUB_COOKIE, d.handle.expose().to_owned(), GITHUB_SECONDS))
@@ -301,13 +362,22 @@ priv fn departing(d: oath.Departure) -> http.Response needs { oath.Auth } {
 
 /// A person sees this one, so it always sends them to a page of the app, and never leaves the
 /// address with GitHub's code in it for the next page to read.
-priv fn arriving(to: str, made: Option<oath.NewSession>) -> http.Response needs { oath.Auth } {
+///
+/// `to` is a path, so the browser stays on the address it is on, which is the one the person used:
+/// GitHub sent them back there. We are not told which it is, and don't ask `Host`.
+priv fn arriving(to: str, made: Option<oath.SignIn>) -> http.Response needs { oath.Auth } {
     let headers = http.HeaderBuf.new()
-    let _ = headers.push("Location", "${oath.Auth.config().origin}$to")
+    // Somebody with a second step goes to the app's page for it, which asks us where they were headed.
+    let _ = headers.push("Location", if made is .Some(.SecondStep(_)) { oath.Auth.config().second_step_path.clone() } else { to.clone() })
     let _ = headers.push("Referrer-Policy", "no-referrer")
     let _ = headers.push("Cache-Control", "no-store")
     let _ = headers.push("Set-Cookie", bake(GITHUB_COOKIE, "", 0))
-    if made is .Some(m) { let _ = headers.push("Set-Cookie", bake(SESSION_COOKIE, m.token.expose().to_owned(), SESSION_SECONDS)) }
+    if made is .Some(how) {
+        let _ = headers.push("Set-Cookie", match how {
+            .Session(m) => bake(SESSION_COOKIE, m.token.expose().to_owned(), SESSION_SECONDS)
+            .SecondStep(open) => step_cookie(open.handle)
+        })
+    }
     http.Response.empty(302).with_headers(move headers)
 }
 
@@ -317,8 +387,11 @@ priv fn back_with_error(tag: str) -> http.Response needs { oath.Auth } {
     arriving("$page${mark}error=$tag", .None)
 }
 
+/// What the browser calls itself, as sign-ins keep it.
+pub fn user_agent(req: http.Request) -> Option<str> { req.header("user-agent") }
+
 /// One value from the address, decoded.
-priv fn query(req: http.Request, name: str) -> Option<str> {
+pub fn query(req: http.Request, name: str) -> Option<str> {
     let text = try { std.bytes.to_str(req.query())? } catch { _ => return .None }
     http.Form.get_cloned(http.Form.parse(text), name)
 }

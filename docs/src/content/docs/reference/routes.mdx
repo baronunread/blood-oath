@@ -13,7 +13,10 @@ All are under `/api/auth`. Change that with `oath.http.Options.path`.
 |---|---|---|
 | `POST /sign-up/email` | `email`, `password`, `name?` | 204, and a letter |
 | `POST /sign-up/confirm` | `token`, `password` | The user and session. Signs in |
-| `POST /sign-in/email` | `email`, `password` | The user and session |
+| `POST /sign-in/email` | `email`, `password` | The user and session, or 202 and a [second step](#second-step) |
+| `GET /second-step` | | The `kinds` of answer the open step takes, and `redirectTo` |
+| `POST /second-step` | `kind`, `answer` | The user and session. Signs in |
+| `POST /second-step/again` | `kind`, `answer` | The user and session, with a new `secondStepAt` |
 | `POST /sign-in/github` | `redirectTo?` | A `url` to send the person to |
 | `POST /sign-out` | | 204, also when nobody was signed in |
 | `GET /session` | | The user and session, or 401 |
@@ -29,12 +32,16 @@ All are under `/api/auth`. Change that with `oath.http.Options.path`.
 | `POST /account/delete` (fresh) | | 204. The account is gone |
 | `GET /callback/github` | | For GitHub only |
 
-"Fresh" means a sign-in from the last 15 minutes. Errors are on [their own page](/reference/errors/).
+"Fresh" means a sign-in from the last 15 minutes. Somebody with a second step also needs one from the last 15 minutes for those routes. Errors are on [their own page](/reference/errors/).
+
+## Second step
+
+Only for apps with an [`oath.SecondStep`](/reference/options/#oathsecondstep). When the user has one, `POST /sign-in/email` answers 202 with `{ "secondStep": { "kinds": ["code"] } }` and sets a cookie for 5 minutes, but no session. Send the answer to `POST /second-step`: `kind` is `code`, `recovery` or `passkey`. After GitHub the browser lands on `second_step_path`, where your page asks `GET /second-step` what to ask for. The client doesn't know these routes yet.
 
 ## Rules for every POST
 
 - `Content-Type: application/json`, and at least `{}` as the body.
-- `Origin` has to be exactly `oath.Config.origin`. Browsers add it. With `curl` you do.
+- `Origin` has to be exactly `oath.Config.origin`, or one of `also`. Browsers add it. With `curl` you do.
 - There are no CORS headers, so only your own pages can call these.
 
 ## Shapes
@@ -51,6 +58,7 @@ type Session = {
   lastSeenAt: number
   idleExpiresAt: number // 7 days after the last use
   expiresAt: number // 30 days after sign-in
+  secondStepAt: number | null // when it last passed a second step
 }
 
 type Account = { id: string; provider: "password" | "github"; createdAt: number; updatedAt: number }
@@ -65,5 +73,6 @@ Times are milliseconds since 1970. The client turns them into Effect's `DateTime
 | `__Host-blood_oath_session` | The session. A random token, of which the database has only a hash | 30 days |
 | `__Host-blood_oath_browser` | Says that this browser has signed in before. It opens nothing | 180 days |
 | `__Host-blood_oath_oauth` | Ties a GitHub sign-in to this browser | 10 minutes |
+| `__Host-blood_oath_step` | Ties an open second step to this browser. It is not a session | 5 minutes |
 
 All are `HttpOnly`, `Secure` and `SameSite=Lax`. On `http://localhost` they have no `__Host-` and no `Secure`.

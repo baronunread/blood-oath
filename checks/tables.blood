@@ -16,7 +16,7 @@ pub fn tables() -> () needs { sql.Db, std.test.Asserts } fails { sql.Error } {
     let tags = sql.Migration { version: 2, name: "tags", up: "CREATE TABLE app_tags(id BIGINT)" }
 
     drop_everything()?
-    assert oath.migrate()? == 1
+    assert oath.migrate()? == 2
     assert oath.migrate()? == 0
     assert sql.migrate([notes.clone()])? == 1
     // The app grows, and starts again.
@@ -31,7 +31,7 @@ pub fn tables() -> () needs { sql.Db, std.test.Asserts } fails { sql.Error } {
     // An app that had tables before it added us.
     drop_everything()?
     let _ = sql.exec_script("CREATE TABLE app_tags(id BIGINT)")?
-    assert oath.migrate()? == 1
+    assert oath.migrate()? == 2
 }
 
 /// Twelve servers start on an empty database. One makes the tables and none fails.
@@ -44,6 +44,6 @@ pub fn first_starts() -> () needs { sql.Db, std.tasks.Tasks, std.test.Asserts } 
             for _ in 0..THREADS { tasks.push_linear(fork { oath.migrate() ?? 1_000 }) }
             for task in move tasks { steps += task.join_ok() }
         }
-        assert steps == 1
+        assert steps == 2
     }
 }

@@ -243,7 +243,7 @@ priv fn finish(move crew: Vec<std.tasks.Task<(), std.tasks.NoError>>, state: std
 ///
 /// ```blood
 /// oath.mail.run(oath.mail.Options {}) { letters =>
-///     provide { oath.mail.Queue(letters), oath.Hooks.None, oath.Auth.With(config) } { oath.http.serve(3000)? }
+///     provide { oath.mail.Queue(letters), oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.http.Routes.None } { oath.http.serve(3000)? }
 /// }
 /// ```
 ///

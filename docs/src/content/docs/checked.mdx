@@ -5,7 +5,7 @@ description: The models, tests and browsers that every change to Blood Oath goes
 
 ## The rules, in every order
 
-Most sign-in bugs are about two things happening at once. Five of our rules are small models, and Blood's own checker tries every order in which their steps can happen.
+Most sign-in bugs are about two things happening at once. These rules of ours are small models, and Blood's own checker tries every order in which their steps can happen.
 
 | Rule | What happens without it |
 |---|---|
@@ -14,8 +14,10 @@ Most sign-in bugs are about two things happening at once. Five of our rules are 
 | Lock the user's row before counting ways to sign in | Two tabs remove both, and nobody can sign in |
 | The confirmation link works only with the password chosen at sign-up | A thief gets into an account with your address |
 | GitHub's answer must match a cookie in the same browser | You end up inside the thief's account |
+| The code of a second step is used up in the transaction that opens the session | One code opens two sessions |
+| An open second step carries the version read with the password hash | An old password still opens the account after a change |
 
-Each model has a switch that removes its rule. The tests need both answers: proved with the rule, broken without it. You can run the checker in your browser at [blood-oath.dev](https://blood-oath.dev).
+Each model has a switch that removes its rule. The tests need both answers: proved with the rule, broken without it. You can run the first five in your browser at [blood-oath.dev](https://blood-oath.dev).
 
 **What this does not prove.** These are models of the design, not of the finished code. They cover the steps written in them, with two or three requests at a time. [The models](https://github.com/baronunread/blood-oath/tree/main/proofs).
 

@@ -1,0 +1,98 @@
+namespace checks
+
+test "SQLite: the second step" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        step_tables()?
+        provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step()? }
+    }
+}
+
+test "SQLite: the second step, twelve threads at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-step")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh_tables()?
+            step_tables()?
+            provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { step_races()? }
+        }
+    }
+}
+
+/// The names of the cookies an answer sets, with the value or without.
+fn cookies_set(r: http.TestRes) -> str {
+    let out = ""
+    for line in r.headers_all("Set-Cookie") {
+        let name = line[..line.find("=") ?? 0].clone()
+        let empty = line.starts_with("$name=;")
+        out.push(if empty { "-$name " } else { "$name " })
+    }
+    out
+}
+
+/// What a browser would send back for one of them.
+fn sent_back(r: http.TestRes, name: str) -> str {
+    for line in r.headers_all("Set-Cookie") {
+        if line.starts_with("$name=") { return line[..line.find(";") ?? line.len()].clone() }
+    }
+    ""
+}
+
+const STEP: str = "__Host-blood_oath_step"
+const SESSION: str = "__Host-blood_oath_session"
+const BROWSER: str = "__Host-blood_oath_browser"
+
+test "HTTP: the second step" {
+    let app = config()
+    app.second_step_path = "/two-factor"
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        step_tables()?
+        provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(app) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
+                forward(1_000)
+                let ada = account("ada@example.com")?
+                let user = ada.current.user.id.clone()
+                link_github(key(ada), "7~ada@example.com")?
+                give(user, "100001")?
+                give(user, "100002")?
+                give(user, "100003")?
+                let old = "$SESSION=${key(ada)}"
+                assert said(http.call_exchange(post("/account/delete", "{}", old))) == "403 SecondStepRequired"
+                let asked = http.call_exchange(post("/second-step/again", "{\"kind\":\"code\",\"answer\":\"100001\"}", old))
+                assert asked.status == 200 && text(asked).contains("\"secondStepAt\":6") && cookies_set(asked) == ""
+
+                no_limits()?
+                let right = "{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"
+                let first = http.call_exchange(post("/sign-in/email", right))
+                assert first.status == 202 && text(first) == "{\"secondStep\":{\"kinds\":[\"code\"]}}"
+                // Only the cookie of the step: no session, and nothing that counts for the browser.
+                assert cookies_set(first) == "$STEP "
+                let step = sent_back(first, STEP)
+                assert set_cookie(first) == "$step; Path=/; Max-Age=300; SameSite=Lax; Secure; HttpOnly"
+                assert !text(first).contains(step["$STEP=".len()..])
+
+                let open = http.call_exchange(get("/api/auth/second-step", step))
+                assert open.status == 200 && text(open) == "{\"kinds\":[\"code\"],\"redirectTo\":null}"
+                assert said(http.call_exchange(get("/api/auth/second-step"))) == "400 InvalidState"
+                assert said(http.call_exchange(get("/api/auth/session", step))) == "401 Unauthorized"
+                assert said(http.call_exchange(post("/second-step", "{\"kind\":\"code\",\"answer\":\"999999\"}", step))) == "401 InvalidAnswer"
+                assert said(http.call_exchange(post("/second-step", "{\"kind\":\"other\",\"answer\":\"100002\"}", step))) == "400 InvalidRequest"
+                assert said(http.call_exchange(post("/second-step", "{\"kind\":\"code\",\"answer\":\"100002\"}"))) == "400 InvalidState"
+                let done = http.call_exchange(post("/second-step", "{\"kind\":\"code\",\"answer\":\"100002\"}", step).header("User-Agent", "Firefox"))
+                assert done.status == 200 && cookies_set(done) == "-$STEP $SESSION $BROWSER "
+                assert text(done).contains("\"userAgent\":\"Firefox\"") && text(done).contains("\"secondStepAt\":6")
+                assert http.call_exchange(get("/api/auth/session", sent_back(done, SESSION))).status == 200
+
+                // Back from GitHub the app's own page asks, and learns where the person was headed.
+                let left = http.call_exchange(post("/sign-in/github", "{\"redirectTo\":\"/settings\"}"))
+                let home = http.call_exchange(get(way_back(left, "7~ada%40example.com"), cookie_of(left)))
+                assert went_to(home) == "302 /two-factor"
+                assert cookies_set(home) == "-__Host-blood_oath_oauth $STEP "
+                let waiting = sent_back(home, STEP)
+                assert text(http.call_exchange(get("/api/auth/second-step", waiting))) == "{\"kinds\":[\"code\"],\"redirectTo\":\"/settings\"}"
+            } }
+        }
+    }
+}

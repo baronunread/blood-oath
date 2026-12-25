@@ -239,7 +239,7 @@ fn refusals() -> ()
     assert polled(later)? == "pending 5"
 
     // A password changed after approving makes the approval void, and one changed before doesn't.
-    let fresh = checks.key(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)
+    let fresh = checks.key(checks.opened(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)?)
     assert tried(fresh, later.user_code, approving()) == "ok"
     let changed = checks.key(oath.Auth.change_password(fresh, checks.PASSWORD, "a new password")?)
     assert polled(later)? == "unknown"
@@ -252,12 +252,12 @@ fn refusals() -> ()
     // The same for a reset.
     let before = start()?
     assert tried(changed, before.user_code, approving()) == "ok"
-    oath.Auth.forgot_password("ada@example.com", "")?
+    oath.Auth.forgot_password("ada@example.com", "", checks.HOME)?
     let _ = oath.Auth.reset_password(checks.mailed_token(), checks.PASSWORD)?
     assert polled(before)? == "unknown"
 
     // A deleted user leaves no approval, and no denial.
-    let last = checks.key(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)
+    let last = checks.key(checks.opened(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)?)
     let kept = start()?
     let refused = start()?
     assert tried(last, kept.user_code, approving()) == "ok"
@@ -298,7 +298,7 @@ fn guessing() -> ()
     assert tried(me, code, .Deny) == "RateLimited"
     assert polled(started)? == "pending 5"
     // It is the person who waits, in this session and any other.
-    let second = checks.key(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)
+    let second = checks.key(checks.opened(oath.Auth.sign_in("ada@example.com", checks.PASSWORD, "", .None)?)?)
     assert tried(second, code, .Look) == "RateLimited"
     assert tried(other, code, .Look) == "ok"
     forward_ms(60_000)
@@ -329,23 +329,23 @@ fn every_check() -> ()
     fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error }
 {
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { flows()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { lifetime()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { refusals()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { guessing()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { bounded()? }
     }
 }
@@ -379,7 +379,7 @@ fn alone(job: Job) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
     let settings = settings()
     if job is .Ask { most_open } { settings.most_open = most_open }
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { Devices.With(settings) } { done(job)? }
         }
     } catch { _ => "setup" }
@@ -468,7 +468,7 @@ fn with_races() -> ()
     fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error }
 {
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { races()? }
     }
 }

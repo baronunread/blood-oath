@@ -11,7 +11,7 @@ pub fn forward(minutes: i64) -> () needs { std.sys.Clock.TestControl } {
 pub fn account(email: str) -> oath.NewSession
     needs { oath.Auth, Outbox } fails { oath.Error, sql.Error }
 {
-    oath.Auth.sign_up(email, PASSWORD, .Some("Ada"))?
+    oath.Auth.sign_up(email, PASSWORD, .Some("Ada"), HOME)?
     oath.Auth.confirm(mailed_token(), PASSWORD, .Some("Firefox"))?
 }
 
@@ -37,7 +37,7 @@ pub fn flows() -> ()
     assert attempt(.Confirm { token: link.clone(), password: PASSWORD }) == "InvalidToken"
 
     // Control characters in a name are dropped. PostgreSQL would refuse the first.
-    oath.Auth.sign_up("odd@example.com", PASSWORD, .Some("O\u{0}d\u{1b}d\n"))?
+    oath.Auth.sign_up("odd@example.com", PASSWORD, .Some("O\u{0}d\u{1b}d\n"), HOME)?
     assert oath.Auth.confirm(mailed_token(), PASSWORD, .None)?.current.user.name == .Some("Odd")
 
     // Tokens are stored as hashes only.
@@ -47,8 +47,8 @@ pub fn flows() -> ()
     assert "${first.token}" == "<REDACTED>"
 
     // Sessions: list, end one, end the others, sign out.
-    let second = oath.Auth.sign_in("ADA@example.com", PASSWORD, "", .None)?
-    let third = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    let second = opened(oath.Auth.sign_in("ADA@example.com", PASSWORD, "", .None)?)?
+    let third = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
     assert oath.Auth.sessions(raw)?.len() == 3
     assert !oath.Auth.end_session(raw, second.current.session.id)?
     assert !opens(key(second))? && opens(key(third))?
@@ -57,7 +57,7 @@ pub fn flows() -> ()
     assert !opens(key(third))? && opens(raw)?
     assert oath.Auth.end_session(raw, first.current.session.id)?
     assert !opens(raw)?
-    let again = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    let again = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
     oath.Auth.sign_out(key(again))?
     assert !opens(key(again))?
     oath.Auth.sign_out("not a token")?
@@ -72,13 +72,13 @@ pub fn flows() -> ()
     // One person can't end another's session.
     no_limits()?
     let bob = account("bob@example.com")?
-    let ada = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    let ada = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
     for id in [bob.current.session.id.clone(), "x", "\u{0}"] { assert attempt(.EndSession { token: key(ada), id: id.clone() }) == "SessionNotFound" }
     assert opens(key(bob))?
 
     // Changing the password keeps this session, ends the others and spends open reset links.
-    let other = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
-    oath.Auth.forgot_password("ada@example.com", "")?
+    let other = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
     let stale = mailed_token()
     let me = key(ada)
     assert attempt(.Change { token: me.clone(), old: "wrong password", new: "a new password" }) == "InvalidCredentials"
@@ -94,12 +94,12 @@ pub fn flows() -> ()
 
     no_limits()?
     // A session from before the latest password change is dead, however it came to be there.
-    let old = oath.Auth.sign_in("ada@example.com", "a new password", "", .None)?
+    let old = opened(oath.Auth.sign_in("ada@example.com", "a new password", "", .None)?)?
     let _ = sql"UPDATE oath_sessions SET credential_version = credential_version - 1 WHERE id = ${old.current.session.id}".exec()?
     assert !opens(key(old))?
 
     // Resetting it ends every session, and the link works once.
-    oath.Auth.forgot_password("ada@example.com", "")?
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
     let reset = mailed_token()
     assert attempt(.Reset { token: reset.clone(), password: "short" }) == "WeakPassword"
     assert attempt(.Confirm { token: reset.clone(), password: PASSWORD }) == "InvalidToken"
@@ -110,12 +110,12 @@ pub fn flows() -> ()
     assert attempt(.SignIn { email: "ada@example.com", password: "one more password" }) == "ok"
 
     // A hundred sessions and a hundred browsers. The next one ends the one unused for longest.
-    let oldest = oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?
+    let oldest = opened(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)?
     let newest = ""
     for _ in 0..100 {
         no_limits()?
         std.sys.Clock.TestControl.advance(std.time.seconds(1))
-        newest = key(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)
+        newest = key(opened(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)?)
     }
     assert !opens(key(oldest))? && opens(newest)? && oath.Auth.sessions(newest)?.len() == 100
     let his = bob.current.user.id.clone()
@@ -123,7 +123,7 @@ pub fn flows() -> ()
     assert sql"SELECT count(*) FROM oath_sessions WHERE user_id = $his".scalar<i64>()? == 100
 
     // The only way in can't be removed. A second one can.
-    let owner = oath.Auth.sign_in("ada@example.com", "one more password", "", .None)?
+    let owner = opened(oath.Auth.sign_in("ada@example.com", "one more password", "", .None)?)?
     let token = key(owner)
     assert attempt(.Unlink { token: token.clone(), provider: .Github }) == "AccountNotFound"
     assert attempt(.Unlink { token: token.clone(), provider: .Password }) == "LastSignInMethod"
@@ -174,7 +174,7 @@ pub fn refusals() -> ()
     let late = mailed_token()
     forward(31)
     assert attempt(.Confirm { token: late.clone(), password: PASSWORD }) == "InvalidToken"
-    oath.Auth.forgot_password("ada@example.com", "")?
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
     let slow = mailed_token()
     forward(31)
     assert attempt(.Reset { token: slow.clone(), password: "a new password" }) == "InvalidToken"
@@ -193,7 +193,7 @@ pub fn refusals() -> ()
     assert opens(me)?
     forward(7 * 1_440 + 1)
     assert !opens(me)?
-    let busy = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    let busy = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
     for _ in 0..29 {
         forward(1_440)
         assert opens(key(busy))?
@@ -281,7 +281,7 @@ pub fn siege() -> ()
     assert attempt(.Forgot { email: "ada@example.com" }) == "RateLimited"
     assert attempt(.SignInFrom { browser: browser.clone(), email: "ada@example.com", password: PASSWORD }) == "ok"
     let letters = Outbox.count()
-    oath.Auth.forgot_password("ada@example.com", browser)?
+    oath.Auth.forgot_password("ada@example.com", browser, HOME)?
     assert Outbox.count() == letters + 1
 
     // On a new browser, the mailed link lets her in. Browsers remembered for the old password count for
@@ -289,7 +289,7 @@ pub fn siege() -> ()
     let new_browser = oath.Auth.reset_password(mailed_token(), "a new password")?.expose().to_owned()
     assert new_browser != browser
     assert attempt(.SignInFrom { browser: browser.clone(), email: "ada@example.com", password: "a new password" }) == "RateLimited"
-    let back = oath.Auth.sign_in("ada@example.com", "a new password", new_browser, .None)?
+    let back = opened(oath.Auth.sign_in("ada@example.com", "a new password", new_browser, .None)?)?
     assert match back.browser { .Some(same) => same.expose() == new_browser, .None => false }
     // The same goes for a change, which remembers the browser it came from.
     let changed = oath.Auth.change_password(key(back), "a new password", "a newer password")?
@@ -298,7 +298,7 @@ pub fn siege() -> ()
     // However often she signs in there, she never waits.
     for _ in 0..10 { assert attempt(.SignInFrom { browser: browser.clone(), email: "ada@example.com", password: "a newer password" }) == "ok" }
     forward(301)
-    let other = match oath.Auth.sign_in("ada@example.com", "a newer password", "", .None)?.browser { .Some(b) => b.expose().to_owned(), .None => "" }
+    let other = match opened(oath.Auth.sign_in("ada@example.com", "a newer password", "", .None)?)?.browser { .Some(b) => b.expose().to_owned(), .None => "" }
     for _ in 0..6 { let _ = attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) }
 
     // It opens nothing, helps with nobody else's address, and has a limit of its own.
@@ -314,10 +314,10 @@ pub fn siege() -> ()
 
 /// Raising the cost of a hash reaches old accounts the next time their owners sign in.
 pub fn new_cost() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.Error, oath.ConfigError, sql.Error } {
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { let _ = account("ada@example.com")? }
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { let _ = account("ada@example.com")? }
     let costly = config()
     costly.hash = oath.phc.Params { memory_kib: 128, iterations: 2, parallelism: 1 }
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(costly) } {
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(costly) } {
         assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
         assert sql"SELECT count(*) FROM oath_accounts WHERE password_hash LIKE '%m=64,t=1%'".scalar<i64>()? == 1
         assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"

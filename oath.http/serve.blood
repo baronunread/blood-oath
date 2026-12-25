@@ -61,7 +61,7 @@ fn Job.drop(move j: Job) {
     reply.release()
 }
 
-fn work(jobs: std.sync.Channel<Job>, path: str) needs { oath.Auth, std.Log } {
+fn work(jobs: std.sync.Channel<Job>, path: str) needs { oath.Auth, Routes, std.Log } {
     loop {
         let Job { id, req, reply } = try { jobs.recv()? } catch { _ => break }
         let _ = reply.try_send(answer(id, req, path))
@@ -99,7 +99,7 @@ fn run_server(port: u16, options: http.ServeOptions) -> ()
 /// Serves the app's `http.Exchange` with the auth routes added. Runs until the program ends; an app
 /// that wants to stop cleanly uses [[serve_with]] and its own `http.Ticker`.
 pub fn serve(port: u16, options: Options = Options {}) -> ()
-    needs { oath.Auth, http.Exchange, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { oath.Auth, Routes, http.Exchange, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     provide { http.WorkerHandler.None, http.Ticker.None, http.SseHub.None, http.PipeLane.None } { serve_with(port, options)? }
@@ -109,7 +109,7 @@ pub fn serve(port: u16, options: Options = Options {}) -> ()
 /// which can also stop the server.
 pub fn serve_with(port: u16, options: Options = Options {}) -> ()
     needs {
-        oath.Auth, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane, std.Log
+        oath.Auth, Routes, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane, std.Log
         std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random
     }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }

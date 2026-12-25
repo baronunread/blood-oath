@@ -28,11 +28,13 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 | `InvalidRequest` | 400 | Malformed JSON, wrong fields, disallowed `redirectTo`, missing GitHub code/state |
 | `WeakPassword` | 400 | Password shorter than 8 characters, or than the app asks of new ones, or longer than 128 |
 | `InvalidToken` | 400 | Confirm or reset token unknown, expired, already used, or of the wrong kind |
-| `InvalidState` | 400 | GitHub OAuth state unknown, expired, already used, or does not match the state cookie |
+| `InvalidState` | 400 | GitHub OAuth state unknown, expired, already used, or does not match the state cookie. Also: no open second step for the step cookie |
 | `InvalidCredentials` | 401 | Wrong email or password; also wrong password on confirm or password change |
+| `InvalidAnswer` | 401 | The answer to a second step is wrong or used |
 | `Unauthorized` | 401 | No valid session cookie, or a link callback whose user is no longer signed in |
 | `OriginNotAllowed` | 403 | Failed the Origin, Content-Type or Sec-Fetch-Site check on a POST |
 | `FreshSignInRequired` | 403 | Session is valid but `session.signedInAt` is older than 15 minutes |
+| `SecondStepRequired` | 403 | The user has a second step and `session.secondStepAt` is null or older than 15 minutes |
 | `NotAllowed` | 403 | The app's `oath.Hooks`, or a package, refused |
 | `SessionNotFound` | 404 | Session id does not exist for this user, including already revoked ids |
 | `AccountNotFound` | 404 | The user has no account for that provider |
@@ -70,6 +72,7 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
   "lastSeenAt": 0,
   "idleExpiresAt": 0,
   "expiresAt": 0,
+  "secondStepAt": "number or null",
   "userAgent": "string or null"
 }
 ```
@@ -88,11 +91,12 @@ The server never sends `token_hash`, `credential_version`, password hashes, GitH
 
 ## Cookie rule
 
-- **Session cookie name:** `__Host-blood_oath_session` when the configured origin is HTTPS. When the configured origin is `http://localhost` or `http://localhost:<port>`, the name is `blood_oath_session` without the `__Host-` prefix and without `Secure`. Any other plain-HTTP origin is refused by server configuration.
+- **Session cookie name:** `__Host-blood_oath_session` when the configured addresses are HTTPS. When they are `http://localhost` or `http://localhost:<port>`, the name is `blood_oath_session` without the `__Host-` prefix and without `Secure`. Any other plain-HTTP address is refused by server configuration, and so is a mix of the two.
 - **Session cookie attributes:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`. HTTPS cookies use `Secure` and the `__Host-` name. `Max-Age=2592000` (30 days) when issued. The value is the random session token; the database stores only its SHA-256.
-- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change`, and the sign-in branch of `GET /callback/github`. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, `POST /account/delete`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
+- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /second-step`, `POST /password/change`, and the sign-in branch of `GET /callback/github`. Neither sign-in sets it while a [second step](#second-step) is open. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, `POST /account/delete`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
 - **OAuth state cookie:** `__Host-blood_oath_oauth` on HTTPS or `blood_oath_oauth` on localhost, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS, `Max-Age=600`. Its value is an opaque random handle of a `github` challenge in `oath_challenges`; the challenge holds the hash of the GitHub `state`, the PKCE verifier, the user id when GitHub is being added to an account, and the validated `redirectTo`. It is set by `POST /sign-in/github` and `POST /accounts/link/github`, checked and cleared by `GET /callback/github`.
-- **Browser cookie:** `__Host-blood_oath_browser` on HTTPS or `blood_oath_browser` on localhost, same attributes, `Max-Age=15552000` (180 days). Set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /password/change` and `POST /password/reset`, and never cleared. A change or reset makes all earlier values worthless. It opens nothing. It means this browser has proved that it belongs to the user, so its attempts at that user's password and reset letters are counted apart from everybody else's. The database stores only its SHA-256.
+- **Browser cookie:** `__Host-blood_oath_browser` on HTTPS or `blood_oath_browser` on localhost, same attributes, `Max-Age=15552000` (180 days). Set by `POST /sign-up/confirm`, `POST /sign-in/email` (not while a second step is open), `POST /second-step`, `POST /password/change` and `POST /password/reset`, and never cleared. A change or reset makes all earlier values worthless. It opens nothing. It means this browser has proved that it belongs to the user, so its attempts at that user's password and reset letters are counted apart from everybody else's. The database stores only its SHA-256.
+- **Step cookie:** `__Host-blood_oath_step` on HTTPS or `blood_oath_step` on localhost, same attributes, `Max-Age=300`. The handle of an open second step, which is not a session. Set by `POST /sign-in/email` and `GET /callback/github`, cleared by a successful `POST /second-step`.
 - The browser client never reads cookies and never writes tokens to JavaScript storage, the URL, or cookies. Session state comes only from JSON responses.
 - E-mail links put the token in the fragment: `#token=<token>`. `readLinkToken()` reads and removes that fragment parameter with `history.replaceState`. The full link never reaches server logs.
 
@@ -101,14 +105,38 @@ The server never sends `token_hash`, `credential_version`, password hashes, GitH
 Every POST route below runs these checks first, before parsing the body or reading the session cookie:
 
 1. `Content-Type` media type must be `application/json` (parameters such as `; charset=utf-8` are allowed). A missing or different Content-Type returns `403 OriginNotAllowed`.
-2. The `Origin` header must exactly match the configured `origin` (scheme, host and port; `null` is refused). The first version serves one origin only. A missing or different Origin returns `403 OriginNotAllowed`.
+2. The `Origin` header must exactly match the configured `origin`, or one of the addresses in `also` (scheme, host and port; `null` is refused). A missing or different Origin returns `403 OriginNotAllowed`.
 3. If `Sec-Fetch-Site` is present it must be `same-origin`. Any other value (`cross-site`, `same-site`, `none`) returns `403 OriginNotAllowed`.
 
 The rejection body is the standard error body with status `403`. The server sends no CORS headers and does not answer `OPTIONS`. GET routes do not take state-changing actions and skip this check. `GET /callback/github` is a top-level navigation from GitHub and relies on the OAuth state cookie and the single-use challenge instead.
 
+## Several addresses
+
+`oath.Config.also` lists more addresses of the app. What a person does on one of them leads back to it:
+
+- The links in the letters of `POST /sign-up/email` and `POST /password/forgot` go to the address in the request's `Origin`.
+- `POST /sign-in/github` and `POST /accounts/link/github` use `<Origin><basePath>/callback/github` as the callback, and keep it in the challenge. The return from GitHub has no `Origin`.
+- `Host` is never read. An address that isn't listed is never linked to.
+- All addresses are `https://`, or all are `http://localhost`: the cookies have one name for all of them, and the `__Host-` name needs HTTPS. The server refuses a mix at its start.
+- Cookies belong to one address, so each has its own session.
+
 ## Freshness
 
 A session is fresh when `session.signedInAt` is within 15 minutes (900000 ms) of the server clock. `POST /password/change`, `POST /accounts/link/github`, `POST /accounts/unlink` and `POST /account/delete` require a valid session and a fresh one; otherwise they return `401 Unauthorized` or `403 FreshSignInRequired`. Other authenticated routes accept any valid, unexpired session.
+
+When the user has a second step, those four also require `session.secondStepAt` to be within 15 minutes, and return `403 SecondStepRequired` otherwise. `POST /second-step/again` sets it anew.
+
+## Second step
+
+For apps that provide an `oath.SecondStep`. When the user has set one up, the password or GitHub opens no session. It opens a step: a challenge bound to the user's `credential_version`, which lasts 5 minutes, takes 5 wrong answers and is used once. A password change or reset ends it. The answer is checked, and its code used up, in the transaction that makes the session. See `proofs/second_step.blood`.
+
+Answers are also counted like passwords, 5 free and then growing waits, for the user: a browser that has passed a second step since the last password change counts for itself. Only someone who passed the first step can add to the count. `POST /second-step/again` has a count apart.
+
+The browser client doesn't know these routes yet.
+
+## Routes of other packages
+
+A package adds its routes under the same `basePath` through `oath.http.Routes`. Its routes are GET or POST. The conventions above, the error body, `cache-control: no-store` and the Origin and Content-Type rule below hold for them too. All of them, GETs included, count against the limit for each client address. A package can mark a POST as one for programs: then a request without `Origin` is let through if it carries none of our cookies. A package can answer with any `_tag` of the table above, or with one of its own.
 
 ## Routes
 
@@ -124,7 +152,7 @@ Success: `204`
 
 - The answer is identical in status, body and similar timing whether the address is new or already registered.
 - The app is asked first (`may_sign_up`). Its refusal is `403 NotAllowed`, for known and unknown addresses alike, and nothing is stored or sent.
-- For a new address: create a `sign_up` challenge (expires in 30 minutes) holding the normalized email, the password hash and the optional name. Queue a mail whose link goes to the app's confirm page with `#token=<token>` in the fragment.
+- For a new address: create a `sign_up` challenge (expires in 30 minutes) holding the normalized email, the password hash and the optional name. Queue a mail whose link goes to the confirm page on the address in `Origin`, with `#token=<token>` in the fragment.
 - For an already registered address: queue a mail to it saying an account already exists. Never create or modify a user.
 
 Errors: `400 InvalidRequest`, `400 WeakPassword`, `403 OriginNotAllowed`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`.
@@ -166,11 +194,66 @@ Success: `200` plus `Set-Cookie` session cookie
 { "user": {}, "session": {} }
 ```
 
+When the user has a second step: `202` plus `Set-Cookie` step cookie, and no other cookie
+
+```json
+{ "secondStep": { "kinds": ["code", "recovery"] } }
+```
+
 - Unknown email and wrong password give the same `401 InvalidCredentials` body and status, with a dummy password hash computed for unknown addresses so timing is similar.
 - Every success creates a new session row and token. No tokens are reused.
 - The session is stamped with the `credential_version` read together with the password hash, not the one current when the row is written. Otherwise a password change between the two leaves the old password signed in. See `proofs/password.blood`.
 
 Errors: `400 InvalidRequest`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
+
+### GET `/second-step`
+
+Auth: step cookie.
+
+Success: `200`
+
+```json
+{ "kinds": ["code"], "redirectTo": "string or null" }
+```
+
+- `redirectTo` is where a sign-in with GitHub was headed, and `null` after a password.
+
+Errors: `400 InvalidState`, `500 ServerError`.
+
+### POST `/second-step`
+
+Request body:
+
+```json
+{ "kind": "code, recovery or passkey", "answer": "string" }
+```
+
+Auth: step cookie.
+
+Success: `200` plus `Set-Cookie` clearing the step cookie, then the session cookie and the browser cookie
+
+```json
+{ "user": {}, "session": {} }
+```
+
+- `answer` is what the person typed, or for a passkey the browser's answer as JSON.
+- A wrong or used answer is `401 InvalidAnswer`. After 5 of them, after 5 minutes, after a success, or when the password has changed: `400 InvalidState`.
+
+Errors: `400 InvalidRequest`, `400 InvalidState`, `401 InvalidAnswer`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
+
+### POST `/second-step/again`
+
+Request body: as for `POST /second-step`
+
+Auth: valid session.
+
+Success: `200`, with `session.secondStepAt` set to now
+
+```json
+{ "user": {}, "session": {} }
+```
+
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `401 InvalidAnswer`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/sign-out`
 
@@ -209,7 +292,7 @@ Request body:
 Success: `204`
 
 - Always the same status, body and similar timing whether the address exists or not.
-- If the user exists: create a `reset` challenge (expires in 30 minutes) and queue a mail whose link goes to the app's reset page with `#token=<token>` in the fragment. Mail is queued, never sent during the request. Existing sessions are not touched until reset completes.
+- If the user exists: create a `reset` challenge (expires in 30 minutes) and queue a mail whose link goes to the reset page on the address in `Origin`, with `#token=<token>` in the fragment. Mail is queued, never sent during the request. Existing sessions are not touched until reset completes.
 
 Errors: `400 InvalidRequest`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
 
@@ -249,7 +332,7 @@ Success: `200` plus `Set-Cookie` session cookie with a new token. The session ke
 - On success: store the new hash, increment `credential_version`, update the current session row to the new `credential_version` and a new token, end all other sessions and invalidate outstanding challenges, then send the owner a letter. The returned `session` is the current session after the update; the returned `user` reflects the update.
 - Two concurrent changes: only one currentPassword check can match the updated hash; the other returns `401 InvalidCredentials`.
 
-Errors: `400 InvalidRequest`, `400 WeakPassword`, `401 Unauthorized`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `400 WeakPassword`, `401 Unauthorized`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/sessions`
 
@@ -258,7 +341,7 @@ Auth: valid session.
 Success: `200`
 
 ```json
-[ { "id": "string", "userId": "string", "userAgent": "string or null", "createdAt": 0, "signedInAt": 0, "lastSeenAt": 0, "idleExpiresAt": 0, "expiresAt": 0 } ]
+[ { "id": "string", "userId": "string", "userAgent": "string or null", "createdAt": 0, "signedInAt": 0, "lastSeenAt": 0, "idleExpiresAt": 0, "expiresAt": 0, "secondStepAt": "number or null" } ]
 ```
 
 - Lists the user's active sessions only. The current session is included; compare ids with `GET /session` to find it. At most 100: a sign-in beyond that ends the session unused for longest. Order is not significant. Never includes tokens or hashes.
@@ -327,7 +410,7 @@ Success: `200` plus OAuth state cookie `Set-Cookie`
 ```
 
 - `redirectTo` must be a local path starting with a single `/` (at most 1000 bytes, no `//` prefix, no backslash, no control characters, percent-encoded forms of these are refused too). Anything else, absolute URLs included: `400 InvalidRequest`.
-- Creates a `github` challenge (expires in 10 minutes), holding `state`, the PKCE verifier and `redirectTo`, and sets the OAuth state cookie bound to that challenge. `url` is the GitHub authorization URL with the exact callback `<origin><basePath>/callback/github`, the state and the S256 PKCE challenge.
+- Creates a `github` challenge (expires in 10 minutes), holding `state`, the PKCE verifier and `redirectTo`, and sets the OAuth state cookie bound to that challenge. `url` is the GitHub authorization URL with the exact callback `<Origin><basePath>/callback/github`, the state and the S256 PKCE challenge.
 - When GitHub is not configured: `503 GithubNotConfigured`.
 
 Errors: `400 InvalidRequest`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`, `503 GithubNotConfigured`.
@@ -350,7 +433,7 @@ Success: `200` plus OAuth state cookie `Set-Cookie`
 
 - Same `redirectTo`, challenge and URL rules as `POST /sign-in/github`, with the current user id stored in the challenge.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `429 RateLimited`, `500 ServerError`, `503 GithubNotConfigured`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `429 RateLimited`, `500 ServerError`, `503 GithubNotConfigured`.
 
 ### POST `/accounts/unlink`
 
@@ -368,7 +451,7 @@ Success: `204`
 - If removing it would leave the user with no sign-in method: `409 LastSignInMethod`. The transaction locks the user's row before it counts (`SELECT ... FOR UPDATE` in PostgreSQL, `BEGIN IMMEDIATE` in SQLite). A plain transaction is not enough: in PostgreSQL's default mode two of them can both count two methods and both delete one. See `proofs/unlink.blood`.
 - Open sessions stay. The owner gets a letter.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `404 AccountNotFound`, `409 LastSignInMethod`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `404 AccountNotFound`, `409 LastSignInMethod`, `500 ServerError`.
 
 ### POST `/account/delete`
 
@@ -382,7 +465,7 @@ Success: `204` plus a cookie-clearing `Set-Cookie`
 - The owner gets a last letter.
 - Because a refusal has to roll back, attempts are counted for each user like passwords: 5 free, then growing waits.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/callback/github`
 
@@ -390,14 +473,14 @@ Not called by JavaScript. This is the browser's top-level navigation target from
 
 Query parameters from GitHub: `code` and `state`, or `error` (and optional `error_description`) when the person declines. Also requires the OAuth state cookie.
 
-Success: `302` with `Location: <validated redirectTo>` and `Set-Cookie` clearing the OAuth state cookie. The sign-in branch also sets the session cookie.
+Success: `302` with `Location: <validated redirectTo>`, a path, so the person stays on the address they are on, and `Set-Cookie` clearing the OAuth state cookie. The sign-in branch also sets the session cookie. When that user has a second step it sets the step cookie instead, and `Location` is `second_step_path` (default `/second-step`).
 
-This is a page the person sees, so failures redirect too: `302` to the configured `error_path` (default `/`) with `?error=<code>`, clearing the OAuth state cookie. The statuses below name the error, they are not sent. An error is never sent to the `redirectTo` of a challenge that failed its checks.
+This is a page the person sees, so failures redirect too: `302` to the path `error_path` (default `/`) with `?error=<code>`, clearing the OAuth state cookie. The statuses below name the error, they are not sent. An error is never sent to the `redirectTo` of a challenge that failed its checks.
 
 Behavior:
 
 1. Atomically take the `github` challenge matching the state cookie handle and the `state` query value (10 minute expiry, single use). Missing, expired, used or mismatched state: `400 InvalidState`. Missing `code`/`state` or a GitHub `error` query: `400 InvalidRequest`.
-2. Exchange the code with GitHub using the stored PKCE verifier and the exact callback URL, without following redirects, then read the numeric GitHub user id and the primary verified email. GitHub failure or network error: `502 GithubError`. Not configured: `503 GithubNotConfigured`.
+2. Exchange the code with GitHub using the stored PKCE verifier and the stored callback URL, without following redirects, then read the numeric GitHub user id and the primary verified email. GitHub failure or network error: `502 GithubError`. Not configured: `503 GithubNotConfigured`.
 3. A challenge without a user id, from `/sign-in/github`:
    - If a `github` account with that numeric id exists, create a session for its user, set the session cookie, and redirect.
    - Otherwise require a primary verified email (`409 GithubEmailUnverified` if absent). If a user with that email already exists, refuse with `409 EmailTaken`; the person must sign in first and link. Never link by email automatically.

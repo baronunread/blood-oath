@@ -1,0 +1,117 @@
+/// An app with several addresses: what a person does on one of them leads back to it.
+namespace checks
+
+pub const WWW: str = "https://www.app.example"
+
+pub fn two_addresses() -> oath.Config {
+    let both = config()
+    both.also = [WWW.clone()]
+    both
+}
+
+/// Who comes back is in the code, a number. The name they get is the address GitHub was given, so
+/// that a check can see it.
+pub layer EchoGithub: oath.Github {
+    fn address(state: str, code_challenge: str, callback: str) -> Option<str> {
+        .Some("https://github.test/?state=$state&challenge=$code_challenge&callback=$callback")
+    }
+    fn user(code: str, _verifier: std.Redacted<str>, callback: str) -> oath.GithubUser fails { oath.GithubError } {
+        oath.GithubUser { id: std.num.parse_u64(code) ?? 0, email: .Some("octo$code@example.com"), name: .Some(callback.clone()), image: .None }
+    }
+}
+
+fn said_to(address: str) -> str needs { oath.Auth } {
+    try { oath.Auth.sign_up("new@example.com", PASSWORD, .None, address)?; "ok" } catch {
+        oath.Error.InvalidRequest => "InvalidRequest"
+        _ => "other"
+    }
+}
+
+fn forgot_at(address: str) -> str needs { oath.Auth } {
+    try { oath.Auth.forgot_password("ada@example.com", "", address)?; "ok" } catch {
+        oath.Error.InvalidRequest => "InvalidRequest"
+        _ => "other"
+    }
+}
+
+/// To GitHub and back through `callback`, both ways of leaving.
+fn leave_to(callback: str, token: str) -> str needs { oath.Auth } {
+    let signing_in = try { let _ = oath.Auth.github_sign_in(.None, callback)?; "ok" } catch {
+        oath.Error.InvalidRequest => "InvalidRequest"
+        _ => "other"
+    }
+    let adding = try { let _ = oath.Auth.github_link(token, .None, callback)?; "ok" } catch {
+        oath.Error.InvalidRequest => "InvalidRequest"
+        _ => "other"
+    }
+    if signing_in == adding { signing_in } else { "$signing_in, $adding" }
+}
+
+pub fn addresses() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    // The links go to the address the person used.
+    oath.Auth.sign_up("ada@example.com", PASSWORD, .None, WWW)?
+    assert Outbox.last().contains("\n$WWW/confirm#token=")
+    let ada = key(oath.Auth.confirm(mailed_token(), PASSWORD, .None)?)
+    oath.Auth.sign_up("bob@example.com", PASSWORD, .None, HOME)?
+    assert Outbox.last().contains("\n$HOME/confirm#token=")
+    oath.Auth.forgot_password("ada@example.com", "", WWW)?
+    assert Outbox.last().contains("\n$WWW/reset#token=")
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    assert Outbox.last().contains("\n$HOME/reset#token=")
+
+    // No link leads anywhere else, and nothing is stored, sent or counted.
+    no_limits()?
+    let letters = Outbox.count()
+    let waiting = rows("oath_challenges")?
+    for bad in ["", "https://evil.example", "https://app.example.evil.example", "https://app.example/", "https://APP.example", "http://www.app.example", "$HOME@evil.example"] {
+        assert said_to(bad.clone()) == "InvalidRequest"
+        assert forgot_at(bad.clone()) == "InvalidRequest"
+    }
+    for bad in ["", "/api/auth/callback/github", HOME.clone(), "https://app.example.evil.example/api/auth/callback/github", "https://app.example@evil.example/", "https://evil.example/https://app.example/", "https://evil.example/api/auth/callback/github"] {
+        assert leave_to(bad.clone(), ada) == "InvalidRequest"
+    }
+    assert Outbox.count() == letters && rows("oath_challenges")? == waiting && rows("oath_limits")? == 0
+
+    // GitHub gets the address the person used, and gets the same one with the code.
+    let callback = "$WWW/api/auth/callback/github"
+    assert leave_to(callback, ada) == "ok"
+    let left = oath.Auth.github_sign_in(.Some("/x"), callback)?
+    assert field(left.url, "callback") == callback
+    let back = oath.Auth.github_return(left.handle.expose().to_owned(), field(left.url, "state"), "5", "", .None)?
+    assert back.redirect_to == "/x"
+    assert rows("oath_users")? == 2
+    let name = callback.clone()
+    assert sql"SELECT count(*) FROM oath_users WHERE name = $name".scalar<i64>()? == 1
+}
+
+pub fn address_config() -> () needs { std.test.Asserts } {
+    let local = config()
+    local.origin = "http://localhost:3000"
+    local.also = ["http://localhost:4000"]
+    assert checked(local) == "ok"
+    assert checked(two_addresses()) == "ok"
+    for bad in ["", "https://", "https://www.app.example/", "http://www.app.example", "https://WWW.app.example", "www.app.example", "https://a.example https://b.example"] {
+        let c = two_addresses()
+        c.also.push(bad.clone())
+        assert checked(c) == "Origin"
+    }
+    // A cookie for http://localhost can't have the name that keeps other hosts out, and there is one
+    // name for all addresses.
+    let mixed = two_addresses()
+    mixed.also.push("http://localhost:3000")
+    assert checked(mixed) == "Schemes"
+    local.also = [HOME.clone()]
+    assert checked(local) == "Schemes"
+}
+
+fn checked(c: oath.Config) -> str {
+    try { c.check()?; "ok" } catch {
+        oath.ConfigError.Origin => "Origin"
+        oath.ConfigError.Schemes => "Schemes"
+        _ => "other"
+    }
+}

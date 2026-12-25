@@ -62,7 +62,7 @@ test "settings are checked" {
 
 test "a server doesn't start with bad settings" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()), Hooks.None } {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Hooks.None } {
             let started = try {
                 provide { Orgs.With(Settings { owner: "boss" }) } { let _ = Orgs.settings() }
                 true

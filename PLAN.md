@@ -498,6 +498,18 @@ A reviewer who hadn't written it read all of it on 2026-12-25 and attacked it: l
 - **User ids** have to be 1 to 64 bytes, or the library stops the program.
 - One refusal for every reason, a limit on passkeys for each user, and the browser's JSON passed on unchanged.
 
+### Routes of the packages
+
+One package for each: `oath.orgs.http`, `oath.keys.http`, `oath.device.http`, `oath.twofactor.http`. Each is a layer called `Routes` (or `Routes.With(settings)`) for `oath.http.Routes`, with a `CONTRACT.md` in its folder that the browser client is written against.
+
+- **Thin.** A route reads the body, makes one call of the rules package and writes the answer. A rule that isn't in the rules package doesn't belong in the route.
+- **Paths:** `/org/...`, `/api-key/...`, `/device/...`, `/two-factor/...`. GET reads, POST changes, ids go in the query or the body, never in the path. JSON names are camelCase.
+- **Errors:** each error of the package has one `_tag` and one status in one place. "Not a member" and "no such organization" are the same answer.
+- **Device login** has two routes for programs, `/device/code` and `/device/token`, which take JSON or a form as RFC 8628 has it. They use `Route.post_for_tools`: no `Origin`, and refused with a cookie of ours. The first has a limit of its own for each client address. What an approval turns into is the app's: a service `Grants` makes the token, such as an API key.
+- **API keys:** the rules package doesn't ask who is calling, so the routes take a service `Managers` that says whether this person may read or change this owner's keys, and which permissions they can give. It is asked again after a key is made, and the key is deleted if the answer has changed. `Managers.Own(permissions)` lets people manage their own.
+- **Risky calls ask for the second step too:** deleting an organization, approving a device, making a key. That is `signed_in_recently` and `signed_in_with_second_step`.
+- **Second steps stack** like routes do: `oath.SecondStep.None`, then `oath.twofactor.Step(settings)`, later passkeys. Each adds its kinds to those under it and passes on answers of other kinds.
+
 ### Moving from Better Auth
 
 - Passwords: Better Auth's scrypt hashes are stored as they are in a PHC string and replaced by Argon2id at the next sign-in.

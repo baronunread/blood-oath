@@ -20,6 +20,9 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 | `InvalidToken` (400) | The link is used, older than 30 minutes, or not complete | Let them sign up or ask for a reset again |
 | `RateLimited` (429) | Too many tries | Wait `retryAfterSeconds`. [How long](#how-long-people-wait) |
 | `FreshSignInRequired` (403) | They signed in more than 15 minutes ago | Ask for their password, sign in, and try the call again |
+| `SecondStepRequired` (403) | They have a second step and passed it more than 15 minutes ago | Ask for it, `POST /second-step/again`, and try the call again |
+| `InvalidAnswer` (401) | The answer to a second step is wrong or used | Let them try again. An open step takes 5 wrong answers |
+| `InvalidState` (400) | At `/second-step`: nothing is waiting. It took more than 5 minutes, had 5 wrong answers, was used, or the password changed | Let them sign in again |
 | `LastSignInMethod` (409) | They would have no way left to sign in | Let them add another one first |
 | `EmailTaken` (409) | The address already has an account | Send them to sign in. After a sign-in they can add GitHub |
 | `SessionNotFound` (404) | That session has already ended | Load the list again |
@@ -47,8 +50,8 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 
 | Error | What happened | What to do |
 |---|---|---|
-| `OriginNotAllowed` (403) | The request didn't come from `origin`, or wasn't JSON | Compare `oath.Config.origin` with the address bar, with scheme and port. `127.0.0.1` is not `localhost` |
-| `InvalidRequest` (400) | A field is missing or has the wrong type, or `redirectTo` is not a path in your app | Fix the call. The client's types prevent the first |
+| `OriginNotAllowed` (403) | The request didn't come from `origin` or one of `also`, or wasn't JSON | Compare `oath.Config.origin` and `also` with the address bar, with scheme and port. `127.0.0.1` is not `localhost` |
+| `InvalidRequest` (400) | A field is missing or has the wrong type, `redirectTo` is not a path in your app, or your own code passed an address that isn't listed | Fix the call. The client's types prevent the first |
 | `GithubNotConfigured` (503) | There is no GitHub id | [Add GitHub](/guides/github/), or take the button away |
 | `ServerError` (500) | Something broke, often the mailer or the database | Look in the server's log for `oath: request failed` |
 | `RequestFailed` | Only in the client: no connection, or an answer it doesn't understand | Is the server up, and is `basePath` right? |
@@ -57,11 +60,12 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 
 | Error | What to do |
 |---|---|
-| `ConfigError.Origin` | Use `https://host`, or `http://localhost` with a port, and nothing after it. No slash at the end |
-| `ConfigError.Path` | `confirm_path`, `reset_path` and `error_path` have to start with one `/` |
+| `ConfigError.Origin` | Use `https://host`, or `http://localhost` with a port, and nothing after it. No slash at the end. The same for each in `also` |
+| `ConfigError.Schemes` | `also` mixes `https://` and `http://localhost` |
+| `ConfigError.Path` | `confirm_path`, `reset_path`, `error_path` and `second_step_path` have to start with one `/` |
 | `ConfigError.Hash` | The password hash settings are out of range, or `hashes_at_once` is 0 |
 | `ConfigError.ShortestPassword` | `shortest_password` is below 8 or above 128 |
-| `http.RouteConflict` | A route or a route id of yours is one of ours. Ours start at `0x4F41_0000` |
+| `http.RouteConflict` | A route or a route id of yours is one of ours, or two packages use the same one. Ours start at `0x4F41_0000` |
 
 ## How long people wait
 
@@ -71,8 +75,10 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 | Letters to one address | 3 letters | 1 minute, doubled each time, up to an hour. Forgotten after a quiet day |
 | Requests from one client address | 60 at once | 1 each second. Needs [`client_header`](/guides/proxy/) |
 | Deleting one account | 5 tries | As for passwords |
+| Answers to a second step, for one user | 5 tries | As for passwords. Only someone with the password or their GitHub account can add to it |
+| A second step asked again, for one user | 5 tries | As for passwords. Counted apart |
 | One sign-up link | 10 passwords | It stops working |
 
-A browser that has signed in since the last password change has a count of its own. So a stranger who keeps guessing doesn't keep the owner out.
+A browser that has signed in since the last password change has a count of its own. So a stranger who keeps guessing doesn't keep the owner out. At the second step only a browser that has passed one has its own count, not one that has only used a reset link.
 
 The right password counts as a try too. A test that signs in many times in a row will be told to wait.

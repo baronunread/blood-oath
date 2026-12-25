@@ -66,7 +66,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oat
         let script = std.sys.Fs.read_text("example/web/dist/app.js")?
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
-        provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Hooks.None, oath.Auth.With(config()), Pages(html, script) } {
+        provide { log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()), oath.http.Routes.None, Pages(html, script) } {
             std.sys.Stdio.eprintln("http://localhost:$PORT")
             // Behind a proxy, name the header it writes the client's address in.
             let options = oath.http.Options { client_header: std.sys.Env.var("CLIENT_HEADER") }

@@ -9,7 +9,7 @@ struct Crowd { through: u64, broken: u64 }
 
 /// Each thread gets a service of its own, as separate servers on one database would have.
 fn alone(t: Try) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    try { provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { attempt(t) } } catch { _ => "setup" }
+    try { provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { attempt(t) } } catch { _ => "setup" }
 }
 
 fn once(t: Try) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
@@ -29,12 +29,12 @@ fn crowd(t: Try) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tas
 
 /// Signs in and answers the token, or an empty string.
 fn enter(email: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    try { provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { key(oath.Auth.sign_in(email, password, "", .None)?) } } catch { _ => "" }
+    try { provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { key(opened(oath.Auth.sign_in(email, password, "", .None)?)?) } } catch { _ => "" }
 }
 
 /// Changes the password and answers the session's new token, or an empty string.
 fn change(token: str, old: str, new: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    try { provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { key(oath.Auth.change_password(token, old, new)?) } } catch { _ => "" }
+    try { provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { key(oath.Auth.change_password(token, old, new)?) } } catch { _ => "" }
 }
 
 pub fn races() -> ()
@@ -44,17 +44,17 @@ pub fn races() -> ()
     for round in 0..5 {
         let email = "race$round@example.com"
         // One link: one account and one way through.
-        oath.Auth.sign_up(email, PASSWORD, .None)?
+        oath.Auth.sign_up(email, PASSWORD, .None, HOME)?
         assert crowd(.Confirm { token: mailed_token(), password: PASSWORD }) == Crowd { through: 1, broken: 0 }
         assert rows("oath_users")? == round.to_i64() + 1
 
-        oath.Auth.forgot_password(email, "")?
+        oath.Auth.forgot_password(email, "", HOME)?
         assert crowd(.Reset { token: mailed_token(), password: PASSWORD }) == Crowd { through: 1, broken: 0 }
 
         no_limits()?
         // Someone who knows the old password signs in while it changes. Every such session is
         // closed by the change or dead on arrival.
-        let owner = key(oath.Auth.sign_in(email, PASSWORD, "", .None)?)
+        let owner = key(opened(oath.Auth.sign_in(email, PASSWORD, "", .None)?)?)
         let late: Vec<str> = []
         let before = owner.clone()
         scope {
@@ -70,7 +70,7 @@ pub fn races() -> ()
 
         no_limits()?
         // One session changes the password twelve times at once: one wins and only it stays.
-        let me = oath.Auth.sign_in(email, PASSWORD, "", .None)?
+        let me = opened(oath.Auth.sign_in(email, PASSWORD, "", .None)?)?
         let _ = oath.Auth.sign_in(email, PASSWORD, "", .None)?
         assert crowd(.Change { token: key(me), old: PASSWORD, new: "a new password" }) == Crowd { through: 1, broken: 0 }
         let user = me.current.user.id.clone()
@@ -78,7 +78,7 @@ pub fn races() -> ()
 
         // Two ways in, twelve requests to remove one or the other: one way stays.
         let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($email, $user, 'github', $email, 0, 0)".exec()?
-        let token = key(oath.Auth.sign_in(email, "a new password", "", .None)?)
+        let token = key(opened(oath.Auth.sign_in(email, "a new password", "", .None)?)?)
         let total: u64 = 0
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()

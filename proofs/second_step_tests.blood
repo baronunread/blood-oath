@@ -1,0 +1,12 @@
+namespace proofs
+
+test "a code opens one session, and a password change ends the first step" {
+    check_all<TwoSteps, TwoStepsState, TwoStepsMove>(TwoSteps { use_with_session: true, keep_the_version: true }).assert_proved()
+}
+
+test "the checker catches either rule of the second step being broken" {
+    verify.assert_all_break([
+        verify.breaks("the code used up later", check_all<TwoSteps, TwoStepsState, TwoStepsMove>(TwoSteps { use_with_session: false, keep_the_version: true }), op: .Some("rule")),
+        verify.breaks("the version not kept", check_all<TwoSteps, TwoStepsState, TwoStepsMove>(TwoSteps { use_with_session: true, keep_the_version: false }), op: .Some("rule")),
+    ])
+}

@@ -7,7 +7,7 @@ namespace oath
 /// The steps are counted in a table of our own. `sql.migrate` has one list of numbers for everybody
 /// and refuses one below the highest it has seen, so ours and the app's would get in each other's way.
 pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
-    apply("oath_migrations", [TABLES.clone()])?
+    apply("oath_migrations", [TABLES.clone(), SECOND.clone()])?
 }
 
 /// [[migrate]] for the tables of one of our packages, counted in `oath_<name>_migrations`. `steps[0]`
@@ -38,6 +38,10 @@ priv fn apply(table: str, steps: [str]) -> u64 needs { sql.Db } fails { sql.Erro
         applied
     })?
 }
+
+/// Step 2: a trip to GitHub keeps the address it returns to, an open second step keeps how it began,
+/// and sessions and browsers know when they last passed one.
+priv const SECOND: str = "ALTER TABLE oath_challenges ADD COLUMN callback TEXT; ALTER TABLE oath_challenges ADD COLUMN provider TEXT; ALTER TABLE oath_sessions ADD COLUMN second_step_at BIGINT; ALTER TABLE oath_browsers ADD COLUMN second_step_at BIGINT"
 
 /// Step 1. Never change a step that has been released: add another one.
 priv const TABLES: str = r#"

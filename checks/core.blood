@@ -75,7 +75,7 @@ pub fn hooks() -> ()
 
     // Refused when the link is used: no user, and the link still works afterwards.
     Rules.refuse("")
-    oath.Auth.sign_up("bob@example.com", PASSWORD, .None)?
+    oath.Auth.sign_up("bob@example.com", PASSWORD, .None, HOME)?
     let link = mailed_token()
     for hook in ["may_sign_up", "user_created"] {
         Rules.refuse(hook)
@@ -88,7 +88,7 @@ pub fn hooks() -> ()
     assert Rules.heard() == "may_sign_up password bob@example.com -\nuser_created bob@example.com\nsigned_in password bob@example.com\n"
 
     // Every sign-in, and nothing for a wrong password or a new password.
-    let back = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    let back = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
     assert Rules.heard() == "signed_in password ada@example.com\n"
     assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
     assert attempt(.Change { token: key(back), old: PASSWORD, new: "a new password" }) == "ok"
@@ -110,7 +110,7 @@ pub fn hooks() -> ()
     Rules.refuse("may_sign_up")
     assert attempt(.WithGithub { who: "5~new@example.com" }) == "ok"
     assert Rules.heard() == "signed_in github new@example.com\n"
-    let again = oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?
+    let again = opened(oath.Auth.sign_in("bob@example.com", PASSWORD, "", .None)?)?
     let _ = Rules.heard()
     assert attempt(.LinkGithub { token: key(again), who: "6~bob@example.com" }) == "ok"
     assert Rules.heard() == ""
@@ -123,15 +123,15 @@ pub fn deletion() -> ()
     forward(1_000)
     let ada = account("ada@example.com")?
     // Two sign-up links for one address. One makes the account and the other is left over.
-    oath.Auth.sign_up("eve@example.com", PASSWORD, .None)?
+    oath.Auth.sign_up("eve@example.com", PASSWORD, .None, HOME)?
     let hers = mailed_token()
-    oath.Auth.sign_up("eve@example.com", PASSWORD, .None)?
+    oath.Auth.sign_up("eve@example.com", PASSWORD, .None, HOME)?
     let spare = mailed_token()
     let eve = oath.Auth.confirm(hers, PASSWORD, .None)?
-    let other = oath.Auth.sign_in("eve@example.com", PASSWORD, "", .None)?
+    let other = opened(oath.Auth.sign_in("eve@example.com", PASSWORD, "", .None)?)?
     // And a sign-up for an address that is taken, a reset link and a trip to GitHub on the way.
     assert attempt(.SignUp { email: "eve@example.com", password: PASSWORD }) == "ok"
-    oath.Auth.forgot_password("eve@example.com", "")?
+    oath.Auth.forgot_password("eve@example.com", "", HOME)?
     let reset = mailed_token()
     let _ = oath.Auth.github_link(key(eve), .None, CALLBACK)?
     let id = eve.current.user.id.clone()
@@ -173,7 +173,7 @@ pub fn deletion() -> ()
     assert attempt(.DeleteAccount { token: key(ada) }) == "FreshSignInRequired"
 
     // A refusal rolls back, so it can't be asked for over and over.
-    let again = oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?
+    let again = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
     Rules.refuse("user_deleted")
     for _ in 0..6 { assert attempt(.DeleteAccount { token: key(again) }) == "NotAllowed" }
     assert attempt(.DeleteAccount { token: key(again) }) == "RateLimited"
@@ -233,14 +233,14 @@ pub fn shortest_password() -> ()
 
     let short = "8 chars!"
     let waiting = ""
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } {
-        oath.Auth.sign_up("old@example.com", short, .None)?
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        oath.Auth.sign_up("old@example.com", short, .None, HOME)?
         let _ = oath.Auth.confirm(mailed_token(), short, .None)?
-        oath.Auth.sign_up("between@example.com", short, .None)?
+        oath.Auth.sign_up("between@example.com", short, .None, HOME)?
         waiting = mailed_token()
     }
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(strict) } {
-        let owner = oath.Auth.sign_in("old@example.com", short, "", .None)?
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(strict) } {
+        let owner = opened(oath.Auth.sign_in("old@example.com", short, "", .None)?)?
         // Confirming repeats a password, it doesn't choose one.
         assert attempt(.Confirm { token: waiting.clone(), password: short.clone() }) == "ok"
 
@@ -248,7 +248,7 @@ pub fn shortest_password() -> ()
         assert attempt(.SignUp { email: "new@example.com", password: "twelve chars" }) == "ok"
         assert attempt(.Change { token: key(owner), old: short.clone(), new: "eleven char" }) == "WeakPassword"
         assert attempt(.Change { token: key(owner), old: short.clone(), new: "twelve chars" }) == "ok"
-        oath.Auth.forgot_password("old@example.com", "")?
+        oath.Auth.forgot_password("old@example.com", "", HOME)?
         let link = mailed_token()
         assert attempt(.Reset { token: link.clone(), password: "eleven char" }) == "WeakPassword"
         assert attempt(.Reset { token: link.clone(), password: "twelve again" }) == "ok"
@@ -314,7 +314,7 @@ pub fn package_tables() -> () needs { sql.Db, std.test.Asserts } fails { sql.Err
     // Each counts for itself, and ours stays as it was.
     let others: Vec<str> = ["CREATE TABLE check_other(id BIGINT)"]
     assert oath.migrate_package("other", others)? == 1
-    assert oath.migrate()? == 0 && rows("oath_migrations")? == 1
+    assert oath.migrate()? == 0 && rows("oath_migrations")? == 2
     for name in ["", "Check", "check_a", "check2", "a b", "a\"b"] { assert migrating(name) == "refused" }
 }
 
@@ -351,7 +351,7 @@ layer Audit: oath.Hooks needs { sql.Db } {
 
 /// Like `once`, with [[Audit]].
 fn delete_once(token: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let said = try { provide { Memory, FakeGithub, Audit, oath.Auth.With(config()) } { attempt(.DeleteAccount { token: token.clone() }) } } catch { _ => "setup" }
+    let said = try { provide { Memory, FakeGithub, Audit, oath.SecondStep.None, oath.Auth.With(config()) } { attempt(.DeleteAccount { token: token.clone() }) } } catch { _ => "setup" }
     if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
 }
 
@@ -362,9 +362,9 @@ pub fn deletion_races() -> ()
     sql.exec_script("CREATE TABLE app_audit(user_id TEXT NOT NULL)")?
     for round in 0..5 {
         let email = "gone$round@example.com"
-        oath.Auth.sign_up(email, PASSWORD, .None)?
+        oath.Auth.sign_up(email, PASSWORD, .None, HOME)?
         let hers = mailed_token()
-        oath.Auth.sign_up(email, PASSWORD, .None)?
+        oath.Auth.sign_up(email, PASSWORD, .None, HOME)?
         let spare = mailed_token()
         let me = oath.Auth.confirm(hers, PASSWORD, .None)?
         let token = key(me)
@@ -386,7 +386,7 @@ pub fn deletion_races() -> ()
 
         // Sign-ins that are on their way when the account goes leave nothing behind.
         let busy = "busy$round@example.com"
-        oath.Auth.sign_up(busy, PASSWORD, .None)?
+        oath.Auth.sign_up(busy, PASSWORD, .None, HOME)?
         let owner = oath.Auth.confirm(mailed_token(), PASSWORD, .None)?
         let owners = key(owner)
         let id = owner.current.user.id.clone()

@@ -1,0 +1,131 @@
+/// A database that has only step 1 of our tables, with people in it, brought up to date.
+namespace checks
+
+/// Step 1 of `oath.migrate` as it was released. Copied, not shared: what counts is what is out there.
+const STEP_ONE: str = r#"
+CREATE TABLE oath_users(
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT,
+    image TEXT,
+    credential_version BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE oath_accounts(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    password_hash TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE(provider, subject),
+    UNIQUE(user_id, provider)
+);
+CREATE TABLE oath_sessions(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    credential_version BIGINT NOT NULL,
+    user_agent TEXT,
+    created_at BIGINT NOT NULL,
+    signed_in_at BIGINT NOT NULL,
+    last_seen_at BIGINT NOT NULL,
+    idle_expires_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_sessions_user ON oath_sessions(user_id);
+CREATE INDEX oath_sessions_expiry ON oath_sessions(idle_expires_at);
+CREATE TABLE oath_browsers(
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_browsers_user ON oath_browsers(user_id);
+CREATE INDEX oath_browsers_expiry ON oath_browsers(expires_at);
+CREATE TABLE oath_challenges(
+    token_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    user_id TEXT REFERENCES oath_users(id) ON DELETE CASCADE,
+    credential_version BIGINT,
+    email TEXT,
+    name TEXT,
+    password_hash TEXT,
+    state_hash TEXT,
+    verifier TEXT,
+    redirect_to TEXT,
+    attempts BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_challenges_user ON oath_challenges(user_id);
+CREATE INDEX oath_challenges_expiry ON oath_challenges(expires_at);
+CREATE TABLE oath_limits(
+    key TEXT PRIMARY KEY,
+    count BIGINT NOT NULL,
+    blocked_until BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_limits_expiry ON oath_limits(expires_at);
+"#
+
+/// Makes the database an older server would have left behind.
+fn step_one() -> () needs { sql.Db } fails { sql.Error } {
+    fresh_tables()?
+    for table in ["oath_limits", "oath_challenges", "oath_sessions", "oath_browsers", "oath_accounts", "oath_users", "oath_migrations"] {
+        let _ = sql"DROP TABLE ${sql.ident(table)}".exec()?
+    }
+    sql.exec_script(STEP_ONE)?
+    sql.exec_script("CREATE TABLE oath_migrations(version BIGINT PRIMARY KEY); INSERT INTO oath_migrations(version) VALUES(1)")?
+}
+
+pub fn upgrade() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, sql.Error, oath.phc.Error, std.os.Errno }
+{
+    step_one()?
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let later = now + 600_000
+    let salt = std.sys.Random.bytes(16)?
+    let hash = oath.phc.hash(PASSWORD, salt.view_of(), config().hash)?
+    let session = oath.token.generate()?
+    let browser = oath.token.generate()?
+    let joining = oath.token.generate()?
+    let resetting = oath.token.generate()?
+    let leaving = oath.token.generate()?
+    let state = oath.token.generate()?
+
+    // Ada has a password, a session, a remembered browser and a reset link on the way. Octo has
+    // GitHub, and is on the way back from it. Bob has not opened his sign-up link yet.
+    for (id, email) in [("u1", "ada@example.com"), ("u2", "octo@example.com")] {
+        let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES($id, $email, 1, $now, $now)".exec()?
+    }
+    let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES('a1', 'u1', 'password', 'u1', $hash, $now, $now)".exec()?
+    let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES('a2', 'u2', 'github', '7', $now, $now)".exec()?
+    let _ = sql"INSERT INTO oath_sessions(id, user_id, token_hash, credential_version, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at) VALUES('s1', 'u1', ${oath.token.hash_hex(session)}, 1, $now, $now, $now, $later, $later)".exec()?
+    let _ = sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at) VALUES(${oath.token.hash_hex(browser)}, 'u1', $later)".exec()?
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, email, password_hash, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(joining)}, 'sign_up', 'bob@example.com', $hash, 0, $now, $later)".exec()?
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(resetting)}, 'reset', 'u1', 1, 0, $now, $later)".exec()?
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, state_hash, verifier, redirect_to, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(leaving)}, 'github', ${oath.token.hash_hex(state)}, 'verifier', '/', 0, $now, $later)".exec()?
+    // Somebody has been guessing Ada's password.
+    let guessed = oath.token.hash_hex("password:ada@example.com")
+    let _ = sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($guessed, 9, $later, $later)".exec()?
+
+    assert oath.migrate()? == 1
+    assert oath.migrate()? == 0
+    assert rows("oath_users")? == 2 && rows("oath_accounts")? == 2 && rows("oath_sessions")? == 1 && rows("oath_challenges")? == 3
+
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        let old = oath.Auth.signed_in(session)?
+        assert old.user.email == "ada@example.com" && old.session.second_step_at is .None
+        assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "RateLimited"
+        assert attempt(.SignInFrom { browser: browser.clone(), email: "ada@example.com", password: PASSWORD }) == "ok"
+        assert attempt(.Confirm { token: joining.clone(), password: PASSWORD }) == "ok"
+        // The trip to GitHub has no address to return to, so it starts again. The next one works.
+        assert attempt(.Return { handle: leaving.clone(), state: state.clone(), code: "x~7~", token: "" }) == "InvalidState"
+        assert attempt(.WithGithub { who: "7~" }) == "ok"
+        assert attempt(.Reset { token: resetting.clone(), password: "a new password" }) == "ok"
+        assert rows("oath_users")? == 3
+    }
+}

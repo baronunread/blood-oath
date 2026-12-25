@@ -14,7 +14,7 @@ fn wide() -> Settings {
 /// Each thread gets services of its own, as separate servers on one database would have.
 fn alone(settings: Settings, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(settings.clone()), oath.Auth.With(checks.config()), Orgs.With(settings.clone()) } {
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(settings.clone()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(settings.clone()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }

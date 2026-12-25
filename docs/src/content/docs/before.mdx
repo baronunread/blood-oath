@@ -13,11 +13,11 @@ description: The limits of Blood Oath and of Blood itself, and what you have to 
 
 ## What to expect
 
-- **A stolen cookie is powerful for 15 minutes after sign-in.** Its thief can remove one of two ways to sign in, or delete the account. The owner gets a letter. A deleted account is gone. Otherwise a password reset lets them back in and ends the thief's session.
+- **A stolen cookie is powerful for 15 minutes after sign-in.** Without a second step, its thief can remove one of two ways to sign in, or delete the account. The owner gets a letter. A deleted account is gone. Otherwise a password reset lets them back in and ends the thief's session.
 - **A stranger can stop someone from signing up.** The limit on letters to one mailbox is shared by everyone who asks. They would have to keep asking, and GitHub sign-up still works.
 - **Two people in one browser:** it remembers only the one who signed in last. While somebody is guessing the other's password, the other has to wait like a stranger.
 - **A user has at most 100 sessions.** A new one ends the one unused for longest.
-- **One origin per server.** `https://app.example.com` and `https://www.example.com` can't share one.
+- **Each address has its own cookies.** With [several addresses](/guides/proxy/#more-than-one-address), somebody signed in on one is not signed in on another.
 
 ## On SQLite
 

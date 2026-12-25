@@ -4,7 +4,7 @@ test "SQLite: hooks" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
         app_tables()?
-        provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } { hooks()? }
+        provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { hooks()? }
     }
 }
 
@@ -12,14 +12,14 @@ test "SQLite: deleting an account" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
         app_tables()?
-        provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } { deletion()? }
+        provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { deletion()? }
     }
 }
 
 test "SQLite: for other packages" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { for_packages()? }
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { for_packages()? }
         other_limits()?
         package_tables()?
         fresh_tables()?
@@ -34,7 +34,7 @@ test "SQLite: deleting and starting under twelve threads" {
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
             first_package_starts()?
             fresh_tables()?
-            provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(config()) } { deletion_races()? }
+            provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { deletion_races()? }
         }
     }
 }
@@ -43,8 +43,8 @@ test "HTTP: delete an account, and what hooks refuse" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh_tables()?
         app_tables()?
-        provide { Memory, FakeGithub, Strict, oath.Auth.With(config()) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
                 assert said(http.call_exchange(post("/account/delete", "{}"))) == "401 Unauthorized"
@@ -55,7 +55,7 @@ test "HTTP: delete an account, and what hooks refuse" {
                 Rules.refuse("may_sign_up")
                 assert said(http.call_exchange(post("/sign-up/email", "{\"email\":\"eve@example.com\",\"password\":\"correct horse\"}"))) == "403 NotAllowed"
                 let left = http.call_exchange(post("/sign-in/github", "{}"))
-                assert went_to(http.call_exchange(get(way_back(left, "7~octo%40example.com"), cookie_of(left)))) == "302 https://app.example/?error=NotAllowed"
+                assert went_to(http.call_exchange(get(way_back(left, "7~octo%40example.com"), cookie_of(left)))) == "302 /?error=NotAllowed"
 
                 Rules.refuse("")
                 let gone = http.call_exchange(post("/account/delete", "{}", cookie))
@@ -70,8 +70,8 @@ test "HTTP: delete an account, and what hooks refuse" {
         }
         let strict = config()
         strict.shortest_password = 12
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.Auth.With(strict) } {
-            provide { Pages, std.Log.Null } { provide { oath.http.Mount.At("/api/auth") } {
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(strict) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 let weak = http.call_exchange(post("/sign-up/email", "{\"email\":\"a@b\",\"password\":\"eleven char\"}"))
                 assert said(weak) == "400 WeakPassword" && text(weak).contains("Use 12 to 128 characters")
             } }

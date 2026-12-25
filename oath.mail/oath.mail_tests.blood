@@ -217,8 +217,8 @@ test "a full queue answers the same for known and unknown addresses" {
     defer state.release_mutex()
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
         let _ = oath.migrate()?
-        provide { Queue(state), Fake(sent), Template.Plain, oath.Github.None, oath.Hooks.None, oath.Auth.With(oath.Config { origin: "https://app.example.com" }) } {
-            oath.Auth.sign_up("ada@x.test", "correct horse", .None)?
+        provide { Queue(state), Fake(sent), Template.Plain, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: "https://app.example.com" }) } {
+            oath.Auth.sign_up("ada@x.test", "correct horse", .None, "https://app.example.com")?
             send_due(state)
             // An account for one address, made by hand.
             let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES('u', 'known@x.test', 1, 0, 0)".exec()?
@@ -227,12 +227,12 @@ test "a full queue answers the same for known and unknown addresses" {
             assert add(state, confirm("filler@x.test"))
             assert add(state, reset("filler@x.test"))
             for email in ["known@x.test", "nobody@x.test"] {
-                let why = try { oath.Auth.sign_up(email, "correct horse", .None)?; "taken" } catch {
+                let why = try { oath.Auth.sign_up(email, "correct horse", .None, "https://app.example.com")?; "taken" } catch {
                     oath.Error.Internal => "Internal",
                     _ => "something else",
                 }
                 assert why == "Internal"
-                oath.Auth.forgot_password(email, "")?
+                oath.Auth.forgot_password(email, "", "https://app.example.com")?
             }
         }
     }

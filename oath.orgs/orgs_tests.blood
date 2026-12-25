@@ -4,35 +4,35 @@ namespace oath.orgs
 test "SQLite: every flow" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
     }
 }
 
 test "SQLite: inviting says nothing about accounts" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
     }
 }
 
 test "SQLite: every refusal" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
     }
 }
 
 test "SQLite: who an invitation is for, and for how long" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
     }
 }
 
 test "SQLite: limits" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
     }
 }
 
@@ -40,7 +40,7 @@ test "SQLite: the app's hooks" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
         app_tables()?
-        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
+        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
     }
 }
 
@@ -48,7 +48,7 @@ test "SQLite: deleting an account" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
         app_tables()?
-        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
+        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
     }
 }
 
@@ -63,7 +63,7 @@ fn forgotten_hook() -> () needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.te
 test "SQLite: a forgotten hook loses nobody's only owner" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
     }
 }
 
@@ -77,15 +77,15 @@ test "SQLite: an invitation whose letter can't be sent stays, and can be sent ag
         fresh()?
         let token = ""
         let acme = ""
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             token = person("ada@example.com")?.token.clone()
             acme = Orgs.create(token, "Acme", "acme")?.id.clone()
         }
-        provide { Refusing, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { Refusing, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             assert said(.Invite { token: token.clone(), organization: acme.clone(), email: "bob@example.com", role: "member" }) == "Internal"
             assert Orgs.invitations(token, acme)?.len() == 1
         }
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             let sent = Orgs.invite(token, acme, "bob@example.com", "member")?
             assert checks.Outbox.count() == 1 && mailed_id() == sent.id
             assert Orgs.invitations(token, acme)?.len() == 1
@@ -108,7 +108,7 @@ test "SQLite: twelve threads and the last owner" {
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
             fresh()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } { last_owner_races()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { last_owner_races()? }
         }
     }
 }
@@ -119,7 +119,7 @@ test "SQLite: twelve threads and the limits" {
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
             fresh()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } { limit_races()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { limit_races()? }
         }
     }
 }
@@ -130,7 +130,7 @@ test "SQLite: twelve threads and deletions" {
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
             fresh()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } { deletion_races()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { deletion_races()? }
         }
     }
 }
@@ -151,27 +151,27 @@ test "PostgreSQL: every flow, every refusal, twelve threads at once" {
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
             empty_schema()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
             empty_schema()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
             empty_schema()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
             empty_schema()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
             empty_schema()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
-            empty_schema()?
-            app_tables()?
-            provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
             empty_schema()?
             app_tables()?
-            provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
+            provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
             empty_schema()?
-            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
+            app_tables()?
+            provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
+            empty_schema()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
         }
         provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
             empty_schema()?
-            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.Auth.With(checks.config()), Orgs.With(wide()) } {
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
                 last_owner_races()?
                 limit_races()?
                 deletion_races()?

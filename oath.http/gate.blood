@@ -39,7 +39,7 @@ priv fn forget(mut g: Gate, now: i64) {
 /// One home or server usually has a whole IPv6 network of 2^64 addresses, so those count as one.
 /// Some proxies write 1.2.3.4 as `::ffff:1.2.3.4`, or `64:ff9b::1.2.3.4` behind NAT64. That is still
 /// one IPv4 address.
-priv fn neighbourhood(address: str) -> str {
+pub fn neighbourhood(address: str) -> str {
     match (try std.sys.IpAddr.parse(address.trim())) {
         .Ok(.V4(ip)) => ip.text()
         .Ok(.V6(ip)) => {

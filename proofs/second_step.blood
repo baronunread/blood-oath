@@ -1,0 +1,105 @@
+namespace proofs
+
+/// Two requests pass the password and answer the second step with the same code, and the password may
+/// change at any moment: after the password is checked, after the open step is written, or later.
+///
+/// Two rules. The code is used up in the transaction that opens the session; broken, it is looked at
+/// first and used up afterwards. And the open step keeps the version read together with the password
+/// hash, which the session gets and which has to be current; broken, the session is stamped with
+/// whatever version is current when it is saved.
+@derive(Copy)
+struct TwoSteps { use_with_session: bool, keep_the_version: bool }
+
+@derive(Copy, Eq, Hash)
+enum Entry {
+    Waiting,
+    /// The password was right. The open step is not written yet.
+    Known { version: u8 },
+    Asked { version: u8 },
+    /// Only when the code is used up afterwards: it looked fine.
+    Looked { version: u8 },
+    Inside { version: u8 },
+    Out,
+}
+
+@derive(Copy, Eq, Hash)
+struct TwoStepsState { version: u8, code_used: bool, entries: [Entry; 2] }
+
+@derive(Copy, Eq, Hash)
+enum TwoStepsMove { Password { on: u64 }, Ask { on: u64 }, Answer { on: u64 }, Open { on: u64 }, NewPassword }
+
+impl verify.Model<TwoStepsState, TwoStepsMove> for TwoSteps {
+    fn init(_m: Self, mut out: Vec<TwoStepsState>) {
+        out.push(TwoStepsState { version: 0, code_used: false, entries: [.Waiting, .Waiting] })
+    }
+
+    fn actions(_m: Self, s: TwoStepsState, mut out: Vec<TwoStepsMove>) {
+        for on in 0..2 {
+            // Version 0 is the password both know.
+            if s.entries[on] == Entry.Waiting && s.version == 0 { out.push(.Password { on }) }
+            if s.entries[on] is .Known { .. } { out.push(.Ask { on }) }
+            if s.entries[on] is .Asked { .. } { out.push(.Answer { on }) }
+            if s.entries[on] is .Looked { .. } { out.push(.Open { on }) }
+        }
+        if s.version < 1 { out.push(.NewPassword) }
+    }
+
+    fn step(m: Self, s: TwoStepsState, a: TwoStepsMove) -> Option<TwoStepsState> {
+        let next = s
+        match a {
+            .Password { on } => { next.entries[on] = .Known { version: s.version } },
+            .Ask { on } => {
+                let .Known { version } = s.entries[on] else { return .None }
+                next.entries[on] = .Asked { version }
+            },
+            .Answer { on } => {
+                let .Asked { version } = s.entries[on] else { return .None }
+                if s.code_used || (m.keep_the_version && version != s.version) {
+                    next.entries[on] = .Out
+                } else if m.use_with_session {
+                    next.code_used = true
+                    next.entries[on] = .Inside { version: if m.keep_the_version { version } else { s.version } }
+                } else {
+                    next.entries[on] = .Looked { version }
+                }
+            },
+            .Open { on } => {
+                let .Looked { version } = s.entries[on] else { return .None }
+                next.code_used = true
+                next.entries[on] = .Inside { version: if m.keep_the_version { version } else { s.version } }
+            },
+            .NewPassword => {
+                next.version = s.version + 1
+                // The change ends the sessions and the open steps that are there.
+                for on in 0..2 {
+                    if s.entries[on] is .Inside { .. } || s.entries[on] is .Asked { .. } { next.entries[on] = .Out }
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: TwoStepsState, mut broken: Vec<verify.FailureId>) {
+        if s.entries[0] is .Inside { .. } && s.entries[1] is .Inside { .. } {
+            broken.push(rule("one code opened two sessions"))
+        }
+        for on in 0..2 {
+            // The server accepts a session whose version is the current one.
+            if s.version > 0 && s.entries[on] is .Inside { version } && version == s.version {
+                broken.push(rule("the old password still opens the account"))
+            }
+        }
+    }
+}
+
+impl verify.Named<TwoStepsMove> for TwoSteps {
+    fn action_name(_m: Self, a: TwoStepsMove) -> str {
+        match a {
+            .Password { on } => "The password is right on the ${device(on)}",
+            .Ask { on } => "The ${device(on)} is asked for the second step",
+            .Answer { on } => "The ${device(on)} answers with the code",
+            .Open { on } => "The ${device(on)} gets its session",
+            .NewPassword => "You change the password, which ends every other session",
+        }
+    }
+}

@@ -37,12 +37,13 @@ pub struct Departure {
 
 pub struct Arrival {
     pub redirect_to: str
-    /// A new session, or `None` when GitHub was added to the account already signed in.
-    pub made: Option<NewSession>
+    /// A new session or a second step still open, or `None` when GitHub was added to the account
+    /// already signed in.
+    pub made: Option<SignIn>
 }
 
 @derive(sql.Row)
-priv struct FlowRow { user_id: Option<str>, verifier: str, redirect_to: str }
+priv struct FlowRow { user_id: Option<str>, verifier: str, redirect_to: str, callback: Option<str> }
 
 @derive(sql.Row)
 priv struct OwnerRow { user_id: str }
@@ -59,17 +60,19 @@ priv fn leave_for_github(user_id: Option<str>, redirect_to: Option<str>, callbac
     let code_challenge = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
     let .Some(url) = Github.address(state, code_challenge, callback) else { fail Error.GithubNotConfigured }
     let now = now_ms()
-    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, state_hash, verifier, redirect_to, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(handle)}, 'github', $user_id, ${oath.token.hash_hex(state)}, $verifier, $target, 0, $now, ${now + GITHUB_MS})".exec()?
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, state_hash, verifier, redirect_to, callback, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(handle)}, 'github', $user_id, ${oath.token.hash_hex(state)}, $verifier, $target, $callback, 0, $now, ${now + GITHUB_MS})".exec()?
     Departure { url, handle: std.Redacted.new(handle) }
 }
 
-priv fn return_from_github(handle: str, state: str, code: str, callback: str, token: str, user_agent: Option<str>) -> Arrival
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Github, Mailer, Hooks } fails { Error, sql.Error }
+priv fn return_from_github(handle: str, state: str, code: str, token: str, user_agent: Option<str>) -> Arrival
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Github, Mailer, Hooks, SecondStep } fails { Error, sql.Error }
 {
     let now = now_ms()
     // The cookie and the address must belong together, and only one request gets the row.
-    let flow = sql"DELETE FROM oath_challenges WHERE token_hash = ${oath.token.hash_hex(handle)} AND state_hash = ${oath.token.hash_hex(state)} AND kind = 'github' AND expires_at > $now RETURNING user_id, verifier, redirect_to".returning_opt<FlowRow>()?
+    let flow = sql"DELETE FROM oath_challenges WHERE token_hash = ${oath.token.hash_hex(handle)} AND state_hash = ${oath.token.hash_hex(state)} AND kind = 'github' AND expires_at > $now RETURNING user_id, verifier, redirect_to, callback".returning_opt<FlowRow>()?
     let .Some(flow) = flow else { fail Error.InvalidState }
+    // GitHub wants the address it was given before. A trip begun before we kept it starts again.
+    let .Some(callback) = flow.callback else { fail Error.InvalidState }
     if flow.user_id is .Some(id) { let _ = same_user(token, id)? }
     let person = try { Github.user(code, std.Redacted.new(flow.verifier), callback)? } catch { _ => fail Error.GithubError }
     if flow.user_id is .Some(id) {
@@ -78,9 +81,14 @@ priv fn return_from_github(handle: str, state: str, code: str, callback: str, to
         return Arrival { redirect_to: flow.redirect_to, made: .None }
     }
     let user = github_user(person, now)?
+    let kinds = SecondStep.kinds(user.id)?
+    if !kinds.is_empty() {
+        let open = leave_open(user, kinds, .Github, .Some(flow.redirect_to.clone()), now)?
+        return Arrival { redirect_to: flow.redirect_to, made: .Some(.SecondStep(open)) }
+    }
     let session = start_session(user, user_agent, now)?
     Hooks.signed_in(session.current, .Github)
-    Arrival { redirect_to: flow.redirect_to, made: .Some(session) }
+    Arrival { redirect_to: flow.redirect_to, made: .Some(.Session(session)) }
 }
 
 /// The session, if it is still open and belongs to the user who left for GitHub.

@@ -10,9 +10,11 @@ Goes into `oath.Auth.With(config)`. Only `origin` is required.
 | Field | Default | What it is |
 |---|---|---|
 | `origin` | | Where people reach your app, such as `https://app.example.com` |
+| `also` | None | [More addresses](/guides/proxy/#more-than-one-address) of the app, written like `origin` |
 | `confirm_path` | `/confirm` | Your page for the link in the sign-up letter |
 | `reset_path` | `/reset` | Your page for the link in the reset letter |
 | `error_path` | `/` | Gets `?error=...` when GitHub sign-in fails |
+| `second_step_path` | `/second-step` | Your page where somebody back from GitHub gives their [second step](#oathsecondstep) |
 | `hash` | 19 MiB, 2 rounds | How hard a password is to guess from a stolen database (Argon2id). After you raise it, each password is hashed again when its owner signs in |
 | `hashes_at_once` | 2 | Each takes the memory in `hash` |
 | `shortest_password` | 8 | The fewest characters of a new password, from 8 to 128. Older, shorter ones still sign in |
@@ -33,6 +35,60 @@ A service your app provides next to `oath.Auth.With`. `oath.Hooks.None` does not
 - Make your own rows about a user in `user_created` and remove them in `user_deleted`, through `tx` only. Don't wait for anything outside the database there.
 - Refuse in `may_sign_up` what you can tell there. A refusal in the other two rolls back, which can be slow on a big SQLite file.
 
+## `oath.SecondStep`
+
+What is asked after the password or GitHub, from somebody who has set one up. A package such as two-factor brings a layer for it. An app without any provides `oath.SecondStep.None`. Two-factor is not built yet, so for now this is only for your own.
+
+| Function | What it answers |
+|---|---|
+| `kinds(user_id)` | What this user has set up: `.Code`, `.Recovery`, `.Passkey`, or nothing |
+| `check(tx, user_id, answer)` | Whether `answer.text` is right for this user. `answer.kind` says what it is meant to be |
+
+`check` runs inside the transaction that opens the session. Use the code up there, through `tx`, and it is used exactly when the session is made. After `false` the transaction is still committed, so write nothing for a wrong answer that you don't want kept.
+
+With a second step:
+
+- `sign_in` answers `.SecondStep(open)` instead of `.Session(session)`, and so does the return from GitHub. There is no session yet. Keep `open.handle` in a short-lived cookie and give it to `finish_sign_in(handle, answer, browser, user_agent)`. The routes do this for you.
+- An open step lasts 5 minutes, takes 5 wrong answers and works once. A change or reset of the password ends it.
+- `delete_account`, `change_password`, `unlink` and `github_link` also need a second step from the last 15 minutes, and fail with `SecondStepRequired`. `pass_second_step(token, answer)` asks for it again.
+- `signed_in_with_second_step(token)` asks the same before something risky of your own. `session.second_step_at` says when it was last passed.
+
+## `oath.http.Routes`
+
+The routes of other packages, under the same path as ours. A package brings a layer for this service. Put them after `oath.http.Routes.None`, which is all an app without any needs:
+
+```blood
+provide { oath.http.Routes.None, orgs.Routes, keys.Routes } {
+```
+
+They are answered like ours: on the same threads, with the same check that a POST comes from your pages, the same limit for each client address, the same errors and `no-store`.
+
+A package writes a layer with two functions. `list` adds its routes to those under it, and `answer` answers its own ids and passes the others on:
+
+```blood
+layer Notes: oath.http.Routes needs { oath.http.Routes, oath.Auth } {
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.post("/notes/add", 0x4F4E_0001))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        if id != 0x4F4E_0001 { return oath.http.Routes.answer(id, req)? }
+        let new = oath.http.body<NewNote>(req)?
+        if new.text == "" { fail oath.http.Refusal { status: 400, tag: "EmptyNote", message: "Write something" } }
+        let me = oath.Auth.signed_in(oath.http.session_token(req))?
+        save(me.user.id, new.text)?
+        http.Response.no_content()
+    }
+}
+```
+
+- A route is `oath.http.Route.get(path, id)` or `.post(path, id)`. A GET must change nothing.
+- `.post_for_tools(path, id)` also takes a POST from a program, which has no `Origin`. A request with one of our cookies still has to come from your pages.
+- Ids are from `0x4F42_0000` to `0x4F4F_FFFF`, a block of 65536 for each package. The server doesn't start on a clash or on an id outside.
+- For a handler: `body`, `session`, `session_token`, `step_handle`, `user_agent` and `query`, all in `oath.http`.
+
 ## `oath.http.Options`
 
 Goes into `oath.http.serve(port, options)`.
@@ -52,4 +108,4 @@ Goes into `oath.github.Live(config)`. It has `client_id` and `client_secret`. An
 
 ## `oath.Auth`
 
-The routes use this service, and so can your own code. For example, `oath.Auth.current(token)` for something that isn't HTTP, `signed_in_recently(token)` before something risky, or `delete_account(token)` behind a route of your own. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).
+The routes use this service, and so can your own code. The calls that mail a link also ask which of your addresses it should lead to: `sign_up(email, password, name, address)` and `forgot_password(email, browser, address)`. `sign_in` answers a session or an open [second step](#oathsecondstep). For example, `oath.Auth.current(token)` for something that isn't HTTP, `signed_in_recently(token)` or `signed_in_with_second_step(token)` before something risky, or `delete_account(token)` behind a route of your own. [All of it, with comments](https://github.com/baronunread/blood-oath/blob/main/oath/oath.blood).

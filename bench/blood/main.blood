@@ -30,7 +30,7 @@ fn run() needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll
 {
     let _ = oath.migrate()?
     let config = oath.Config { origin: "http://localhost:3000" }
-    provide { std.Log.Null, Letters, oath.Github.None, oath.Hooks.None, oath.Auth.With(config), Pages } { oath.http.serve(3000, oath.http.Options {})? }
+    provide { std.Log.Null, Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.http.Routes.None, Pages } { oath.http.serve(3000, oath.http.Options {})? }
 }
 
 pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded, pg.Error } {

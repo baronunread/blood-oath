@@ -13,7 +13,7 @@ import { blood, ts } from "../../../code.ts"
    http://localhost:3000/api/auth/callback/github
    ```
 
-   You need one app for development and another for each real address.
+   One app takes up to 10 callback addresses. Add one for each of your [addresses](/guides/proxy/#more-than-one-address), and use another app for development, so its secret stays apart.
 
 2. Add the package to `deps` in `package.blood`, then run `blood pkg lock`.
 
