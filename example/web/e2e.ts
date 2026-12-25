@@ -74,6 +74,8 @@ try {
   const tab = await context.newPage()
   await tab.goto(home)
   await tab.waitForSelector("#signed-in:not([hidden])")
+  // The list arrives after the page has said who is signed in.
+  await tab.waitForSelector("#sessions li:nth-child(2)")
   check("both sessions are listed", (await tab.locator("#sessions li").count()) === 2)
 
   await fill(page, "change", { currentPassword: "correct horse", newPassword: "a new password" })
