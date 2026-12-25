@@ -138,6 +138,8 @@ fn steps_refused() -> ()
     let versions_only = with_steps()
     versions_only.secret = .None
     assert trying(versions_only) == "missing secret 0"
+    assert problem(first_only)? == .Some("something is encrypted with version 2 of the app's secret, which `secrets` doesn't have")
+    assert problem(with_steps())? == .None
 
     let none = with_steps()
     none.secret = .None

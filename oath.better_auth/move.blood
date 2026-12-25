@@ -74,6 +74,30 @@ priv fn look_over(from: Source) -> () needs { sql.Db } fails { Error, sql.Error 
     }
 }
 
+/// What [[check]] and [[run]] would fail with, in words. Ask before them: Blood prints only
+/// `oath.better_auth.Error` when a program ends with one, not which it is.
+pub fn problem(from: Source) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    try {
+        look_over(from)?
+        try_secrets(from)?
+        .None
+    } catch {
+        Error.NoTable { table } => .Some("there is no table \"$table\"")
+        Error.NoColumn { table, column } => .Some("the table \"$table\" has no column \"$column\"")
+        Error.BlobId { table } => .Some("the ids of \"$table\" are blobs, and only text and numbers can be moved")
+        Error.Incomplete => .Some("the source is not complete: `organization` goes with `member`, `invitation` needs both, `apikey` needs `key_settings` with `moved`, and `two_factor` needs `two_factor_enabled`, `two_factor_settings` and a secret")
+        Error.UnknownRole { role } => .Some("`organization_settings` has no role \"$role\"")
+        Error.BadSettings => .Some("`organization_settings`, `key_settings` or `two_factor_settings` is refused by its own `check`")
+        Error.WrongSecret => .Some("no second step opens with `secret` and `secrets`")
+        Error.MissingSecret { version } => .Some(match version {
+            .Some(n) => "something is encrypted with version $n of the app's secret, which `secrets` doesn't have"
+            .None => "something is encrypted with `BETTER_AUTH_SECRET`, and `secret` is not set"
+        })
+        Error.NotNamed { column } => .Some("the source has to name the column \"$column\"")
+        e => fail e
+    }
+}
+
 priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
     look_over(from)?
     try_secrets(from)?

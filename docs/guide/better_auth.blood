@@ -79,6 +79,7 @@ fn better_auth_program() -> ()
     fails { sql.Error, std.Malformed, oath.Error, oath.better_auth.Error }
 {
     let from = better_auth_source(two_factor()?, std.sys.Env.var("BETTER_AUTH_SECRET") ?? "")
+    if oath.better_auth.problem(from)? is .Some(what) { std.sys.Stdio.eprintln("nothing moves: $what") }
     better_auth_run(from, std.sys.Env.var("MOVE") == .Some("yes"))?
 }
 // #endregion

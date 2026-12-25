@@ -134,7 +134,7 @@ Two users whose addresses become one once written our way (capitals, for example
    BETTER_AUTH_SECRET="..." TWO_FACTOR_KEY="..." ./move
    ```
 
-   Read what is left behind, fix what you want in the old data, and check again. Then run it on the copy with `MOVE=yes`, start your new server on the copy, and sign in.
+   If it stops, the line that starts with `nothing moves` says why. Read what is left behind, fix what you want in the old data, and check again. Then run it on the copy with `MOVE=yes`, start your new server on the copy, and sign in.
 
 6. **Move the real database.** Stop your old server, so that nobody signs up while you move. Make a backup. Then run the same program on the real database, with `MOVE=yes` and the same `TWO_FACTOR_KEY` as your new server:
 

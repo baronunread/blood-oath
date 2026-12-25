@@ -362,7 +362,7 @@ The owner accepted every recommendation on 2026-12-24.
 | 3 | One package or several | One repo and one setup block, with small packages inside so each gets only the access it needs |
 | 4 | Databases | SQLite and PostgreSQL |
 | 5 | Link accounts with the same e-mail automatically | Never |
-| 6 | Blood version | Started on v0.0.21, now v0.0.22. Upgrade only between steps |
+| 6 | Blood version | Started on v0.0.21, now v0.0.23. Upgrade only between steps |
 | 7 | Password hashing | Blood's Argon2id for now. An audit or an established native library before any real user |
 | 8 | Where Blood runs | A disposable Linux VM, and GitHub's runners |
 | 9 | Licence | MIT |

@@ -48,7 +48,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 
 ## Install
 
-You need Blood 0.0.22, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. There is no release yet, so they follow `main`; `package.lock` keeps you on the commit you first got.
+You need Blood 0.0.23, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. There is no release yet, so they follow `main`; `package.lock` keeps you on the commit you first got.
 
 `package.blood` says what the app uses and what each package may reach:
 
