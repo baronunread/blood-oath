@@ -507,29 +507,30 @@ One package for each: `oath.orgs.http`, `oath.keys.http`, `oath.device.http`, `o
 - **Errors:** each error of the package has one `_tag` and one status in one place. "Not a member" and "no such organization" are the same answer.
 - **Device login** has two routes for programs, `/device/code` and `/device/token`, which take JSON or a form as RFC 8628 has it. They use `Route.post_for_tools`: no `Origin`, and refused with a cookie of ours. The first has a limit of its own for each client address. What an approval turns into is the app's: a service `Grants` makes the token, such as an API key.
 - **API keys:** the rules package doesn't ask who is calling, so the routes take a service `Managers` that says whether this person may read or change this owner's keys, and which permissions they can give. It is asked again after a key is made, and the key is deleted if the answer has changed. `Managers.Own(permissions)` lets people manage their own.
-- **Risky calls ask for the second step too:** deleting an organization, approving a device, making a key. That is `signed_in_recently` and `signed_in_with_second_step`.
+- **Risky calls ask for the second step too:** deleting an organization, giving or taking the owner's role, approving a device, making a key, and changing what a key opens or how long. That is `signed_in_recently` and `signed_in_with_second_step`.
 - **Second steps stack** like routes do: `oath.SecondStep.None`, then `oath.twofactor.Step(settings)`, later passkeys. Each adds its kinds to those under it and passes on answers of other kinds.
 
 ### Moving from Better Auth
 
 - Passwords: Better Auth's scrypt hashes are stored as they are in a PHC string and replaced by Argon2id at the next sign-in.
 - Users, GitHub links, then organizations, keys, two-factor and passkeys, each once we have them. The app names its tables and columns, because Better Auth lets people rename them.
+- Second steps: Better Auth encrypts them with the app's secret, so the move takes that secret and our new key. Someone who had a second step gets it in the same transaction as their account.
 - A dry run lists what can't be moved. People have to sign in again.
 - Better Auth can join accounts by e-mail address. Links that exist are moved. We still never make one by address.
 
 ### Order
 
-| Step | What | Waits for |
-|---|---|---|
-| 1 | Core: packages, hooks, limits, letters, deletion | |
-| 1 | `oath.mail` | |
-| 1 | Better Auth's password hashes in `oath.phc` | |
-| 1 | TOTP and recovery codes as plain functions | |
-| 1 | Review of blood-passkey | |
-| 2 | Core: several addresses, second step, routes of other packages | Core, step 1 |
-| 2 | Organizations, API keys, device login: the rules | Core, step 1 |
-| 3 | Their routes | Core, step 2 |
-| 3 | Two-factor, passkeys | Second step |
-| 3 | Routes in the browser client, example, docs | Each feature |
-| 4 | Moving from Better Auth | All of the above |
-| 4 | A security review by someone who wrote none of it | All of the above |
+| Step | What | Waits for | Done |
+|---|---|---|---|
+| 1 | Core: packages, hooks, limits, letters, deletion | | Yes |
+| 1 | `oath.mail` | | Yes |
+| 1 | Better Auth's password hashes in `oath.phc` | | Yes |
+| 1 | TOTP and recovery codes as plain functions | | Yes |
+| 1 | Review of blood-passkey | | Yes, see [Passkeys](#passkeys) |
+| 2 | Core: several addresses, second step, routes of other packages | Core, step 1 | Yes |
+| 2 | Organizations, API keys, device login: the rules | Core, step 1 | Yes |
+| 3 | Their routes | Core, step 2 | Yes |
+| 3 | Two-factor, passkeys | Second step | Two-factor. Passkeys wait for a decision |
+| 3 | Routes in the browser client, example, docs | Each feature | Yes |
+| 4 | Moving from Better Auth | All of the above | Yes |
+| 4 | A security review by someone who wrote none of it | All of the above | Yes |
