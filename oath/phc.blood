@@ -1,10 +1,14 @@
-/// Argon2id password hashes in PHC string format:
-/// `$argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<hash>`
-/// with standard base64 (`A-Z a-z 0-9 + /`) and no `=` padding, as the reference `argon2` CLI writes.
+/// Password hashes in PHC string format with standard base64 (`A-Z a-z 0-9 + /`) and no `=`
+/// padding, as the reference `argon2` CLI writes.
 ///
+/// New passwords are Argon2id:
+/// `$argon2id$v=19$m=<KiB>,t=<passes>,p=<lanes>$<salt>$<hash>`
 /// Known answers in `phc_tests.blood` were made with Ubuntu 24.04's `argon2` package
 /// (`0~20190702+dfsg-4build1`), for example:
 /// `printf "correct horse" | argon2 0123456789abcdef -id -t 2 -m 12 -p 1 -l 32 -e`
+///
+/// Better Auth's scrypt hashes are read too, so people keep their password when an app moves over:
+/// `$scrypt$ln=14,r=16,p=1$<salt>$<hash>`, made by [[from_better_auth]] and with no other settings.
 namespace oath.phc
 
 /// Why a hash string, parameter set or password was refused.
@@ -20,7 +24,7 @@ pub enum Error {
     SaltLength,
     /// Tag is outside `MIN_HASH_BYTES..=MAX_HASH_BYTES` bytes.
     HashLength,
-    /// `std.crypto.argon2id` failed.
+    /// `std.crypto.argon2id` or `std.crypto.scrypt` failed.
     HashFailed,
 }
 
@@ -55,7 +59,17 @@ pub struct Parsed {
     pub hash: Vec<u8>
 }
 
+priv struct ScryptParsed {
+    salt: Vec<u8>
+    hash: Vec<u8>
+}
+
 priv const PREFIX: str = "$$argon2id$$v=19$$m="
+/// The only scrypt settings accepted, so a stored string can't ask for more than their 32 MiB.
+priv const SCRYPT: str = "$$scrypt$$ln=14,r=16,p=1$$"
+/// Better Auth gives scrypt its salt as hex text, not as the 16 bytes that text stands for.
+priv const SCRYPT_SALT_BYTES: u64 = 32u64
+priv const SCRYPT_HASH_BYTES: u64 = 64u64
 
 /// Number of Unicode scalar values in `password` (not bytes).
 pub fn password_chars(password: str) -> u64 {
@@ -96,6 +110,25 @@ pub fn encode(params: Params, salt: [u8], hash: [u8]) -> str fails { Error } {
     out.push(std.enc.base64_str(salt, std.enc.Base64.StandardNoPad))
     out.push("$$")
     out.push(std.enc.base64_str(hash, std.enc.Base64.StandardNoPad))
+    out
+}
+
+/// A password hash from Better Auth's database, `<salt>:<key>` in lower-case hex, in the form
+/// [[verify]] reads.
+pub fn from_better_auth(text: str) -> str fails { Error } {
+    if text.len() != 161u64 { fail .InvalidHash }
+    if text.byte(32u64) != 58u8 { fail .InvalidHash }
+    let salt_text: str = text[0u64..32u64]
+    let key_text: str = text[33u64..161u64]
+    if !std.enc.is_lower_hex(salt_text) || !std.enc.is_lower_hex(key_text) { fail .InvalidHash }
+    let key: Vec<u8> = match (try std.enc.hex_decode_vec(key_text)) {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidHash,
+    }
+    let out: str = SCRYPT.clone()
+    out.push(std.enc.base64_str(salt_text, std.enc.Base64.StandardNoPad))
+    out.push("$$")
+    out.push(std.enc.base64_str(key.view_of(), std.enc.Base64.StandardNoPad))
     out
 }
 
@@ -160,8 +193,9 @@ pub fn parse(text: str) -> Parsed fails { Error } {
     Parsed { params, salt, hash }
 }
 
-/// Whether a stored hash was made with other settings than `params`.
+/// Whether a stored hash was made with other settings than `params`, as every scrypt hash was.
 pub fn outdated(encoded: str, params: Params) -> bool {
+    if encoded.starts_with(SCRYPT) { return true }
     match (try parse(encoded)) { .Ok(p) => p.params != params, .Err(_) => false }
 }
 
@@ -180,8 +214,9 @@ pub fn hash(password: str, salt: [u8], params: Params) -> str fails { Error } {
 
 /// Parses `encoded`, then checks the password and compares with `std.crypto.ct_eq`.
 /// Returns `false` for a wrong password and for a password outside 8..=128 characters (without
-/// hashing the latter). Fails only when the stored hash string is invalid or Argon2 fails.
+/// hashing the latter). Fails only when the stored hash string is invalid or hashing fails.
 pub fn verify(password: str, encoded: str) -> bool fails { Error } {
+    if encoded.starts_with(SCRYPT) { return verify_scrypt(password, encoded)? }
     let parsed: Parsed = parse(encoded)?
     if !password_ok(password) { return false }
     let tag: Vec<u8> = match (try std.crypto.argon2id(password, parsed.salt.view_of(), parsed.params.memory_kib, parsed.params.iterations, parsed.params.parallelism, parsed.hash.len())) {
@@ -189,6 +224,31 @@ pub fn verify(password: str, encoded: str) -> bool fails { Error } {
         .Err(_) => fail .HashFailed,
     }
     std.crypto.ct_eq(tag.view_of(), parsed.hash.view_of())
+}
+
+/// Better Auth brings a password into one Unicode form (NFKC) first. Blood has no function for that,
+/// so it is tried as typed, which is nearly always that form already. Where it isn't, the right
+/// password is refused and its owner needs a reset letter. A wrong one is never accepted.
+priv fn verify_scrypt(password: str, encoded: str) -> bool fails { Error } {
+    let (salt, expected) = parse_scrypt(encoded)?
+    if !password_ok(password) { return false }
+    let tag: Vec<u8> = try {
+        std.crypto.scrypt(password, salt.view_of(), std.crypto.ScryptParams.new(14u8, 16u32, 1u32)?, SCRYPT_HASH_BYTES)?
+    } catch { _ => fail .HashFailed }
+    std.crypto.ct_eq(tag.view_of(), expected.view_of())
+}
+
+/// The salt and the hash of a string that starts with [[SCRYPT]].
+priv fn parse_scrypt(text: str) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    if text.len() > MAX_ENCODED_LEN { fail .InvalidHash }
+    let start: u64 = SCRYPT.len()
+    let .Some(end) = find_from(text, 36u8, start) else { fail .InvalidHash }
+    let (salt, hash) = try {
+        (std.enc.base64_decode_vec_with(text[start..end], std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)?,
+         std.enc.base64_decode_vec_with(text[end + 1u64..], std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)?)
+    } catch { _ => fail .InvalidHash }
+    if salt.len() != SCRYPT_SALT_BYTES || hash.len() != SCRYPT_HASH_BYTES { fail .InvalidHash }
+    (salt, hash)
 }
 
 priv fn find_from(text: str, target: u8, from: u64) -> Option<u64> {

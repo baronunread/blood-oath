@@ -1,0 +1,246 @@
+namespace oath.phc
+
+// Known answers from Node on the VM, made with Better Auth's parameters. Each command was run
+// as shown, and the output below is its salt and key joined by a colon:
+//   node -e 'const c = require("node:crypto"); const p = "correct horse", s = "00112233445566778899aabbccddeeff"; console.log(s + ":" + c.scryptSync(p.normalize("NFKC"), s, 64, { N: 16384, r: 16, p: 1, maxmem: 128 * 16384 * 16 * 2 }).toString("hex"))'
+//   node -e 'const c = require("node:crypto"); const p = "password", s = "0123456789abcdef0123456789abcdef"; console.log(s + ":" + c.scryptSync(p.normalize("NFKC"), s, 64, { N: 16384, r: 16, p: 1, maxmem: 128 * 16384 * 16 * 2 }).toString("hex"))'
+//   node -e 'const c = require("node:crypto"); const p = "a longer passphrase 42!", s = "fedcba9876543210fedcba9876543210"; console.log(s + ":" + c.scryptSync(p.normalize("NFKC"), s, 64, { N: 16384, r: 16, p: 1, maxmem: 128 * 16384 * 16 * 2 }).toString("hex"))'
+//   node -e 'const c = require("node:crypto"); const p = "pässwörd123", s = "aabbccddeeff00112233445566778899"; console.log(s + ":" + c.scryptSync(p.normalize("NFKC"), s, 64, { N: 16384, r: 16, p: 1, maxmem: 128 * 16384 * 16 * 2 }).toString("hex"))'
+const SC_SALT_HEX: str = "00112233445566778899aabbccddeeff"
+const SC_KEY_HEX: str = "13af89ff6a88bb0fb3277e79ba724c6c0731b15919ca892969d63abd1534b867d110179e3bc8af39995ede0f9b2ac14b2b97573df10ba3802c498dbeb61e4f64"
+const SC_B1: str = "00112233445566778899aabbccddeeff:13af89ff6a88bb0fb3277e79ba724c6c0731b15919ca892969d63abd1534b867d110179e3bc8af39995ede0f9b2ac14b2b97573df10ba3802c498dbeb61e4f64"
+const SC_B2: str = "0123456789abcdef0123456789abcdef:f7c278f7f739ad5077f0a82b9a3d67831a7d1b05bc7b8e41fd9d55eb65c87a3f51cefaa870eda509939a162697e744990e3143cfc78ed746f2f981bb61c569e2"
+const SC_B3: str = "fedcba9876543210fedcba9876543210:05ebd13b3252e2a56d967964810793974b6c905658e55ea8ef80f461a7a330dfbd71b4bde4a6d636c2e155e520135de3a66f163e7d209952b35b92b1bfd0f76e"
+const SC_B4: str = "aabbccddeeff00112233445566778899:499095b59a46b094c25ac4b49b8ab5ecc1a3aff4b52e402a37ad869de63c98c8dc402dc9be42056ee508cd5d88a3cb8161067faf867936868ebd2f7883a98a42"
+
+const SC_P1: str = "correct horse"
+const SC_P2: str = "password"
+const SC_P3: str = "a longer passphrase 42!"
+const SC_P4: str = "pässwörd123"
+
+// The PHC form of the four answers above, with the salt as the ASCII bytes of its hex text.
+const SC_S1: str = "$$scrypt$$ln=14,r=16,p=1$$MDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmY$$E6+J/2qIuw+zJ355unJMbAcxsVkZyokpadY6vRU0uGfREBeeO8ivOZle3g+bKsFLK5dXPfELo4AsSY2+th5PZA"
+const SC_S2: str = "$$scrypt$$ln=14,r=16,p=1$$MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY$$98J49/c5rVB38Kgrmj1ngxp9GwW8e45B/Z1V62XIej9RzvqocO2lCZOaFiaX50SZDjFDz8eO10by+YG7YcVp4g"
+const SC_S3: str = "$$scrypt$$ln=14,r=16,p=1$$ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA$$BevROzJS4qVtlnlkgQeTl0tskFZY5V6o74D0YaejMN+9cbS95KbWNsLhVeUgE13jpm8WPn0gmVKzW5Kxv9D3bg"
+const SC_S4: str = "$$scrypt$$ln=14,r=16,p=1$$YWFiYmNjZGRlZWZmMDAxMTIyMzM0NDU1NjY3Nzg4OTk$$SZCVtZpGsJTCWsS0m4q17MGjr/S1LkAqN62GneY8mMjcQC3JvkIFbuUIzV2Io8uBYQZ/r4Z5NoaOvS94g6mKQg"
+
+const SC_SALT_B64: str = "MDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmY"
+const SC_KEY_B64: str = "E6+J/2qIuw+zJ355unJMbAcxsVkZyokpadY6vRU0uGfREBeeO8ivOZle3g+bKsFLK5dXPfELo4AsSY2+th5PZA"
+
+fn srepeat(text: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(text)
+    }
+    out
+}
+
+fn sjoin(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+
+fn sb64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.StandardNoPad)
+}
+
+fn better(salt: str, key: str) -> str {
+    let out: str = salt.clone()
+    out.push(":")
+    out.push(key)
+    out
+}
+
+fn replace_at(text: str, at: u64, one: str) -> str {
+    let out: str = text[0u64..at].clone()
+    out.push(one)
+    out.push(text[at + 1u64..text.len()])
+    out
+}
+
+fn scrypt_raw(params: str, salt: str, hash: str) -> str {
+    let out: str = "$$scrypt$$"
+    out.push(params)
+    out.push("$$")
+    out.push(salt)
+    out.push("$$")
+    out.push(hash)
+    out
+}
+
+fn scrypt_build(ln: str, r: str, p: str, salt: str, hash: str) -> str {
+    let params: str = "ln="
+    params.push(ln)
+    params.push(",r=")
+    params.push(r)
+    params.push(",p=")
+    params.push(p)
+    scrypt_raw(params, salt, hash)
+}
+
+test "Better Auth known answers convert and verify" {
+    assert from_better_auth(SC_B1)? == SC_S1
+    assert from_better_auth(SC_B2)? == SC_S2
+    assert from_better_auth(SC_B3)? == SC_S3
+    assert from_better_auth(SC_B4)? == SC_S4
+
+    assert verify(SC_P1, SC_S1)?
+    assert verify(SC_P2, SC_S2)?
+    assert verify(SC_P3, SC_S3)?
+    assert !verify("wrong password", SC_S1)?
+    assert !verify("correct horsf", SC_S1)?
+    assert !verify(SC_P1, SC_S2)?
+
+    // Typed with whole letters, as nearly every keyboard does, and with separate accents.
+    assert verify(SC_P4, SC_S4)?
+    assert !verify("pa\u{308}sswo\u{308}rd123", SC_S4)?
+}
+
+test "from_better_auth refuses every other shape" {
+    for bad in [
+        "",
+        "00112233445566778899aabbccddeeff",
+        "not a hash",
+        better("", SC_KEY_HEX),
+        better(SC_SALT_HEX, ""),
+        sjoin(better(SC_SALT_HEX, SC_KEY_HEX), ":"),
+        sjoin(":", better(SC_SALT_HEX, SC_KEY_HEX)),
+        sjoin(" ", better(SC_SALT_HEX, SC_KEY_HEX)),
+        sjoin(better(SC_SALT_HEX, SC_KEY_HEX), "\n"),
+        sjoin(better(SC_SALT_HEX, SC_KEY_HEX), " "),
+        sjoin(sjoin(SC_SALT_HEX, "-"), SC_KEY_HEX),
+        better(SC_SALT_HEX[0u64..31u64].clone(), SC_KEY_HEX),
+        better(sjoin(SC_SALT_HEX, "0"), SC_KEY_HEX),
+        better(SC_SALT_HEX, SC_KEY_HEX[0u64..127u64].clone()),
+        better(SC_SALT_HEX, sjoin(SC_KEY_HEX, "0")),
+        better(replace_at(SC_SALT_HEX, 20u64, "A"), SC_KEY_HEX),
+        better(replace_at(SC_SALT_HEX, 0u64, "g"), SC_KEY_HEX),
+        better(SC_SALT_HEX, replace_at(SC_KEY_HEX, 2u64, "A")),
+        better(SC_SALT_HEX, replace_at(SC_KEY_HEX, 0u64, "z")),
+        better(SC_SALT_HEX, replace_at(SC_KEY_HEX, 0u64, " ")),
+        better(replace_at(SC_SALT_HEX, 5u64, ":"), SC_KEY_HEX),
+        better(SC_SALT_HEX, replace_at(SC_KEY_HEX, 5u64, ":")),
+    ] {
+        assert (try from_better_auth(bad.clone())) is .Err(.InvalidHash)
+    }
+}
+
+test "scrypt parse is strict about shape and base64" {
+    let salt: str = SC_SALT_B64
+    let key: str = SC_KEY_B64
+    let valid: str = scrypt_raw("ln=14,r=16,p=1", salt, key)
+    let url_key: str = std.text.replace_ascii_byte(std.text.replace_ascii_byte(key, 43u8, 45u8), 47u8, 95u8)
+    let bad_tail: str = replace_at(key, key.len() - 1u64, "B")
+    let bad_salt_tail: str = replace_at(salt, salt.len() - 1u64, "Z")
+    for bad in [
+        "",
+        "$$scrypt$$",
+        "$$scrypt$$ln=14,r=16,p=1$$",
+        sjoin("$$scrypt$$ln=14,r=16,p=1$$", salt),
+        scrypt_raw("", salt, key),
+        scrypt_raw("v=19", salt, key),
+        scrypt_raw("ln=14", salt, key),
+        scrypt_raw("ln=14,r=16", salt, key),
+        scrypt_raw("r=16,ln=14,p=1", salt, key),
+        scrypt_raw("ln=14,r=16,p=1,x=2", salt, key),
+        scrypt_raw("ln=14, r=16,p=1", salt, key),
+        scrypt_raw("ln=014,r=16,p=1", salt, key),
+        scrypt_raw("ln=14,r=016,p=1", salt, key),
+        scrypt_raw("ln=14,r=16,p=01", salt, key),
+        scrypt_raw("ln=+14,r=16,p=1", salt, key),
+        scrypt_raw("ln=-1,r=16,p=1", salt, key),
+        scrypt_raw("ln=14,r=1x,p=1", salt, key),
+        scrypt_raw("ln=14,r=16,p=1,", salt, key),
+        scrypt_raw("ln=14,r=16,p=1 ", salt, key),
+        scrypt_raw("ln=14,r=16,p=1", "", key),
+        scrypt_raw("ln=14,r=16,p=1", salt, ""),
+        sjoin(valid, "$$"),
+        sjoin(valid, "\n"),
+        sjoin(" ", valid),
+        replace_at(valid, 1u64, "x"),
+        scrypt_raw("ln=14,r=16,p=1", replace_at(salt, 0u64, "*"), key),
+        scrypt_raw("ln=14,r=16,p=1", salt, replace_at(key, 0u64, "*")),
+        scrypt_raw("ln=14,r=16,p=1", sjoin(salt, "="), key),
+        scrypt_raw("ln=14,r=16,p=1", salt, sjoin(key, "=")),
+        scrypt_raw("ln=14,r=16,p=1", salt, url_key),
+        scrypt_raw("ln=14,r=16,p=1", bad_salt_tail, key),
+        scrypt_raw("ln=14,r=16,p=1", salt, bad_tail),
+        scrypt_raw("ln=14,r=16,p=1", salt, srepeat("A", 500u64)),
+    ] {
+        assert (try verify(SC_P1, bad.clone())) is .Err(.InvalidHash)
+    }
+    assert verify(SC_P1, valid)?
+}
+
+test "scrypt refuses other parameters, key lengths and salt lengths" {
+    let salt: str = SC_SALT_B64
+    let key: str = SC_KEY_B64
+    let key32: str = sb64(srepeat("k", 32u64))
+    let key63: str = sb64(srepeat("k", 63u64))
+    let key65: str = sb64(srepeat("k", 65u64))
+    let salt7: str = sb64(srepeat("s", 7u64))
+    let salt65: str = sb64(srepeat("s", 65u64))
+    for bad in [
+        scrypt_build("0", "16", "1", salt, key),
+        scrypt_build("13", "16", "1", salt, key),
+        scrypt_build("15", "16", "1", salt, key),
+        scrypt_build("16", "16", "1", salt, key),
+        scrypt_build("4294967295", "16", "1", salt, key),
+        scrypt_build("14", "1", "1", salt, key),
+        scrypt_build("14", "8", "1", salt, key),
+        scrypt_build("14", "15", "1", salt, key),
+        scrypt_build("14", "17", "1", salt, key),
+        scrypt_build("14", "4294967295", "1", salt, key),
+        scrypt_build("14", "16", "0", salt, key),
+        scrypt_build("14", "16", "2", salt, key),
+        scrypt_build("14", "16", "4294967295", salt, key),
+        scrypt_build("14", "16", "1", salt, key32),
+        scrypt_build("14", "16", "1", salt, key63),
+        scrypt_build("14", "16", "1", salt, key65),
+        scrypt_build("14", "16", "1", salt7, key),
+        scrypt_build("14", "16", "1", salt65, key),
+    ] {
+        assert (try verify(SC_P1, bad.clone())) is .Err(.InvalidHash)
+    }
+    assert verify(SC_P1, scrypt_build("14", "16", "1", salt, key))?
+}
+
+test "scrypt rejects a wrong password or a changed bit" {
+    assert verify(SC_P1, SC_S1)?
+    assert !verify("wrong password", SC_S1)?
+    assert !verify("", SC_S1)?
+    assert !verify("short", SC_S1)?
+    assert !verify(srepeat("a", 129u64), SC_S1)?
+
+    let changed_key: str = from_better_auth(replace_at(SC_B1, 160u64, "5"))?
+    assert changed_key != SC_S1
+    assert !verify(SC_P1, changed_key)?
+    let changed_salt: str = from_better_auth(replace_at(SC_B1, 0u64, "1"))?
+    assert changed_salt != SC_S1
+    assert !verify(SC_P1, changed_salt)?
+
+    // One base64 character changed in the hash (offset 67) or salt (offset 23).
+    let phc_key: str = replace_at(SC_S1, 67u64, "F")
+    assert phc_key != SC_S1
+    assert !verify(SC_P1, phc_key)?
+    let phc_salt: str = replace_at(SC_S1, 23u64, "N")
+    assert phc_salt != SC_S1
+    assert !verify(SC_P1, phc_salt)?
+}
+
+test "every scrypt hash is outdated and parse stays Argon2id only" {
+    let cheap: Params = Params { memory_kib: 64u32, iterations: 1u32, parallelism: 1u32, hash_len: 32u64 }
+    let other: Params = Params { memory_kib: 128u32, iterations: 2u32, parallelism: 1u32, hash_len: 32u64 }
+    for s in [SC_S1.clone(), SC_S2.clone(), SC_S3.clone(), SC_S4.clone()] {
+        assert outdated(s.clone(), cheap)
+        assert outdated(s.clone(), other)
+        assert (try parse(s.clone())) is .Err(.InvalidHash)
+    }
+    let made: str = hash("abcdefgh", "12345678", cheap)?
+    assert !outdated(made.clone(), cheap)
+    assert outdated(made.clone(), other)
+    assert verify("abcdefgh", made)?
+    assert !outdated("not a hash", cheap)
+    assert !outdated("$$scrypt$$not a hash", cheap)
+}
