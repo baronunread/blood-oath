@@ -1,0 +1,674 @@
+/// The passkey routes, through Blood's own HTTP parser and writer but without a socket. The rules
+/// themselves are tested in `oath.passkeys`.
+namespace oath.passkeys.http
+
+const JSON: str = "application/json"
+const SESSION: str = "__Host-blood_oath_session"
+const STEP: str = "__Host-blood_oath_step"
+const BROWSER: str = "__Host-blood_oath_browser"
+const ALSO: str = "https://www.app.example"
+
+fn settings() -> oath.passkeys.Settings { oath.passkeys.Settings { name: "Notes" } }
+
+fn totp() -> oath.twofactor.Settings {
+    let secret: Vec<u8> = []
+    for _ in 0..32 { secret.push(7) }
+    oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "k1", secret: std.Redacted.new(secret) } }
+}
+
+fn also_config() -> oath.Config {
+    let c = checks.config()
+    c.also = [ALSO.clone()]
+    c
+}
+
+/// Empty tables, the core's, two-factor's and the passkeys'.
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    // Ours first: PostgreSQL won't drop a table that another refers to.
+    sql.exec_script("DROP TABLE IF EXISTS oath_passkeys_challenges; DROP TABLE IF EXISTS oath_passkeys; DROP TABLE IF EXISTS oath_passkeys_migrations; DROP TABLE IF EXISTS oath_twofactor_codes; DROP TABLE IF EXISTS oath_twofactor_secrets; DROP TABLE IF EXISTS oath_twofactor_migrations")?
+    checks.fresh_tables()?
+    let _ = oath.twofactor.migrate()?
+    let _ = oath.passkeys.migrate()?
+}
+
+/// An app with no page of its own.
+layer Pages: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+/// Calls a route and checks the header every answer of these routes has.
+fn call(move req: http.TestReq) -> http.TestRes needs { http.Exchange, std.test.Asserts } {
+    let got = http.call_exchange(req)
+    assert got.header("Cache-Control") == .Some("no-store")
+    got
+}
+
+fn post(path: str, body: str, cookie: str = "", origin: str = checks.HOME, kind: str = JSON) -> http.TestReq {
+    let r = http.TestReq.post("/api/auth$path").body_text(body)
+    if kind != "" { r = r.header("Content-Type", kind) }
+    if origin != "" { r = r.header("Origin", origin) }
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+fn get(path: str, cookie: str = "") -> http.TestReq {
+    let r = http.TestReq.get("/api/auth$path")
+    if cookie != "" { r = r.header("Cookie", cookie) }
+    r
+}
+
+fn session_cookie(token: str) -> str { "$SESSION=$token" }
+
+/// A JSON body with the fields these routes take, every value encoded as JSON.
+fn password_body(password: str = checks.PASSWORD) -> str { "{\"password\":${std.json.encode(password)}}" }
+fn answer_body(answer: str) -> str { "{\"answer\":${std.json.encode(answer)}}" }
+fn add_body(name: str, answer: str) -> str { "{\"name\":${std.json.encode(name)},\"answer\":${std.json.encode(answer)}}" }
+fn id_body(id: str) -> str { "{\"id\":${std.json.encode(id)}}" }
+fn rename_body(id: str, name: str) -> str { "{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)}}" }
+
+/// `status _tag`, or only the status when there is no error body.
+fn said(r: http.TestRes) -> str {
+    let tag = try { std.json.Cursor.new(r.body).opt_str("_tag")? ?? "" } catch { _ => "" }
+    if tag == "" { "${r.status}" } else { "${r.status} $tag" }
+}
+
+fn text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
+
+fn passkey_of(r: http.TestRes) -> oath.passkeys.Passkey fails { std.json.Bad } {
+    std.json.decode<oath.passkeys.Passkey>(text(r))?
+}
+
+fn listed(r: http.TestRes) -> Vec<oath.passkeys.Passkey> fails { std.json.Bad } {
+    std.json.decode<Vec<oath.passkeys.Passkey>>(text(r))?
+}
+
+fn current_of(r: http.TestRes) -> oath.Current fails { std.json.Bad } {
+    std.json.decode<oath.Current>(text(r))?
+}
+
+/// The cookie of that name as a browser would send it back, or an empty string.
+fn sent_back(r: http.TestRes, name: str) -> str {
+    for line in r.headers_all("Set-Cookie") {
+        if line.starts_with("$name=") { return line[..line.find(";") ?? line.len()].clone() }
+    }
+    ""
+}
+
+/// The value of a text member of the options, which may be one level down.
+fn option_of(options: str, outer: str, name: str) -> str {
+    try {
+        let top = std.json.Cursor.new(std.bytes.of_str(options))
+        let at = if outer.is_empty() { top } else { top.field(outer)? }
+        at.field(name)?.as_str()?
+    } catch { _ => "" }
+}
+
+/// The 30-second step the clock is in.
+fn step_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 30_000_000_000 }
+
+struct Added { device: checks.Device, passkey: oath.passkeys.Passkey }
+
+/// Adds a passkey through the two routes a browser uses.
+fn add_passkey(cookie: str, seed: u8, name: str = "Laptop", shape: checks.Shape = checks.Shape {}, origin: str = checks.HOME) -> Added
+    needs { http.Exchange, std.test.Asserts } fails { std.json.Bad }
+{
+    let start = call(post("/passkeys/add/start", password_body(), cookie, origin))
+    assert start.status == 200
+    let device = checks.passkey_device(seed)
+    let answer = checks.passkey_registration(mut device, text(start), shape)
+    let finished = call(post("/passkeys/add/finish", add_body(name, answer), cookie, origin))
+    assert finished.status == 200
+    Added { device, passkey: passkey_of(finished)? }
+}
+
+/// Fills a user with passkeys straight through the service.
+fn fill(token: str, first: u8, count: u64) -> ()
+    needs { oath.passkeys.Passkeys, sql.Db } fails { oath.Error, oath.passkeys.Error, sql.Error }
+{
+    for i in 0..count {
+        checks.no_limits()?
+        let device = checks.passkey_device(first + i.to_u8())
+        let options = oath.passkeys.Passkeys.start_adding(token, .Some(checks.PASSWORD))?
+        let _ = oath.passkeys.Passkeys.finish_adding(token, "Key", checks.passkey_registration(mut device, options, checks.Shape {}))?
+    }
+}
+
+fn bytes_of(secret: str) -> Vec<u8> {
+    try { std.enc.base32_decode_vec(secret, std.enc.Base32.StandardNoPad)? } catch { _ => [] }
+}
+
+/// Turns two-factor on for the owner of `token`, and answers the secret.
+fn turn_on_two_factor(token: str) -> Vec<u8>
+    needs { oath.twofactor.TwoFactor, sql.Db, std.sys.Clock } fails { oath.Error, oath.twofactor.Error, sql.Error }
+{
+    checks.no_limits()?
+    let started = oath.twofactor.TwoFactor.start(token, .Some(checks.PASSWORD))?
+    let secret = bytes_of(started.secret.expose())
+    let _ = oath.twofactor.TwoFactor.turn_on(token, oath.twofactor.code(secret.view_of(), step_now()))?
+    secret
+}
+
+/// Every route, the cookies of signing in with a passkey, and the list of passkeys.
+fn main_path() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let cookie = session_cookie(checks.key(ada))
+    let browser_token = match ada.browser { .Some(b) => b.expose().to_owned(), .None => "" }
+    assert browser_token.len() == oath.token.CHARS
+    let letters = checks.Outbox.count()
+
+    let none = call(get("/passkeys", cookie))
+    assert none.status == 200 && none.header("Content-Type") == .Some("application/json") && text(none) == "[]"
+
+    // Creation options are JSON already, and unknown fields are ignored.
+    let start = call(post("/passkeys/add/start", "{\"password\":\"${checks.PASSWORD}\",\"extra\":1}", cookie))
+    assert start.status == 200 && start.header("Content-Type") == .Some("application/json")
+    let options = text(start)
+    assert options.contains("\"rp\":{") && option_of(options, "rp", "id") == "app.example" && option_of(options, "rp", "name") == "Notes"
+    assert option_of(options, "user", "name") == "ada@example.com"
+    assert option_of(options, "user", "displayName") == "Ada"
+    assert option_of(options, "authenticatorSelection", "userVerification") == "required"
+    assert option_of(options, "authenticatorSelection", "residentKey") == "required"
+    assert options.contains("\"excludeCredentials\":[]") && oath.token.parse(checks.passkey_challenge(options)).is_some()
+
+    let device = checks.passkey_device(1)
+    let answer = checks.passkey_registration(mut device, options, checks.Shape {})
+    let finished = call(post("/passkeys/add/finish", add_body("Laptop", answer), cookie))
+    assert finished.status == 200 && finished.header("Content-Type") == .Some("application/json")
+    let first = passkey_of(finished)?
+    assert first.name == "Laptop" && first.id.len() == 36 && first.last_used_at is .None && !first.synced
+    assert first.created_at == std.sys.Clock.wall().ns / 1_000_000
+    assert checks.Outbox.count() == letters + 1 && checks.Outbox.last_subject() == "A new way to sign in was added"
+    assert checks.Outbox.last_to() == "ada@example.com" && checks.Outbox.last().contains("a passkey")
+    let one = listed(call(get("/passkeys", cookie)))?
+    assert one.len() == 1 && one[0] == first
+    std.sys.Clock.TestControl.advance(std.time.millis(1))
+
+    // The browser is told not to add the first one twice. A missing name is `Passkey`.
+    let second_start = call(post("/passkeys/add/start", password_body(), cookie))
+    assert second_start.status == 200 && text(second_start).contains(checks.passkey_id(device))
+    let second_device = checks.passkey_device(2)
+    let second_answer = checks.passkey_registration(mut second_device, text(second_start), checks.Shape {})
+    let second_finished = call(post("/passkeys/add/finish", answer_body(second_answer), cookie))
+    assert second_finished.status == 200
+    let second = passkey_of(second_finished)?
+    assert second.name == "Passkey" && second.id != first.id
+    let both = listed(call(get("/passkeys", cookie)))?
+    assert both.len() == 2 && both[0] == first && both[1] == second
+
+    // Rename, and an empty name is the default.
+    let renamed = passkey_of(call(post("/passkeys/rename", rename_body(second.id, "Old laptop"), cookie)))?
+    assert renamed.id == second.id && renamed.name == "Old laptop" && renamed.created_at == second.created_at && renamed.last_used_at == second.last_used_at && renamed.synced == second.synced
+    assert passkey_of(call(post("/passkeys/rename", rename_body(first.id, ""), cookie)))?.name == "Passkey"
+    assert passkey_of(call(post("/passkeys/rename", rename_body(first.id, "Main key"), cookie)))?.name == "Main key"
+
+    // Signed out, then in with the passkey: the core's cookies, and the second step counted.
+    checks.no_limits()?
+    oath.Auth.sign_out(checks.key(ada))?
+    assert said(call(get("/passkeys", cookie))) == "401 Unauthorized"
+    let ask = call(post("/sign-in/passkey/start", "{}"))
+    assert ask.status == 200 && ask.header("Content-Type") == .Some("application/json")
+    assert option_of(text(ask), "", "rpId") == "app.example" && text(ask).contains("\"allowCredentials\":[]")
+    let assertion = checks.passkey_assertion(device, text(ask), checks.Shape {})
+    let signed = call(post("/sign-in/passkey", answer_body(assertion), "$BROWSER=$browser_token").header("User-Agent", "Safari"))
+    assert signed.status == 200 && signed.header("Content-Type") == .Some("application/json")
+    let current = current_of(signed)?
+    assert current.user.email == "ada@example.com" && current.session.user_agent == .Some("Safari")
+    assert current.session.second_step_at == .Some(current.session.signed_in_at)
+    let session = sent_back(signed, SESSION)
+    let browser = sent_back(signed, BROWSER)
+    assert session.starts_with("$SESSION=") && session.len() > "$SESSION=".len()
+    assert browser == "$BROWSER=$browser_token"
+    assert sent_back(signed, STEP) == ""
+    let after = listed(call(get("/passkeys", session)))?
+    assert after.len() == 2 && after[0].id == first.id && after[0].last_used_at == .Some(current.session.signed_in_at)
+    assert after[1].last_used_at is .None
+
+    // Remove both, the last too. Each tells the owner.
+    let sent = checks.Outbox.count()
+    let gone_second = call(post("/passkeys/remove", id_body(second.id), session))
+    assert gone_second.status == 204 && text(gone_second) == ""
+    assert checks.Outbox.count() == sent + 1 && checks.Outbox.last_subject() == "A way to sign in was removed"
+    let gone_first = call(post("/passkeys/remove", id_body(first.id), session))
+    assert gone_first.status == 204 && checks.Outbox.count() == sent + 2
+    assert text(call(get("/passkeys", session))) == "[]"
+}
+
+/// Passkeys as a second step, with two-factor under them.
+fn second_step_flow() -> ()
+    needs { http.Exchange, oath.Auth, oath.twofactor.TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, oath.twofactor.Error, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let cookie = session_cookie(checks.key(ada))
+    let added = add_passkey(cookie, 1, "Laptop")?
+    let _ = turn_on_two_factor(checks.key(ada))?
+    checks.no_limits()?
+
+    // The session that was open before two-factor was turned on hasn't passed a second step.
+    assert said(call(post("/passkeys/add/start", password_body(), cookie))) == "403 SecondStepRequired"
+    assert said(call(post("/passkeys/remove", id_body(added.passkey.id), cookie))) == "403 SecondStepRequired"
+    assert checks.rows("oath_passkeys")? == 1
+
+    // Password, then the passkey as the second step.
+    let first = call(post("/sign-in/email", "{\"email\":\"ada@example.com\",\"password\":\"${checks.PASSWORD}\"}"))
+    assert first.status == 202 && sent_back(first, SESSION) == ""
+    assert text(first) == "{\"secondStep\":{\"kinds\":[\"code\",\"recovery\",\"passkey\"]}}"
+    let step = sent_back(first, STEP)
+    assert step.starts_with("$STEP=") && step.len() > "$STEP=".len()
+
+    let options_r = call(post("/passkeys/second-step", "{}", step))
+    assert options_r.status == 200 && options_r.header("Content-Type") == .Some("application/json")
+    let options = text(options_r)
+    assert option_of(options, "", "rpId") == "app.example" && option_of(options, "", "userVerification") == "required"
+    assert options.contains("\"id\":\"${checks.passkey_id(added.device)}\"")
+    let answer = checks.passkey_assertion(added.device, options, checks.Shape {})
+    let done = call(post("/second-step", "{\"kind\":\"passkey\",\"answer\":${std.json.encode(answer)}}", step))
+    assert done.status == 200 && done.header("Content-Type") == .Some("application/json")
+    let current = current_of(done)?
+    assert current.user.email == "ada@example.com" && current.session.second_step_at == .Some(current.session.signed_in_at)
+    let session = sent_back(done, SESSION)
+    assert session.starts_with("$SESSION=") && session.len() > "$SESSION=".len()
+    assert sent_back(done, STEP) == "$STEP=" && sent_back(done, BROWSER) != ""
+
+    // The same from an open session, then the core's `/second-step/again`.
+    let again_r = call(post("/passkeys/second-step/again", "{}", session))
+    assert again_r.status == 200 && again_r.header("Content-Type") == .Some("application/json")
+    let again_options = text(again_r)
+    assert again_options.contains("\"id\":\"${checks.passkey_id(added.device)}\"")
+    let again_answer = checks.passkey_assertion(added.device, again_options, checks.Shape {})
+    let again_done = call(post("/second-step/again", "{\"kind\":\"passkey\",\"answer\":${std.json.encode(again_answer)}}", session))
+    assert again_done.status == 200
+    let after_again = current_of(again_done)?
+    assert after_again.session.second_step_at is .Some(_)
+    // And adding and removing work in this session.
+    let second = add_passkey(session, 2, "Tablet")?
+    assert checks.rows("oath_passkeys")? == 2
+    let removed = call(post("/passkeys/remove", id_body(second.passkey.id), session))
+    assert removed.status == 204 && checks.rows("oath_passkeys")? == 1
+
+    // A passkey alone is both: no step cookie, and the session has passed the second step.
+    let ask = text(call(post("/sign-in/passkey/start", "{}")))
+    let assertion = checks.passkey_assertion(added.device, ask, checks.Shape {})
+    let passkey_in = call(post("/sign-in/passkey", answer_body(assertion)))
+    assert passkey_in.status == 200
+    assert sent_back(passkey_in, STEP) == "" && sent_back(passkey_in, SESSION) != "" && sent_back(passkey_in, BROWSER) != ""
+    let via_key = current_of(passkey_in)?
+    assert via_key.session.second_step_at == .Some(via_key.session.signed_in_at)
+    // Its session can remove the passkey at once.
+    let gone = call(post("/passkeys/remove", id_body(added.passkey.id), sent_back(passkey_in, SESSION)))
+    assert gone.status == 204
+
+    // Without the option of a passkey, the options come as they are and no answer to them is right.
+    let bob = checks.account("bob@example.com")?
+    let _ = turn_on_two_factor(checks.key(bob))?
+    let bob_first = call(post("/sign-in/email", "{\"email\":\"bob@example.com\",\"password\":\"${checks.PASSWORD}\"}"))
+    assert bob_first.status == 202 && text(bob_first).contains("\"kinds\":[\"code\",\"recovery\"]")
+    let bob_step = sent_back(bob_first, STEP)
+    let bob_options = call(post("/passkeys/second-step", "{}", bob_step))
+    assert bob_options.status == 200 && text(bob_options).contains("\"allowCredentials\":[]")
+    let wrong = checks.passkey_assertion(added.device, text(bob_options), checks.Shape {})
+    let refused = call(post("/second-step", "{\"kind\":\"passkey\",\"answer\":${std.json.encode(wrong)}}", bob_step))
+    assert said(refused) == "401 InvalidAnswer"
+}
+
+/// A user who signs in only with GitHub has no password to give again.
+fn passwordless() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let user = checks.account("github@example.com")?
+    let id = user.current.user.id.clone()
+    let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES(${"gh-$id"}, $id, 'github', '42', 0, 0)".exec()?
+    oath.Auth.unlink(checks.key(user), .Password, .Some(checks.PASSWORD))?
+    let cookie = session_cookie(checks.key(user))
+    assert call(post("/passkeys/add/start", "{\"password\":\"whatever\"}", cookie)).status == 200
+    assert call(post("/passkeys/add/start", "{}", cookie)).status == 200
+    assert said(call(post("/passkeys/add/start", "{\"password\":5}", cookie))) == "400 InvalidRequest"
+}
+
+/// Every refusal these routes can give, and the state left behind.
+fn refusals() -> ()
+    needs { http.Exchange, oath.Auth, oath.passkeys.Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, oath.passkeys.Error, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let cookie = session_cookie(checks.key(ada))
+
+    // Bodies that are not what the route expects.
+    for (path, body) in [
+        ("/passkeys/add/start", ""),
+        ("/passkeys/add/start", "[]"),
+        ("/passkeys/add/start", "{\"password\":1}"),
+        ("/passkeys/add/finish", ""),
+        ("/passkeys/add/finish", "[]"),
+        ("/passkeys/add/finish", "{}"),
+        ("/passkeys/add/finish", "{\"answer\":1}"),
+        ("/passkeys/add/finish", "{\"answer\":\"x\",\"name\":1}"),
+        ("/passkeys/rename", ""),
+        ("/passkeys/rename", "[]"),
+        ("/passkeys/rename", "{}"),
+        ("/passkeys/rename", "{\"id\":1,\"name\":\"x\"}"),
+        ("/passkeys/rename", "{\"id\":\"x\"}"),
+        ("/passkeys/rename", "{\"id\":\"x\",\"name\":1}"),
+        ("/passkeys/remove", ""),
+        ("/passkeys/remove", "[]"),
+        ("/passkeys/remove", "{}"),
+        ("/passkeys/remove", "{\"id\":1}"),
+        ("/sign-in/passkey/start", ""),
+        ("/sign-in/passkey/start", "[]"),
+        ("/sign-in/passkey/start", "null"),
+        ("/sign-in/passkey", ""),
+        ("/sign-in/passkey", "[]"),
+        ("/sign-in/passkey", "{}"),
+        ("/sign-in/passkey", "{\"answer\":1}"),
+        ("/passkeys/second-step", ""),
+        ("/passkeys/second-step", "[]"),
+        ("/passkeys/second-step", "{\"x\":1"),
+        ("/passkeys/second-step/again", ""),
+        ("/passkeys/second-step/again", "[]"),
+        ("/passkeys/second-step/again", "null"),
+    ] {
+        assert said(call(post(path.clone(), body.clone(), cookie))) == "400 InvalidRequest"
+    }
+
+    // Nobody signed in.
+    assert said(call(get("/passkeys"))) == "401 Unauthorized"
+    assert said(call(get("/passkeys", "$SESSION=made up"))) == "401 Unauthorized"
+    for (path, body) in [
+        ("/passkeys/add/start", password_body()),
+        ("/passkeys/add/finish", answer_body("x")),
+        ("/passkeys/rename", rename_body("x", "y")),
+        ("/passkeys/remove", id_body("x")),
+        ("/passkeys/second-step/again", "{}"),
+    ] {
+        for bad in ["", "$SESSION=made up"] {
+            assert said(call(post(path.clone(), body.clone(), bad.clone()))) == "401 Unauthorized"
+        }
+    }
+
+    // No open sign-in for the second-step options.
+    assert said(call(post("/passkeys/second-step", "{}"))) == "400 InvalidState"
+    assert said(call(post("/passkeys/second-step", "{}", cookie))) == "400 InvalidState"
+    assert said(call(post("/passkeys/second-step", "{}", "$STEP=not a handle"))) == "400 InvalidState"
+
+    // The password asked for again when adding.
+    checks.no_limits()?
+    assert said(call(post("/passkeys/add/start", "{}", cookie))) == "401 InvalidCredentials"
+    assert said(call(post("/passkeys/add/start", "{\"password\":\"wrong password\"}", cookie))) == "401 InvalidCredentials"
+    assert said(call(post("/passkeys/add/start", "{\"password\":null}", cookie))) == "401 InvalidCredentials"
+
+    // A wrong answer to adding, and using the options up.
+    checks.no_limits()?
+    let add_start = call(post("/passkeys/add/start", password_body(), cookie))
+    assert add_start.status == 200
+    let add_options = text(add_start)
+    let device = checks.passkey_device(1)
+    let bad_add = checks.passkey_registration(mut device, add_options, checks.Shape { origin: "https://evil.example" })
+    let refused_add = call(post("/passkeys/add/finish", add_body("Laptop", bad_add), cookie))
+    assert said(refused_add) == "401 PasskeyRefused"
+    assert text(refused_add) == "{\"_tag\":\"PasskeyRefused\",\"message\":\"This passkey can't be used here\"}"
+    let right_add = checks.passkey_registration(mut device, add_options, checks.Shape {})
+    assert said(call(post("/passkeys/add/finish", add_body("Laptop", right_add.clone()), cookie))) == "401 PasskeyRefused"
+    assert checks.rows("oath_passkeys")? == 0
+
+    let added = add_passkey(cookie, 1, "Laptop")?
+    let first_id = added.passkey.id.clone()
+    assert said(call(post("/passkeys/add/finish", add_body("Again", right_add), cookie))) == "401 PasskeyRefused"
+
+    // A wrong passkey as the answer to signing in, and the options used up.
+    let ask = call(post("/sign-in/passkey/start", "{}"))
+    assert ask.status == 200
+    let ask_options = text(ask)
+    let wrong_assertion = checks.passkey_assertion(added.device, ask_options, checks.Shape { wrong_signature: true })
+    assert said(call(post("/sign-in/passkey", answer_body(wrong_assertion)))) == "401 PasskeyRefused"
+    let right_assertion = checks.passkey_assertion(added.device, ask_options, checks.Shape {})
+    assert said(call(post("/sign-in/passkey", answer_body(right_assertion)))) == "401 PasskeyRefused"
+    let fresh_ask = text(call(post("/sign-in/passkey/start", "{}")))
+    let stranger = checks.passkey_device(9)
+    let unknown = checks.passkey_assertion(stranger, fresh_ask, checks.Shape {})
+    let refused_unknown = call(post("/sign-in/passkey", answer_body(unknown)))
+    assert said(refused_unknown) == "401 PasskeyRefused"
+    assert text(refused_unknown) == "{\"_tag\":\"PasskeyRefused\",\"message\":\"This passkey can't be used here\"}"
+
+    // Somebody else's passkey is like none at all.
+    let bob = checks.account("bob@example.com")?
+    let letters = checks.Outbox.count()
+    let his = add_passkey(session_cookie(checks.key(bob)), 2, "His")?
+    let his_id = his.passkey.id.clone()
+    for id in [his_id.clone(), "nothing", "", "a\u{0}b"] {
+        let renamed = call(post("/passkeys/rename", rename_body(id.clone(), "Mine"), cookie))
+        assert said(renamed) == "404 PasskeyNotFound"
+        assert text(renamed) == "{\"_tag\":\"PasskeyNotFound\",\"message\":\"No such passkey\"}"
+        let removed = call(post("/passkeys/remove", id_body(id.clone()), cookie))
+        assert said(removed) == "404 PasskeyNotFound"
+        assert text(removed) == "{\"_tag\":\"PasskeyNotFound\",\"message\":\"No such passkey\"}"
+    }
+    assert checks.Outbox.count() == letters + 1
+    assert checks.rows("oath_passkeys")? == 2
+    let mine = listed(call(get("/passkeys", cookie)))?
+    assert mine.len() == 1 && mine[0].id == first_id && mine[0].name == "Laptop"
+
+    // An old sign-in reads and renames, but can't add or remove.
+    let dan = checks.account("dan@example.com")?
+    let dan_cookie = session_cookie(checks.key(dan))
+    let dans = add_passkey(dan_cookie, 3, "Dan key")?
+    let dan_id = dans.passkey.id.clone()
+    checks.forward(16)
+    assert said(call(post("/passkeys/add/start", password_body(), dan_cookie))) == "403 FreshSignInRequired"
+    assert said(call(post("/passkeys/remove", id_body(dan_id.clone()), dan_cookie))) == "403 FreshSignInRequired"
+    assert listed(call(get("/passkeys", dan_cookie)))?.len() == 1
+    assert passkey_of(call(post("/passkeys/rename", rename_body(dan_id.clone(), "Still mine"), dan_cookie)))?.name == "Still mine"
+    assert checks.rows("oath_passkeys")? == 3
+
+    // 25 passkeys, and no more, both at starting and at finishing.
+    let eve = checks.account("eve@example.com")?
+    let eve_cookie = session_cookie(checks.key(eve))
+    fill(checks.key(eve), 10, 24)?
+    checks.no_limits()?
+    let start_last = call(post("/passkeys/add/start", password_body(), eve_cookie))
+    assert start_last.status == 200
+    let last_device = checks.passkey_device(34)
+    let last_answer = checks.passkey_registration(mut last_device, text(start_last), checks.Shape {})
+    let start_over = call(post("/passkeys/add/start", password_body(), eve_cookie))
+    assert start_over.status == 200
+    let over_device = checks.passkey_device(35)
+    let over_answer = checks.passkey_registration(mut over_device, text(start_over), checks.Shape {})
+    assert call(post("/passkeys/add/finish", add_body("Last", last_answer), eve_cookie)).status == 200
+    let letters_eve = checks.Outbox.count()
+    let too_many = call(post("/passkeys/add/finish", add_body("Over", over_answer), eve_cookie))
+    assert said(too_many) == "409 TooManyPasskeys"
+    assert text(too_many) == "{\"_tag\":\"TooManyPasskeys\",\"message\":\"There are 25 passkeys already\"}"
+    assert checks.Outbox.count() == letters_eve && listed(call(get("/passkeys", eve_cookie)))?.len() == 25
+    let start_refused = call(post("/passkeys/add/start", password_body(), eve_cookie))
+    assert said(start_refused) == "409 TooManyPasskeys"
+    assert text(start_refused) == "{\"_tag\":\"TooManyPasskeys\",\"message\":\"There are 25 passkeys already\"}"
+
+    // Wrong passwords for adding wait for each user, with the time to wait.
+    checks.no_limits()?
+    let cat = checks.account("cat@example.com")?
+    let cat_cookie = session_cookie(checks.key(cat))
+    for _ in 0..6 {
+        assert said(call(post("/passkeys/add/start", "{\"password\":\"wrong password\"}", cat_cookie))) == "401 InvalidCredentials"
+    }
+    let waiting = call(post("/passkeys/add/start", "{\"password\":\"wrong password\"}", cat_cookie))
+    assert said(waiting) == "429 RateLimited"
+    assert waiting.header("Retry-After") == .Some("1") && text(waiting).contains("\"retryAfterSeconds\":1")
+    checks.no_limits()?
+
+    // A body larger than 16384 bytes is refused before it is read.
+    let huge = "{\"id\":\"${std.text.repeat("a", 17_000)}\"}"
+    let too_big = http.call_exchange(post("/passkeys/remove", huge, cookie))
+    assert too_big.status == 413 && !text(too_big).contains("_tag")
+}
+
+/// Nobody signed in, another site, and nothing changed by either.
+fn strangers() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let cookie = session_cookie(checks.key(ada))
+    let posts: [(str, str)] = [
+        ("/passkeys/add/start", password_body()),
+        ("/passkeys/add/finish", answer_body("x")),
+        ("/passkeys/rename", rename_body("x", "y")),
+        ("/passkeys/remove", id_body("x")),
+        ("/sign-in/passkey/start", "{}"),
+        ("/sign-in/passkey", answer_body("x")),
+        ("/passkeys/second-step", "{}"),
+        ("/passkeys/second-step/again", "{}"),
+    ]
+    let passkeys = checks.rows("oath_passkeys")?
+    let sessions = checks.rows("oath_sessions")?
+    let challenges = checks.rows("oath_passkeys_challenges")?
+    for (path, body) in posts {
+        for origin in ["", "https://evil.example", "http://app.example"] {
+            assert said(call(post(path.clone(), body.clone(), cookie, origin))) == "403 OriginNotAllowed"
+        }
+        assert said(call(post(path.clone(), body.clone(), cookie, checks.HOME, "text/plain"))) == "403 OriginNotAllowed"
+        assert said(call(post(path.clone(), body.clone(), cookie, checks.HOME, ""))) == "403 OriginNotAllowed"
+        assert said(call(post(path.clone(), body.clone(), cookie).header("Sec-Fetch-Site", "cross-site"))) == "403 OriginNotAllowed"
+        assert said(call(post(path.clone(), body.clone(), cookie).header("Sec-Fetch-Site", "same-site"))) == "403 OriginNotAllowed"
+    }
+    assert checks.rows("oath_passkeys")? == passkeys && checks.rows("oath_sessions")? == sessions && checks.rows("oath_passkeys_challenges")? == challenges
+
+    // The right site and header pass, and a charset on the content type is fine.
+    let right = call(post("/sign-in/passkey/start", "{}", "", checks.HOME, "$JSON; charset=utf-8").header("Sec-Fetch-Site", "same-origin"))
+    assert right.status == 200
+}
+
+/// An address in `Config.also` works, and one outside it is refused.
+fn also_addresses() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error, std.json.Bad }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let cookie = session_cookie(checks.key(ada))
+    let added = add_passkey(cookie, 1, "Laptop", checks.Shape { origin: ALSO }, ALSO)?
+    checks.no_limits()?
+    oath.Auth.sign_out(checks.key(ada))?
+    let ask = call(post("/sign-in/passkey/start", "{}", "", ALSO))
+    assert ask.status == 200
+    let assertion = checks.passkey_assertion(added.device, text(ask), checks.Shape { origin: ALSO })
+    let signed = call(post("/sign-in/passkey", answer_body(assertion), "", ALSO))
+    assert signed.status == 200
+    let current = current_of(signed)?
+    assert current.user.email == "ada@example.com"
+    let session = sent_back(signed, SESSION)
+    let renamed = call(post("/passkeys/rename", rename_body(added.passkey.id, "Other address"), session, ALSO))
+    assert renamed.status == 200 && passkey_of(renamed)?.name == "Other address"
+    // An address outside the configuration changes nothing.
+    let other = "https://other.example"
+    assert said(call(post("/sign-in/passkey/start", "{}", "", other))) == "403 OriginNotAllowed"
+    assert said(call(post("/passkeys/add/start", password_body(), session, other))) == "403 OriginNotAllowed"
+    assert said(call(post("/passkeys/remove", id_body(added.passkey.id), session, other))) == "403 OriginNotAllowed"
+    assert listed(call(get("/passkeys", session)))?.len() == 1
+}
+
+/// A database failure is a 500 that says nothing more.
+fn broken_database() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = checks.account("ada@example.com")?
+    let cookie = session_cookie(checks.key(ada))
+    sql.exec_script("DROP TABLE oath_passkeys")?
+    let broken = call(get("/passkeys", cookie))
+    assert said(broken) == "500 ServerError"
+    assert text(broken) == "{\"_tag\":\"ServerError\",\"message\":\"Something went wrong\"}"
+}
+
+test "SQLite: every route, the cookies of signing in, and the list" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { main_path()? } }
+        }
+    }
+}
+
+test "SQLite: passkeys as a second step and a sign-in in one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), oath.passkeys.Passkeys.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { second_step_flow()? } }
+        }
+    }
+}
+
+test "SQLite: adding for a user without a password" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { passwordless()? } }
+        }
+    }
+}
+
+test "SQLite: every refusal" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { refusals()? } }
+        }
+    }
+}
+
+test "SQLite: nobody signed in and another site" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { strangers()? } }
+        }
+    }
+}
+
+test "SQLite: an address in Config.also" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), also_config()), oath.Auth.With(also_config()), oath.passkeys.Passkeys.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { also_addresses()? } }
+        }
+    }
+}
+
+test "SQLite: a database failure is a 500 without details" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { broken_database()? } }
+        }
+    }
+}
+
+test "PostgreSQL: the main path" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        // Its own schema, so this test can run beside the other PostgreSQL checks.
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys_http")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys_http CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_passkeys_http".exec()?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+                provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { main_path()? } }
+            }
+        }
+    }
+}

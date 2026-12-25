@@ -1,0 +1,105 @@
+/// Passkeys over HTTP. `CONTRACT.md` in this folder describes every route.
+///
+/// Each route reads the body, makes one call of `oath.passkeys.Passkeys` and writes the answer.
+/// Options are already JSON text, so they go back as they are.
+namespace oath.passkeys.http
+
+priv const LIST: u32 = 0x4F46_0001
+priv const ADD_START: u32 = 0x4F46_0002
+priv const ADD_FINISH: u32 = 0x4F46_0003
+priv const RENAME: u32 = 0x4F46_0004
+priv const REMOVE: u32 = 0x4F46_0005
+priv const SIGN_IN_START: u32 = 0x4F46_0006
+priv const SIGN_IN: u32 = 0x4F46_0007
+priv const SECOND_STEP: u32 = 0x4F46_0008
+priv const SECOND_STEP_AGAIN: u32 = 0x4F46_0009
+
+@derive(std.Json)
+priv struct Begin { password: Option<str> }
+@derive(std.Json)
+priv struct Finish { name: Option<str>, answer: str }
+@derive(std.Json)
+priv struct Renaming { id: str, name: str }
+@derive(std.Json)
+priv struct Id { id: str }
+@derive(std.Json)
+priv struct Answer { answer: str }
+@derive(std.Json)
+priv struct Nothing {}
+
+/// Add it to the other routes: `provide { oath.http.Routes.None, oath.passkeys.http.Routes }`, with
+/// `oath.passkeys.Passkeys` already there, after `oath.Auth`.
+pub layer Routes: oath.http.Routes needs { oath.http.Routes, oath.Auth, oath.passkeys.Passkeys } {
+    fn list() -> Vec<oath.http.Route> {
+        let all = oath.http.Routes.list()
+        all.push(oath.http.Route.get("/passkeys", LIST))
+        all.push(oath.http.Route.post("/passkeys/add/start", ADD_START))
+        all.push(oath.http.Route.post("/passkeys/add/finish", ADD_FINISH))
+        all.push(oath.http.Route.post("/passkeys/rename", RENAME))
+        all.push(oath.http.Route.post("/passkeys/remove", REMOVE))
+        all.push(oath.http.Route.post("/sign-in/passkey/start", SIGN_IN_START))
+        all.push(oath.http.Route.post("/sign-in/passkey", SIGN_IN))
+        all.push(oath.http.Route.post("/passkeys/second-step", SECOND_STEP))
+        all.push(oath.http.Route.post("/passkeys/second-step/again", SECOND_STEP_AGAIN))
+        all
+    }
+
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+        if id < LIST || id > SECOND_STEP_AGAIN { return oath.http.Routes.answer(id, req)? }
+        // What `oath.Error` has no name for. The rest goes on as it is.
+        try { run(id, req)? } catch {
+            oath.passkeys.Error.Refused => fail oath.http.Refusal { status: 401, tag: "PasskeyRefused", message: "This passkey can't be used here" }
+            oath.passkeys.Error.TooMany => fail oath.http.Refusal { status: 409, tag: "TooManyPasskeys", message: "There are 25 passkeys already" }
+            oath.passkeys.Error.NotFound => fail oath.http.Refusal { status: 404, tag: "PasskeyNotFound", message: "No such passkey" }
+            _ => ?
+        }
+    }
+}
+
+/// Options from `oath.passkeys` are JSON already: the browser reads them as they are.
+priv fn shown(move options: str) -> http.Response {
+    http.Response.text(200, move options).with_content_type("application/json")
+}
+
+priv fn run(id: u32, req: http.Request) -> http.Response
+    needs { oath.Auth, oath.passkeys.Passkeys } fails { oath.Error, oath.passkeys.Error, sql.Error }
+{
+    match id {
+        LIST => http.Response.json(200, oath.passkeys.Passkeys.list(oath.http.session_token(req))?)
+        ADD_START => {
+            let begin = oath.http.body<Begin>(req)?
+            shown(oath.passkeys.Passkeys.start_adding(oath.http.session_token(req), begin.password)?)
+        }
+        ADD_FINISH => {
+            let finish = oath.http.body<Finish>(req)?
+            let name = finish.name ?? ""
+            http.Response.json(200, oath.passkeys.Passkeys.finish_adding(oath.http.session_token(req), name, finish.answer)?)
+        }
+        RENAME => {
+            let asked = oath.http.body<Renaming>(req)?
+            http.Response.json(200, oath.passkeys.Passkeys.rename(oath.http.session_token(req), asked.id, asked.name)?)
+        }
+        REMOVE => {
+            let asked = oath.http.body<Id>(req)?
+            oath.passkeys.Passkeys.remove(oath.http.session_token(req), asked.id)?
+            http.Response.no_content()
+        }
+        SIGN_IN_START => {
+            let _ = oath.http.body<Nothing>(req)?
+            shown(oath.passkeys.Passkeys.start_sign_in()?)
+        }
+        SIGN_IN => {
+            let asked = oath.http.body<Answer>(req)?
+            let made = oath.passkeys.Passkeys.finish_sign_in(asked.answer, oath.http.browser_token(req), oath.http.user_agent(req))?
+            oath.http.signed_in(made)
+        }
+        SECOND_STEP => {
+            let _ = oath.http.body<Nothing>(req)?
+            shown(oath.passkeys.Passkeys.start_second_step(oath.http.step_handle(req))?)
+        }
+        _ => {
+            let _ = oath.http.body<Nothing>(req)?
+            shown(oath.passkeys.Passkeys.start_step_again(oath.http.session_token(req))?)
+        }
+    }
+}
