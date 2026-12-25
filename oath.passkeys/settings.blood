@@ -1,0 +1,67 @@
+/// The app's name and the domain its passkeys belong to.
+namespace oath.passkeys
+
+priv const NAME_BYTES: u64 = 100
+
+pub struct Settings {
+    /// What the browser shows as the name of the app.
+    pub name: str
+    /// The domain passkeys belong to. The host of `Config.origin` unless the app says otherwise.
+    ///
+    /// Passkeys work on `Config.origin` and on each of `Config.also` that is this domain or under it.
+    /// `Config.origin` has to be. The others that aren't are left out without a word: nobody can use
+    /// a passkey there.
+    ///
+    /// A passkey keeps the domain it was made for, so changing this later loses every passkey.
+    pub site: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    /// Empty, longer than 100 bytes, or with a control character.
+    Name,
+    /// `site` is not a domain, or `Config.origin` is not on it.
+    Site,
+}
+
+priv fn name_ok(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > NAME_BYTES { return false }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { return false }
+    }
+    true
+}
+
+/// The host of an address written as `Config.origin` is: no scheme and no port.
+priv fn host_of(origin: str) -> str {
+    let from: u64 = if origin.starts_with("https://") { 8 } else { 7 }
+    if origin.len() <= from { return "" }
+    let to = from
+    while to < origin.len() && origin.byte(to) != 58 { to += 1 }
+    origin[from..to].clone()
+}
+
+/// Whether passkeys of `site` can be used at `origin`. blood-passkey knows the rule.
+priv fn on_site(site: str, origin: str) -> bool {
+    let made = try passkey.Site.new(site.clone(), "", [origin.clone()], .Required)
+    made is .Ok(_)
+}
+
+/// Always with user verification: the person unlocks the passkey with a finger, a face or a PIN.
+priv fn our_site(s: Settings, config: oath.Config) -> passkey.Site fails { SettingsError } {
+    if !name_ok(s.name) { fail .Name }
+    let id: str = match s.site {
+        .Some(site) => site.clone()
+        .None => host_of(config.origin)
+    }
+    // `Site.new` below refuses `Config.origin` when it isn't on the site.
+    let ours: Vec<str> = [config.origin.clone()]
+    for other in config.also {
+        if on_site(id, other) { ours.push(other.clone()) }
+    }
+    try { passkey.Site.new(id, s.name.clone(), ours, .Required)? } catch { _ => fail .Site }
+}
+
+pub fn Settings.check(s: Settings, config: oath.Config) fails { SettingsError } {
+    let _ = our_site(s, config)?
+}

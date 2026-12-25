@@ -11,6 +11,7 @@ Our sign-in rules as small models, checked by Blood's own checker (`pkg/verify`)
 | `github.blood` | The returned state must match a cookie in the same browser | You end up inside the thief's account |
 | `device.blood` | A device gets an approval only if its own delete removed the request | One approval signs in two devices |
 | `owner.blood` | Lock the organization's row before counting its owners | Two owners leave at once, and nobody owns it |
+| `passkey.blood` | A passkey's challenge is deleted, and only while it has not run out, before the answer is checked | One answer opens two sessions, or counts after five minutes |
 | `second_step.blood` | The code is used up in the transaction that opens the session, and the open step keeps the version read with the password hash | One code opens two sessions, or an old password still opens the account |
 | `two_factor.blood` | Find two-factor off and turn it on in one step, for the secret the code was checked against, and look at the session again there | Someone is shown recovery codes that don't work, or a session that has ended turns it on |
 

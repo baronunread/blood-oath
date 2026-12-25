@@ -1,0 +1,90 @@
+/// What we read and write. A challenge is used up by deleting its row, and a passkey changes only
+/// while it is as it was read, so each answer works once also when two requests meet.
+namespace oath.passkeys
+
+priv const MOST_PASSKEYS: i64 = 25
+priv const CHALLENGE_MS: i64 = 300_000
+/// Expired challenges deleted at a time by `clean_up`.
+priv const STEP: i64 = 200
+
+@derive(sql.Row)
+priv struct PasskeyRow {
+    id: str
+    name: str
+    created_at: i64
+    last_used_at: Option<i64>
+    backup: str
+}
+
+/// What it takes to check an answer of one passkey.
+@derive(sql.Row)
+priv struct KeyRow {
+    id: str
+    user_id: str
+    user_handle: Option<str>
+    public_key: str
+    sign_count: i64
+    backup: str
+}
+
+@derive(sql.Row)
+priv struct CredentialRow { credential_id: str }
+
+@derive(sql.Row)
+priv struct IdRow { id: str }
+
+priv fn passkeys_of(user_id: str) -> Vec<PasskeyRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, created_at, last_used_at, backup FROM oath_passkeys WHERE user_id = $user_id ORDER BY created_at, id".query_as<PasskeyRow>()?
+}
+
+priv fn count_of(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_passkeys WHERE user_id = $user_id".scalar<i64>()?
+}
+
+priv fn credential_ids(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for row in sql"SELECT credential_id FROM oath_passkeys WHERE user_id = $user_id".query_as<CredentialRow>()? {
+        out.push(row.credential_id.clone())
+    }
+    out
+}
+
+/// For the second step: only a passkey of this user.
+priv fn key_of_credential(mut tx: sql.Tx, credential_id: str, user_id: str) -> Option<KeyRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<KeyRow>(sql"SELECT id, user_id, user_handle, public_key, sign_count, backup FROM oath_passkeys WHERE credential_id = $credential_id AND user_id = $user_id")?
+}
+
+/// For signing in: the row says who it is, never the answer.
+priv fn any_key_of_credential(credential_id: str) -> Option<KeyRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, user_id, user_handle, public_key, sign_count, backup FROM oath_passkeys WHERE credential_id = $credential_id".query_opt<KeyRow>()?
+}
+
+// Three statements that take a challenge, one for each kind. Each changes one row or none, and only
+// whoever changed it goes on. See proofs/passkey.blood.
+
+priv fn take_adding(hash: str, session_id: str, now: i64) -> sql.Query {
+    sql"DELETE FROM oath_passkeys_challenges WHERE challenge_hash = $hash AND kind = 'add' AND session_id = $session_id AND expires_at > $now"
+}
+
+priv fn take_sign_in(hash: str, now: i64) -> sql.Query {
+    sql"DELETE FROM oath_passkeys_challenges WHERE challenge_hash = $hash AND kind = 'sign_in' AND expires_at > $now"
+}
+
+priv fn take_step(hash: str, user_id: str, now: i64) -> sql.Query {
+    sql"DELETE FROM oath_passkeys_challenges WHERE challenge_hash = $hash AND kind = 'step' AND user_id = $user_id AND expires_at > $now"
+}
+
+/// Locks the user's row until the transaction ends, as the core does, and then looks whether the
+/// session is still there: a change or reset of the password may have ended it on the way here.
+priv fn hold(mut tx: sql.Tx, who: oath.Current, postgres: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    if postgres { let _ = tx.query_opt<IdRow>(sql"SELECT id FROM oath_users WHERE id = ${who.user.id} FOR UPDATE")? }
+    let open = tx.scalar<i64>(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = ${who.session.id}")?
+    open == 1
+}
+
+priv fn delete_expired(now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    // Up to the time of the last row in the step, as `oath.Auth.clean_up` does and for its reason.
+    let last = sql"SELECT expires_at FROM oath_passkeys_challenges WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
+    let _ = sql"DELETE FROM oath_passkeys_challenges WHERE expires_at <= ${last ?? now}".exec()?
+    last.is_some()
+}

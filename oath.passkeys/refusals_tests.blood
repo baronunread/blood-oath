@@ -1,0 +1,242 @@
+/// Every refusal. After each one the passkeys and the sessions are as they were, and the challenge
+/// can't be used again.
+namespace oath.passkeys
+
+/// Answers fresh options wrong in one way, and then tries the same challenge with a right answer.
+fn adding_refused(token: str, seed: u8, how: checks.Shape) -> ()
+    needs { oath.Auth, Passkeys, sql.Db, std.test.Asserts } fails { oath.Error, Error, sql.Error }
+{
+    let device = checks.passkey_device(seed)
+    let options = options_to_add(token)?
+    let wrong = checks.passkey_registration(mut device, options, how)
+    let right = checks.passkey_registration(mut device, options, checks.Shape {})
+    let before = state()?
+    assert said(.Add { token: token.clone(), answer: wrong }) == "Refused"
+    assert state()? == before && challenges("add")? == 0
+    assert said(.Add { token: token.clone(), answer: right }) == "Refused"
+    assert state()? == before
+}
+
+fn signing_refused(device: checks.Device, how: checks.Shape) -> ()
+    needs { oath.Auth, Passkeys, sql.Db, std.test.Asserts } fails { oath.Error, sql.Error }
+{
+    let options = Passkeys.start_sign_in()?
+    let before = state()?
+    assert said(.SignIn { answer: checks.passkey_assertion(device, options, how) }) == "Refused"
+    assert state()? == before && challenges("sign_in")? == 0
+    assert said(.SignIn { answer: checks.passkey_assertion(device, options, checks.Shape {}) }) == "Refused"
+    assert state()? == before
+}
+
+/// The answer with enough spaces in front of its last brace to pass blood-passkey's limit.
+fn padded(answer: str) -> str { "${answer[0..answer.len() - 1]}${std.text.repeat(" ", 65_536)}}" }
+
+fn every_refusal() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let hers = add(ada.token, 1)?
+    let his = add(bob.token, 2)?
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    let letters = checks.Outbox.count()
+
+    // The browser is told of her passkeys only, never of somebody else's.
+    let options = options_to_add(ada.token)?
+    assert options.contains(checks.passkey_id(hers)) && !options.contains(checks.passkey_id(his))
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+
+    // Who may start.
+    let before = state()?
+    assert said(.StartAdding { token: "nobody", password: .Some(checks.PASSWORD) }) == "Unauthorized"
+    checks.no_limits()?
+    assert said(.StartAdding { token: ada.token.clone(), password: .None }) == "InvalidCredentials"
+    checks.no_limits()?
+    assert said(.StartAdding { token: ada.token.clone(), password: .Some("not the password") }) == "InvalidCredentials"
+    assert challenges("add")? == 0 && state()? == before
+
+    // Right challenge, wrong answer.
+    adding_refused(ada.token, 3, checks.Shape { site: "evil.example" })?
+    adding_refused(ada.token, 3, checks.Shape { site: "www.app.example" })?
+    adding_refused(ada.token, 3, checks.Shape { origin: "https://evil.example" })?
+    adding_refused(ada.token, 3, checks.Shape { origin: "https://app.example.evil.example" })?
+    adding_refused(ada.token, 3, checks.Shape { origin: "http://app.example" })?
+    // On the site, and not an address of the app.
+    adding_refused(ada.token, 3, checks.Shape { origin: "https://www.app.example" })?
+    // Without user verification, and without the user there.
+    adding_refused(ada.token, 3, checks.Shape { flags: checks.USER_PRESENT })?
+    adding_refused(ada.token, 3, checks.Shape { flags: checks.USER_VERIFIED })?
+    adding_refused(ada.token, 3, checks.Shape { ceremony: .Some("webauthn.get") })?
+    // A passkey that is there already, hers and somebody else's.
+    adding_refused(ada.token, 1, checks.Shape {})?
+    adding_refused(ada.token, 2, checks.Shape {})?
+    adding_refused(bob.token, 1, checks.Shape {})?
+    assert checks.Outbox.count() == letters && checks.rows("oath_passkeys")? == 2
+
+    // A challenge that was never given.
+    let device = checks.passkey_device(4)
+    let options = options_to_add(ada.token)?
+    let made_up = std.text.repeat("A", 43)
+    let never = checks.passkey_registration(mut device, options, checks.Shape { challenge: .Some(made_up.clone()) })
+    let before = state()?
+    assert said(.Add { token: ada.token.clone(), answer: never.clone() }) == "Refused"
+    assert said(.Add { token: ada.token.clone(), answer: never }) == "Refused"
+    assert state()? == before && challenges("add")? == 1
+
+    // Another session's challenge, hers or somebody else's. It stays for the session that asked.
+    let right = checks.passkey_registration(mut device, options, checks.Shape {})
+    let second = another_session(ada.email)?
+    let before = state()?
+    assert said(.Add { token: second.clone(), answer: right.clone() }) == "Refused"
+    assert said(.Add { token: bob.token.clone(), answer: right.clone() }) == "Refused"
+    assert state()? == before && challenges("add")? == 1
+    // Signed out altogether.
+    assert said(.Add { token: "nobody", answer: right.clone() }) == "Unauthorized"
+    // Used: once, and never again, also after the passkey is gone.
+    assert said(.Add { token: ada.token.clone(), answer: right.clone() }) == "ok"
+    let before = state()?
+    assert said(.Add { token: ada.token.clone(), answer: right.clone() }) == "Refused"
+    assert state()? == before
+    Passkeys.remove(ada.token, listed_id(device)?)?
+    assert said(.Add { token: ada.token.clone(), answer: right }) == "Refused"
+    assert checks.rows("oath_passkeys")? == 2
+
+    // A challenge of another kind.
+    let ask = Passkeys.start_sign_in()?
+    let before = state()?
+    assert said(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, ask, checks.Shape {}) }) == "Refused"
+    assert state()? == before && challenges("sign_in")? == 1
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    let options = options_to_add(ada.token)?
+    let before = state()?
+    assert said(.SignIn { answer: checks.passkey_assertion(hers, options, checks.Shape {}) }) == "Refused"
+    assert state()? == before && challenges("add")? == 1
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+
+    // Too long to be read, so the challenge is not even looked for.
+    let options = options_to_add(ada.token)?
+    let long = padded(checks.passkey_registration(mut device, options, checks.Shape {}))
+    let before = state()?
+    assert said(.Add { token: ada.token.clone(), answer: long }) == "Refused"
+    assert state()? == before && challenges("add")? == 1
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+
+    // Expired, after five minutes and not before.
+    let options = options_to_add(ada.token)?
+    checks.forward(5)
+    let before = state()?
+    assert said(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, options, checks.Shape {}) }) == "Refused"
+    assert state()? == before
+    let options = options_to_add(ada.token)?
+    checks.forward(4)
+    assert said(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, options, checks.Shape {}) }) == "ok"
+    Passkeys.remove(ada.token, listed_id(device)?)?
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+
+    // Signing in.
+    signing_refused(hers, checks.Shape { site: "evil.example" })?
+    signing_refused(hers, checks.Shape { origin: "https://evil.example" })?
+    signing_refused(hers, checks.Shape { origin: "http://app.example" })?
+    signing_refused(hers, checks.Shape { flags: checks.USER_PRESENT })?
+    signing_refused(hers, checks.Shape { flags: checks.USER_VERIFIED })?
+    signing_refused(hers, checks.Shape { ceremony: .Some("webauthn.create") })?
+    signing_refused(hers, checks.Shape { wrong_signature: true })?
+    signing_refused(hers, checks.Shape { handle: .Some(his.handle.clone()) })?
+    // It was made for one device only, and now says it can be backed up.
+    signing_refused(hers, checks.Shape { flags: checks.USER_PRESENT | checks.USER_VERIFIED | checks.BACKUP_ELIGIBLE })?
+    signing_refused(hers, checks.Shape { flags: checks.USER_PRESENT | checks.USER_VERIFIED | checks.BACKED_UP })?
+    // A passkey nobody added.
+    let stranger = checks.passkey_device(9)
+    let options = Passkeys.start_sign_in()?
+    let before = state()?
+    assert said(.SignIn { answer: checks.passkey_assertion(stranger, options, checks.Shape {}) }) == "Refused"
+    assert state()? == before && challenges("sign_in")? == 0
+
+    // Never given, too long, expired and used.
+    let options = Passkeys.start_sign_in()?
+    let before = state()?
+    assert said(.SignIn { answer: checks.passkey_assertion(hers, options, checks.Shape { challenge: .Some(made_up.clone()) }) }) == "Refused"
+    assert said(.SignIn { answer: padded(checks.passkey_assertion(hers, options, checks.Shape {})) }) == "Refused"
+    assert state()? == before && challenges("sign_in")? == 1
+    checks.forward(5)
+    assert said(.SignIn { answer: checks.passkey_assertion(hers, options, checks.Shape {}) }) == "Refused"
+    assert state()? == before
+    let answer = checks.passkey_assertion(hers, Passkeys.start_sign_in()?, checks.Shape {})
+    checks.forward(4)
+    assert said(.SignIn { answer: answer.clone() }) == "ok"
+    let before = state()?
+    assert said(.SignIn { answer }) == "Refused"
+    assert state()? == before
+
+    // Changing and removing, with a recent sign-in again. Somebody else's passkey is like none.
+    let recent = another_session(ada.email)?
+    let her_row = listed_id(hers)?
+    let his_row = listed_id(his)?
+    let before = state()?
+    let sent = checks.Outbox.count()
+    for id in [his_row.clone(), "nothing", "", "a\u{0}b"] {
+        assert said(.Rename { token: recent.clone(), id: id.clone() }) == "NotFound"
+        assert said(.Remove { token: recent.clone(), id: id.clone() }) == "NotFound"
+    }
+    assert said(.Rename { token: "nobody", id: her_row.clone() }) == "Unauthorized"
+    assert said(.Remove { token: "nobody", id: her_row.clone() }) == "Unauthorized"
+    assert said(.Listing { token: "nobody" }) == "Unauthorized"
+    assert state()? == before && checks.Outbox.count() == sent
+    assert Passkeys.list(recent)?.len() == 1
+
+    // An old session may rename, and not add or remove.
+    checks.forward(16)
+    let before = state()?
+    assert said(.StartAdding { token: recent.clone(), password: .Some(checks.PASSWORD) }) == "FreshSignInRequired"
+    assert said(.Remove { token: recent.clone(), id: her_row.clone() }) == "FreshSignInRequired"
+    assert state()? == before && checks.Outbox.count() == sent
+    assert said(.Rename { token: recent.clone(), id: her_row }) == "ok"
+}
+
+/// 25 passkeys, and no more, also for an answer to options that were given at 24.
+fn twenty_five() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    for seed in 1..25 { let _ = add(ada.token, seed.to_u8())? }
+    let last = checks.passkey_device(25)
+    let over = checks.passkey_device(26)
+    let first = options_to_add(ada.token)?
+    let second = options_to_add(ada.token)?
+    assert said(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut last, first, checks.Shape {}) }) == "ok"
+    let before = state()?
+    let letters = checks.Outbox.count()
+    let answer = checks.passkey_registration(mut over, second, checks.Shape {})
+    assert said(.Add { token: ada.token.clone(), answer: answer.clone() }) == "TooMany"
+    assert state()? == before && checks.Outbox.count() == letters && challenges("add")? == 0
+    assert said(.Add { token: ada.token.clone(), answer }) == "Refused"
+    checks.no_limits()?
+    assert said(.StartAdding { token: ada.token.clone(), password: .Some(checks.PASSWORD) }) == "TooMany"
+    assert challenges("add")? == 0 && Passkeys.list(ada.token)?.len() == 25
+    // Somebody else still can.
+    let bob = person("bob@example.com")?
+    let _ = add(bob.token, 27)?
+}
+
+/// Another address of the app that is on the site works, and one that isn't is left out.
+fn several_addresses() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let www = checks.Shape { origin: "https://www.app.example" }
+    let device = add(ada.token, 1, www)?
+    assert said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, www) }) == "ok"
+    assert said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) }) == "ok"
+    signing_refused(device, checks.Shape { origin: "https://other.example" })?
+    adding_refused(ada.token, 2, checks.Shape { origin: "https://other.example" })?
+}
+
+fn addresses() -> oath.Config {
+    oath.Config { origin: "https://app.example", also: ["https://www.app.example", "https://other.example"], hash: oath.phc.Params { memory_kib: 64, iterations: 1, parallelism: 1 } }
+}

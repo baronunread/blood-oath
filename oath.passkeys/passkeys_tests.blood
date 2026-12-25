@@ -1,0 +1,49 @@
+/// Every flow and refusal, on SQLite and on a real PostgreSQL (`PG_URL`).
+namespace oath.passkeys
+
+/// Each part starts from empty tables, with services of its own.
+fn every_check() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, SettingsError, oath.twofactor.SettingsError, Error, oath.twofactor.Error, sql.Error }
+{
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, checks.Strict, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { whole_way()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { counters_and_names()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { endings()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { every_refusal()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { twenty_five()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), addresses()), oath.Auth.With(addresses()), Passkeys.With(plain()) } { several_addresses()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { hostile_input()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, checks.Strict, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { with_two_factor()? }
+    fresh()?
+    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { every_step_refusal()? }
+}
+
+test "SQLite: every flow and refusal" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { every_check()? }
+}
+
+test "PostgreSQL: every flow and refusal" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        // Its own schema, so this test can run beside the other PostgreSQL checks.
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_passkeys".exec()?
+            fresh()?
+            assert migrate()? == 0
+            provide { std.sys.Clock.Test } { every_check()? }
+        }
+    }
+}

@@ -1,0 +1,278 @@
+/// Twelve requests at once, and, on PostgreSQL, one request held half done while another runs.
+namespace oath.passkeys
+
+const THREADS: u64 = 12
+const ROUNDS: u64 = 3
+
+/// Each thread gets services of its own, as separate servers on one database would have.
+fn alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn run_all(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..acts.len() { tasks.push_linear(fork { alone(acts[i]) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+fn how_many(answers: Vec<str>, what: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..answers.len() { if answers[i] == what { n += 1 } }
+    n
+}
+
+/// The first answer that is a database error, deadlocks included, or a failure for no reason.
+fn trouble(answers: Vec<str>) -> str {
+    for i in 0..answers.len() {
+        if answers[i].starts_with("database") || answers[i] == "setup" || answers[i] == "broken" || answers[i] == "Internal" { return answers[i].clone() }
+    }
+    ""
+}
+
+/// The answer to a second step inside a transaction of its own, with no lock of the core around it.
+fn check_in_tx(user_id: str, answer: str, hold_ms: i64) -> bool
+    needs { oath.SecondStep, sql.Db, std.sys.Clock, std.tasks.Tasks } fails { oath.StepError, sql.Error }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let right = oath.SecondStep.check(mut tx, user_id, passkey_answer(answer))?
+        if hold_ms > 0 { std.tasks.sleep(std.time.millis(hold_ms)) ?? () }
+        right
+    })?
+}
+
+fn check_alone(user_id: str, answer: str, wait_ms: i64, hold_ms: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if wait_ms > 0 { std.tasks.sleep(std.time.millis(wait_ms)) ?? () }
+    try {
+        provide { oath.SecondStep.None, Step(plain(), checks.config()) } {
+            if check_in_tx(user_id, answer, hold_ms)? { "ok" } else { "no" }
+        }
+    } catch { _ => "broken" }
+}
+
+/// Options for a second step, as `start_second_step` gives them to somebody who has one.
+fn options_to_step(user_id: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, SettingsError, sql.Error } {
+    step_options(checked_site(plain(), checks.config())?, user_id, [.Passkey])?
+}
+
+fn once_races() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, SettingsError, Error, sql.Error }
+{
+    for round in 0..ROUNDS {
+        let base = (round * 70).to_u8()
+        let ada = person("ada$round@example.com")?
+        let device = add(ada.token, base + 1)?
+
+        // Twelve with one answer: one session.
+        let answer = checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {})
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.SignIn { answer: answer.clone() }) }
+        let sessions = checks.rows("oath_sessions")?
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "Refused") == THREADS - 1
+        assert checks.rows("oath_sessions")? == sessions + 1
+
+        // Twelve with one registration: one passkey.
+        let other = checks.passkey_device(base + 2)
+        let answer = checks.passkey_registration(mut other, options_to_add(ada.token)?, checks.Shape {})
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Add { token: ada.token.clone(), answer: answer.clone() }) }
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "Refused") == THREADS - 1
+        assert Passkeys.list(ada.token)?.len() == 2
+
+        // And one authenticator with a challenge for each.
+        let third = checks.passkey_device(base + 3)
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS {
+            acts.push(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut third, options_to_add(ada.token)?, checks.Shape {}) })
+        }
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "Refused") == THREADS - 1
+        assert Passkeys.list(ada.token)?.len() == 3
+
+        // 24 are there, and twelve more come at once.
+        for i in 0..21 { let _ = add(ada.token, base + 10 + i.to_u8())? }
+        let acts: Vec<Act> = []
+        for i in 0..THREADS {
+            let one = checks.passkey_device(base + 40 + i.to_u8())
+            acts.push(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut one, options_to_add(ada.token)?, checks.Shape {}) })
+        }
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "TooMany") == THREADS - 1
+        assert Passkeys.list(ada.token)?.len() == 25
+
+        // One answer to a second step, straight at the check, where no lock of the core lines them up.
+        let answer = checks.passkey_assertion(device, options_to_step(ada.id)?, checks.Shape {})
+        let answers: Vec<str> = []
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { check_alone(ada.id, answer, 0, 0) }) }
+            for task in move tasks { answers.push(task.join_ok()) }
+        }
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "no") == THREADS - 1
+
+        // Removed while it signs in: each sign-in is before that or comes to nothing.
+        let acts: Vec<Act> = []
+        for i in 0..THREADS {
+            if i == 4 {
+                acts.push(.Remove { token: ada.token.clone(), id: listed_id(device)? })
+            } else {
+                acts.push(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) })
+            }
+        }
+        let sessions = checks.rows("oath_sessions")?
+        let answers = run_all(acts)
+        assert trouble(answers) == "" && answers[4] == "ok"
+        assert how_many(answers, "ok") + how_many(answers, "Refused") == THREADS
+        assert checks.rows("oath_sessions")? == sessions + how_many(answers, "ok").to_i64() - 1
+        assert listed_id(device)? == ""
+        assert said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) }) == "Refused"
+    }
+}
+
+/// Does `first` in a transaction and holds it open while `act` runs. PostgreSQL only: SQLite lets one
+/// write at a time, whatever we do.
+fn during(first: Vec<str>, user_id: str, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answer = ""
+    scope {
+        let holding = fork { hold_open(first, user_id) }
+        let acting = fork { later(act) }
+        answer = acting.join_ok()
+        if holding.join_ok() != "held" { answer = "setup" }
+    }
+    answer
+}
+
+fn hold_open(statements: Vec<str>, user_id: str) -> str needs { sql.Db, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for statement in statements { let _ = tx.exec(sql.frag(statement.replace("USER", user_id)))? }
+            std.tasks.sleep(std.time.millis(900)) ?? ()
+        })?
+        "held"
+    } catch { _ => "failed" }
+}
+
+fn later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(300)) ?? ()
+    alone(act)
+}
+
+/// What another request of ours, or the core, does under the user's lock.
+fn locked(change: str) -> Vec<str> {
+    ["SELECT id FROM oath_users WHERE id = 'USER' FOR UPDATE", change.clone()]
+}
+
+fn password_change() -> Vec<str> { locked("UPDATE oath_users SET credential_version = credential_version + 1 WHERE id = 'USER'") }
+
+fn overlaps() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, SettingsError, Error, sql.Error }
+{
+    let other = person("other@example.com")?
+
+    // Signing in with a passkey that changes under our feet.
+    let changes: Vec<str> = [
+        "DELETE FROM oath_passkeys WHERE user_id = 'USER'",
+        "UPDATE oath_passkeys SET sign_count = 6 WHERE user_id = 'USER'",
+        "UPDATE oath_passkeys SET backup = 'eligible' WHERE user_id = 'USER'",
+        "UPDATE oath_passkeys SET user_id = '${other.id}' WHERE user_id = 'USER'",
+    ]
+    for i in 0..changes.len() {
+        let who = person("in$i@example.com")?
+        let device = add(who.token, i.to_u8() + 1, checks.Shape { count: 5 })?
+        let answer = checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape { count: 6 })
+        let sessions = checks.rows("oath_sessions")?
+        assert during(locked(changes[i]), who.id, .SignIn { answer }) == "Refused"
+        assert checks.rows("oath_sessions")? == sessions
+    }
+
+    // Two answers to a second step with one counter, as a copy of the authenticator would give. The
+    // second is checked before the first is committed.
+    let ada = person("ada@example.com")?
+    let device = add(ada.token, 10, checks.Shape { count: 5 })?
+    let one = checks.passkey_assertion(device, options_to_step(ada.id)?, checks.Shape { count: 6 })
+    let two = checks.passkey_assertion(device, options_to_step(ada.id)?, checks.Shape { count: 6 })
+    for (first_answer, second_answer) in [(one, two)] {
+        let first = ""
+        let second = ""
+        scope {
+            let holding = fork { check_alone(ada.id, first_answer, 0, 900) }
+            let waiting = fork { check_alone(ada.id, second_answer, 300, 0) }
+            first = holding.join_ok()
+            second = waiting.join_ok()
+        }
+        assert first == "ok" && second == "no"
+    }
+
+    // A password change under way ends the session, and what it asked for waits and then fails.
+    let bob = person("bob@example.com")?
+    let his = add(bob.token, 11)?
+    let device = checks.passkey_device(12)
+    let answer = checks.passkey_registration(mut device, options_to_add(bob.token)?, checks.Shape {})
+    assert during(password_change(), bob.id, .Add { token: bob.token.clone(), answer }) == "Unauthorized"
+    assert listed_id(device)? == ""
+
+    let cat = person("cat@example.com")?
+    let hers = add(cat.token, 13)?
+    assert during(password_change(), cat.id, .Remove { token: cat.token.clone(), id: listed_id(hers)? }) == "Unauthorized"
+    assert listed_id(hers)? != ""
+
+    let dan = person("dan@example.com")?
+    checks.no_limits()?
+    let waiting = challenges("add")?
+    assert during(password_change(), dan.id, .StartAdding { token: dan.token.clone(), password: .Some(checks.PASSWORD) }) == "Unauthorized"
+    assert challenges("add")? == waiting
+
+    // The 25th is added by another while ours is on its way.
+    let eve = person("eve@example.com")?
+    for i in 0..24 { let _ = add(eve.token, 20 + i.to_u8())? }
+    let device = checks.passkey_device(50)
+    let answer = checks.passkey_registration(mut device, options_to_add(eve.token)?, checks.Shape {})
+    let another = locked("INSERT INTO oath_passkeys(id, user_id, credential_id, public_key, sign_count, backup, name, created_at) VALUES('extra', 'USER', 'extra', 'x', 0, 'device', 'x', 0)")
+    assert during(another, eve.id, .Add { token: eve.token.clone(), answer }) == "TooMany"
+    assert Passkeys.list(eve.token)?.len() == 25 && !his.handle.is_empty()
+}
+
+test "SQLite: passkeys, twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-passkeys")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+                once_races()?
+            }
+        }
+    }
+}
+
+test "PostgreSQL: passkeys, twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys_races")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys_races CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_passkeys_races".exec()?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+                once_races()?
+                checks.no_limits()?
+                let _ = sql"DELETE FROM oath_users".exec()?
+                overlaps()?
+            }
+        }
+    }
+}

@@ -1,0 +1,172 @@
+/// What passkeys do from start to end, through the service and `oath.Auth`.
+namespace oath.passkeys
+
+fn whole_way() -> ()
+    needs { oath.Auth, Passkeys, oath.SecondStep, checks.Outbox, checks.Rules, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    assert Passkeys.list(ada.token)?.is_empty()
+
+    // What the browser is asked.
+    let options = options_to_add(ada.token)?
+    assert option_of(options, "rp", "id") == "app.example" && option_of(options, "rp", "name") == "Notes"
+    assert option_of(options, "user", "id") == std.enc.base64_str(std.bytes.of_str(ada.id), .UrlNoPad)
+    assert option_of(options, "user", "name") == ada.email && option_of(options, "user", "displayName") == "Ada"
+    assert option_of(options, "authenticatorSelection", "userVerification") == "required"
+    assert option_of(options, "authenticatorSelection", "residentKey") == "required"
+    assert options.contains("\"excludeCredentials\":[]")
+    let challenge = checks.passkey_challenge(options)
+    assert oath.token.parse(challenge).is_some()
+    // The challenge is kept as a hash.
+    assert sql"SELECT count(*) FROM oath_passkeys_challenges WHERE challenge_hash = ${oath.token.hash_hex(challenge)} AND kind = 'add'".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM oath_passkeys_challenges WHERE challenge_hash = $challenge".scalar<i64>()? == 0
+
+    // Kept, and the owner told.
+    let device = checks.passkey_device(1)
+    let letters = checks.Outbox.count()
+    let added = Passkeys.finish_adding(ada.token, "Laptop", checks.passkey_registration(mut device, options, checks.Shape {}))?
+    assert added.name == "Laptop" && !added.synced && added.last_used_at is .None
+    assert checks.Outbox.count() == letters + 1 && checks.Outbox.last_to() == ada.email
+    assert checks.Outbox.last_subject() == "A new way to sign in was added" && checks.Outbox.last().contains("a passkey")
+    assert challenges("add")? == 0 && checks.rows("oath_passkeys")? == 1
+    let listed = Passkeys.list(ada.token)?
+    assert listed.len() == 1 && listed[0] == added
+    // A second step of its own it is not.
+    assert oath.SecondStep.kinds(ada.id)?.is_empty() && left_open(ada.email)? == ""
+    // The browser is told not to add it twice.
+    assert options_to_add(ada.token)?.contains("\"id\":\"${checks.passkey_id(device)}\"")
+
+    // Signed out, and in with the passkey.
+    oath.Auth.sign_out(ada.token)?
+    assert said(.Listing { token: ada.token.clone() }) == "Unauthorized"
+    let ask = Passkeys.start_sign_in()?
+    assert option_of(ask, "", "rpId") == "app.example" && option_of(ask, "", "userVerification") == "required"
+    assert ask.contains("\"allowCredentials\":[]")
+    checks.forward(1)
+    let _ = checks.Rules.heard()
+    let session = Passkeys.finish_sign_in(checks.passkey_assertion(device, ask, checks.Shape {}), "", .Some("Safari"))?
+    assert checks.Rules.heard() == "signed_in passkey ada@example.com\n"
+    assert session.current.user.id == ada.id && session.current.session.user_agent == .Some("Safari")
+    assert session.current.session.second_step_at == .Some(session.current.session.signed_in_at)
+    assert session.browser.is_some() && challenges("sign_in")? == 0
+    let token = checks.key(session)
+    let used = Passkeys.list(token)?
+    assert used[0].last_used_at == .Some(session.current.session.signed_in_at)
+
+    // Renamed, then removed. The letter, and it no longer signs in.
+    let renamed = Passkeys.rename(token, added.id, "Old laptop")?
+    assert renamed.name == "Old laptop" && renamed.id == added.id && renamed.last_used_at == used[0].last_used_at
+    assert Passkeys.list(token)?[0].name == "Old laptop"
+    Passkeys.remove(token, added.id)?
+    assert checks.Outbox.last_subject() == "A way to sign in was removed" && checks.Outbox.last().contains("a passkey")
+    assert checks.Outbox.last_to() == ada.email
+    assert Passkeys.list(token)?.is_empty()
+    assert said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) }) == "Refused"
+    // The password still does.
+    assert left_open(ada.email)? == ""
+}
+
+/// The counter of an authenticator, and what is backed up.
+fn counters_and_names() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+
+    let counting = add(ada.token, 1, checks.Shape { count: 5 })?
+    for count in [5u32, 4, 0] {
+        let before = state()?
+        assert said(.SignIn { answer: checks.passkey_assertion(counting, Passkeys.start_sign_in()?, checks.Shape { count }) }) == "Refused"
+        assert state()? == before
+    }
+    assert said(.SignIn { answer: checks.passkey_assertion(counting, Passkeys.start_sign_in()?, checks.Shape { count: 6 }) }) == "ok"
+    assert sql"SELECT sign_count FROM oath_passkeys".scalar<i64>()? == 6
+    assert said(.SignIn { answer: checks.passkey_assertion(counting, Passkeys.start_sign_in()?, checks.Shape { count: 6 }) }) == "Refused"
+
+    // A synced passkey always says 0. It may be backed up later, and stays usable.
+    let eligible = checks.USER_PRESENT | checks.USER_VERIFIED | checks.BACKUP_ELIGIBLE
+    let synced = add(ada.token, 2, checks.Shape { flags: eligible })?
+    let row = listed_id(synced)?
+    for passkey in Passkeys.list(ada.token)? {
+        if passkey.id == row { assert !passkey.synced }
+    }
+    for _ in 0..2 {
+        assert said(.SignIn { answer: checks.passkey_assertion(synced, Passkeys.start_sign_in()?, checks.Shape { flags: eligible | checks.BACKED_UP }) }) == "ok"
+    }
+    for passkey in Passkeys.list(ada.token)? {
+        if passkey.id == row { assert passkey.synced }
+    }
+    let third = add(ada.token, 3, checks.Shape { flags: eligible | checks.BACKED_UP })?
+    let row = listed_id(third)?
+    let found: u64 = 0
+    for passkey in Passkeys.list(ada.token)? {
+        if passkey.id == row {
+            assert passkey.synced
+            found += 1
+        }
+    }
+    assert found == 1
+
+    // Names lose what can't be seen, and are cut.
+    let id = listed_id(counting)?
+    assert Passkeys.rename(ada.token, id, "  \u{202E}Lap\u{0}top\u{200B}\n  ")?.name == "Laptop"
+    assert Passkeys.rename(ada.token, id, "")?.name == "Passkey"
+    assert Passkeys.rename(ada.token, id, " \u{200B}\u{FEFF} ")?.name == "Passkey"
+    assert Passkeys.rename(ada.token, id, std.text.repeat("é", 150))?.name == std.text.repeat("é", 100)
+    assert Passkeys.rename(ada.token, id, "${std.text.repeat("a", 99)} b")?.name == std.text.repeat("a", 99)
+    // Also at adding.
+    let device = checks.passkey_device(4)
+    let options = options_to_add(ada.token)?
+    let added = Passkeys.finish_adding(ada.token, "\u{0}\u{1b}", checks.passkey_registration(mut device, options, checks.Shape {}))?
+    assert added.name == "Passkey"
+}
+
+/// A reset of the password, the end of the account, and clearing up.
+fn endings() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let kept = add(ada.token, 1)?
+
+    // A reset ends an adding that was started. The passkeys stay.
+    let started = checks.passkey_device(2)
+    let options = options_to_add(ada.token)?
+    let answer = checks.passkey_registration(mut started, options, checks.Shape {})
+    checks.no_limits()?
+    oath.Auth.forgot_password(ada.email, "", checks.HOME)?
+    let _ = oath.Auth.reset_password(checks.mailed_token(), checks.PASSWORD)?
+    assert challenges("add")? == 0
+    assert said(.Add { token: ada.token.clone(), answer: answer.clone() }) == "Unauthorized"
+    let token = another_session(ada.email)?
+    assert said(.Add { token: token.clone(), answer: answer.clone() }) == "Refused"
+    assert checks.rows("oath_passkeys")? == 1
+    assert said(.SignIn { answer: checks.passkey_assertion(kept, Passkeys.start_sign_in()?, checks.Shape {}) }) == "ok"
+
+    // Deleting the account removes passkeys and challenges, and they open nothing.
+    let waiting = options_to_add(token)?
+    let ask = Passkeys.start_sign_in()?
+    oath.Auth.delete_account(token)?
+    assert checks.rows("oath_passkeys")? == 0 && challenges("add")? == 0
+    assert said(.SignIn { answer: checks.passkey_assertion(kept, ask, checks.Shape {}) }) == "Refused"
+    assert checks.rows("oath_sessions")? == 0 && !waiting.is_empty()
+
+    // Expired challenges go, 200 at a time, and fresh ones stay.
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    for _ in 0..205 {
+        let _ = Passkeys.start_sign_in()?
+        checks.forward(0)
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+    }
+    checks.forward(5)
+    let _ = Passkeys.start_sign_in()?
+    assert challenges("sign_in")? == 206
+    assert Passkeys.clean_up()?
+    assert challenges("sign_in")? < 206 && challenges("sign_in")? > 1
+    assert !Passkeys.clean_up()?
+    assert challenges("sign_in")? == 1
+}

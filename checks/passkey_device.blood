@@ -1,0 +1,142 @@
+/// An authenticator for the checks of `oath.passkeys` and of its routes: it holds an Ed25519 key and
+/// answers the options as a browser would, or wrong in the one way it is told to.
+///
+/// Built the way the tests of ericfode/blood-passkey build theirs (MIT,
+/// https://github.com/ericfode/blood-passkey, `pkg/passkey/device_tests.blood`).
+namespace checks
+
+/// The flags of an authenticator's answer.
+pub const USER_PRESENT: u8 = 0x01
+pub const USER_VERIFIED: u8 = 0x04
+pub const BACKUP_ELIGIBLE: u8 = 0x08
+pub const BACKED_UP: u8 = 0x10
+priv const ATTESTED: u8 = 0x40
+
+pub struct Device {
+    pub seed: u8
+    /// The user handle it was given when it was registered, in base64url. Empty before that.
+    pub handle: str = ""
+}
+
+/// What an answer says. As it is, the answer passes at [[HOME]].
+pub struct Shape {
+    pub site: str = "app.example"
+    pub origin: str = "https://app.example"
+    /// Instead of the challenge of the options.
+    pub challenge: Option<str> = .None
+    /// Instead of `webauthn.create` or `webauthn.get`.
+    pub ceremony: Option<str> = .None
+    /// Present and verified.
+    pub flags: u8 = 0x05
+    pub count: u32 = 0
+    /// Instead of the handle the device holds.
+    pub handle: Option<str> = .None
+    pub wrong_signature: bool = false
+}
+
+pub fn passkey_device(seed: u8) -> Device { Device { seed } }
+
+priv fn secret(d: Device) -> [u8; 32] { [d.seed; 32] }
+
+/// The credential id: 16 bytes, one device one id.
+pub fn passkey_id(d: Device) -> str {
+    let id: [u8; 16] = [d.seed; 16]
+    std.enc.base64_str(id, .UrlNoPad)
+}
+
+priv fn url64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+priv fn member(json: str, name: str) -> str {
+    try { std.json.Cursor.new(std.bytes.of_str(json)).field(name)?.as_str()? } catch { _ => "" }
+}
+
+/// The challenge of the options, as the browser puts it in its answer.
+pub fn passkey_challenge(options: str) -> str { member(options, "challenge") }
+
+priv fn user_of(options: str) -> str {
+    try { std.json.Cursor.new(std.bytes.of_str(options)).field("user")?.field("id")?.as_str()? } catch { _ => "" }
+}
+
+priv fn client_data(ceremony: str, options: str, how: Shape) -> str {
+    let kind = how.ceremony ?? ceremony.clone()
+    let challenge = how.challenge ?? passkey_challenge(options)
+    "{\"type\":\"$kind\",\"challenge\":\"$challenge\",\"origin\":\"${how.origin}\",\"crossOrigin\":false}"
+}
+
+/// The head of a CBOR item: its kind and its length, up to 65,535.
+priv fn cbor_head(mut out: std.bytes.Bytes, major: u8, len: u64) {
+    let kind = major * 32
+    if len < 24 {
+        out.push_byte(kind + len.to_u8())
+    } else if len < 256 {
+        out.push_byte(kind + 24)
+        out.push_byte(len.to_u8())
+    } else {
+        out.push_byte(kind + 25)
+        out.push_u16_be(len.to_u16())
+    }
+}
+
+priv fn cbor_text(mut out: std.bytes.Bytes, text: str) {
+    cbor_head(mut out, 3, text.len())
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+/// The key as COSE writes it: an Ed25519 key, `{1: 1, 3: -8, -1: 6, -2: key}`.
+priv fn cose_key(d: Device) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for b in [0xA4u8, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20] { out.push_byte(b) }
+    out.push_bytes(std.crypto.ed25519_public(secret(d)))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn authenticator_data(how: Shape, flags: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.crypto.sha256(std.bytes.of_str(how.site)))
+    out.push_byte(flags)
+    out.push_u32_be(how.count)
+    out
+}
+
+/// What `navigator.credentials.create` gives back for these options, without attestation.
+pub fn passkey_registration(mut d: Device, options: str, how: Shape) -> str {
+    d.handle = user_of(options)
+    let id: [u8; 16] = [d.seed; 16]
+    let zero: [u8; 16] = [0; 16]
+    let data = authenticator_data(how, how.flags | ATTESTED)
+    data.push_bytes(zero)
+    data.push_u16_be(16)
+    data.push_bytes(id)
+    data.push_bytes(cose_key(d).view_of())
+    let data = std.bytes.Bytes.into_vec(move data)
+
+    // `{"fmt": "none", "attStmt": {}, "authData": data}`
+    let out = std.bytes.Bytes.new()
+    cbor_head(mut out, 5, 3)
+    cbor_text(mut out, "fmt")
+    cbor_text(mut out, "none")
+    cbor_text(mut out, "attStmt")
+    cbor_head(mut out, 5, 0)
+    cbor_text(mut out, "authData")
+    cbor_head(mut out, 2, data.len())
+    out.push_bytes(data.view_of())
+    let attestation = std.bytes.Bytes.into_vec(move out)
+
+    let name = passkey_id(d)
+    let client = client_data("webauthn.create", options, how)
+    "{\"id\":\"$name\",\"rawId\":\"$name\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"${url64(std.bytes.of_str(client))}\",\"attestationObject\":\"${url64(attestation.view_of())}\"}}"
+}
+
+/// What `navigator.credentials.get` gives back for these options.
+pub fn passkey_assertion(d: Device, options: str, how: Shape) -> str {
+    let client = client_data("webauthn.get", options, how)
+    let data = std.bytes.Bytes.into_vec(move authenticator_data(how, how.flags))
+    let signed = std.bytes.Bytes.from_vec(data.clone())
+    signed.push_bytes(std.crypto.sha256(std.bytes.of_str(client)))
+    let signed = std.bytes.Bytes.into_vec(move signed)
+    let signature: Vec<u8> = std.slice.to_vec(std.crypto.ed25519_sign_bytes(secret(d), signed.view_of()))
+    if how.wrong_signature { signature[0] = signature[0] ^ 1 }
+    let name = passkey_id(d)
+    let handle = how.handle ?? d.handle.clone()
+    "{\"id\":\"$name\",\"rawId\":\"$name\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"${url64(std.bytes.of_str(client))}\",\"authenticatorData\":\"${url64(data.view_of())}\",\"signature\":\"${url64(signature.view_of())}\",\"userHandle\":\"$handle\"}}"
+}

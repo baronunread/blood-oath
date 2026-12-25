@@ -1,0 +1,163 @@
+/// What a stranger can send, and settings an app can get wrong.
+namespace oath.passkeys
+
+/// Bytes that JSON is made of, so that random text gets some way into the reader.
+priv const MARKS: str = "{}[]\":,.-+eE0123456789 \\/\n\ttruefalsnulABCxyz_="
+
+fn random_text(most: u64) -> str needs { std.sys.Random } fails { oath.Error } {
+    let bytes = try { std.sys.Random.bytes(most + 1)? } catch { _ => fail oath.Error.Internal }
+    let n = bytes[0].to_u64() * most / 256
+    let out = ""
+    for i in 1..n + 1 {
+        let at = bytes[i].to_u64() % MARKS.len()
+        out.push(MARKS[at..at + 1])
+    }
+    out
+}
+
+fn url64_text(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .UrlNoPad) }
+
+fn with_client(client: str) -> str { "{\"response\":{\"clientDataJSON\":\"${url64_text(client)}\"}}" }
+
+/// Answers nobody's browser would send.
+fn odd_answers() -> Vec<str> needs { std.sys.Random } fails { oath.Error } {
+    let odd: Vec<str> = [
+        "", " ", "{", "}", "null", "true", "1", "\"", "[]", "{}", "{\"response\":1}", "{\"response\":null}",
+        "{\"response\":{}}", "{\"response\":{\"clientDataJSON\":1}}", "{\"response\":{\"clientDataJSON\":null}}",
+        "{\"response\":{\"clientDataJSON\":\"\"}}", "{\"response\":{\"clientDataJSON\":\"!!!\"}}",
+        "{\"response\":{\"clientDataJSON\":\"\\ud800\"}}", "{\"response\":{\"clientDataJSON\":\"a\"}}",
+        "{\"response\":[],\"response\":{}}", std.text.repeat("[", 30_000), std.text.repeat("{\"response\":", 4_000),
+        with_client(""), with_client("null"), with_client("{"), with_client("[]"), with_client("{\"challenge\":1}"),
+        with_client("{\"challenge\":\"\"}"), with_client("{\"challenge\":\"AAAA\"}"), with_client("{\"challenge\":\"${std.text.repeat("A", 44)}\"}"),
+        with_client("{\"challenge\":\"${std.text.repeat("é", 43)}\"}"), with_client(std.text.repeat("[", 20_000)),
+    ]
+    for _ in 0..200 {
+        odd.push(random_text(120)?)
+        odd.push("{\"response\":{\"clientDataJSON\":\"${random_text(60)?}\"}}")
+        odd.push(with_client(random_text(120)?))
+        odd.push(with_client("{\"challenge\":\"${random_text(60)?}\"}"))
+    }
+    odd
+}
+
+/// The second step, asked inside a transaction as the core asks it. A failure would be a rollback.
+fn checked_in_tx(user_id: str, answer: str) -> str needs { oath.SecondStep, sql.Db } {
+    try {
+        let right = sql.tx_write(|mut tx: sql.Tx| -> bool { oath.SecondStep.check(mut tx, user_id, passkey_answer(answer))? })?
+        if right { "ok" } else { "no" }
+    } catch { _ => "failed" }
+}
+
+fn hostile_input() -> ()
+    needs { oath.Auth, Passkeys, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let device = add(ada.token, 1)?
+    let _ = options_to_add(ada.token)?
+    let before = state()?
+
+    for answer in odd_answers()? {
+        assert said(.SignIn { answer: answer.clone() }) == "Refused"
+        assert said(.Add { token: ada.token.clone(), answer: answer.clone() }) == "Refused"
+        assert checked_in_tx(ada.id, answer) == "no"
+    }
+    assert state()? == before && challenges("add")? == 1
+
+    // A right answer, cut off anywhere.
+    let whole = checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {})
+    for to in 0..whole.len() {
+        assert said(.SignIn { answer: whole[0..to].clone() }) == "Refused"
+        assert checked_in_tx(ada.id, whole[0..to].clone()) == "no"
+    }
+    assert state()? == before
+    // Cut off after the challenge, the rest is read with a challenge that is still there.
+    for to in 0..40 {
+        let fresh_one = checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {})
+        let cut = fresh_one[0..fresh_one.len() - 1 - to * 7].clone()
+        assert said(.SignIn { answer: cut }) == "Refused"
+    }
+    let registration = checks.passkey_device(2)
+    for to in 0..40 {
+        let fresh_one = checks.passkey_registration(mut registration, options_to_add(ada.token)?, checks.Shape {})
+        let cut = fresh_one[0..fresh_one.len() - 1 - to * 7].clone()
+        assert said(.Add { token: ada.token.clone(), answer: cut }) == "Refused"
+    }
+    assert state()? == before
+
+    // One byte of a signed answer changed. The last letter of a base64url text has bits that mean
+    // nothing, so a few stay right. None breaks anything.
+    let options = Passkeys.start_sign_in()?
+    let good = checks.passkey_assertion(device, options, checks.Shape {})
+    for at in 0..good.len() {
+        if at % 3 != 0 { continue }
+        let other: str = if good[at..at + 1] == "A" { "B" } else { "A" }
+        let changed = "${good[0..at]}$other${good[at + 1..]}"
+        let said_of = said(.SignIn { answer: changed.clone() })
+        assert said_of == "Refused" || said_of == "ok"
+        let checked = checked_in_tx(ada.id, changed)
+        assert checked == "no"
+    }
+
+    // A row from elsewhere that can't be read is a refusal, not a stop.
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    for broken in ["sign_count = -1", "sign_count = 4294967296", "public_key = '!'", "public_key = 'AAAA'", "user_handle = '!x'"] {
+        let _ = sql"UPDATE oath_passkeys SET ${sql.frag(broken)}".exec()?
+        let said_of = said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) })
+        // A handle that can't be read is like none, and then there is none to compare.
+        assert said_of == "Refused" || (broken == "user_handle = '!x'" && said_of == "ok")
+        let _ = sql"UPDATE oath_passkeys SET sign_count = 0, public_key = ${public_key_of(device)}, user_handle = ${device.handle}".exec()?
+    }
+}
+
+/// The key as the row has it after a registration.
+fn public_key_of(device: checks.Device) -> str {
+    let key = std.crypto.ed25519_public([device.seed; 32])
+    let cose: Vec<u8> = [0xA4u8, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20]
+    for i in 0..32 { cose.push(key[i]) }
+    std.enc.base64_str(cose.view_of(), .UrlNoPad)
+}
+
+fn settings_said(s: Settings, config: oath.Config) -> str {
+    try { s.check(config)?; "ok" } catch {
+        SettingsError.Name => "Name"
+        SettingsError.Site => "Site"
+    }
+}
+
+fn at(origin: str) -> oath.Config { oath.Config { origin: origin.clone() } }
+
+test "settings" {
+    let config = checks.config()
+    assert settings_said(plain(), config) == "ok"
+    for name in ["", "   ", "a\nb", "a\u{0}", "a\u{7f}", std.text.repeat("a", 101)] {
+        assert settings_said(Settings { name: name.clone() }, config) == "Name"
+    }
+    assert settings_said(Settings { name: std.text.repeat("a", 100) }, config) == "ok"
+    for site in ["", "other.example", "www.app.example", "pp.example", "APP.example", "app.example.", "https://app.example", "app.example:443"] {
+        assert settings_said(Settings { name: "Notes", site: .Some(site.clone()) }, config) == "Site"
+    }
+    assert settings_said(Settings { name: "Notes", site: .Some("app.example") }, config) == "ok"
+    assert settings_said(Settings { name: "Notes", site: .Some("example.com") }, at("https://app.example.com")) == "ok"
+    // The default is the host, without the port.
+    assert settings_said(plain(), at("https://app.example:8443")) == "ok"
+    assert settings_said(plain(), at("http://localhost:3000")) == "ok"
+    assert settings_said(plain(), at("http://localhost")) == "ok"
+    // `Config.origin` has to be on the site, whatever `also` has.
+    let config = oath.Config { origin: "https://app.example", also: ["https://www.app.example"] }
+    assert settings_said(Settings { name: "Notes", site: .Some("www.app.example") }, config) == "Site"
+}
+
+test "settings that are refused stop both layers" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        let bad = Settings { name: "" }
+        let step = try { provide { oath.SecondStep.None, Step(bad.clone(), checks.config()) } { "started" } } catch { _ => "refused" }
+        assert step == "refused"
+        let service = try {
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Passkeys.With(bad) } { "started" }
+        } catch { _ => "refused" }
+        assert service == "refused"
+    }
+}

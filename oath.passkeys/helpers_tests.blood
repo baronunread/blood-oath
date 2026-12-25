@@ -1,0 +1,194 @@
+/// What the tests share: people with passkeys, every call as a value, and what the tables hold.
+namespace oath.passkeys
+
+fn plain() -> Settings { Settings { name: "Notes" } }
+
+fn totp() -> oath.twofactor.Settings {
+    let secret: Vec<u8> = []
+    for _ in 0..32 { secret.push(7) }
+    oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "k1", secret: std.Redacted.new(secret) } }
+}
+
+fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+    // Ours first: PostgreSQL won't drop a table that another refers to.
+    sql.exec_script("DROP TABLE IF EXISTS oath_passkeys_challenges; DROP TABLE IF EXISTS oath_passkeys; DROP TABLE IF EXISTS oath_passkeys_migrations; DROP TABLE IF EXISTS oath_twofactor_codes; DROP TABLE IF EXISTS oath_twofactor_secrets; DROP TABLE IF EXISTS oath_twofactor_migrations")?
+    checks.fresh_tables()?
+    checks.app_tables()?
+    let _ = oath.twofactor.migrate()?
+    let _ = migrate()?
+}
+
+struct Person { token: str, id: str, email: str }
+
+fn person(email: str) -> Person needs { oath.Auth, checks.Outbox, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    let session = checks.account(email)?
+    Person { token: checks.key(session), id: session.current.user.id.clone(), email: email.clone() }
+}
+
+/// Another session of the same person. Without two-factor.
+fn another_session(email: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    checks.key(checks.opened(oath.Auth.sign_in(email, checks.PASSWORD, "", .None)?)?)
+}
+
+/// What the browser was asked, when the session asks to add a passkey.
+fn options_to_add(token: str) -> str needs { Passkeys, sql.Db } fails { oath.Error, Error, sql.Error } {
+    checks.no_limits()?
+    Passkeys.start_adding(token, .Some(checks.PASSWORD))?
+}
+
+/// Adds the passkey of device `seed` to this session's user, as a browser would.
+fn add(token: str, seed: u8, how: checks.Shape = checks.Shape {}) -> checks.Device
+    needs { Passkeys, sql.Db } fails { oath.Error, Error, sql.Error }
+{
+    let device = checks.passkey_device(seed)
+    let options = options_to_add(token)?
+    let _ = Passkeys.finish_adding(token, "Key $seed", checks.passkey_registration(mut device, options, how))?
+    device
+}
+
+/// One call, so every refusal can be compared in one place.
+enum Act {
+    StartAdding { token: str, password: Option<str> },
+    Add { token: str, answer: str },
+    Rename { token: str, id: str },
+    Remove { token: str, id: str },
+    Listing { token: str },
+    SignIn { answer: str },
+    SecondStep { handle: str },
+    StepAgain { token: str },
+    /// The answer to the second step of a sign-in.
+    Finish { handle: str, answer: str },
+    /// And of a session that is open.
+    Again { token: str, answer: str },
+    Risky { token: str },
+}
+
+fn passkey_answer(text: str) -> oath.Answer { oath.Answer { kind: .Passkey, text: text.clone() } }
+
+fn run(act: Act) -> () needs { oath.Auth, Passkeys } fails { oath.Error, Error, sql.Error } {
+    match act {
+        .StartAdding { token, password } => { let _ = Passkeys.start_adding(token, password)? },
+        .Add { token, answer } => { let _ = Passkeys.finish_adding(token, "Key", answer)? },
+        .Rename { token, id } => { let _ = Passkeys.rename(token, id, "Other")? },
+        .Remove { token, id } => Passkeys.remove(token, id)?,
+        .Listing { token } => { let _ = Passkeys.list(token)? },
+        .SignIn { answer } => { let _ = Passkeys.finish_sign_in(answer, "", .None)? },
+        .SecondStep { handle } => { let _ = Passkeys.start_second_step(handle)? },
+        .StepAgain { token } => { let _ = Passkeys.start_step_again(token)? },
+        .Finish { handle, answer } => { let _ = oath.Auth.finish_sign_in(handle, passkey_answer(answer), "", .None)? },
+        .Again { token, answer } => { let _ = oath.Auth.pass_second_step(token, passkey_answer(answer))? },
+        .Risky { token } => { let _ = oath.Auth.signed_in_with_second_step(token)? },
+    }
+}
+
+/// `ok`, the name of the refusal, or `database`.
+fn said(act: Act) -> str needs { oath.Auth, Passkeys } {
+    try { refusal_or_ok(act)? } catch { e => "database: $e" }
+}
+
+// Apart from `said`: one catch-all arm can print only one type of error.
+fn refusal_or_ok(act: Act) -> str needs { oath.Auth, Passkeys } fails { sql.Error } {
+    try { run(act)?; "ok" } catch {
+        Error.Refused => "Refused"
+        Error.TooMany => "TooMany"
+        Error.NotFound => "NotFound"
+        oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.FreshSignInRequired => "FreshSignInRequired"
+        oath.Error.SecondStepRequired => "SecondStepRequired"
+        oath.Error.InvalidAnswer => "InvalidAnswer"
+        oath.Error.InvalidState => "InvalidState"
+        oath.Error.RateLimited { .. } => "RateLimited"
+        oath.Error.Internal => "Internal"
+        oath.Error.InvalidRequest => "InvalidRequest"
+        oath.Error.WeakPassword => "WeakPassword"
+        oath.Error.InvalidToken => "InvalidToken"
+        oath.Error.InvalidCredentials => "InvalidCredentials"
+        oath.Error.NotAllowed => "NotAllowed"
+        oath.Error.SessionNotFound => "SessionNotFound"
+        oath.Error.AccountNotFound => "AccountNotFound"
+        oath.Error.EmailTaken => "EmailTaken"
+        oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.AccountTaken => "AccountTaken"
+        oath.Error.GithubEmailUnverified => "GithubEmailUnverified"
+        oath.Error.GithubEmailMismatch => "GithubEmailMismatch"
+        oath.Error.GithubError => "GithubError"
+        oath.Error.GithubNotConfigured => "GithubNotConfigured"
+        _ => ?
+    }
+}
+
+@derive(sql.Row)
+struct Line { line: str }
+
+fn joined(rows: Vec<Line>) -> str {
+    let out = ""
+    for row in rows {
+        out.push(row.line)
+        out.push("\n")
+    }
+    out
+}
+
+/// Everything about the passkeys and the sessions that a refused call must leave as it was.
+fn state() -> str needs { sql.Db } fails { sql.Error } {
+    let passkeys = sql"SELECT id || ' ' || user_id || ' ' || credential_id || ' ' || public_key || ' ' || sign_count || ' ' || backup || ' ' || name || ' ' || coalesce(last_used_at, 0) AS line FROM oath_passkeys ORDER BY id".query_as<Line>()?
+    let sessions = sql"SELECT id || ' ' || user_id || ' ' || token_hash || ' ' || coalesce(second_step_at, 0) AS line FROM oath_sessions ORDER BY id".query_as<Line>()?
+    "${joined(passkeys)}--\n${joined(sessions)}"
+}
+
+fn challenges(kind: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM oath_passkeys_challenges WHERE kind = $kind".scalar<i64>()?
+}
+
+/// The id we list a device's passkey under.
+fn listed_id(device: checks.Device) -> str needs { sql.Db } fails { sql.Error } {
+    let credential = checks.passkey_id(device)
+    sql"SELECT id FROM oath_passkeys WHERE credential_id = $credential".scalar_opt<str>()? ?? ""
+}
+
+/// The value of a text member of the options, which may be one level down.
+fn option_of(options: str, outer: str, name: str) -> str {
+    try {
+        let top = std.json.Cursor.new(std.bytes.of_str(options))
+        let at = if outer.is_empty() { top } else { top.field(outer)? }
+        at.field(name)?.as_str()?
+    } catch { _ => "" }
+}
+
+/// The handle of the step a sign-in left open, or an empty string if it gave a session.
+fn left_open(email: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+    checks.no_limits()?
+    match oath.Auth.sign_in(email, checks.PASSWORD, "", .None)? {
+        .Session(_) => ""
+        .SecondStep(open) => open.handle.expose().to_owned()
+    }
+}
+
+/// The 30-second step the clock is in.
+fn step_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 30_000_000_000 }
+
+fn bytes_of(secret: str) -> Vec<u8> {
+    try { std.enc.base32_decode_vec(secret, std.enc.Base32.StandardNoPad)? } catch { _ => [] }
+}
+
+/// Turns two-factor on and answers its secret.
+fn two_factor(who: Person) -> Vec<u8>
+    needs { oath.twofactor.TwoFactor, std.sys.Clock, sql.Db } fails { oath.Error, oath.twofactor.Error, sql.Error }
+{
+    checks.no_limits()?
+    let started = oath.twofactor.TwoFactor.start(who.token, .Some(checks.PASSWORD))?
+    let secret = bytes_of(started.secret.expose())
+    let _ = oath.twofactor.TwoFactor.turn_on(who.token, oath.twofactor.code(secret.view_of(), step_now()))?
+    secret
+}
+
+/// Passes the second step of a session with the app's code, moving on to one that isn't used.
+fn pass_with_code(token: str, secret: Vec<u8>) -> ()
+    needs { oath.Auth, std.sys.Clock, std.sys.Clock.TestControl, sql.Db } fails { oath.Error, sql.Error }
+{
+    checks.no_limits()?
+    std.sys.Clock.TestControl.advance(std.time.millis(60_000))
+    let _ = oath.Auth.pass_second_step(token, oath.Answer { kind: .Code, text: oath.twofactor.code(secret.view_of(), step_now()) })?
+}

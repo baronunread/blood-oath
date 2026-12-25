@@ -1,0 +1,12 @@
+namespace proofs
+
+test "passkeys: one answer opens one session, and none after its challenge ran out" {
+    check_all<PasskeyAnswer, PasskeyState, PasskeyMove>(PasskeyAnswer { take_first: true, expiry_in_the_delete: true }).assert_proved()
+}
+
+test "passkeys: the checker catches either rule being broken" {
+    verify.assert_all_break([
+        verify.breaks("the challenge deleted at the end", check_all<PasskeyAnswer, PasskeyState, PasskeyMove>(PasskeyAnswer { take_first: false, expiry_in_the_delete: true }), op: .Some("rule")),
+        verify.breaks("expiry not in the delete", check_all<PasskeyAnswer, PasskeyState, PasskeyMove>(PasskeyAnswer { take_first: true, expiry_in_the_delete: false }), op: .Some("rule")),
+    ])
+}

@@ -1,0 +1,185 @@
+/// Passkeys as a second step, with `oath.twofactor.Step` under ours.
+namespace oath.passkeys
+
+fn with_two_factor() -> ()
+    needs { oath.Auth, Passkeys, oath.twofactor.TwoFactor, oath.SecondStep, checks.Outbox, checks.Rules, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.twofactor.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let device = add(ada.token, 1)?
+
+    // A passkey turns no second step on: she is never asked for one because of it.
+    assert oath.SecondStep.kinds(ada.id)?.is_empty() && left_open(ada.email)? == ""
+    assert said(.Risky { token: ada.token.clone() }) == "ok"
+    let before = state()?
+    let options = Passkeys.start_step_again(ada.token)?
+    assert said(.Again { token: ada.token.clone(), answer: checks.passkey_assertion(device, options, checks.Shape {}) }) == "InvalidAnswer"
+    assert state()? == before && challenges("step")? == 0
+
+    // With two-factor on, it is one more way to pass it, and adding asks for it.
+    let secret = two_factor(ada)?
+    assert oath.SecondStep.kinds(ada.id)? == [.Code, .Recovery, .Passkey]
+    checks.no_limits()?
+    assert said(.StartAdding { token: ada.token.clone(), password: .Some(checks.PASSWORD) }) == "SecondStepRequired"
+    assert said(.Remove { token: ada.token.clone(), id: listed_id(device)? }) == "SecondStepRequired"
+    // The code of the app still passes, through our `Step`.
+    pass_with_code(ada.token, secret)?
+    let added = add(ada.token, 2)?
+    Passkeys.remove(ada.token, listed_id(added)?)?
+
+    // Password, then the passkey.
+    let handle = left_open(ada.email)?
+    assert handle != "" && oath.Auth.open_step(handle)?.kinds == [.Code, .Recovery, .Passkey]
+    let options = Passkeys.start_second_step(handle)?
+    assert option_of(options, "", "rpId") == "app.example" && option_of(options, "", "userVerification") == "required"
+    assert options.contains("\"id\":\"${checks.passkey_id(device)}\"")
+    assert sql"SELECT count(*) FROM oath_passkeys_challenges WHERE kind = 'step' AND user_id = ${ada.id}".scalar<i64>()? == 1
+    checks.forward(1)
+    let _ = checks.Rules.heard()
+    let session = oath.Auth.finish_sign_in(handle, passkey_answer(checks.passkey_assertion(device, options, checks.Shape {})), "", .None)?
+    assert checks.Rules.heard() == "signed_in password ada@example.com\n"
+    assert session.current.session.second_step_at == .Some(session.current.session.signed_in_at)
+    assert said(.Risky { token: checks.key(session) }) == "ok" && challenges("step")? == 0
+    assert Passkeys.list(ada.token)?[0].last_used_at == .Some(session.current.session.signed_in_at)
+
+    // In a session that is open.
+    checks.forward(16)
+    let token = checks.key(session)
+    assert said(.Risky { token: token.clone() }) == "SecondStepRequired"
+    // An old session hears that first.
+    checks.no_limits()?
+    assert said(.StartAdding { token: token.clone(), password: .Some(checks.PASSWORD) }) == "FreshSignInRequired"
+    checks.no_limits()?
+    let options = Passkeys.start_step_again(token)?
+    let current = oath.Auth.pass_second_step(token, passkey_answer(checks.passkey_assertion(device, options, checks.Shape {})))?
+    assert current.session.second_step_at.is_some() && said(.Risky { token: token.clone() }) == "ok"
+
+    // A passkey alone is both.
+    let alone = Passkeys.finish_sign_in(checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}), "", .None)?
+    assert alone.current.session.second_step_at.is_some()
+
+    // Turned off again: nothing to pass, and a passkey passes nothing.
+    checks.no_limits()?
+    checks.forward(1)
+    oath.twofactor.TwoFactor.turn_off(checks.key(alone), oath.Answer { kind: .Code, text: oath.twofactor.code(secret.view_of(), step_now()) })?
+    assert oath.SecondStep.kinds(ada.id)?.is_empty()
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    checks.no_limits()?
+    let options = Passkeys.start_step_again(checks.key(alone))?
+    let before = state()?
+    assert said(.Again { token: checks.key(alone), answer: checks.passkey_assertion(device, options, checks.Shape {}) }) == "InvalidAnswer"
+    assert state()? == before && challenges("step")? == 0
+}
+
+/// The answer to a second step is wrong in one way. Nothing changes, and the challenge is gone.
+fn step_refused(token: str, device: checks.Device, how: checks.Shape) -> ()
+    needs { oath.Auth, Passkeys, sql.Db, std.test.Asserts } fails { oath.Error, Error, sql.Error }
+{
+    checks.no_limits()?
+    let options = Passkeys.start_step_again(token)?
+    let before = state()?
+    assert said(.Again { token: token.clone(), answer: checks.passkey_assertion(device, options, how) }) == "InvalidAnswer"
+    assert state()? == before && challenges("step")? == 0
+    checks.no_limits()?
+    assert said(.Again { token: token.clone(), answer: checks.passkey_assertion(device, options, checks.Shape {}) }) == "InvalidAnswer"
+    assert state()? == before
+}
+
+fn every_step_refusal() -> ()
+    needs { oath.Auth, Passkeys, oath.twofactor.TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.twofactor.Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let cat = person("cat@example.com")?
+    let hers = add(ada.token, 1, checks.Shape { count: 3 })?
+    let his = add(bob.token, 2)?
+    let _ = two_factor(ada)?
+    let _ = two_factor(bob)?
+    let _ = two_factor(cat)?
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+
+    // Without a passkey there is none to ask for, and no other one's passes.
+    assert oath.SecondStep.kinds(cat.id)? == [.Code, .Recovery]
+    checks.no_limits()?
+    let options = Passkeys.start_step_again(cat.token)?
+    assert options.contains("\"allowCredentials\":[]")
+    let before = state()?
+    assert said(.Again { token: cat.token.clone(), answer: checks.passkey_assertion(hers, options, checks.Shape { count: 4 }) }) == "InvalidAnswer"
+    let handle = left_open(cat.email)?
+    let options = Passkeys.start_second_step(handle)?
+    assert options.contains("\"allowCredentials\":[]")
+    assert said(.Finish { handle, answer: checks.passkey_assertion(hers, options, checks.Shape { count: 4 }) }) == "InvalidAnswer"
+    assert state()? == before
+    assert said(.SecondStep { handle: "nothing" }) == "InvalidState"
+    assert said(.StepAgain { token: "nobody" }) == "Unauthorized"
+    assert challenges("step")? == 0
+
+    checks.no_limits()?
+    let options = Passkeys.start_step_again(ada.token)?
+    assert options.contains(checks.passkey_id(hers)) && !options.contains(checks.passkey_id(his))
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+
+    let right = checks.Shape { count: 4 }
+    step_refused(ada.token, hers, checks.Shape { count: 4, site: "evil.example" })?
+    step_refused(ada.token, hers, checks.Shape { count: 4, origin: "https://evil.example" })?
+    step_refused(ada.token, hers, checks.Shape { count: 4, flags: checks.USER_PRESENT })?
+    step_refused(ada.token, hers, checks.Shape { count: 4, wrong_signature: true })?
+    step_refused(ada.token, hers, checks.Shape { count: 3 })?
+    // Somebody else's passkey, as it is and pretending to be hers.
+    step_refused(ada.token, his, checks.Shape { count: 4 })?
+    step_refused(ada.token, his, checks.Shape { count: 4, handle: .Some(hers.handle.clone()) })?
+
+    // Never given, and too long to be read.
+    checks.no_limits()?
+    let options = Passkeys.start_step_again(ada.token)?
+    let before = state()?
+    assert said(.Again { token: ada.token.clone(), answer: checks.passkey_assertion(hers, options, checks.Shape { count: 4, challenge: .Some(std.text.repeat("A", 43)) }) }) == "InvalidAnswer"
+    assert said(.Again { token: ada.token.clone(), answer: padded(checks.passkey_assertion(hers, options, right)) }) == "InvalidAnswer"
+    assert state()? == before && challenges("step")? == 1
+
+    // Somebody else's challenge. It stays theirs.
+    assert said(.Again { token: bob.token.clone(), answer: checks.passkey_assertion(his, options, checks.Shape {}) }) == "InvalidAnswer"
+    assert state()? == before && challenges("step")? == 1
+    // Expired.
+    checks.forward(5)
+    checks.no_limits()?
+    assert said(.Again { token: ada.token.clone(), answer: checks.passkey_assertion(hers, options, right) }) == "InvalidAnswer"
+    assert state()? == before
+    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+
+    // Challenges of the other kinds.
+    let ask = Passkeys.start_sign_in()?
+    let before = state()?
+    checks.no_limits()?
+    assert said(.Again { token: ada.token.clone(), answer: checks.passkey_assertion(hers, ask, right) }) == "InvalidAnswer"
+    assert said(.Finish { handle: left_open(ada.email)?, answer: checks.passkey_assertion(hers, ask, right) }) == "InvalidAnswer"
+    assert state()? == before && challenges("sign_in")? == 1
+    checks.no_limits()?
+    let step = Passkeys.start_step_again(ada.token)?
+    assert said(.SignIn { answer: checks.passkey_assertion(hers, step, right) }) == "Refused"
+    assert said(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut checks.passkey_device(3), step, checks.Shape {}) }) == "Refused"
+    assert state()? == before && challenges("step")? == 1
+
+    // Used: once, then never, at either door.
+    let answer = checks.passkey_assertion(hers, step, right)
+    let handle = left_open(ada.email)?
+    assert said(.Finish { handle, answer: answer.clone() }) == "ok"
+    let before = state()?
+    checks.no_limits()?
+    assert said(.Again { token: ada.token.clone(), answer: answer.clone() }) == "InvalidAnswer"
+    assert said(.Finish { handle: left_open(ada.email)?, answer }) == "InvalidAnswer"
+    assert state()? == before
+
+    // At the door of a sign-in too, a wrong one leaves nothing and costs the challenge.
+    checks.no_limits()?
+    let handle = left_open(ada.email)?
+    let options = Passkeys.start_second_step(handle)?
+    let before = state()?
+    assert said(.Finish { handle: handle.clone(), answer: checks.passkey_assertion(hers, options, checks.Shape { count: 5, wrong_signature: true }) }) == "InvalidAnswer"
+    checks.no_limits()?
+    assert said(.Finish { handle, answer: checks.passkey_assertion(hers, options, checks.Shape { count: 5 }) }) == "InvalidAnswer"
+    assert state()? == before && challenges("step")? == 0
+}

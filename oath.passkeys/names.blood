@@ -1,0 +1,38 @@
+/// The name a person gives a passkey.
+namespace oath.passkeys
+
+priv const NAME_CHARS: u64 = 100
+priv const UNNAMED: str = "Passkey"
+
+/// Characters that show nothing or change the order of what is around them, which could make one
+/// name read like another: the control characters, soft hyphens and fillers, the marks that turn
+/// text around or join it, variation selectors and tags.
+priv fn hidden(c: std.text.Char) -> bool {
+    c <= 0x1F || (c >= 0x7F && c <= 0x9F)
+        || c == 0xAD || c == 0x34F || c == 0x61C
+        || (c >= 0x115F && c <= 0x1160)
+        || (c >= 0x17B4 && c <= 0x17B5)
+        || (c >= 0x180B && c <= 0x180F)
+        || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x2069)
+        || c == 0x3164
+        || (c >= 0xFE00 && c <= 0xFE0F)
+        || c == 0xFEFF || c == 0xFFA0
+        || (c >= 0xFFF0 && c <= 0xFFFB)
+        || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// At most 100 characters, without the hidden ones and without spaces at the ends.
+priv fn clean(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == NAME_CHARS { break }
+        if hidden(c) || (n == 0 && c == 32) { continue }
+        out.push_char(c)
+        n += 1
+    }
+    let trimmed = std.text.trim(out).clone()
+    if trimmed.is_empty() { UNNAMED.clone() } else { trimmed }
+}

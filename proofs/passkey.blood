@@ -1,0 +1,83 @@
+namespace proofs
+
+/// One answer of a passkey is sent twice at once, and its challenge may run out at any moment.
+///
+/// Two rules. The challenge is taken before the answer is checked, by deleting it: only whoever
+/// deleted it goes on. Broken, each request looks it up, checks, and deletes it at the end. And the
+/// delete takes only a challenge that has not run out. Broken, the delete takes any.
+@derive(Copy)
+struct PasskeyAnswer { take_first: bool, expiry_in_the_delete: bool }
+
+@derive(Copy, Eq, Hash)
+enum Answering {
+    Waiting,
+    /// The challenge is this request's alone, or only when it is deleted at the end: was seen there.
+    Holding,
+    Inside,
+    Refused,
+}
+
+@derive(Copy, Eq, Hash)
+struct PasskeyState {
+    stored: bool
+    expired: bool
+    answers: [Answering; 2]
+    /// Whether a request got past the challenge after it had run out.
+    late: bool
+}
+
+@derive(Copy, Eq, Hash)
+enum PasskeyMove { RunOut, Take { by: u64 }, Check { by: u64 } }
+
+impl verify.Model<PasskeyState, PasskeyMove> for PasskeyAnswer {
+    fn init(_m: Self, mut out: Vec<PasskeyState>) {
+        out.push(PasskeyState { stored: true, expired: false, answers: [.Waiting, .Waiting], late: false })
+    }
+
+    fn actions(_m: Self, s: PasskeyState, mut out: Vec<PasskeyMove>) {
+        if !s.expired { out.push(.RunOut) }
+        for by in 0..2 {
+            if s.answers[by] == Answering.Waiting { out.push(.Take { by }) }
+            if s.answers[by] == Answering.Holding { out.push(.Check { by }) }
+        }
+    }
+
+    fn step(m: Self, s: PasskeyState, a: PasskeyMove) -> Option<PasskeyState> {
+        let next = s
+        match a {
+            .RunOut => next.expired = true,
+            .Take { by } => {
+                if s.stored && (!s.expired || !m.expiry_in_the_delete) {
+                    next.answers[by] = .Holding
+                    if m.take_first { next.stored = false }
+                    if s.expired { next.late = true }
+                } else {
+                    next.answers[by] = .Refused
+                }
+            },
+            .Check { by } => {
+                // The answer is right. Deleted at the end, the delete decides nothing.
+                next.stored = false
+                next.answers[by] = .Inside
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: PasskeyState, mut broken: Vec<verify.FailureId>) {
+        if s.answers[0] == Answering.Inside && s.answers[1] == Answering.Inside {
+            broken.push(rule("one answer opened two sessions"))
+        }
+        if s.late { broken.push(rule("an answer counted after its challenge had run out")) }
+    }
+}
+
+impl verify.Named<PasskeyMove> for PasskeyAnswer {
+    fn action_name(_m: Self, a: PasskeyMove) -> str {
+        match a {
+            .RunOut => "Five minutes pass",
+            .Take { by } => "Request ${by + 1} takes the challenge",
+            .Check { by } => "Request ${by + 1} finds the answer right and opens a session",
+        }
+    }
+}

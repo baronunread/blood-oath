@@ -1,0 +1,99 @@
+/// What a browser sends back, and whether it is right. The WebAuthn checks are blood-passkey's.
+/// Anything odd is `None`: nothing says which check failed.
+namespace oath.passkeys
+
+/// blood-passkey's own limit. Looked at before anything is read.
+priv const MOST_ANSWER_BYTES: u64 = 65_536
+
+/// The challenge an answer says it answers.
+priv struct Challenge {
+    hash: str
+    bytes: Vec<u8>
+}
+
+/// Read from the answer only to find our row. blood-passkey reads the answer itself and compares,
+/// so whatever we read here can't come to more than a refusal.
+priv fn challenge_in(answer: str) -> Option<Challenge> {
+    if answer.len() > MOST_ANSWER_BYTES { return .None }
+    let text = try {
+        let response = std.json.Cursor.new(std.bytes.of_str(answer)).field("response")?
+        let client = std.enc.base64_decode_vec(response.field("clientDataJSON")?.as_str()?, .UrlNoPad)?
+        std.json.Cursor.new(client.view_of()).field("challenge")?.as_str()?
+    } catch { _ => return .None }
+    // Ours are 32 bytes, written one way.
+    let .Some(bytes) = oath.token.parse(text) else { return .None }
+    .Some(Challenge { hash: oath.token.hash_hex(text), bytes })
+}
+
+priv fn b64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+priv fn unb64(text: str) -> Option<Vec<u8>> {
+    let bytes = try std.enc.base64_decode_vec(text, .UrlNoPad)
+    match move bytes {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+/// How `backup` is kept.
+priv fn backup_text(backup: passkey.Backup) -> str {
+    match backup {
+        .Unknown => "unknown"
+        .DeviceBound => "device"
+        .Eligible => "eligible"
+        .BackedUp => "backed_up"
+    }
+}
+
+priv fn backup_of(text: str) -> passkey.Backup {
+    match text {
+        "device" => .DeviceBound
+        "eligible" => .Eligible
+        "backed_up" => .BackedUp
+        _ => .Unknown
+    }
+}
+
+/// What the row says about a passkey, as blood-passkey wants it.
+priv fn credential_of(row: KeyRow, move credential_id: Vec<u8>) -> Option<passkey.Credential> {
+    let .Some(cose) = unb64(row.public_key) else { return .None }
+    let key = try passkey.PublicKey.from_cose(cose.view_of())
+    let .Ok(key) = key else { return .None }
+    let user: Option<Vec<u8>> = match row.user_handle {
+        .Some(handle) => unb64(handle)
+        .None => .None
+    }
+    // A counter is 32 bits. A row from another system may hold anything.
+    if row.sign_count < 0 || row.sign_count > 4_294_967_295 { return .None }
+    .Some(passkey.Credential { id: credential_id, key, user, sign_count: row.sign_count.to_u32(), backup: backup_of(row.backup) })
+}
+
+/// The statement that uses a right answer up, or `None` when the answer isn't right. It changes the
+/// passkey only while its counter and backup are what was checked.
+priv fn use_of(site: passkey.Site, row: KeyRow, assertion: passkey.Assertion, challenge: Vec<u8>, now: i64) -> Option<sql.Query> {
+    let .Some(stored) = credential_of(row, assertion.credential_id()) else { return .None }
+    let checked = try site.check_sign_in(stored, assertion, challenge.view_of())
+    let .Ok(signed) = checked else { return .None }
+    let count = signed.credential.sign_count.to_i64()
+    let backup = backup_text(signed.credential.backup)
+    .Some(sql"UPDATE oath_passkeys SET sign_count = $count, backup = $backup, last_used_at = $now WHERE id = ${row.id} AND user_id = ${row.user_id} AND sign_count = ${row.sign_count} AND backup = ${row.backup}")
+}
+
+priv fn assertion_in(answer: str) -> Option<passkey.Assertion> {
+    let decoded = try passkey.Assertion.decode(std.bytes.of_str(answer))
+    match move decoded {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+priv fn registered_in(site: passkey.Site, user_id: str, answer: str, challenge: Vec<u8>) -> Option<passkey.Registered> {
+    let checked = try {
+        let registration = passkey.Registration.decode(std.bytes.of_str(answer))?
+        site.check_registration(std.bytes.of_str(user_id), registration, challenge.view_of())?
+    }
+    match move checked {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
