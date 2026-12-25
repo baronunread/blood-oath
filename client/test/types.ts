@@ -13,3 +13,21 @@ export const signIn: Same<
 > = true
 export const value: Same<Effect.Success<ReturnType<Service["signIn"]["email"]>>, Current> = true
 export const services: Same<Effect.Services<ReturnType<Service["signIn"]["email"]>>, never> = true
+export const signUp: Same<
+  Effect.Error<ReturnType<Service["signUp"]["email"]>>,
+  | Errors.InvalidRequest | Errors.OriginNotAllowed | Errors.RateLimited | Errors.ServerError
+  | Errors.WeakPassword | Errors.NotAllowed | Errors.RequestFailed
+> = true
+export const confirm: Same<
+  Effect.Error<ReturnType<Service["signUp"]["confirm"]>>,
+  | Errors.InvalidRequest | Errors.OriginNotAllowed | Errors.RateLimited | Errors.ServerError
+  | Errors.WeakPassword | Errors.InvalidToken | Errors.InvalidCredentials | Errors.EmailTaken
+  | Errors.NotAllowed | Errors.RequestFailed
+> = true
+export const deleteAccount: Same<
+  Effect.Error<Service["account"]["delete"]>,
+  | Errors.InvalidRequest | Errors.Unauthorized | Errors.OriginNotAllowed | Errors.FreshSignInRequired
+  | Errors.NotAllowed | Errors.RateLimited | Errors.ServerError | Errors.RequestFailed
+> = true
+export const deleteValue: Same<Effect.Success<Service["account"]["delete"]>, void> = true
+export const githubFailure: Same<Extract<"NotAllowed", Errors.GithubFailure>, "NotAllowed"> = true

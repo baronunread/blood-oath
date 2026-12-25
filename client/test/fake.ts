@@ -29,6 +29,8 @@ export const make = Effect.gen(function*() {
     /** Set to hold the next session read after the server has decided its answer. */
     holdRead: undefined as Deferred.Deferred<void> | undefined,
     holdSignIn: undefined as Deferred.Deferred<void> | undefined,
+    /** The next account deletion fails with this error. */
+    deleteRefusal: undefined as "fresh" | "notAllowed" | "rateLimited" | undefined,
   }
   const shown = yield* PubSub.unbounded<void>()
   const changed = yield* PubSub.unbounded<void>()
@@ -93,6 +95,18 @@ export const make = Effect.gen(function*() {
         list: () => Effect.as(need, [new Account({ id: "a1", provider: "github", createdAt: at, updatedAt: at })]),
         linkGithub: () => Effect.as(need, link),
         unlink: () => Effect.fail(new Errors.LastSignInMethod({ message: "only one left" })),
+      }))),
+    HttpApiBuilder.group(OathApi, "account", (h) =>
+      Effect.succeed(h.handleAll({
+        delete: Effect.fnUntraced(function*() {
+          yield* need
+          const refusal = world.deleteRefusal
+          world.deleteRefusal = undefined
+          if (refusal === "fresh") return yield* Effect.fail(new Errors.FreshSignInRequired({ message: "sign in again" }))
+          if (refusal === "notAllowed") return yield* Effect.fail(new Errors.NotAllowed({ message: "refused" }))
+          if (refusal === "rateLimited") return yield* Effect.fail(new Errors.RateLimited({ message: "slow down", retryAfterSeconds: 30 }))
+          world.signedIn = false
+        }),
       }))),
   )
 

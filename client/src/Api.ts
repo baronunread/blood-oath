@@ -53,12 +53,12 @@ export class SignUpApi extends HttpApiGroup.make("signUp")
     HttpApiEndpoint.post("email", "/sign-up/email", {
       payload: Schema.Struct({ email: Schema.String, password: Secret, name: Schema.optionalKey(Schema.String) }),
       success: Done,
-      error: [...post, Errors.WeakPassword],
+      error: [...post, Errors.WeakPassword, Errors.NotAllowed],
     }),
     HttpApiEndpoint.post("confirm", "/sign-up/confirm", {
       payload: Schema.Struct({ token: Secret, password: Secret }),
       success: Current,
-      error: [...post, Errors.WeakPassword, Errors.InvalidToken, Errors.InvalidCredentials, Errors.EmailTaken],
+      error: [...post, Errors.WeakPassword, Errors.InvalidToken, Errors.InvalidCredentials, Errors.EmailTaken, Errors.NotAllowed],
     }),
   )
 {}
@@ -132,6 +132,16 @@ export class AccountsApi extends HttpApiGroup.make("accounts")
   )
 {}
 
+export class AccountApi extends HttpApiGroup.make("account")
+  .add(
+    HttpApiEndpoint.post("delete", "/account/delete", {
+      payload: Nothing,
+      success: Done,
+      error: [...post, ...fresh, Errors.NotAllowed],
+    }),
+  )
+{}
+
 /** Every route the browser calls. The Blood server and this client both follow it. */
 export class OathApi extends HttpApi.make("blood-oath")
   .add(SignUpApi)
@@ -139,4 +149,5 @@ export class OathApi extends HttpApi.make("blood-oath")
   .add(PasswordApi)
   .add(SessionsApi)
   .add(AccountsApi)
+  .add(AccountApi)
 {}

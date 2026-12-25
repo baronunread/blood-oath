@@ -23,6 +23,9 @@ export class OriginNotAllowed extends Schema.TaggedError<OriginNotAllowed>()("Or
 /** This action needs a sign-in from the last 15 minutes. */
 export class FreshSignInRequired extends Schema.TaggedError<FreshSignInRequired>()("FreshSignInRequired", fields, { httpApiStatus: 403 }) {}
 
+/** The app or one of its packages refused. */
+export class NotAllowed extends Schema.TaggedError<NotAllowed>()("NotAllowed", fields, { httpApiStatus: 403 }) {}
+
 export class SessionNotFound extends Schema.TaggedError<SessionNotFound>()("SessionNotFound", fields, { httpApiStatus: 404 }) {}
 
 export class AccountNotFound extends Schema.TaggedError<AccountNotFound>()("AccountNotFound", fields, { httpApiStatus: 404 }) {}
@@ -54,6 +57,7 @@ export const GithubFailure = Schema.Literals([
   "AccountTaken",
   "GithubEmailUnverified",
   "GithubEmailMismatch",
+  "NotAllowed",
   "GithubError",
   "GithubNotConfigured",
   "RateLimited",

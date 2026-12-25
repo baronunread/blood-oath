@@ -49,6 +49,7 @@ const follow = Auth.use((auth) =>
 - `Auth.layer({ basePath })` for a web page. `basePath` defaults to `/api/auth`.
 - `Auth.layerWith({ basePath })` when you bring your own `HttpClient` and `Browser`, for example in tests.
 - `Browser.takeLinkToken` reads the token of an e-mail link and removes it from the address bar.
+- `auth.account.delete` deletes the signed-in account and signs out this tab and the other tabs.
 - `OathApi`, the whole API as an Effect `HttpApi`. Effect marks that module unstable, so it may change with Effect.
 - [CONTRACT.md](https://github.com/baronunread/blood-oath/blob/main/client/CONTRACT.md) says what the server does.
 

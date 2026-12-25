@@ -156,6 +156,30 @@ check("ending this session signs out; ending another does not", (_, auth) => Eff
   expect(yield* tag(auth)).toBe("SignedOut")
 }))
 
+check("deleting the account signs out and tells the other tabs", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  yield* auth.account.delete
+  expect(yield* tag(auth)).toBe("SignedOut")
+  expect(fake.world.announced).toBe(2)
+  const sent = fake.world.requests.at(-1)!
+  expect(sent.path).toBe("/api/auth/account/delete")
+  expect(JSON.parse(sent.body)).toEqual({})
+}))
+
+check("deleting the account fails with the error the server named", (fake, auth) => Effect.gen(function*() {
+  yield* auth.signIn.email({ email, password })
+  fake.world.deleteRefusal = "fresh"
+  expect((yield* Effect.flip(auth.account.delete))._tag).toBe("FreshSignInRequired")
+  fake.world.deleteRefusal = "notAllowed"
+  expect((yield* Effect.flip(auth.account.delete))._tag).toBe("NotAllowed")
+  fake.world.deleteRefusal = "rateLimited"
+  const slow = yield* Effect.flip(auth.account.delete)
+  expect(slow._tag === "RateLimited" && slow.retryAfterSeconds).toBe(30)
+  expect(yield* tag(auth)).toBe("SignedIn")
+  yield* auth.signOut
+  expect((yield* Effect.flip(auth.account.delete))._tag).toBe("Unauthorized")
+}))
+
 check("the rest of the calls", (fake, auth) => Effect.gen(function*() {
   yield* auth.signUp.email({ email, password, name: "Ada" })
   yield* auth.signUp.confirm({ token: Redacted.make("good"), password })

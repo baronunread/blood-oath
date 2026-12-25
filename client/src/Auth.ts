@@ -2,7 +2,8 @@ import { Context, Data, Effect, Fiber, Layer, Schema, Scope, Semaphore, Stream, 
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
 import {
-  type AccountsApi, type Current, OathApi, type PasswordApi, type SessionsApi, type SignInApi, type SignUpApi,
+  type AccountApi, type AccountsApi, type Current, OathApi, type PasswordApi, type SessionsApi, type SignInApi,
+  type SignUpApi,
 } from "./Api.ts"
 import { Browser } from "./Browser.ts"
 import { RequestFailed } from "./Errors.ts"
@@ -24,6 +25,7 @@ type Groups = {
   readonly password: typeof PasswordApi["endpoints"]
   readonly sessions: typeof SessionsApi["endpoints"]
   readonly accounts: typeof AccountsApi["endpoints"]
+  readonly account: typeof AccountApi["endpoints"]
 }
 type Endpoint = {
   readonly "~Payload": { readonly Type: unknown }
@@ -75,6 +77,10 @@ export class Auth extends Context.Service<Auth, {
     /** Leaves the page for GitHub. */
     readonly linkGithub: Method<Groups["accounts"]["linkGithub"], void>
     readonly unlink: Method<Groups["accounts"]["unlink"]>
+  }
+  readonly account: {
+    /** Deletes the account and signs out. Other tabs are told. */
+    readonly delete: Read<Groups["account"]["delete"]>
   }
   readonly state: Effect.Effect<State>
   /** The current state, then every change. */
@@ -195,6 +201,9 @@ export class Auth extends Context.Service<Auth, {
         linkGithub: (payload) =>
           tidy(api.accounts.linkGithub({ payload })).pipe(Effect.flatMap(({ url }) => browser.open(url))),
         unlink: (payload) => tidy(api.accounts.unlink({ payload })),
+      },
+      account: {
+        delete: change(api.account.delete({ payload: {} }), signedOut),
       },
       state: SubscriptionRef.get(ref),
       changes: SubscriptionRef.changes(ref),
