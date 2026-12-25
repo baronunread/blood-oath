@@ -1,6 +1,6 @@
 # Blood Oath
 
-Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth. **[Read the docs](https://oath.bloodpkgs.org)**
+Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth. **[Read the docs](https://oath.bloodpkgs.org)** · **[Try the demo](https://demo.blood-oath.dev)**
 
 **Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
 
