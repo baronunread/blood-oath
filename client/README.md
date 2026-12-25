@@ -106,7 +106,7 @@ app.runFork(Fiber.interrupt(offered))
 
 ## Features
 
-Passkeys, two-factor, organizations, API keys and device login are separate entry points. An app that imports none of them doesn't ship them. 0.0.1 doesn't have them yet.
+Passkeys, two-factor, organizations, API keys and device login are separate entry points. An app that imports none of them doesn't ship them.
 
 ```ts
 import { Passkeys } from "blood-oath/passkeys"

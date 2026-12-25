@@ -33,7 +33,7 @@ The `autocomplete` values are what password managers look for.
 
 ## Second step
 
-Skip this if your app has no second step. It needs a client newer than 0.0.1, which is not on npm yet. When a user has one, the password alone signs nobody in: `signIn.email` answers `SecondStep`, and who is signed in stays as it was. Ask for the code right away, on the same page:
+Skip this if your app has no second step. When a user has one, the password alone signs nobody in: `signIn.email` answers `SecondStep`, and who is signed in stays as it was. Ask for the code right away, on the same page:
 
 ```ts
 const signIn = (email: string, password: string) =>

@@ -1,7 +1,7 @@
 /// `oath` over HTTP: the routes, the cookies and the check that a request comes from the app's own pages.
 Package {
     name: "oath.http"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }

@@ -50,7 +50,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 
 ## Install
 
-You need Blood 0.0.23, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. There is no release yet, so they follow `main`; `package.lock` keeps you on the commit you first got.
+You need Blood 0.0.23, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. They use release 0.1.0. [What is in it](https://github.com/baronunread/blood-oath/blob/main/CHANGELOG.md).
 
 `package.blood` says what the app uses and what each package may reach:
 
@@ -59,8 +59,8 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath" }, caps: [.Clock, .Random] }
-        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
@@ -117,7 +117,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oat
 blood pkg lock && blood run app.main
 ```
 
-`blood pkg update` gets a newer Blood Oath. CI builds these two files and signs someone up on every push.
+For a newer Blood Oath, change the tag in every line and run `blood pkg lock` again. CI builds these two files and signs someone up on every push.
 
 - **GitHub sign-in:** add `oath.github` like `oath.http`, and see the example.
 - **PostgreSQL:** take `sql.pg` instead of `sql.sqlite`. Its lines are in [workspace.blood](workspace.blood) and [checks/package.blood](checks/package.blood).

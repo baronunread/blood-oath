@@ -2,7 +2,7 @@
 /// where a person approves it.
 Package {
     name: "oath.device.http"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     /// For the tests: the two databases and twelve threads.
     test_caps: [.Env, .Stdio]

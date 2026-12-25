@@ -82,11 +82,11 @@ Two users whose addresses become one once written our way (capitals, for example
 1. Add these to `deps` in `package.blood`, also the ones you have no use for: the move is made of all of them.
 
    ```blood
-   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
    ```
 
    This line goes in `grants`, because Blood's cryptography asks for files. Then run `blood pkg lock`.
@@ -219,7 +219,7 @@ Better Auth encrypts the secret of an authenticator app with your app's own secr
 
 ## The browser
 
-Better Auth's client doesn't work with our server. Replace it with ours: see [your own pages](/guides/pages/), and for passkeys [the passkey guide](/guides/passkeys/). Second steps, passkeys, organizations and API keys need a client newer than 0.0.1, which is not on npm yet. For example, `authClient.signIn.email({ email, password })` becomes:
+Better Auth's client doesn't work with our server. Replace it with ours: see [your own pages](/guides/pages/), and for passkeys [the passkey guide](/guides/passkeys/). For example, `authClient.signIn.email({ email, password })` becomes:
 
 ```ts
 Auth.use((auth) => auth.signIn.email({ email, password: Redacted.make(password) }))

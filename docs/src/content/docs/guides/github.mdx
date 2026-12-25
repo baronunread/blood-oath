@@ -18,7 +18,7 @@ import { blood, ts } from "../../../code.ts"
 2. Add the package to `deps` in `package.blood`, then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.github", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.github" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.github", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.github" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
    ```
 
 3. Read the id and the secret from the environment.

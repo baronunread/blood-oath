@@ -2,7 +2,7 @@
 /// only the clock, random numbers and, because `oath.passkeys` needs it, files.
 Package {
     name: "oath.better_auth"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Random]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

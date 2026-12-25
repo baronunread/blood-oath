@@ -2,7 +2,7 @@
 /// approves it in their browser. Rules and storage only.
 Package {
     name: "oath.device"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Random]
     /// For the tests: the two databases and twelve threads.
     test_caps: [.Env, .Fs, .Net, .Process, .Scheduler, .Stdio]

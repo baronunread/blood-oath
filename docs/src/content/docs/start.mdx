@@ -7,7 +7,7 @@ import { main, manifest } from "../../code.ts"
 
 You need Blood 0.0.23. On Linux you also need Clang 16 or newer, which Blood uses to link programs. [How to install Blood](https://github.com/anomalyco/blood#get-started).
 
-These two files are a whole app. There is no release yet, so they follow `main`. `package.lock` keeps you on the commit you first got.
+These two files are a whole app. They use release 0.1.0. [What is in it](https://github.com/baronunread/blood-oath/blob/main/CHANGELOG.md).
 
 <Steps>
 
@@ -62,4 +62,4 @@ These two files are a whole app. There is no release yet, so they follow `main`.
 - `oath.migrate()` makes the tables. Call it at every start.
 - `oath.http.serve` adds the routes under `/api/auth` and starts the server.
 
-Real pages use the [browser client](/guides/pages/) instead of `curl`. `blood pkg update` gets a newer Blood Oath.
+Real pages use the [browser client](/guides/pages/) instead of `curl`. For a newer Blood Oath, change the tag in every line and run `blood pkg lock` again.

@@ -2,7 +2,7 @@
 /// numbers and, only because Blood's `tls` holds the elliptic curves and asks for it, files.
 Package {
     name: "oath.passkeys"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Random]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

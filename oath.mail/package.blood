@@ -1,7 +1,7 @@
 /// A queue between `oath` and whatever sends e-mail. It can't reach the network itself.
 Package {
     name: "oath.mail"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Random, .Scheduler]
     /// For the database in the tests.
     test_caps: [.Fs, .Stdio]

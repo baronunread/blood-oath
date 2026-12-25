@@ -21,8 +21,8 @@ Browsers offer passkeys only on **HTTPS**, or on `http://localhost` while you bu
 1. Add the two packages to `deps` in `package.blood`, and allow `blood-passkey` to read files, which Blood's cryptography asks for. Then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
    ```
 
    This line goes in `grants`:
@@ -65,7 +65,7 @@ Here one passkey works on `app.example.com` and `admin.example.com`. On `notes.e
 
 ## On your page
 
-It needs a client newer than 0.0.1, which is not on npm yet. `Passkeys.layer()` signs people in, so give it the `Auth` your page follows:
+`Passkeys.layer()` signs people in, so give it the `Auth` your page follows:
 
 ```ts
 import { Auth, Browser } from "blood-oath"

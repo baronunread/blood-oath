@@ -15,8 +15,8 @@ export const part = (name) =>
 Add both to `deps` in `package.blood`, then run `blood pkg lock`:
 
 ```blood
-Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs" }, caps: [.Clock, .Random] }
-Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 ## Migrate
@@ -124,7 +124,7 @@ Every error `_tag`, status and body is in [the contract](https://github.com/baro
 
 ## From the browser
 
-This needs a client newer than 0.0.1, which is not on npm yet. Import it from `blood-oath/orgs`:
+The browser client has this in `blood-oath/orgs`:
 
 ```ts
 import { Orgs } from "blood-oath/orgs"

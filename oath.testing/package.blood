@@ -2,7 +2,7 @@
 /// signed-in user. Name it in `test_deps`, never in `deps`.
 Package {
     name: "oath.testing"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

@@ -1,7 +1,7 @@
 /// Passkeys over HTTP: the routes of `oath.passkeys`.
 Package {
     name: "oath.passkeys.http"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

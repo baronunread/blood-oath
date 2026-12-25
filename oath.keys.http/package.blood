@@ -1,7 +1,7 @@
 /// The routes for managing API keys.
 Package {
     name: "oath.keys.http"
-    version: "0.0.1"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }

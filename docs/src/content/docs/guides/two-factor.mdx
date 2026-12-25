@@ -17,8 +17,8 @@ export const part = (name) =>
 1. Add the two packages to `deps` in `package.blood`, then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
    ```
 
 2. Make a key. It encrypts each person's secret in your database.
@@ -47,7 +47,7 @@ export const part = (name) =>
 
 ## Turn it on
 
-This is a page of yours, for somebody who is signed in. It needs a client newer than 0.0.1, which is not on npm yet.
+This is a page of yours, for somebody who is signed in.
 
 ```ts
 import { TwoFactor } from "blood-oath/two-factor"

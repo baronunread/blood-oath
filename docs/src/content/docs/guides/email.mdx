@@ -17,8 +17,8 @@ export const part = (name) =>
 2. Add the two packages to `deps` in `package.blood`, then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.mail", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.mail" }, caps: [.Clock, .Random, .Scheduler] }
-   Dep { name: "oath.mail.cloudflare", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.mail.cloudflare" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.mail", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.mail" }, caps: [.Clock, .Random, .Scheduler] }
+   Dep { name: "oath.mail.cloudflare", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.mail.cloudflare" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
    ```
 
 3. Read the account id and the token from the environment. `from` is an address on your domain.

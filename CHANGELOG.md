@@ -2,7 +2,7 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## 0.1.0 (not released yet)
+## 0.1.0 (2026-12-25)
 
 The first release of the server packages. Needs **Blood 0.0.23**.
 

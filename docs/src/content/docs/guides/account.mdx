@@ -21,7 +21,7 @@ It needs a sign-in from the last 15 minutes. It ends all other sessions, and the
 
 ## Change the address
 
-A reset link goes to the address, so changing it takes more than a session. It takes a sign-in from the last 15 minutes, the password, and a link that only the new mailbox gets. This needs a client newer than 0.0.1, which is not on npm yet.
+A reset link goes to the address, so changing it takes more than a session. It takes a sign-in from the last 15 minutes, the password, and a link that only the new mailbox gets.
 
 ```ts
 const changeEmail = (email: string, password: string) =>
@@ -76,8 +76,6 @@ If your app lets only some addresses sign up, check them in `may_change_email` t
 - `addGithub` leaves the page, and comes back to `redirectTo`.
 
 ## Delete the account
-
-This needs a client newer than 0.0.1, which is not on npm yet.
 
 ```ts
 const deleteAccount = Auth.use((auth) => auth.account.delete).pipe(

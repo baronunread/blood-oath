@@ -15,9 +15,9 @@ API keys are for programs. They are not sessions: a key opens what your own hand
 1. Add `oath.keys` and `oath.keys.http` to `deps` in `package.blood`, then run `blood pkg lock`. Add `oath.orgs` too if organizations manage keys.
 
    ```blood
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.keys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.keys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
    ```
 
 2. Migrate at your start, after `oath.migrate()`:
@@ -119,7 +119,7 @@ A key comes only from `Authorization: Bearer <key>`. `from_authorization` takes 
 
 ## From the browser
 
-This needs a client newer than 0.0.1, which is not on npm yet. Import it from `blood-oath/keys`:
+The browser client has this in `blood-oath/keys`:
 
 ```ts
 import { ApiKeys } from "blood-oath/keys"

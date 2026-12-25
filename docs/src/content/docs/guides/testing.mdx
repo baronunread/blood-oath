@@ -21,7 +21,7 @@ The tests here are for the note app of [Protect a page](/guides/protect/). Chang
 
    ```blood
    test_deps: [
-       Dep { name: "oath.testing", source: .Git { url: "https://github.com/baronunread/blood-oath.git", branch: "main", path: "oath.testing" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+       Dep { name: "oath.testing", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.testing" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
    ]
    ```
