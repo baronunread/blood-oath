@@ -425,6 +425,8 @@ The goal is that a multi-user product with teams, API keys and a command-line to
 - **An answer never says whether an address has an account.**
 - **Bounded lists.** Whatever a user can add to has a limit.
 
+**Tests of a package** live in its own folder. They take `checks`, `sql.sqlite` and `sql.pg` as `test_deps` and reuse `checks.config`, `checks.Memory` and the like. On PostgreSQL each package has a schema of its own, dropped and made at the start, so tests run side by side. See `checks/moved_password_tests.blood` for the connection.
+
 Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` device login, `0x4F45` two-factor, `0x4F46` passkeys.
 
 ### Core
@@ -440,6 +442,7 @@ Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` de
 - **`Auth.delete_account(token)`** needs a fresh sign-in, runs `user_deleted`, removes the user in one transaction and sends a last letter.
 - **`Config.shortest_password`**, 8 unless the app asks for more.
 - **Several addresses:** `Config.also`, a fixed list checked like `origin`. A request has to come from one of them. Links and the GitHub callback go back to the address the person used. For GitHub it is kept in the challenge, never read from `Host`.
+- **Routes of other packages:** a service in `oath.http` through which a package adds its routes and answers them on the same threads, with the same cross-site check, limit for each client, error format and `no-store`. Several packages can be put on top of each other. An app that adds none writes `None`.
 - **Second step:** `sign_in` and `github_return` answer either a session or a second step that is still open. The service `oath.SecondStep` says whether a user has one and checks an answer in the transaction that opens the session. `oath.SecondStep.None` for apps without it.
   - The open step is a challenge of its own. It is bound to `credential_version`, lasts 5 minutes, takes 5 wrong answers and is used once.
   - Wrong answers also count for the user, by browser as for passwords. Only someone with the right password can add to that count.
@@ -511,8 +514,9 @@ A reviewer who hadn't written it read all of it on 2026-12-25 and attacked it: l
 | 1 | Better Auth's password hashes in `oath.phc` | |
 | 1 | TOTP and recovery codes as plain functions | |
 | 1 | Review of blood-passkey | |
-| 2 | Core: several addresses, second step | Core, step 1 |
-| 2 | Organizations, API keys, device login | Core, step 1 |
+| 2 | Core: several addresses, second step, routes of other packages | Core, step 1 |
+| 2 | Organizations, API keys, device login: the rules | Core, step 1 |
+| 3 | Their routes | Core, step 2 |
 | 3 | Two-factor, passkeys | Second step |
 | 3 | Routes in the browser client, example, docs | Each feature |
 | 4 | Moving from Better Auth | All of the above |
