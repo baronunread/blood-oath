@@ -511,6 +511,17 @@ pub layer Auth.With(config: Config): Auth
         NewSession { token: std.Redacted.new(fresh), browser: .Some(browser), current: me.current() }
     }
 
+    fn change_email(token: str, email: str, password: str, address: str) -> () fails { Error, sql.Error } {
+        listed_address(config, address)?
+        ask_for_new_email(config, turns, token, email, password, address)?
+    }
+
+    fn confirm_email(token: str, link: str) -> NewSession fails { Error, sql.Error } {
+        let (me, fresh) = take_new_email(token, link)?
+        // The password is the same, so the browsers that know it keep their own counts.
+        NewSession { token: std.Redacted.new(fresh), browser: .None, current: me.current() }
+    }
+
     fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error } {
         let now = now_ms()
         let me = open_session(token, now)?

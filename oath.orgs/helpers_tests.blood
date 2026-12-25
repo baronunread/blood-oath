@@ -23,6 +23,8 @@ fn small() -> Settings {
 /// An app that lets the package clean up after a deleted account.
 layer AppHooks(settings: Settings): oath.Hooks needs { sql.Db, Hooks } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
     fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
         user_deleted(mut tx, user, settings)?
@@ -156,6 +158,7 @@ fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } fails { sql.Error } 
         oath.Error.AccountNotFound => "AccountNotFound"
         oath.Error.EmailTaken => "EmailTaken"
         oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.NoPassword => "NoPassword"
         oath.Error.InvalidState => "InvalidState"
         oath.Error.AccountTaken => "AccountTaken"
         oath.Error.GithubEmailUnverified => "GithubEmailUnverified"

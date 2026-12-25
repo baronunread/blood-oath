@@ -1,0 +1,34 @@
+namespace checks
+
+test "HTTP: another address" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
+                forward(1_000)
+                let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
+                let other = oath.Auth.config().also[0].clone()
+                let wanted = "{\"email\":\"ada@new.example\",\"password\":\"correct horse\"}"
+                assert said(http.call_exchange(post("/email/change", wanted))) == "401 Unauthorized"
+                assert said(http.call_exchange(post("/email/change", "{\"email\":\"ada@new.example\"}", cookie))) == "400 InvalidRequest"
+                let asked = http.call_exchange(post("/email/change", wanted, cookie, other))
+                assert asked.status == 204 && asked.body.is_empty() && asked.header("Set-Cookie") is .None
+                // The link leads to the address of the app that the person is on.
+                assert Outbox.last_for("ada@new.example").contains("$other/new-email#token=")
+
+                let link = "{\"token\":\"${token_in(Outbox.last_for("ada@new.example"))}\"}"
+                assert said(http.call_exchange(post("/email/confirm", link))) == "401 Unauthorized"
+                let done = http.call_exchange(post("/email/confirm", link, cookie))
+                assert done.status == 200 && text(done).contains("\"email\":\"ada@new.example\"")
+                // A new session cookie, and the one of the browser stays as it is.
+                assert done.headers_all("Set-Cookie").len() == 1 && cookie_of(done) != cookie
+                assert text(http.call_exchange(get("/me", cookie))) == "nobody"
+                assert text(http.call_exchange(get("/me", cookie_of(done)))) == "ada@new.example"
+                assert said(http.call_exchange(post("/email/confirm", link, cookie_of(done)))) == "400 InvalidToken"
+
+                let octo = "__Host-blood_oath_session=${enter_with_github("7~octo@example.com")?}"
+                assert said(http.call_exchange(post("/email/change", wanted, octo))) == "409 NoPassword"
+            } }
+        }
+    }
+}

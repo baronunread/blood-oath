@@ -31,6 +31,8 @@ struct KindRow { kind: str }
 /// Writes a row each time `signed_in` is told of a session.
 layer Told: oath.Hooks needs { sql.Db } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
     fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn user_deleted(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn signed_in(current: oath.Current, how: oath.Provider) -> () {
@@ -122,6 +124,7 @@ pub fn second_step() -> ()
     assert attempt(.DeleteAccount { token: key(ada) }) == "SecondStepRequired"
     assert attempt(.Change { token: key(ada), old: PASSWORD, new: "a new password" }) == "SecondStepRequired"
     assert attempt(.Unlink { token: key(ada), provider: .Password }) == "SecondStepRequired"
+    assert attempt(.ChangeEmail { token: key(ada), email: "new@example.com", password: PASSWORD }) == "SecondStepRequired"
     assert attempt(.LinkGithub { token: key(ada), who: "7~ada@example.com" }) == "SecondStepRequired"
     assert rows("oath_users")? == 1 && rows("oath_challenges")? == 0
 

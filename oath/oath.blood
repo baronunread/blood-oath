@@ -16,6 +16,8 @@ pub struct Config {
     /// Pages of the app that receive `#token=...` from a mailed link.
     pub confirm_path: str = "/confirm"
     pub reset_path: str = "/reset"
+    /// Gets `#token=...` too, when somebody changes their address.
+    pub new_email_path: str = "/new-email"
     /// Gets `?error=...` when GitHub sign-in fails.
     pub error_path: str = "/"
     /// The page where somebody back from GitHub gives their second step. After a password the page
@@ -87,7 +89,7 @@ pub fn Config.check(c: Config) fails { ConfigError } {
         check_origin(other)?
         if secure(other) != secure(c.origin) { fail .Schemes }
     }
-    for page in [c.confirm_path.clone(), c.reset_path.clone(), c.error_path.clone(), c.second_step_path.clone()] {
+    for page in [c.confirm_path.clone(), c.reset_path.clone(), c.new_email_path.clone(), c.error_path.clone(), c.second_step_path.clone()] {
         if oath.redirect.local(page) is .None { fail .Path }
     }
     if c.hashes_at_once == 0 { fail .Hash }
@@ -176,6 +178,8 @@ pub enum Error {
     AccountNotFound,
     EmailTaken,
     LastSignInMethod,
+    /// The account has no password, and this needs one. A reset link sets it.
+    NoPassword,
     /// A sign-in on its way, to GitHub or waiting for its second step, that isn't this browser's,
     /// or is used or expired.
     InvalidState,
@@ -199,8 +203,15 @@ pub enum Letter {
     /// Someone signed up with an address that has an account already.
     AlreadyRegistered,
     ResetPassword { link: std.Redacted<str> },
+    /// To the new address, when somebody changes theirs.
+    ConfirmEmail { link: std.Redacted<str> },
+    /// To the new address, when it has an account already.
+    EmailInUse,
     /// These tell the owner about something they may not have done.
     PasswordChanged,
+    /// Both go to the old address: when a new one was asked for, and when it has taken over.
+    EmailChanging,
+    EmailChanged,
     /// Used as the second step, to sign in or in a session that is open.
     RecoveryCodeUsed,
     /// Ten wrong answers to the second step in a row, by somebody who got past the first.
@@ -222,7 +233,11 @@ pub fn Mail.subject(m: Mail) -> str {
         .ConfirmSignUp { .. } => "Confirm your address",
         .AlreadyRegistered => "You already have an account",
         .ResetPassword { .. } => "Reset your password",
+        .ConfirmEmail { .. } => "Confirm your new address",
+        .EmailInUse => "This address already has an account",
         .PasswordChanged => "Your password was changed",
+        .EmailChanging => "Somebody asked to change the address of your account",
+        .EmailChanged => "The address of your account was changed",
         .RecoveryCodeUsed => "A recovery code was used",
         .WrongCodes => "Somebody is trying to get into your account",
         .SignInAdded { .. } => "A new way to sign in was added",
@@ -244,7 +259,11 @@ pub fn Mail.text(m: Mail) -> str {
         .ConfirmSignUp { link } => "Open this link and enter the password you chose:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If you did not sign up, ignore this message.\n",
         .AlreadyRegistered => "Someone tried to sign up with this address, which already has an account. If it was you, sign in or reset your password.\n",
         .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If someone else asked for it, nothing has changed, and you can ignore this message. If you can't sign in because someone keeps guessing your password, this link lets you in.\n",
+        .ConfirmEmail { link } => "Open this link to use this address for your account:\n\n${link.expose()}\n\nIt works once, for 30 minutes, in a browser where you are signed in. If you did not ask for it, ignore this message.\n",
+        .EmailInUse => "Somebody asked to change the address of their account to this one, which already has an account. Nothing has changed. If it was you, sign in with this address.\n",
         .PasswordChanged => "The password of your account was changed. $WARNING",
+        .EmailChanging => "Somebody asked to change the address of your account. It changes when they open the link we sent to the new address. If this was not you, reset your password now. That stops it and ends every session.\n",
+        .EmailChanged => "Your account has a new address, and this one no longer belongs to it. If this was not you, tell the people who run the app.\n",
         .WrongCodes => "Somebody got as far as your second step and then gave ten wrong codes. They did not get in, but they know your password or have your account open somewhere. If this was not you, choose a new password. That also ends every session.\n",
         .RecoveryCodeUsed => "One of your recovery codes was used instead of your usual second step. It can't be used again. If this was not you, reset your password now, which ends every session. Then sign in and replace your recovery codes.\n",
         .SignInAdded { provider } => "You can now sign in with ${provider.title()}. $WARNING",
@@ -305,6 +324,15 @@ pub service Auth {
     /// Ends every other session, forgets the browsers, and gives this session a new token. Needs a
     /// sign-in from the last 15 minutes, and a second step as recent from whoever has one.
     fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error }
+
+    /// Sends a link to the new address, and a letter to the old one. Needs what [[change_password]]
+    /// needs, and the password itself: whoever holds the address can reset the password. Fails with
+    /// `NoPassword` for somebody who only has GitHub. The same answer whether or not the new address
+    /// has an account. `address` is as in [[sign_up]].
+    fn change_email(token: str, email: str, password: str, address: str) -> () fails { Error, sql.Error }
+    /// Takes the token from that link, in a session of the same user. Ends every other session, and
+    /// links on their way to the old address, and gives this session a new token.
+    fn confirm_email(token: str, link: str) -> NewSession fails { Error, sql.Error }
 
     /// The latest hundred. A user can't have more: a new one ends the one unused for longest.
     fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error }

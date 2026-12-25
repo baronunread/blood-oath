@@ -42,6 +42,13 @@ pub layer Strict: oath.Hooks, Rules needs { sql.Db } {
         let _ = tx.exec(sql"DELETE FROM app_profiles WHERE user_id = ${user.id}")?
         if note(book, "user_deleted", user.email) { fail oath.HookError.Refused }
     }
+    fn may_change_email(user: oath.User, email: str) -> () fails { oath.HookError } {
+        if note(book, "may_change_email", "${user.email} $email") { fail .Refused }
+    }
+    fn email_changed(mut tx: sql.Tx, user: oath.User, old: str) -> () fails { oath.HookError, sql.Error } {
+        let _ = tx.exec(sql"UPDATE app_profiles SET user_id = user_id WHERE user_id = ${user.id}")?
+        if note(book, "email_changed", "$old ${user.email}") { fail oath.HookError.Refused }
+    }
     fn signed_in(current: oath.Current, how: oath.Provider) -> () {
         let _ = note(book, "signed_in", "${how.text()} ${current.user.email}")
     }
@@ -93,6 +100,32 @@ pub fn hooks() -> ()
     assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
     assert attempt(.Change { token: key(back), old: PASSWORD, new: "a new password" }) == "ok"
     assert Rules.heard() == ""
+
+    // Another address: asked before the database is, so a refusal is the same for a taken one, and
+    // asked again when the link is opened. A refusal then leaves the link and everything else.
+    no_limits()?
+    let hers = key(opened(oath.Auth.sign_in("ada@example.com", "a new password", "", .None)?)?)
+    let _ = Rules.heard()
+    Rules.refuse("may_change_email")
+    let sent = Outbox.count()
+    for who in ["bob@example.com", "ada@new.example"] {
+        assert attempt(.ChangeEmail { token: hers.clone(), email: who.clone(), password: "a new password" }) == "NotAllowed"
+    }
+    assert Outbox.count() == sent
+    Rules.refuse("")
+    let _ = Rules.heard()
+    let moving = link_of(hers, "ada@new.example", "a new password")?
+    for hook in ["may_change_email", "email_changed"] {
+        Rules.refuse(hook)
+        assert taking(hers, moving) == "NotAllowed"
+        assert oath.Auth.signed_in(hers)?.user.email == "ada@example.com"
+    }
+    Rules.refuse("")
+    let _ = Rules.heard()
+    hers = key(oath.Auth.confirm_email(hers, moving)?)
+    assert Rules.heard() == "may_change_email ada@example.com ada@new.example\nemail_changed ada@example.com ada@new.example\n"
+    let home = link_of(hers, "ada@example.com", "a new password")?
+    let _ = oath.Auth.confirm_email(hers, home)?
 
     // GitHub making a user. The refusal comes before we look at whether the address has an account.
     let users = rows("oath_users")?
@@ -342,6 +375,8 @@ pub fn first_package_starts() -> () needs { sql.Db, std.tasks.Tasks, std.test.As
 /// Writes a row for each deletion.
 layer Audit: oath.Hooks needs { sql.Db } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
     fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
         let _ = tx.exec(sql"INSERT INTO app_audit(user_id) VALUES(${user.id})")?

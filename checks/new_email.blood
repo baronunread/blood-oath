@@ -1,0 +1,156 @@
+/// Changing the address of an account. Runs on any database.
+namespace checks
+
+fn asked(token: str, email: str, password: str = PASSWORD) -> str needs { oath.Auth } {
+    attempt(.ChangeEmail { token: token.clone(), email: email.clone(), password: password.clone() })
+}
+
+fn taking(token: str, link: str) -> str needs { oath.Auth } { attempt(.ConfirmEmail { token: token.clone(), link: link.clone() }) }
+
+/// Asks, and answers the token that went to the new address. The old address gets the last letter.
+fn link_of(token: str, email: str, password: str = PASSWORD) -> str needs { oath.Auth, Outbox } fails { oath.Error, sql.Error } {
+    oath.Auth.change_email(token, email, password, HOME)?
+    token_in(Outbox.last_for(email))
+}
+
+fn token_in(text: str) -> str {
+    let at = text.find("#token=") ?? return ""
+    text[at + 7..at + 7 + oath.token.CHARS].clone()
+}
+
+pub fn new_email() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    let me = key(ada)
+    let eve = account("eve@example.com")?
+
+    // What it takes: a session, a recent sign-in, the password, and an address that is one and is new.
+    assert asked("nobody", "new@example.com") == "Unauthorized"
+    assert asked(me, "new@example.com", "wrong password") == "InvalidCredentials"
+    assert asked(me, "new@example") == "ok"
+    for bad in ["", "new", "a@b\nBcc: c@d", "a@b,c@d", " ADA@example.com "] { assert asked(me, bad) == "InvalidRequest" }
+    let elsewhere = try { oath.Auth.change_email(me, "new@example.com", PASSWORD, "https://evil.example")?; "ok" } catch { oath.Error.InvalidRequest => "InvalidRequest", _ => "other" }
+    assert elsewhere == "InvalidRequest"
+
+    // The link goes to the new address. The old one hears of it, without a link, and still signs in.
+    no_limits()?
+    assert asked(me, "  Ada@New.example ") == "ok"
+    assert Outbox.last_for("ada@new.example").contains("${HOME}/new-email#token=")
+    let link = token_in(Outbox.last_for("ada@new.example"))
+    assert Outbox.last_to() == "ada@example.com" && Outbox.last_subject() == "Somebody asked to change the address of your account"
+    assert !Outbox.last().contains("#token=") && !Outbox.last().contains("new.example")
+    assert sql"SELECT count(*) FROM oath_challenges WHERE token_hash = $link".scalar<i64>()? == 0
+    assert oath.Auth.signed_in(me)?.user.email == "ada@example.com"
+    assert attempt(.SignIn { email: "ada@new.example", password: PASSWORD }) == "InvalidCredentials"
+
+    // The link does nothing in somebody else's session, without one, or for another purpose.
+    assert taking(key(eve), link) == "InvalidToken" && taking("nobody", link) == "Unauthorized"
+    assert taking(me, "nonsense") == "InvalidToken" && taking(me, "") == "InvalidToken"
+    assert attempt(.Confirm { token: link.clone(), password: PASSWORD }) == "InvalidToken"
+    assert attempt(.Reset { token: link.clone(), password: "a new password" }) == "InvalidToken"
+
+    // A reset link that is on its way to the old mailbox dies with the change, and so do other
+    // sessions and the old cookie.
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    let stale = mailed_token()
+    let other = key(opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?)
+    assert taking(me, stale) == "InvalidToken"
+    let changed = oath.Auth.confirm_email(other, link)?
+    let now = key(changed)
+    assert changed.current.user.email == "ada@new.example" && changed.current.user.id == ada.current.user.id
+    assert Outbox.last_to() == "ada@example.com" && Outbox.last_subject() == "The address of your account was changed"
+    assert opens(now)? && !opens(me)? && !opens(other)? && opens(key(eve))?
+    assert oath.Auth.signed_in(now)?.user.email == "ada@new.example"
+    assert oath.Auth.sessions(now)?.len() == 1
+    assert attempt(.Reset { token: stale.clone(), password: "stolen password" }) == "InvalidToken"
+    // Also one that was asked for before the change and written after it.
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(stale)}, 'reset', ${ada.current.user.id}, 1, 0, 1, ${i64.MAX})".exec()?
+    assert attempt(.Reset { token: stale.clone(), password: "stolen password" }) == "InvalidToken"
+    assert taking(now, link) == "InvalidToken"
+
+    // The new address signs in with the same password, and the old one is free for anybody.
+    assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "InvalidCredentials"
+    assert attempt(.SignIn { email: "ada@new.example", password: PASSWORD }) == "ok"
+    let letters = Outbox.count()
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    assert Outbox.count() == letters
+    let somebody = account("ada@example.com")?
+    assert somebody.current.user.id != ada.current.user.id
+
+    // An address with an account answers the same, writes as much and sends as many letters. Only
+    // the owner of that mailbox learns that it is taken.
+    no_limits()?
+    letters = Outbox.count()
+    let waiting = rows("oath_challenges")?
+    assert asked(now, "eve@example.com") == "ok"
+    assert Outbox.count() == letters + 2 && rows("oath_challenges")? == waiting + 1
+    assert Outbox.last_for("eve@example.com").contains("already has an account") && token_in(Outbox.last_for("eve@example.com")) == ""
+    assert asked(now, "free@example.com") == "ok"
+    assert Outbox.count() == letters + 4 && rows("oath_challenges")? == waiting + 2
+
+    // Somebody signs up with the address before the link is opened.
+    no_limits()?
+    let late = token_in(Outbox.last_for("free@example.com"))
+    let _ = account("free@example.com")?
+    assert taking(now, late) == "EmailTaken"
+    assert oath.Auth.signed_in(now)?.user.email == "ada@new.example"
+
+    // A new password ends a change that is on its way, and so does a reset. That is what the letter
+    // to the old address promises.
+    no_limits()?
+    let first = link_of(now, "one@example.com")?
+    now = key(oath.Auth.change_password(now, PASSWORD, "a new password")?)
+    assert taking(now, first) == "InvalidToken"
+    now = key(oath.Auth.change_password(now, "a new password", PASSWORD)?)
+    let second = link_of(now, "two@example.com")?
+    oath.Auth.forgot_password("ada@new.example", "", HOME)?
+    let _ = oath.Auth.reset_password(mailed_token(), PASSWORD)?
+    now = key(opened(oath.Auth.sign_in("ada@new.example", PASSWORD, "", .None)?)?)
+    assert taking(now, second) == "InvalidToken"
+
+    // The link lasts 30 minutes. Asking takes a sign-in from the last 15, and opening doesn't.
+    no_limits()?
+    let slow = link_of(now, "three@example.com")?
+    let quick = link_of(now, "four@example.com")?
+    forward(16)
+    assert asked(now, "five@example.com") == "FreshSignInRequired"
+    let moved = oath.Auth.confirm_email(now, quick)?
+    now = key(moved)
+    assert moved.current.user.email == "four@example.com"
+    // The change ended the other link too.
+    assert taking(now, slow) == "InvalidToken"
+    now = key(opened(oath.Auth.sign_in("four@example.com", PASSWORD, "", .None)?)?)
+    let old = link_of(now, "five@example.com")?
+    forward(31)
+    assert taking(now, old) == "InvalidToken"
+
+    // Without a password a cookie would be enough, so they set one first.
+    no_limits()?
+    let octo = enter_with_github("7~octo@example.com")?
+    assert asked(octo, "thief@example.com") == "NoPassword" && asked(octo, "thief@example.com", "") == "NoPassword"
+    // GitHub still opens the account once its address is another.
+    oath.Auth.forgot_password("octo@example.com", "", HOME)?
+    let _ = oath.Auth.reset_password(mailed_token(), PASSWORD)?
+    octo = enter_with_github("7~octo@example.com")?
+    let id = oath.Auth.signed_in(octo)?.user.id.clone()
+    let link = link_of(octo, "octo@new.example")?
+    let _ = oath.Auth.confirm_email(octo, link)?
+    assert oath.Auth.signed_in(enter_with_github("7~octo@example.com")?)?.user.id == id
+
+    // Guesses count with those at a change of the password, and letters have a limit for each user
+    // and for each mailbox.
+    no_limits()?
+    let sam = key(account("sam@example.com")?)
+    for _ in 0..3 { assert asked(sam, "x@example.com", "wrong password") == "InvalidCredentials" }
+    for _ in 0..3 { assert attempt(.Change { token: sam.clone(), old: "wrong password", new: "a new password" }) == "InvalidCredentials" }
+    assert asked(sam, "x@example.com") == "RateLimited"
+    no_limits()?
+    for i in 0..4 { assert asked(sam, "many$i@example.com") == "ok" }
+    assert asked(sam, "many5@example.com") == "RateLimited"
+    no_limits()?
+    for i in 0..4 { assert attempt(.SignUp { email: "victim+$i@example.com", password: PASSWORD }) == "ok" }
+    assert asked(sam, "victim@example.com") == "RateLimited"
+}

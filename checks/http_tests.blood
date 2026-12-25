@@ -50,7 +50,7 @@ fn cookie_of(r: http.TestRes) -> str {
     line[..line.find(";") ?? line.len()].clone()
 }
 
-const POSTS: [(str, str); 15] = [
+const POSTS: [(str, str); 17] = [
     ("/sign-up/email", "{\"email\":\"eve@example.com\",\"password\":\"correct horse\"}"),
     ("/sign-up/confirm", "{\"token\":\"x\",\"password\":\"correct horse\"}"),
     ("/sign-in/email", "{\"email\":\"eve@example.com\",\"password\":\"correct horse\"}"),
@@ -58,6 +58,8 @@ const POSTS: [(str, str); 15] = [
     ("/password/forgot", "{\"email\":\"eve@example.com\"}"),
     ("/password/reset", "{\"token\":\"x\",\"password\":\"correct horse\"}"),
     ("/password/change", "{\"currentPassword\":\"correct horse\",\"newPassword\":\"a new password\"}"),
+    ("/email/change", "{\"email\":\"new@example.com\",\"password\":\"correct horse\"}"),
+    ("/email/confirm", "{\"token\":\"x\"}"),
     ("/sessions/revoke", "{\"sessionId\":\"x\"}"),
     ("/sessions/revoke-others", "{}"),
     ("/accounts/unlink", "{\"provider\":\"password\"}"),

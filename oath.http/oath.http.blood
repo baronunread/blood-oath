@@ -25,6 +25,8 @@ priv const DELETE_ACCOUNT: u32 = 0x4F41_0011
 priv const OPEN_STEP: u32 = 0x4F41_0012
 priv const FINISH_STEP: u32 = 0x4F41_0013
 priv const STEP_AGAIN: u32 = 0x4F41_0014
+priv const CHANGE_EMAIL: u32 = 0x4F41_0015
+priv const CONFIRM_EMAIL: u32 = 0x4F41_0016
 
 priv const MAX_BODY: u64 = 16_384
 priv const SESSION_SECONDS: u64 = 2_592_000
@@ -57,6 +59,8 @@ pub layer Mount.At(path: str): http.Exchange needs { http.Exchange, oath.Auth, R
         b.add_with_plan(.Post, "/password/forgot", FORGOT, post)?
         b.add_with_plan(.Post, "/password/reset", RESET, post)?
         b.add_with_plan(.Post, "/password/change", CHANGE, post)?
+        b.add_with_plan(.Post, "/email/change", CHANGE_EMAIL, post)?
+        b.add_with_plan(.Post, "/email/confirm", CONFIRM_EMAIL, post)?
         b.add_with_plan(.Get, "/sessions", SESSIONS, get)?
         b.add_with_plan(.Post, "/sessions/revoke", END_SESSION, post)?
         b.add_with_plan(.Post, "/sessions/revoke-others", END_OTHERS, post)?
@@ -136,6 +140,8 @@ priv struct Credentials { email: str, password: str }
 @derive(std.Json)
 priv struct LinkAndPassword { token: str, password: str }
 @derive(std.Json)
+priv struct Link { token: str }
+@derive(std.Json)
 priv struct Address { email: str }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 priv struct NewPassword { current_password: str, new_password: str }
@@ -206,6 +212,7 @@ priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, 
         oath.Error.AccountNotFound => .Err(Refusal { status: 404, tag: "AccountNotFound", message: "No such sign-in method" })
         oath.Error.EmailTaken => .Err(Refusal { status: 409, tag: "EmailTaken", message: "The address already has an account" })
         oath.Error.LastSignInMethod => .Err(Refusal { status: 409, tag: "LastSignInMethod", message: "This is the only way left to sign in" })
+        oath.Error.NoPassword => .Err(Refusal { status: 409, tag: "NoPassword", message: "Set a password first, with a reset link" })
         oath.Error.AccountTaken => .Err(Refusal { status: 409, tag: "AccountTaken", message: "This GitHub account or this user is already linked to another" })
         oath.Error.GithubEmailUnverified => .Err(Refusal { status: 409, tag: "GithubEmailUnverified", message: "GitHub has no verified primary address for this account" })
         oath.Error.GithubEmailMismatch => .Err(Refusal { status: 409, tag: "GithubEmailMismatch", message: "This GitHub account has another primary address than you" })
@@ -307,6 +314,15 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
         CHANGE => {
             let b = body<NewPassword>(req)?
             signed_in(oath.Auth.change_password(session_token(req), b.current_password, b.new_password)?)
+        }
+        CHANGE_EMAIL => {
+            let b = body<Credentials>(req)?
+            oath.Auth.change_email(session_token(req), b.email, b.password, address(req))?
+            http.Response.no_content()
+        }
+        CONFIRM_EMAIL => {
+            let b = body<Link>(req)?
+            signed_in(oath.Auth.confirm_email(session_token(req), b.token)?)
         }
         SESSIONS => http.Response.json(200, oath.Auth.sessions(session_token(req))?)
         END_SESSION => {

@@ -77,6 +77,8 @@ layer OrganizationHooks: oath.orgs.Hooks needs { oath.keys.Keys } {
 /// A person's keys and organizations go with their account.
 layer AccountHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks, oath.keys.Keys } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
     fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?

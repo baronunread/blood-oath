@@ -110,6 +110,7 @@ fn refusal_or_ok(act: Act) -> str needs { oath.Auth, Passkeys } fails { sql.Erro
         oath.Error.AccountNotFound => "AccountNotFound"
         oath.Error.EmailTaken => "EmailTaken"
         oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.NoPassword => "NoPassword"
         oath.Error.AccountTaken => "AccountTaken"
         oath.Error.GithubEmailUnverified => "GithubEmailUnverified"
         oath.Error.GithubEmailMismatch => "GithubEmailMismatch"

@@ -1,0 +1,97 @@
+/// Moving an account to another address.
+///
+/// The address is what a reset link goes to, so changing it is worth as much as the password. It takes
+/// a recent sign-in, the password and the second step. Then two things have to come together: the link
+/// from the letter, which only the new mailbox has, and a session of the same user. A link that is sent
+/// to a stranger does nothing for them, and a stolen session can't finish without the mailbox.
+namespace oath
+
+@derive(sql.Row)
+priv struct NewEmailRow { email: str }
+
+priv fn ask_to_change_email(user: User, email: str) -> () needs { Hooks } fails { Error } {
+    try { Hooks.may_change_email(user, email)? } catch { HookError.Refused => fail Error.NotAllowed }
+}
+
+/// As for `user_created`: a refusal has to undo what is written.
+priv fn email_changed(mut tx: sql.Tx, user: User, old: str) -> () needs { Hooks, sql.Db } fails { Error, sql.Error } {
+    try { Hooks.email_changed(mut tx, user, old)? } catch { HookError.Refused => fail Error.NotAllowed, _ => ? }
+}
+
+priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token: str, email: str, password: str, address: str) -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, sql.Error }
+{
+    let now = now_ms()
+    let me = sensitive_session(token, now)?
+    let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }
+    if email == me.email { fail Error.InvalidRequest }
+    // With GitHub alone there is nothing to ask for, and a stolen cookie would be enough to take the
+    // account for good. A reset link sets a password, and proves that the old mailbox is theirs.
+    let .Some(user) = user_by_id(me.user_id)? else { fail Error.Unauthorized }
+    if user.password_hash is .None { fail Error.NoPassword }
+    password_again(turns, me.user_id, .Some(password.clone()), now)?
+    // Before anything that depends on whether the address has an account.
+    ask_to_change_email(public_user(user), email)?
+    count_attempt(MAIL_LIMIT, limit_key("new_email", me.user_id), now)?
+    // One count with sign-up, which writes to the same mailbox for anybody who asks.
+    count_attempt(MAIL_LIMIT, limit_key("sign_up", oath.email.mailbox(email)), now)?
+    // The same work for a known address: write, mail, mail.
+    let link_token = new_token()?
+    let known = user_with_password(email)?.is_some()
+    let kind = if known { "nothing" } else { "new_email" }
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, email, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(link_token)}, $kind, ${me.user_id}, ${me.credential_version}, $email, 0, $now, ${now + LINK_MS})".exec()?
+    let link = std.Redacted.new("$address${config.new_email_path}#token=$link_token")
+    send(Mail { to: email, letter: if known { .EmailInUse } else { .ConfirmEmail { link } } })?
+    // While the owner can still stop it.
+    tell(me.email, .EmailChanging)
+}
+
+/// Answers the session with its new token. Everybody starts over, as after a new password. A reset link on its way to the old mailbox carries
+/// the old version, so it opens nothing, however late it was asked for.
+priv fn take_new_email(token: str, link: str) -> (SessionUser, str)
+    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer } fails { Error, sql.Error }
+{
+    if oath.token.parse(link) is .None { fail Error.InvalidToken }
+    let now = now_ms()
+    let me = open_session(token, now)?
+    let hashed = oath.token.hash_hex(link)
+    let waiting = sql"SELECT email FROM oath_challenges WHERE token_hash = $hashed AND kind = 'new_email' AND user_id = ${me.user_id} AND expires_at > $now".query_opt<NewEmailRow>()?
+    let .Some(waiting) = waiting else { fail Error.InvalidToken }
+    let old = me.email.clone()
+    let user = User { id: me.user_id.clone(), email: old.clone(), name: me.name.clone(), image: me.image.clone(), created_at: me.user_created_at, updated_at: me.user_updated_at }
+    // The app may have changed its mind since the letter was sent.
+    ask_to_change_email(user, waiting.email)?
+    user.email = waiting.email.clone()
+    user.updated_at = now
+    let fresh = new_token()?
+    let session_id = me.id.clone()
+    let version = me.credential_version
+    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
+    refuse(try {
+        sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+            lock_user(mut tx, user.id, postgres)?
+            if !still_open(mut tx, session_id)? { return .Some(Error.Unauthorized) }
+            // Only the request whose delete removed the link goes on. See proofs/link.blood.
+            let taken = tx.exec(sql"DELETE FROM oath_challenges WHERE token_hash = $hashed AND credential_version = $version")?
+            if taken == 0 { return .Some(Error.InvalidToken) }
+            if tx.scalar<i64>(sql"SELECT count(*) FROM oath_users WHERE email = ${user.email}")? != 0 { return .Some(Error.EmailTaken) }
+            let changed = tx.exec(sql"UPDATE oath_users SET email = ${user.email}, credential_version = credential_version + 1, updated_at = $now WHERE id = ${user.id} AND credential_version = $version")?
+            if changed == 0 { return .Some(Error.InvalidToken) }
+            let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = ${user.id} AND id <> $session_id")?
+            let kept = tx.exec(sql"UPDATE oath_sessions SET credential_version = ${version + 1}, token_hash = ${oath.token.hash_hex(fresh)} WHERE id = $session_id")?
+            // On PostgreSQL it can still end between the look and here. This one has to roll back.
+            if kept == 0 { fail Error.Unauthorized }
+            let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = ${user.id}")?
+            email_changed(mut tx, user, old)?
+            .None
+        })?
+    } catch {
+        // Somebody took the address between our look and our write.
+        sql.Error.UniqueViolation => .Some(Error.EmailTaken)
+        _ => ?
+    })?
+    tell(old, .EmailChanged)
+    me.email = user.email.clone()
+    me.user_updated_at = now
+    (me, fresh)
+}

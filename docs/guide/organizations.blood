@@ -47,6 +47,8 @@ fn org_migrate() -> () needs { sql.Db } fails { sql.Error } {
 /// Your own `oath.Hooks` keeps the organizations of a deleted account in order.
 layer OrgHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
     fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
         oath.orgs.user_deleted(mut tx, user, org_settings())?

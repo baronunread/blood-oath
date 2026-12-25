@@ -16,6 +16,8 @@ pub shareable service Outbox {
     fn last() -> str
     fn last_to() -> str
     fn last_subject() -> str
+    /// The text of the latest letter to this address, or an empty string.
+    fn last_for(who: str) -> str
 }
 
 pub layer Memory: oath.Mailer, Outbox {
@@ -27,6 +29,13 @@ pub layer Memory: oath.Mailer, Outbox {
     fn count() -> u64 { std.sync.Shared.with_mutex(sent, { all => all.len() }) }
     fn last() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].text.clone() } }) }
     fn last_subject() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].subject.clone() } }) }
+    fn last_for(who: str) -> str {
+        std.sync.Shared.with_mutex(sent, { all =>
+            let text = ""
+            for one in all { if one.to == who { text = one.text.clone() } }
+            text
+        })
+    }
     fn last_to() -> str { std.sync.Shared.with_mutex(sent, { all => if all.is_empty() { "" } else { all[all.len() - 1].to.clone() } }) }
 }
 
@@ -64,6 +73,8 @@ pub enum Try {
     Forgot { email: str },
     Reset { token: str, password: str },
     Change { token: str, old: str, new: str },
+    ChangeEmail { token: str, email: str, password: str },
+    ConfirmEmail { token: str, link: str },
     Sessions { token: str },
     EndSession { token: str, id: str },
     EndOthers { token: str },
@@ -90,6 +101,8 @@ priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
         .Forgot { email } => oath.Auth.forgot_password(email, "", HOME)?,
         .Reset { token, password } => { let _ = oath.Auth.reset_password(token, password)? },
         .Change { token, old, new } => { let _ = oath.Auth.change_password(token, old, new)? },
+        .ChangeEmail { token, email, password } => oath.Auth.change_email(token, email, password, HOME)?,
+        .ConfirmEmail { token, link } => { let _ = oath.Auth.confirm_email(token, link)? },
         .Sessions { token } => { let _ = oath.Auth.sessions(token)? },
         .EndSession { token, id } => { let _ = oath.Auth.end_session(token, id)? },
         .EndOthers { token } => { let _ = oath.Auth.end_other_sessions(token)? },
@@ -121,6 +134,7 @@ pub fn attempt(t: Try) -> str needs { oath.Auth } {
         oath.Error.AccountNotFound => "AccountNotFound"
         oath.Error.EmailTaken => "EmailTaken"
         oath.Error.LastSignInMethod => "LastSignInMethod"
+        oath.Error.NoPassword => "NoPassword"
         oath.Error.RateLimited { .. } => "RateLimited"
         oath.Error.InvalidState => "InvalidState"
         oath.Error.AccountTaken => "AccountTaken"

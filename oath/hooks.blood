@@ -24,6 +24,13 @@ pub service Hooks {
     fn user_created(mut tx: sql.Tx, user: User) -> () fails { HookError, sql.Error }
     /// Inside the transaction that deletes the user, before the user's row goes. The same rules apply.
     fn user_deleted(mut tx: sql.Tx, user: User) -> () fails { HookError, sql.Error }
+    /// When somebody signed in asks for another address, before the database is asked about it, and
+    /// again when the address is confirmed. `user` still has the old one. An app that lets only some
+    /// addresses sign up has to check them here too.
+    fn may_change_email(user: User, email: str) -> () fails { HookError }
+    /// Inside the transaction that changes the address, after it. `user` has the new one. The rules of
+    /// `user_created` apply.
+    fn email_changed(mut tx: sql.Tx, user: User, old: str) -> () fails { HookError, sql.Error }
     /// After a session is made. It can't refuse.
     fn signed_in(current: Current, how: Provider) -> ()
 }
@@ -32,6 +39,8 @@ pub layer Hooks.None: Hooks {
     fn may_sign_up(_who: Newcomer) -> () fails { HookError } {}
     fn user_created(mut _tx: sql.Tx, _user: User) -> () fails { HookError, sql.Error } {}
     fn user_deleted(mut _tx: sql.Tx, _user: User) -> () fails { HookError, sql.Error } {}
+    fn may_change_email(_user: User, _email: str) -> () fails { HookError } {}
+    fn email_changed(mut _tx: sql.Tx, _user: User, _old: str) -> () fails { HookError, sql.Error } {}
     fn signed_in(_current: Current, _how: Provider) -> () {}
 }
 

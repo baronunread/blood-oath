@@ -91,6 +91,28 @@ pub fn races() -> ()
         assert sql"SELECT count(*) FROM oath_accounts WHERE user_id = $user".scalar<i64>()? == 1
     }
 
+    // One link to another address works once. Two people who want the same address: one gets it, also
+    // when both links are opened at once.
+    for round in 0..5 {
+        no_limits()?
+        let ann = key(account("ann$round@example.com")?)
+        let ben = key(account("ben$round@example.com")?)
+        let goal = "goal$round@example.com"
+        let one = link_of(ann, "alone$round@example.com")?
+        assert crowd(.ConfirmEmail { token: ann.clone(), link: one.clone() }) == Crowd { through: 1, broken: 0 }
+        ann = key(opened(oath.Auth.sign_in("alone$round@example.com", PASSWORD, "", .None)?)?)
+        let hers = link_of(ann, goal)?
+        let his = link_of(ben, goal)?
+        let won: u64 = 0
+        scope {
+            let first = fork { once(.ConfirmEmail { token: ann.clone(), link: hers.clone() }) }
+            let second = fork { once(.ConfirmEmail { token: ben.clone(), link: his.clone() }) }
+            won = first.join_ok() + second.join_ok()
+        }
+        assert won == 1
+        assert sql"SELECT count(*) FROM oath_users WHERE email = $goal".scalar<i64>()? == 1
+    }
+
     // The same person comes back from GitHub twelve times at once: one address works once, and
     // twelve addresses make one user.
     let back = oath.Auth.github_sign_in(.None, CALLBACK)?
