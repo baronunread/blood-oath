@@ -267,6 +267,18 @@ priv fn move_invitations(mut run: Run, from: Source, organization: str, members:
     }
 }
 
+/// The members and open invitations of an organization that stays behind, which stay with it.
+priv fn leave_with_organization(mut run: Run, from: Source, organization: str, members: Vec<Joining>) -> ()
+    needs { sql.Db } fails { sql.Error }
+{
+    for one in members { leave(mut run.report, .Member, one.id, .OrganizationNotMoved) }
+    if from.invitation is .Some(table) {
+        for row in invitations_of(table, organization)? {
+            if row.status == .Some("pending") { leave(mut run.report, .Invitation, row.id, .OrganizationNotMoved) }
+        }
+    }
+}
+
 priv fn move_organizations(mut run: Run, from: Source, organizations: OrganizationTable, member: MemberTable) -> ()
     needs { sql.Db, std.sys.Clock } fails { sql.Error }
 {
@@ -278,7 +290,10 @@ priv fn move_organizations(mut run: Run, from: Source, organizations: Organizati
         for row in page {
             let members = joining(run, from, members_of(member, row.id)?)
             let (moving, added) = move_organization(mut run, from, row, members)?
-            if !moving { continue }
+            if !moving {
+                leave_with_organization(mut run, from, row.id, members)?
+                continue
+            }
             let _ = run.organizations.insert(row.id.clone(), true)
             move_members(mut run, from, row.id, members, added)?
             if from.invitation is .Some(table) {

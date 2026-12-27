@@ -36,6 +36,8 @@ fn messy_organizations() -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE \"organization\" SET \"createdAt\" = ${"infinity"} WHERE \"id\" = 'org-time'".exec()?
     old_organization(LONG_ORG, "long-one")?
     old_invitation(Ask { id: "inv-of-left", organization: "org-slug", email: "nobody@x.example" })?
+    // An answered one is history here too.
+    old_invitation(Ask { id: "inv-of-left-old", organization: "org-slug", email: "no@x.example", status: "accepted" })?
 
     old_invitation(Ask { id: "i-ok", email: "New@x.example", created: LATER })?
     old_invitation(Ask { id: "i-dup-old", email: "new@x.example" })?
@@ -65,6 +67,13 @@ fn expected_organizations_left() -> str {
         "Organization org-deadowner NoOwner",
         "Organization org-time BadTime",
         "Organization ${LONG_ORG[..64]} BadId",
+        "Member m-slug OrganizationNotMoved",
+        "Invitation inv-of-left OrganizationNotMoved",
+        "Member m-bad OrganizationNotMoved",
+        "Member m-name OrganizationNotMoved",
+        "Member m-noowner OrganizationNotMoved",
+        "Member m-dead OrganizationNotMoved",
+        "Member m-time OrganizationNotMoved",
         "Member m-bob BadRole",
         "Member m-chief BadRole",
         "Member m-dan UserNotMoved",

@@ -56,6 +56,7 @@ fn expected_keys_left() -> str {
     of([
         "User dan Unconfirmed",
         "Organization org-bad BadSlug",
+        "Member m-bad OrganizationNotMoved",
         "Key ${LONG_KEY_ID[..64]} BadId",
         "Key k-off Disabled",
         "Key k-past Expired",

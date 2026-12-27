@@ -71,6 +71,9 @@ pub enum Why {
     /// The settings don't have the role. See [[Source]]'s `roles`.
     BadRole,
     UserNotMoved,
+    /// The member or open invitation of an organization that is left. The organization has an entry of
+    /// its own, which says why.
+    OrganizationNotMoved,
     /// Another row says the same, and that one is used.
     Duplicate,
     AlreadyMember,
@@ -118,8 +121,7 @@ pub struct Report {
     pub invitations: Tally = Tally {}
     pub keys: Tally = Tally {}
     pub passkeys: Tally = Tally {}
-    /// What was left behind, at most 1000. Members and invitations of an organization that was left
-    /// are not listed, and nothing about the accounts of a user who was left.
+    /// What was left behind, at most 1000. Nothing about the accounts of a user who was left.
     pub left: Vec<Left> = []
     pub left_count: u64 = 0
 }

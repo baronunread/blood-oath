@@ -146,7 +146,7 @@ fn renamed_moves() -> ()
     assert checks.rows("oath_users")? == 0
 
     let report = run(renamed())?
-    assert left(report) == of(["Organization team-2 SlugTaken"])
+    assert left(report) == of(["Organization team-2 SlugTaken", "Member s2 OrganizationNotMoved"])
     assert counts(report) == "1+0 1+0 0+0 1+0 1+0 1+0 1+0"
     assert sql"SELECT created_at FROM oath_users".scalar<i64>()? == THEN_MS
     assert sql"SELECT image FROM oath_users".scalar<str>()? == "https://img.example/ada.png"
