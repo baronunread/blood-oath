@@ -2,6 +2,11 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
+## Unreleased
+
+- API keys: several servers can share the request limit of a key. Set `oath.keys.Settings.count_in_database`, which is off by default, and a restart keeps the counts too. Every request with a key that is let through then writes to the database, and on SQLite those writes queue. `oath.keys.migrate()` adds two columns to `oath_keys`.
+- API keys: two requests in the same moment could start a new window over and get a few extra requests through. They no longer can.
+
 ## 0.1.1 (2026-12-28)
 
 Needs **Blood 0.0.25**. The browser client is the same as 0.1.0, with the new number.

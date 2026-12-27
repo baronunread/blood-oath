@@ -31,6 +31,11 @@ pub struct Settings {
     /// Shapes of keys that another system made and that go on working after a move, such as with
     /// `oath.better_auth`. At most 16. New keys never have them.
     pub moved: Vec<Moved> = []
+    /// Counts the requests of each key in the database, not in each server's memory. Servers that
+    /// share the database then share the limit, and a restart keeps the count. Every request that is
+    /// let through writes to the database. Set it on all your servers: one without it counts for
+    /// itself.
+    pub count_in_database: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -295,11 +300,17 @@ pub layer Keys.With(settings: Settings): Keys
         let now = now_ms()
         if ended(found.ends_at, now) { fail Refusal.Expired }
         let info = found.key()
-        let wait = std.sync.Shared.with_mutex(counts, { mut c => charge(mut c, info.id, info.limit, now) })
+        // A database that can't count lets nobody through.
+        let wait = if settings.count_in_database {
+            let .Some(wait) = charge_row(info.id, info.limit.window_ms)? else { fail Refusal.Unknown }
+            wait
+        } else {
+            std.sync.Shared.with_mutex(counts, { mut c => charge(mut c, info.id, info.limit, now) })
+        }
         if wait > 0 { fail Refusal.RateLimited { retry_after_seconds: ((wait + 999) / 1000).to_u64() } }
         let stale = match info.last_used_at { .Some(at) => now - at >= TOUCH_MS, .None => true }
         if stale {
-            // A database that can't be written to still knows who may come in.
+            // A database that can't keep the last use still knows who may come in.
             match (try touch(info.id, now)) {
                 .Ok(wrote) => { if wrote { info.last_used_at = .Some(now) } },
                 .Err(_) => (),

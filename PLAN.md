@@ -467,7 +467,7 @@ Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` de
 - `prefix_` and 256 random bits. Only the hash is stored, with the first characters so people recognize a key in a list. The key is shown once.
 - A key belongs to an owner, a kind and an id, such as a user or an organization. The package doesn't know organizations. The app deletes an owner's keys in its hooks.
 - Name, permissions, an optional end, and data of the app's own. The caller says which permissions are the most the new key can have, usually those of the person who makes it.
-- Checking a key is one read. The limit for each key is counted in memory by each server, because a write for every request would be the slowest part. The last use is written at most once a minute.
+- Checking a key is one read. The limit for each key is counted in memory by each server, because a write for every request would be the slowest part. An app with several servers can count it in the database instead (`Settings.count_in_database`), and pays that write. The last use is written at most once a minute.
 - A key is only ever read from `Authorization`. A request with a key never counts as signed in with a cookie, and a cookie route never skips its cross-site check because a key is there.
 
 ### Device login

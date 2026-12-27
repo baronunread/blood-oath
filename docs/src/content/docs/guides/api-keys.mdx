@@ -34,7 +34,7 @@ API keys are for programs. They are not sessions: a key opens what your own hand
 
 </Steps>
 
-`Keys.With` takes the key prefix, how long a key may work, how many keys an owner may have and the default limit. The limit of a key is never taken from a request.
+`Keys.With` takes the key prefix, how long a key may work, how many keys an owner may have, the default limit and [where requests are counted](#share-the-limit-between-servers). The limit of a key is never taken from a request.
 
 The routes are under your `oath.http` path (default `/api/auth`):
 
@@ -106,10 +106,26 @@ A key comes only from `Authorization: Bearer <key>`. `from_authorization` takes 
 
 **A request with a key is never signed in with a cookie.** Our key routes read only the session cookie, and a key in `Authorization` changes nothing for them. On your own pages, read either the session or the key, never both. A POST with a cookie still needs `oath.http.from_our_pages`, even when `Authorization` carries a key.
 
+## Share the limit between servers
+
+Each server counts the requests of a key in its own memory. Behind several servers, a key can then make up to its limit on each one, and a restart forgets the counts. To count in the database instead, set `count_in_database`:
+
+```blood
+oath.keys.Keys.With(oath.keys.Settings { prefix: "notes", count_in_database: true })
+```
+
+`oath.keys.migrate()` adds the two columns it needs to `oath_keys`. Set it on all your servers: one without it counts for itself. The rules stay the same: a window starts with its first request, a refused request isn't counted, and a changed limit applies to the window that is running.
+
+**It costs a database write for every request with a key that is let through.** SQLite takes one write at a time, so these queue behind each other and behind the other writes of your app. A refused request writes nothing, but on SQLite it waits its turn too. On PostgreSQL, requests with the same key take turns, so a very busy key answers more slowly.
+
+- If the database can't count a request, `check` fails with `sql.Error`, so nobody gets in uncounted.
+- On PostgreSQL the database's clock counts, so your servers' clocks may differ. Servers that share a SQLite file share a machine, and so its clock.
+- If that clock is set back, a running window lasts that much longer. One that then starts more than a minute ahead of the clock starts over.
+
 ## What to know
 
 - The full key is shown once, by `POST /api-key/create`. A list shows `start`, its first characters.
-- Request limits are counted in memory by each server. A restart forgets the counts, and several servers count for themselves.
+- Request limits are counted in memory by each server, unless you [count them in the database](#share-the-limit-between-servers).
 - An expired key stays in the list and can't be changed: updating it answers `409 KeyExpired`. Call `oath.keys.Keys.clean_up()` now and then to delete those that ended 30 days ago.
 - A key belongs to its owner's kind and id.
 - `data` is for anything of your own, up to 4096 bytes. It is set by your server, with `oath.keys.Keys.create` and `update`: the person who owns the key can read it but not change it, so don't put a secret in it.

@@ -1,0 +1,420 @@
+/// [[Settings]]' `count_in_database`: the limit that servers on one database share. Runs on SQLite
+/// and on PostgreSQL.
+namespace oath.keys
+
+/// The table as 0.1.1 made it. Written out, so that a change to step 1 can't hide.
+const RELEASED: str = r#"
+CREATE TABLE oath_keys(
+    id TEXT PRIMARY KEY,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    start TEXT NOT NULL,
+    permissions TEXT NOT NULL,
+    data TEXT,
+    limit_requests BIGINT NOT NULL,
+    limit_window_ms BIGINT NOT NULL,
+    ends_at BIGINT,
+    created_by TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    last_used_at BIGINT
+);
+CREATE INDEX oath_keys_owner ON oath_keys(owner_kind, owner_id);
+CREATE INDEX oath_keys_end ON oath_keys(ends_at);
+"#
+
+priv const MONTH: i64 = 2_678_400_000
+
+fn shared() -> Settings {
+    let s = settings()
+    s.count_in_database = true
+    s
+}
+
+/// As if the database's clock had gone on by `ms`, which PostgreSQL's can't be told to.
+fn passed(id: str, ms: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE oath_keys SET window_started = window_started - $ms WHERE id = $id".exec()?
+}
+
+fn counted(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT window_count FROM oath_keys WHERE id = $id".scalar<i64>()?
+}
+
+fn started(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT window_started FROM oath_keys WHERE id = $id".scalar<i64>()?
+}
+
+/// Whether the key is told to wait about `seconds`. PostgreSQL's clock goes on while a test runs.
+fn waits(text: str, seconds: u64) -> bool needs { Keys } {
+    try { let _ = Keys.check(text)?; false } catch {
+        Refusal.RateLimited { retry_after_seconds } => retry_after_seconds <= seconds && retry_after_seconds + 5 >= seconds
+        _ => false
+    }
+}
+
+fn limited(requests: i64, window_ms: i64) -> Changes { Changes { limit: .Some(Limit { requests, window_ms }) } }
+
+/// Needs [[shared]].
+fn shared_flows() -> ()
+    needs { Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, Refusal, sql.Error, std.os.Errno }
+{
+    wait(1_000_000_000)
+    let made = Keys.create(request("u1"))?
+    let text = key(made)
+    let id = made.info.id.clone()
+
+    // A made-up key is counted nowhere.
+    assert said("my_app_${oath.token.generate()?}") == "unknown"
+    assert counted(id)? == 0
+
+    // Four a minute. A refused request isn't counted and doesn't move the window.
+    for _ in 0..4 { assert said(text) == "ok" }
+    let first = started(id)?
+    assert waits(text, 60)
+    assert waits(text, 60)
+    assert counted(id)? == 4 && started(id)? == first
+
+    // The window ends a minute after its first request, and the next request starts one.
+    passed(id, 30_000)?
+    assert waits(text, 30) && started(id)? == first - 30_000
+    passed(id, 30_000)?
+    assert said(text) == "ok"
+    assert counted(id)? == 1
+    for _ in 0..3 { assert said(text) == "ok" }
+
+    // A changed limit applies to the window that is running: more, fewer, longer and shorter.
+    let _ = Keys.update(user("u1"), id, limited(6, 60_000))?
+    assert said(text) == "ok" && said(text) == "ok" && waits(text, 60)
+    let _ = Keys.update(user("u1"), id, limited(2, 60_000))?
+    assert waits(text, 60) && counted(id)? == 6
+    let _ = Keys.update(user("u1"), id, limited(6, 600_000))?
+    assert waits(text, 600)
+    passed(id, 10_000)?
+    let _ = Keys.update(user("u1"), id, limited(6, 5_000))?
+    assert said(text) == "ok" && counted(id)? == 1
+
+    // A window that started a little after a request's time is still the running one, and nobody is
+    // told to wait longer than a window. One far ahead comes from a clock set back, and starts over.
+    let _ = Keys.update(user("u1"), id, limited(1, 60_000))?
+    passed(id, -30_000)?
+    assert waits(text, 60)
+    passed(id, -60_000)?
+    assert said(text) == "ok" && counted(id)? == 1
+    assert waits(text, 60)
+
+    // An expired key counts nothing.
+    let short = request("u2")
+    short.ends_at = .Some(now() + 1_000)
+    let short = Keys.create(short)?
+    assert said(key(short)) == "ok"
+    wait(1_000)
+    assert said(key(short)) == "expired"
+    assert counted(short.info.id)? == 1
+
+    // The count goes with the key. One that is deleted after it was read is told apart from one that
+    // has to wait.
+    assert deleting(user("u1"), id) == "ok"
+    assert said(text) == "unknown"
+    assert charge_row(id, 60_000)? is .None
+}
+
+/// Makes a key and uses three of its four requests.
+fn used_three() -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, SettingsError, sql.Error } {
+    let text = ""
+    provide { Keys.With(shared()) } {
+        text = key(Keys.create(request("again"))?)
+        for _ in 0..3 { assert said(text) == "ok" }
+    }
+    text
+}
+
+/// Another server, or the same one started again, goes on counting.
+fn started_again(text: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { SettingsError, Error } {
+    provide { Keys.With(shared()) } {
+        assert said(text) == "ok"
+        assert waits(text, 60)
+    }
+}
+
+/// Without the setting each server counts in memory, as before, and writes no count.
+fn in_memory() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, SettingsError, sql.Error } {
+    let text = ""
+    let id = ""
+    provide { Keys.With(settings()) } {
+        let made = Keys.create(request("memory"))?
+        text = key(made)
+        id = made.info.id.clone()
+        for _ in 0..4 { assert said(text) == "ok" }
+        assert said(text) == "wait 60"
+    }
+    assert counted(id)? == 0
+    provide { Keys.With(settings()) } { assert said(text) == "ok" }
+}
+
+/// Needs [[shared]]. The database refuses to write the count, so nobody gets in.
+fn uncountable(forbid: str, allow: str) -> ()
+    needs { Keys, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { Error, sql.Error }
+{
+    let made = Keys.create(request("u3"))?
+    sql.exec_script(forbid)?
+    assert said(key(made)) == "database"
+    sql.exec_script(allow)?
+    assert counted(made.info.id)? == 0
+    assert said(key(made)) == "ok"
+}
+
+/// Writes a key as a server of 0.1.1 does, without the columns of step 2.
+fn released_insert(id: str, text: str) -> () needs { sql.Db } fails { sql.Error } {
+    let hashed = oath.token.hash_hex(text)
+    let _ = sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, limit_requests, limit_window_ms, created_by, created_at, updated_at, last_used_at) VALUES($id, 'user', 'u1', 'ci', $hashed, 'my_app_x', '', 4, 60000, 'ada', 1, 1, 1)".exec()?
+}
+
+/// Tables of 0.1.1 with keys in them.
+fn upgraded() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts } fails { Error, SettingsError, sql.Error, std.os.Errno } {
+    wait(1_000_000_000)
+    sql.exec_script("DROP TABLE IF EXISTS oath_keys; DROP TABLE IF EXISTS oath_keys_migrations")?
+    checks.fresh_tables()?
+    assert oath.migrate_package("keys", [RELEASED.clone()])? == 1
+    let text = "my_app_${oath.token.generate()?}"
+    released_insert("old", text)?
+
+    // A database that was not brought up to date can't count, so it lets nobody in.
+    provide { Keys.With(shared()) } { assert said(text) == "database" }
+    assert migrate()? == 1
+    assert migrate()? == 0
+
+    // A server of 0.1.1 that still runs can go on making keys.
+    let later = "my_app_${oath.token.generate()?}"
+    released_insert("later", later)?
+    provide { Keys.With(shared()) } {
+        for one in [text.clone(), later.clone()] {
+            for _ in 0..4 { assert said(one) == "ok" }
+            assert waits(one, 60)
+        }
+        assert Keys.list(user("u1"))?.len() == 2
+    }
+}
+
+/// A server of its own that asks once, at the same moment as the others.
+fn ask_together(text: str, ready: std.sync.Latch) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Keys.With(shared()) } {
+            ready.count_down()
+            ready.wait()
+            said(text)
+        }
+    } catch {
+        _ => {
+            ready.count_down()
+            "layer"
+        }
+    }
+}
+
+fn keep_asking(text: str, times: u64) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { Keys.With(shared()) } { check_often(text, times) }
+    } catch { _ => ["layer"] }
+}
+
+/// A key with room for `requests`, of which `used` are gone.
+fn nearly_full(owner: str, requests: i64, used: i64) -> Made needs { Keys } fails { Error, sql.Error } {
+    let new = request(owner)
+    new.limit = .Some(Limit { requests, window_ms: MONTH })
+    let made = Keys.create(new)?
+    for _ in 0..used { let _ = said(key(made)) }
+    made
+}
+
+/// How many answers are `ok`, how many say to wait, and how many are anything else.
+fn tally(answers: Vec<str>) -> (u64, u64, u64) {
+    let ok: u64 = 0
+    let waiting: u64 = 0
+    let odd: u64 = 0
+    for answer in answers {
+        if answer == "ok" { ok += 1 } else if answer.starts_with("wait ") { waiting += 1 } else { odd += 1 }
+    }
+    (ok, waiting, odd)
+}
+
+fn ask_all(text: str) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let ready = std.sync.Latch.new(THREADS)
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..THREADS { tasks.push_linear(fork { ask_together(text, ready) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+/// Twelve servers ask ten times each. With `id`, the key of `owner` is deleted while they do.
+fn hammer(text: str, id: Option<str>, owner: str) -> Vec<str> needs { Keys, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+        for _ in 0..THREADS { tasks.push_linear(fork { keep_asking(text, 10) }) }
+        if id is .Some(gone) {
+            assert deleting(user(owner), gone) == "ok"
+            assert said(text) == "unknown"
+        }
+        for task in move tasks {
+            for answer in task.join_ok() { answers.push(answer.clone()) }
+        }
+    }
+    answers
+}
+
+/// Twelve servers on one database, each on a connection of the pool.
+fn servers_race() -> ()
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { Error, SettingsError, sql.Error }
+{
+    provide { Keys.With(shared()) } {
+        // All ask for the last request a key has left, and then for the only one of a new window.
+        for round in 0..10 {
+            let last = nearly_full("last$round", 3, 2)?
+            assert tally(ask_all(key(last))) == (1, THREADS - 1, 0)
+            assert counted(last.info.id)? == 3
+            let first = nearly_full("first$round", 1, 0)?
+            assert tally(ask_all(key(first))) == (1, THREADS - 1, 0)
+            assert counted(first.info.id)? == 1
+        }
+
+        // Each asks ten times for a key with room for thirty.
+        let many = nearly_full("many", 30, 0)?
+        assert tally(hammer(key(many), .None, "many")) == (30, THREADS * 10 - 30, 0)
+        assert counted(many.info.id)? == 30
+
+        // Deleted while they ask: let through or unknown, never anything else.
+        let gone = nearly_full("gone", 1_000, 0)?
+        for answer in hammer(key(gone), .Some(gone.info.id.clone()), "gone") { assert answer == "ok" || answer == "unknown" }
+    }
+}
+
+test "SQLite: a limit that servers share" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { Keys.With(shared()) } { shared_flows()? }
+        fresh()?
+        in_memory()?
+        fresh()?
+        provide { Keys.With(shared()) } {
+            uncountable("CREATE TRIGGER no_count BEFORE UPDATE ON oath_keys BEGIN SELECT RAISE(ABORT, 'no'); END", "DROP TRIGGER no_count")?
+        }
+        upgraded()?
+    }
+}
+
+test "SQLite: a restart keeps the count" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oath-keys-restart")?
+        defer { dir.close() ?? () }
+        let path = "${dir.path()}/app.db"
+        let text = ""
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+            fresh()?
+            text = used_three()?
+        }
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { started_again(text)? }
+    }
+}
+
+test "SQLite: servers race for a shared limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-keys-shared")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            servers_race()?
+        }
+    }
+}
+
+// The servers above take turns on one writer. These open the file themselves, as servers that share
+// it do, so SQLite's own lock is all that stands between them.
+test "SQLite: servers with a connection each race for the last request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-keys-connections")?
+        defer { dir.close() ?? () }
+        let path = "${dir.path()}/app.db"
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh()?
+            provide { Keys.With(shared()) } {
+                for round in 0..10 {
+                    let last = nearly_full("last$round", 3, 2)?
+                    let text = key(last)
+                    let ready = std.sync.Latch.new(THREADS)
+                    let answers: Vec<str> = []
+                    scope {
+                        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                        for _ in 0..THREADS {
+                            tasks.push_linear(fork {
+                                try {
+                                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { ask_together(text, ready) }
+                                } catch {
+                                    _ => {
+                                        ready.count_down()
+                                        "database"
+                                    }
+                                }
+                            })
+                        }
+                        for task in move tasks { answers.push(task.join_ok()) }
+                    }
+                    assert tally(answers) == (1, THREADS - 1, 0)
+                    assert counted(last.info.id)? == 3
+                }
+            }
+        }
+    }
+}
+
+test "PostgreSQL: a limit that servers share" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(address("oath_keys_shared"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_shared".exec()?
+            fresh()?
+            provide { Keys.With(shared()) } { shared_flows()? }
+
+            // A server's clock an hour ahead doesn't end a window: the database's clock counts.
+            fresh()?
+            provide { Keys.With(shared()) } {
+                let made = Keys.create(request("u1"))?
+                for _ in 0..4 { assert said(key(made)) == "ok" }
+                wait(3_600_000)
+                assert waits(key(made), 60)
+            }
+
+            fresh()?
+            in_memory()?
+            fresh()?
+            started_again(used_three()?)?
+
+            fresh()?
+            sql.exec_script("CREATE OR REPLACE FUNCTION no_count() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''no''; END'")?
+            provide { Keys.With(shared()) } {
+                uncountable("CREATE TRIGGER no_count BEFORE UPDATE ON oath_keys FOR EACH ROW EXECUTE FUNCTION no_count()", "DROP TRIGGER no_count ON oath_keys")?
+            }
+            upgraded()?
+        }
+    }
+}
+
+test "PostgreSQL: servers race for a shared limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(address("oath_keys_shared_races"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_shared_races".exec()?
+            fresh()?
+            servers_race()?
+        }
+    }
+}

@@ -25,6 +25,14 @@ test "count: a clock set back starts over" {
     assert charge(mut c, "a", THREE, 1_000) == 0
 }
 
+test "count: a request that waited its turn doesn't start the window over" {
+    let c = counts(10)
+    // They read the clock in one order and are counted in another.
+    for at in [5_001i64, 5_000, 5_001] { assert charge(mut c, "a", THREE, at) == 0 }
+    assert charge(mut c, "a", THREE, 5_000) == 10_000
+    assert charge(mut c, "a", THREE, 5_001) == 10_000
+}
+
 test "count: a full map drops the windows that have ended" {
     let c = counts(10)
     for i in 0..5u64 { assert charge(mut c, "old$i", THREE, 0) == 0 }
