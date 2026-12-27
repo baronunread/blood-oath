@@ -2,7 +2,8 @@
 
 Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth. **[Read the docs](https://oath.bloodpkgs.org)** · **[Try the demo](https://demo.blood-oath.dev)**
 
-**Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
+> [!WARNING]
+> **Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
 
 *Came here to prove theorems and found a login form? You're probably looking for [komplexkonjugat/blood-oath](https://github.com/komplexkonjugat/blood-oath). It proves that Blood functions keep their contracts.*
 
