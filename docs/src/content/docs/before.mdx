@@ -22,4 +22,4 @@ description: The limits of Blood Oath and of Blood itself, and what you have to 
 ## On SQLite
 
 - After a power cut, a session ended just before may be back.
-- Avoid failed transactions on a big file. After a rollback, Blood's SQLite can read a whole table and its index again before the next write to it. With 420 MB that took 0.4 seconds in a small test, and we saw 3 seconds in ours. [Reported to Blood](https://github.com/anomalyco/blood/issues/3785).
+- The first write to a big SQLite file is slow. After opening it, Blood's SQLite reads the whole table and its index once. With 420 MB that took 0.8 seconds in a small test. Before Blood 0.0.23 the same happened after every rollback.

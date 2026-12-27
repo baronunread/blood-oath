@@ -53,7 +53,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 
 ## Install
 
-You need Blood 0.0.23, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. They use release 0.1.0. [What is in it](https://github.com/baronunread/blood-oath/blob/main/CHANGELOG.md).
+You need Blood 0.0.25, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. They use release 0.1.0. [What is in it](https://github.com/baronunread/blood-oath/blob/main/CHANGELOG.md).
 
 `package.blood` says what the app uses and what each package may reach:
 
@@ -184,7 +184,7 @@ For server code that has the session token, `oath.Auth.signed_in(token)` answers
 - **Put it behind a proxy.** Blood's HTTP server doesn't tell a handler who is calling. With `client_header` each address gets 60 auth requests at once and one a second after that. Without it one computer can use up every thread, try one password on many addresses, send many letters or fill the disk. The proxy must replace the header, and nobody may reach the server around the proxy. Blood's server also stops accepting anyone at about 11,000 open connections, which only a proxy can prevent.
 - **A stolen cookie is powerful for 15 minutes after sign-in.** Without a second step, its thief can remove GitHub from an account that has a password too, or delete the account. Where GitHub is the only way in, they can also turn on [two-factor](https://oath.bloodpkgs.org/guides/two-factor/), and then only you can let the owner back in. The owner gets a letter. A deleted account is gone. Otherwise a password reset lets them back in and ends the thief's session.
 - **GitHub can be added only when its primary address is the user's.** Otherwise that thief could add a GitHub account of their own and keep it.
-- **Avoid failed transactions on a big SQLite file.** After a rollback, Blood's SQLite can read a whole table and its index again before the next write to it. With 420 MB that took 0.4 seconds in a small test, and we saw 3 seconds in ours. [Reported](https://github.com/anomalyco/blood/issues/3785). We avoid it where people can cause it. Your own code may not.
+- **The first write to a big SQLite file is slow.** After opening it, Blood's SQLite reads the whole table and its index once. With 420 MB that took 0.8 seconds in a small test. Before Blood 0.0.23 the same happened after every rollback.
 - **A stranger can stop someone from signing up.** The limit on letters to one mailbox is shared by everyone who asks. They would have to keep asking, and GitHub sign-up still works.
 - **Two people in one browser:** it remembers only the one who signed in last. The other has to wait like a stranger when somebody is guessing their password.
 - **A user has at most 100 sessions.** A new one ends the one unused for longest.

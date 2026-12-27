@@ -56,14 +56,14 @@ fn group_style(s: demo.layout.Screen, kind: demo.layout.Kind) -> ui.Style {
             pad: ui.Insets.all(8.0), radius: 6.0
             bg: .Some(if kind == .Fresh { green } else { ui.Color.clear() })
             fade_exit: s.motion
-            transition: if s.motion { .Curve(ui.motion.SWIFT.enter) } else { .Snap }
+            transition: if s.motion { .Curve(motion.SWIFT.enter) } else { .Snap }
         }
     }
     if !s.motion { return ui.Style { transition: .Snap } }
     if kind == .Mail {
-        return ui.Style { fade_enter: true, enter_dy: -6.0, transition: .Curve(ui.motion.SNAP.enter) }
+        return ui.Style { fade_enter: true, enter_dy: -6.0, transition: .Curve(motion.SNAP.enter) }
     }
-    ui.Style { fade_enter: true, transition: .Curve(ui.motion.LEAD.enter) }
+    ui.Style { fade_enter: true, transition: .Curve(motion.LEAD.enter) }
 }
 
 fn content(s: demo.layout.Screen, mut v: ui.View<Msg>, parts: Vec<demo.layout.Part>, first: u64, last: u64, most: f32) {
@@ -112,7 +112,7 @@ fn card(s: demo.layout.Screen, mut v: ui.View<Msg>, key: str, parts: Vec<demo.la
     let st = v.style(ui.Style { pad: ui.Insets.all(20.0), radius: 12.0, border_w: 1.0, border: .Some(t.border), bg: .Some(if s.dark { t.surface } else { t.bg }) })
     v.col(key, ui.Box { style: st, gap: 10.0, w: .Fixed { pt: most + EDGES } }) { mut v =>
         if key == "account" {
-            let style = v.style(if s.motion { ui.Style { fade_enter: true, transition: .Curve(ui.motion.SWIFT.enter) } } else { ui.Style { transition: .Snap } })
+            let style = v.style(if s.motion { ui.Style { fade_enter: true, transition: .Curve(motion.SWIFT.enter) } } else { ui.Style { transition: .Snap } })
             v.col("view-${s.view}", ui.Box { style, gap: 10.0 }) { mut v =>
                 content(s, mut v, parts, 0, parts.len(), most)
             }

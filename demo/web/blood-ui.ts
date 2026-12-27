@@ -2,7 +2,7 @@
 // makes the few changes the demo needs. A file or a line that is not as expected stops the build.
 import { mkdir } from "node:fs/promises"
 
-const BLOOD = "v0.0.23"
+const BLOOD = "v0.0.25"
 const FROM = `https://raw.githubusercontent.com/anomalyco/blood/${BLOOD}/pkg/ui`
 
 const files = {
@@ -10,9 +10,9 @@ const files = {
   "trap.js": ["web/js/trap.js", "b15b8615350ac233ab4683d7dc1cffe09e19bb938b9bd2dbac726eed774de260"],
   "host.js": ["web/js/host.js", "8be8991608d6307725a47dd97792fc27e83b834d60de2e35592cbc8a1c5228af"],
   "window.js": ["web/js/window.js", "32179fdb53d4eb597748ff8c8f00b2542c4fe3a924528a3a62f49ff55e92b5ee"],
-  "render.js": ["web/js/render.js", "381adc86bd144bde684ca715c5eab2a8d8125617c6132640423836da9ef9fdf9"],
+  "render.js": ["web/js/render.js", "4a3824112cef3f444b2e77ad54124c5d1c86d44b920c3569692c940e7bc87816"],
   "editor.js": ["web/js/editor.js", "4d91aab651ea47ae55c2888cb21154d05db535785e6ea256674937c2bc4b0cd3"],
-  "ui.wgsl": ["linux/shaders.wgsl.inc", "ca6fe22d75da5661a29075faae152e68fc44f506eb202bf587656900af1635c7"],
+  "ui.wgsl": ["linux/shaders.wgsl.inc", "c7571752db275292160e40c65b508c84b88c2f672f300d7beba2a9753e760c2b"],
 } as const
 
 /** Each `from` is in its file exactly once. */

@@ -362,7 +362,7 @@ The owner accepted every recommendation on 2026-12-24.
 | 3 | One package or several | One repo and one setup block, with small packages inside so each gets only the access it needs |
 | 4 | Databases | SQLite and PostgreSQL |
 | 5 | Link accounts with the same e-mail automatically | Never |
-| 6 | Blood version | Started on v0.0.21, now v0.0.23. Upgrade only between steps |
+| 6 | Blood version | Started on v0.0.21, now v0.0.25. Upgrade only between steps |
 | 7 | Password hashing | Blood's Argon2id for now. An audit or an established native library before any real user |
 | 8 | Where Blood runs | A disposable Linux VM, and GitHub's runners |
 | 9 | Licence | MIT |
@@ -386,7 +386,7 @@ A separate agent that had not written the code reviewed it on 2026-12-24 and tri
 | Slow answers from GitHub could hold every thread | At most two at a time, 5 seconds per request |
 | Smaller ones: long redirect targets, a zero character in a name, a public cross-site check, exact versions in the publishing job | Fixed |
 
-Looking into the second one we found a bug in Blood 0.0.21's SQLite: after a rollback, the next write that finds its row through an index reads the whole table and index again ([#3785](https://github.com/anomalyco/blood/issues/3785)). 0.0.22 still has it. Our refusals no longer roll back.
+Looking into the second one we found a bug in Blood 0.0.21's SQLite: after a rollback, the next write that finds its row through an index reads the whole table and index again ([#3785](https://github.com/anomalyco/blood/issues/3785)). Blood fixed it in 0.0.23, and we measured it on 0.0.25: 0.03 ms instead of 400 ms. Our refusals no longer roll back.
 
 ### Second round
 

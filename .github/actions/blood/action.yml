@@ -5,8 +5,8 @@ runs:
   steps:
     - shell: bash
       env:
-        VERSION: "0.0.23"
-        SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+        VERSION: "0.0.25"
+        SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
       run: |
         archive="blood-${VERSION}-linux-x86_64.tar.gz"
         cd "${RUNNER_TEMP}"

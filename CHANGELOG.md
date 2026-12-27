@@ -2,6 +2,11 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
+## Unreleased
+
+- Built and tested with **Blood 0.0.25**.
+- Moving from Better Auth: the report now lists and counts the members and open invitations of an organization that is left, with the new reason `OrganizationNotMoved`. If your code has a `match` on `oath.better_auth.Why`, add it there.
+
 ## 0.1.0 (2026-12-25)
 
 The first release of the server packages. Needs **Blood 0.0.23**.
