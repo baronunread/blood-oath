@@ -82,11 +82,11 @@ Two users whose addresses become one once written our way (capitals, for example
 1. Add these to `deps` in `package.blood`, also the ones you have no use for: the move is made of all of them.
 
    ```blood
-   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
    ```
 
    This line goes in `grants`, because Blood's cryptography asks for files. Then run `blood pkg lock`.

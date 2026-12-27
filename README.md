@@ -53,7 +53,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 
 ## Install
 
-You need Blood 0.0.25, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. They use release 0.1.0. [What is in it](https://github.com/baronunread/blood-oath/blob/main/CHANGELOG.md).
+You need Blood 0.0.25, and Clang 16 or newer, which Blood uses to link programs. These two files are a whole app. They use release 0.1.1. [What is in it](https://github.com/baronunread/blood-oath/blob/main/CHANGELOG.md).
 
 `package.blood` says what the app uses and what each package may reach:
 
@@ -62,8 +62,8 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath" }, caps: [.Clock, .Random] }
-        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

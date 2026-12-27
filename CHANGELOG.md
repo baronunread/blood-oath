@@ -2,9 +2,11 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## Unreleased
+## 0.1.1 (2026-12-28)
 
-- Built and tested with **Blood 0.0.25**.
+Needs **Blood 0.0.25**. The browser client is the same as 0.1.0, with the new number.
+
+- Blood 0.0.23 and later no longer read a whole SQLite table again after a rollback. We measured it: 0.03 ms instead of 400 ms on a 420 MB file.
 - Moving from Better Auth: the report now lists and counts the members and open invitations of an organization that is left, with the new reason `OrganizationNotMoved`. If your code has a `match` on `oath.better_auth.Why`, add it there.
 
 ## 0.1.0 (2026-12-25)
