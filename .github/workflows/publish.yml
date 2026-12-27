@@ -1,6 +1,7 @@
 name: publish
 
 # Publishes client/ to npm as `blood-oath` when a `client-v<version>` tag is pushed.
+# `client-v0.2.0-rc.1` goes to the npm tag "next", every other version to "latest".
 # No npm token: npm trusts this file (Trusted Publishing). The settings are the "fledgling" block in
 # client/package.json. First time: `npm login`, then `npx fledgling --yes` in client/.
 on:
@@ -40,4 +41,10 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
-      - run: npm publish --access public --provenance
+      # A release candidate such as 0.2.0-rc.1 goes to "next", so `bun add blood-oath` never picks it.
+      - name: Publish
+        run: |
+          case "${GITHUB_REF_NAME}" in
+            client-v*-*) npm publish --access public --provenance --tag next ;;
+            *) npm publish --access public --provenance --tag latest ;;
+          esac
