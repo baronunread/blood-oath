@@ -24,7 +24,7 @@ These are calls for your own code. There is no route and no screen for them, and
 - Links in letters, an open second step, and a device they approved that hasn't fetched its answer yet
 - Signing in with a password, GitHub or a passkey. No reset link is sent
 - Their API keys: those with an owner of kind `user`. The keys of an organization go on, also those they made
-- Invitations they sent to an [organization](/guides/organizations/). Unblocked, those that haven't expired work again. If somebody else had their account, have an owner cancel them
+- Invitations they sent to an [organization](/guides/organizations/). Those you don't cancel, as above, work again when the block ends
 
 What doesn't stop:
 
@@ -45,4 +45,4 @@ They sign in as before, with the same password. Sessions from before the block s
 
 ## Sign somebody out
 
-`oath.sign_out_user(mut tx, user_id)` ends all their sessions and open links without blocking them. API keys go on. Somebody who knows the password can sign in again, so when it may be stolen, have it changed too.
+`oath.sign_out_user(mut tx, user_id)` ends all their sessions and open links without blocking them. API keys go on, and so do invitations they sent to an organization: cancel those with `oath.orgs.cancel_invitations_of(mut tx, user_id)`. Somebody who knows the password can sign in again, so when it may be stolen, have it changed too.

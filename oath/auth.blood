@@ -450,8 +450,9 @@ pub layer Auth.With(config: Config): Auth
         if oath.token.parse(token) is .None { fail Error.InvalidToken }
         let now = now_ms()
         let hashed = oath.token.hash_hex(token)
-        // Looked up first so a made-up token can't make us hash.
-        let waiting = sql"SELECT user_id, credential_version FROM oath_challenges WHERE token_hash = $hashed AND kind = 'reset' AND expires_at > $now".query_opt<ResetRow>()?
+        // Looked up first so a made-up token can't make us hash. A server that still runs 0.1 sends a link
+        // to somebody who is blocked. It isn't taken here.
+        let waiting = sql"SELECT c.user_id, c.credential_version FROM oath_challenges c JOIN oath_users u ON u.id = c.user_id WHERE c.token_hash = $hashed AND c.kind = 'reset' AND c.expires_at > $now AND u.blocked_until <= $now".query_opt<ResetRow>()?
         let .Some(waiting) = waiting else { fail Error.InvalidToken }
         let hash = hash_password(turns, config.hash, password)?
         let account = new_id()?

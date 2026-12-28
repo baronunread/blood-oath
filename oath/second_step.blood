@@ -106,6 +106,8 @@ priv fn answer_step(config: Config, handle: str, answer: Answer, browser: str, u
     let (limit, ours, counted_apart) = step_limited_by(step.user_id, browser, now)?
     count_attempt(PASSWORD_LIMIT, limit, now)?
     let .Some(user) = user_by_id(step.user_id)? else { fail Error.InvalidState }
+    // A block ends every open step. This one is from a server that still runs 0.1 and knows no blocks.
+    if user.blocked_until > now { fail Error.InvalidState }
     let session = new_session(config, user, user_agent, .Some(now), now)?
     let hashed = oath.token.hash_hex(handle)
     let token_hash = oath.token.hash_hex(session.token.expose())

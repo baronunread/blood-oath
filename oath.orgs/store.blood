@@ -59,6 +59,12 @@ priv fn lock_user(mut tx: sql.Tx, user: str, postgres: bool) -> bool needs { sql
     tx.scalar_opt<str>(query)?.is_some()
 }
 
+/// Whether the session is still open, for whoever holds its user's row. Blocking somebody, signing them
+/// out everywhere and changing a password take that row too, so nothing of theirs is done afterwards.
+priv fn still_open(mut tx: sql.Tx, session: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = $session")? == 1
+}
+
 /// Holds the organization's row until the transaction ends. Take the users' rows first.
 priv fn lock_organization(mut tx: sql.Tx, id: str, postgres: bool) -> Option<Organization> needs { sql.Db } fails { sql.Error } {
     let query = if postgres {

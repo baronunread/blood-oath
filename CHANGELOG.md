@@ -19,7 +19,8 @@ Upgrading from 0.1:
   fn role_changed(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
   ```
 - A `match` over every `oath.Error` needs `Blocked`, and one over every `oath.ConfigError` needs `Lasting`. A call of `oath.sign_in_as` needs `oath.Auth`.
-- **Block nobody until every server runs this version.** 0.1 knows nothing about blocks and signs a blocked user in. If you go back to 0.1, no block counts while it runs.
+- **Block nobody until every server runs this version.** 0.1 knows nothing about blocks and signs a blocked user in. If you go back to 0.1, no block counts while it runs. Afterwards call `oath.block_user` once more for everybody who is blocked, which ends the sessions 0.1 gave them, and look for API keys and organizations they made meanwhile.
+- Did you move from Better Auth with 0.1? It left banned users behind and didn't block them. Look up their addresses in your old `user` table: block whoever has one here, and refuse the others in `may_sign_up`. Don't run the move again for this.
 - Update the client too. The one of 0.1 goes on working, but shows a blocked user a failed request.
 
 What is new:
@@ -29,8 +30,8 @@ What is new:
 - `joined`, `left` and `role_changed` in `oath.orgs.Hooks` are told inside the transaction of each change to who is in an organization, and can refuse it. `left` says whether the member left, was removed or deleted their account.
 - The client lists `NotAllowed` for the calls these hooks can refuse: `orgs.leave`, `orgs.invitations.accept`, `twoFactor.turnOn`, `turnOff` and `newRecoveryCodes`, and `passkeys.add` and `remove`. Code that handles every error of one has to add it.
 - The API keys guide shows [a person's key for one team](https://oath.bloodpkgs.org/guides/api-keys/#a-persons-key-for-one-team), which ends with their membership.
-- Your app can block a user, for good or until a date: `oath.block_user`, `oath.unblock_user` and `oath.block_of`. Their sessions end at once, no way to sign in works, and their API keys and the invitations they sent stop. `oath.sign_out_user` ends every session without blocking. [The guide](https://oath.bloodpkgs.org/guides/blocking/). `oath.migrate()` adds three columns to `oath_users`.
-- Moving from Better Auth: banned users now move, and are blocked with the same reason and end. They were left behind before. Name `banReason` in `UserTable.ban_reason` to keep the reason. `Why.Banned` now means that somebody was banned and couldn't move for another reason, so that you can refuse their address.
+- Your app can block a user, for good or until a date: `oath.block_user`, `oath.unblock_user` and `oath.block_of`. Their sessions end at once, no way to sign in works, and the API keys they own as a user and the invitations they sent stop. `oath.orgs.cancel_invitations_of` cancels those invitations for good. `oath.sign_out_user` ends every session without blocking. [The guide](https://oath.bloodpkgs.org/guides/blocking/). `oath.migrate()` adds three columns to `oath_users`.
+- Moving from Better Auth: banned users now move, and are blocked with the same reason and end. They were left behind before. Name `banReason` in `UserTable.ban_reason` to keep the reason. `Report.banned` lists those it couldn't block, such as somebody who never confirmed their address. `Why.Banned` is gone.
 - New error: `Blocked`, in `oath.Error` and in the client, for somebody who gives the right password, GitHub account or passkey and is blocked.
 - API keys: several servers can share the request limit of a key. Set `oath.keys.Settings.count_in_database`, which is off by default, and a restart keeps the counts too. Every request with a key that is let through then writes to the database, and on SQLite those writes queue. `oath.keys.migrate()` adds two columns to `oath_keys`.
 - API keys: two requests in the same moment could start a new window over and get a few extra requests through. They no longer can.

@@ -3,6 +3,7 @@ namespace guide
 test "blocking for a week, with a note of who did it" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
         let _ = oath.migrate()?
+        let _ = oath.orgs.migrate()?
         let _ = sql"CREATE TABLE staff_log(staff_id TEXT NOT NULL, user_id TEXT NOT NULL, at BIGINT NOT NULL)".exec()?
         provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
             let staff = oath.testing.signed_in("staff@example.com")?

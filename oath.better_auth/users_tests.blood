@@ -91,7 +91,7 @@ fn expected_left() -> str {
     of([
         "User ${LONG_ID[..64]} BadId",
         "User unconfirmed Unconfirmed",
-        "User banned-unconfirmed Banned",
+        "User banned-unconfirmed Unconfirmed",
         "User ban-over-unconfirmed Unconfirmed",
         "User bad-address BadAddress",
         "User same-a SameAddress",
@@ -147,12 +147,27 @@ fn users_left() -> ()
     assert sql"SELECT email FROM oath_users WHERE id = 'here'".scalar<str>()? == "here@x.example"
     assert sql"SELECT created_at FROM oath_users WHERE id = 'ok'".scalar<i64>()? == THEN_MS
 
+    // Who is banned and stays behind is listed apart.
+    assert report.banned == [Banned { id: "banned-unconfirmed", until: .None, why: .Some(.Unconfirmed) }]
+
     // A ban moves as a block.
     let now = std.sys.Clock.wall().ns / 1_000_000
     assert oath.block_of("banned")? == .Some(oath.Block { reason: .Some("spam\u{1F98A}"), at: now, until: .None })
     assert oath.block_of("banned-still")? == .Some(oath.Block { reason: .None, at: now, until: .Some(1_798_761_600_000) })
     assert oath.block_of("banned-odd")? == .Some(oath.Block { reason: .None, at: now, until: .None })
     assert oath.block_of("ban-over")? is .None && oath.block_of("ok")? is .None
+
+    // Banned after the move, or unblocked by the app's staff: a second run lists them and blocks nobody.
+    yes("ok", "banned")?
+    set("ok", "banExpires", SOON)?
+    assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, "banned")? })?
+    let second = run(everything_of())?
+    assert second.banned == [
+        Banned { id: "banned", until: .None, why: .None },
+        Banned { id: "banned-unconfirmed", until: .None, why: .Some(.Unconfirmed) },
+        Banned { id: "ok", until: .Some(1_798_761_600_000), why: .None },
+    ]
+    assert oath.block_of("ok")? is .None && oath.block_of("banned")? is .None
 
     // Without the end of a ban, none has one.
     let _ = sql"DELETE FROM oath_accounts WHERE user_id NOT IN ('someone', 'here')".exec()?

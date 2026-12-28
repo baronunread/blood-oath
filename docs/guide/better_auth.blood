@@ -70,6 +70,7 @@ fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
     }
     std.sys.Stdio.eprintln("left behind: ${report.left_count}")
     for left in report.left { std.sys.Stdio.eprintln("${left.what} ${left.id}: ${left.why}") }
+    for one in report.banned { std.sys.Stdio.eprintln("banned and not blocked here: ${one.id}") }
 }
 // #endregion
 

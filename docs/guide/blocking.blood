@@ -11,6 +11,8 @@ fn block_for_a_week(staff: oath.User, user_id: str, reason: str) -> bool
     let now = std.sys.Clock.wall().ns / 1_000_000
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         if !oath.block_user(mut tx, user_id, .Some(reason.clone()), .Some(now + WEEK_MS))? { return false }
+        // If you use `oath.orgs`: whoever had this account can't come back through an invitation.
+        let _ = oath.orgs.cancel_invitations_of(mut tx, user_id)?
         // Yours, in the same transaction: a note of who did it, and whatever else has to stop.
         let _ = tx.exec(sql"INSERT INTO staff_log(staff_id, user_id, at) VALUES(${staff.id}, $user_id, $now)")?
         true
