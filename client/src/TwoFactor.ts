@@ -45,17 +45,17 @@ class TwoFactorApiGroup extends HttpApiGroup.make("twoFactor")
     HttpApiEndpoint.post("turnOn", "/two-factor/turn-on", {
       payload: Schema.Struct({ code: Secret }),
       success: RecoveryCodes,
-      error: [...fresh, Errors.SecondStepRequired, Errors.InvalidAnswer, TwoFactorNotStarted, TwoFactorAlreadyOn],
+      error: [...fresh, Errors.SecondStepRequired, Errors.InvalidAnswer, Errors.NotAllowed, TwoFactorNotStarted, TwoFactorAlreadyOn],
     }),
     HttpApiEndpoint.post("turnOff", "/two-factor/turn-off", {
       payload: Proof,
       success: HttpApiSchema.NoContent,
-      error: [...fresh, Errors.InvalidAnswer, TwoFactorNotOn],
+      error: [...fresh, Errors.InvalidAnswer, Errors.NotAllowed, TwoFactorNotOn],
     }),
     HttpApiEndpoint.post("newRecoveryCodes", "/two-factor/recovery-codes", {
       payload: Proof,
       success: RecoveryCodes,
-      error: [...fresh, Errors.InvalidAnswer, TwoFactorNotOn],
+      error: [...fresh, Errors.InvalidAnswer, Errors.NotAllowed, TwoFactorNotOn],
     }),
   )
 {}

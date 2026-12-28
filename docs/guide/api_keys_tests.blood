@@ -173,3 +173,89 @@ test "organization keys through roles, and keys removed with their owner" {
         }
     }
 }
+
+/// How many keys a person has for one team.
+fn keys_of_member(organization: str, user: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let owner = keys_member(organization, user)
+    sql"SELECT count(*) FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id}".scalar<i64>()?
+}
+
+/// The body that asks for a key of this person for this team.
+fn keys_member_body(organization: str, user: str) -> str {
+    "{\"owner\":{\"kind\":\"member\",\"id\":\"$organization:$user\"},\"name\":\"mine\",\"permissions\":[\"posts:read\"]}"
+}
+
+/// Makes such a key through the route, as the person does, and answers the key itself.
+fn keys_member_key(organization: str, user: str, jar: str) -> str needs { http.Exchange } fails { std.json.Bad } {
+    keys_made_body(http.call_exchange(keys_post("/api/auth/api-key/create", keys_member_body(organization, user), jar)))?.key
+}
+
+fn keys_read(key: str) -> u16 needs { http.Exchange } {
+    http.call_exchange(http.TestReq.get("/posts").header("Authorization", "Bearer $key")).status
+}
+
+fn keys_join(owner: str, organization: str, email: str, token: str) -> () needs { oath.orgs.Orgs } fails { oath.Error, oath.orgs.Error, sql.Error } {
+    let invitation = oath.orgs.Orgs.invite(owner.clone(), organization.clone(), email.clone(), "member")?
+    let _ = oath.orgs.Orgs.accept(token.clone(), invitation.id)?
+}
+
+test "a person's key for a team ends with their membership" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        keys_migrate()?
+        provide { KeysKept, oath.Github.None, KeysOrgHooks, KeysAppHooks, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.orgs.Orgs.With(keys_org_settings()), oath.keys.Keys.With(keys_settings()), KeysOrgManagers(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
+            provide { oath.http.Mount.At("/api/auth") } {
+                let ada = keys_account("ada@example.com")?
+                let ada_id = ada.current.user.id.clone()
+                let ada_token = keys_session_token(ada)
+                let ada_jar = keys_cookie(ada_token.clone())
+                let bob = keys_account("bob@example.com")?
+                let bob_id = bob.current.user.id.clone()
+                let bob_token = keys_session_token(bob)
+                let bob_jar = keys_cookie(bob_token.clone())
+
+                let acme = oath.orgs.Orgs.create(ada_token.clone(), "Acme", "acme")?.id.clone()
+                let beta = oath.orgs.Orgs.create(ada_token.clone(), "Beta", "beta")?.id.clone()
+
+                // Only somebody in the organization has a key for it, and only of their own.
+                assert keys_said(http.call_exchange(keys_post("/api/auth/api-key/create", keys_member_body(acme, bob_id), bob_jar))) == "404 KeyNotFound"
+                keys_join(ada_token, acme, "bob@example.com", bob_token)?
+                keys_join(ada_token, beta, "bob@example.com", bob_token)?
+                assert keys_said(http.call_exchange(keys_post("/api/auth/api-key/create", keys_member_body(acme, bob_id), ada_jar))) == "404 KeyNotFound"
+                let hers = keys_member_key(acme, ada_id, ada_jar)?
+                let elsewhere = keys_member_key(beta, bob_id, bob_jar)?
+
+                // Leaving, being removed and deleting the account each end it, and no other key.
+                let left = keys_member_key(acme, bob_id, bob_jar)?
+                assert keys_read(left) == 200
+                oath.orgs.Orgs.leave(bob_token.clone(), acme.clone())?
+                assert keys_read(left) == 401 && keys_read(hers) == 200 && keys_read(elsewhere) == 200
+
+                keys_join(ada_token, acme, "bob@example.com", bob_token)?
+                let removed = keys_member_key(acme, bob_id, bob_jar)?
+                oath.orgs.Orgs.remove(ada_token.clone(), acme.clone(), bob_id.clone())?
+                assert keys_read(removed) == 401 && keys_read(hers) == 200 && keys_read(elsewhere) == 200
+
+                keys_join(ada_token, acme, "bob@example.com", bob_token)?
+                let gone = keys_member_key(acme, bob_id, bob_jar)?
+                oath.Auth.delete_account(bob_token.clone())?
+                assert keys_read(gone) == 401 && keys_read(elsewhere) == 401 && keys_read(hers) == 200
+                assert keys_of_member(acme, bob_id)? == 0 && keys_of_member(beta, bob_id)? == 0
+
+                // The organization takes those of everybody in it.
+                let cat = keys_account("cat@example.com")?
+                let cat_id = cat.current.user.id.clone()
+                let cat_token = keys_session_token(cat)
+                keys_join(ada_token, acme, "cat@example.com", cat_token)?
+                let theirs = keys_member_key(acme, cat_id, keys_cookie(cat_token.clone()))?
+                let other = keys_member_key(beta, ada_id, ada_jar)?
+                oath.orgs.Orgs.delete(ada_token.clone(), acme.clone())?
+                assert keys_read(hers) == 401 && keys_read(theirs) == 401 && keys_read(other) == 200
+                assert keys_of_member(acme, ada_id)? == 0 && keys_of_member(acme, cat_id)? == 0
+
+                // Also one that goes with the account of its only member.
+                oath.Auth.delete_account(ada_token.clone())?
+                assert keys_read(other) == 401 && keys_of_member(beta, ada_id)? == 0
+            }
+        }
+    }
+}

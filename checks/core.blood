@@ -49,6 +49,7 @@ pub layer Strict: oath.Hooks, Rules needs { sql.Db } {
         let _ = tx.exec(sql"UPDATE app_profiles SET user_id = user_id WHERE user_id = ${user.id}")?
         if note(book, "email_changed", "$old ${user.email}") { fail oath.HookError.Refused }
     }
+    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
     fn signed_in(current: oath.Current, how: oath.Provider) -> () {
         let _ = note(book, "signed_in", "${how.text()} ${current.user.email}")
     }
@@ -381,6 +382,7 @@ layer Audit: oath.Hooks needs { sql.Db } {
     fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
         let _ = tx.exec(sql"INSERT INTO app_audit(user_id) VALUES(${user.id})")?
     }
+    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
 }
 

@@ -142,6 +142,14 @@ priv fn with_what(answer: oath.Answer) -> str {
     if answer.kind == .Recovery { "A recovery code was used to do it. " } else { "" }
 }
 
+/// Tells the app, inside the transaction. The change is written by then, so a refusal has to roll
+/// back: it fails, and is never returned as [[No]].
+priv fn step_changed(mut tx: sql.Tx, user: oath.User, change: oath.StepChange) -> ()
+    needs { oath.Hooks, sql.Db } fails { oath.Error, sql.Error }
+{
+    try { oath.Hooks.second_step_changed(mut tx, user, change)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+}
+
 /// Checks `answer` of a user who has two-factor on, under the locks, and then does `change`.
 priv fn answered(mut tx: sql.Tx, settings: Settings, who: oath.Current, answer: oath.Answer, now: i64, postgres: bool) -> Result<(), No>
     needs { sql.Db, std.sys.Random } fails { oath.Error, sql.Error }
@@ -156,7 +164,7 @@ priv fn answered(mut tx: sql.Tx, settings: Settings, who: oath.Current, answer: 
 }
 
 priv fn turn_on_now(mut tx: sql.Tx, settings: Settings, who: oath.Current, code: str, codes: Vec<str>, now: i64, postgres: bool) -> Result<(), No>
-    needs { sql.Db, std.sys.Random } fails { oath.Error, sql.Error }
+    needs { oath.Hooks, sql.Db, std.sys.Random } fails { oath.Error, sql.Error }
 {
     if !hold(mut tx, who, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
     let user = who.user.id
@@ -173,11 +181,12 @@ priv fn turn_on_now(mut tx: sql.Tx, settings: Settings, who: oath.Current, code:
     let turned = tx.exec(sql"UPDATE oath_twofactor_secrets SET turned_on_at = $now, last_step = $step, key_id = ${kept.key_id}, nonce = ${kept.nonce}, sealed = ${kept.sealed} WHERE user_id = $user AND turned_on_at IS NULL AND sealed = ${was.sealed}")?
     if turned != 1 { return .Err(.Ours(Error.AlreadyOn)) }
     keep_codes(mut tx, user, codes)?
+    step_changed(mut tx, who.user, .AuthenticatorAdded)?
     .Ok(())
 }
 
 pub layer TwoFactor.With(settings: Settings): TwoFactor
-    needs { oath.Auth, oath.Mailer, sql.Db, std.sys.Clock, std.sys.Random }
+    needs { oath.Auth, oath.Hooks, oath.Mailer, sql.Db, std.sys.Clock, std.sys.Random }
     fails { SettingsError }
 {
     let rules: Settings = checked(settings)?
@@ -235,6 +244,7 @@ pub layer TwoFactor.With(settings: Settings): TwoFactor
             }
             // The recovery codes go with it.
             let _ = tx.exec(sql"DELETE FROM oath_twofactor_secrets WHERE user_id = ${me.user.id}")?
+            step_changed(mut tx, me.user, .AuthenticatorRemoved)?
             .Ok(())
         })?)?
         tell(me.user.email, "Two-factor sign-in was turned off", "Signing in to your account no longer asks for a code. ${with_what(answer)}$IF_NOT_YOU")
@@ -252,6 +262,7 @@ pub layer TwoFactor.With(settings: Settings): TwoFactor
                 .Err(no) => return .Err(no),
             }
             keep_codes(mut tx, me.user.id, codes)?
+            step_changed(mut tx, me.user, .RecoveryCodesReplaced)?
             .Ok(())
         })?)?
         tell(me.user.email, "Your recovery codes were replaced", "New recovery codes were made for your account, and the old ones stopped working. ${with_what(answer)}$IF_NOT_YOU")

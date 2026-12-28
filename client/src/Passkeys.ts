@@ -50,7 +50,7 @@ class PasskeysApiGroup extends HttpApiGroup.make("passkeys")
     HttpApiEndpoint.post("addFinish", "/passkeys/add/finish", {
       payload: Schema.Struct({ name: Schema.optionalKey(Schema.String), answer: Secret }),
       success: Passkey,
-      error: [...signedIn, Errors.SecondStepRequired, PasskeyRefused, TooManyPasskeys],
+      error: [...signedIn, Errors.SecondStepRequired, Errors.NotAllowed, PasskeyRefused, TooManyPasskeys],
     }),
     HttpApiEndpoint.post("rename", "/passkeys/rename", {
       payload: Schema.Struct({ id: Schema.String, name: Schema.String }),
@@ -60,7 +60,7 @@ class PasskeysApiGroup extends HttpApiGroup.make("passkeys")
     HttpApiEndpoint.post("remove", "/passkeys/remove", {
       payload: Schema.Struct({ id: Schema.String }),
       success: HttpApiSchema.NoContent,
-      error: [...fresh, PasskeyNotFound],
+      error: [...fresh, Errors.NotAllowed, PasskeyNotFound],
     }),
     HttpApiEndpoint.post("signInStart", "/sign-in/passkey/start", {
       payload: Nothing,

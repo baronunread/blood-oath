@@ -27,7 +27,7 @@ beforeAll(() => {
     const result = Bun.spawnSync(["bun", "run", "build"], { cwd: root, stdout: "inherit", stderr: "inherit" })
     if (result.exitCode !== 0) throw new Error("build failed")
   }
-})
+}, 60_000)
 
 // By name, so that type-checking doesn't need a build.
 const load = (name: string): Promise<Record<string, unknown>> => import(name)

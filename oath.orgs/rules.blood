@@ -134,6 +134,7 @@ priv fn found_organization(settings: Settings, user: oath.User, name: str, slug:
         add_member(mut tx, organization.id, user.id, settings.owner, now)?
         // The rows are written, so a refusal here has to roll back.
         try { Hooks.created(mut tx, organization, user)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+        try { Hooks.joined(mut tx, organization, user.id, settings.owner)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
         .Ok(())
     })?)?
     Hooks.after_create(organization, user)
@@ -300,6 +301,9 @@ pub layer Orgs.With(settings: Settings): Orgs
                 return .Err(.Orgs(Error.TooManyOrganizations))
             }
             let _ = tx.exec(sql"UPDATE oath_orgs_members SET role = $role, updated_at = $now WHERE organization_id = $organization AND user_id = $user")?
+            if theirs != role {
+                try { Hooks.role_changed(mut tx, held.organization, user, theirs, role)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+            }
             .Ok(())
         })?)?
     }
@@ -317,6 +321,7 @@ pub layer Orgs.With(settings: Settings): Orgs
             if theirs == rules.owner && unproven is .Some(why) { return .Err(.Core(why)) }
             if theirs == rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 { return .Err(.Orgs(Error.LastOwner)) }
             drop_member(mut tx, organization, user)?
+            try { Hooks.left(mut tx, held.organization, user, .Removed)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
             .Ok(())
         })?)?
     }
@@ -328,6 +333,7 @@ pub layer Orgs.With(settings: Settings): Orgs
             let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if held.role == rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 { return .Err(.Orgs(Error.LastOwner)) }
             drop_member(mut tx, organization, me.user.id)?
+            try { Hooks.left(mut tx, held.organization, me.user.id, .Left)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
             .Ok(())
         })?)?
     }
@@ -429,6 +435,7 @@ pub layer Orgs.With(settings: Settings): Orgs
             let taken = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation")?
             if taken == 0 { return .Err(.Orgs(Error.InvitationNotFound)) }
             add_member(mut tx, organization, me.user.id, sent.role, now)?
+            try { Hooks.joined(mut tx, joining, me.user.id, sent.role)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
             .Ok(Membership { organization: joining, role: sent.role.clone() })
         })?)?
     }

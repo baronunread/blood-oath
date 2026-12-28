@@ -130,5 +130,6 @@ Somebody who never signs in again stays on the old key.
 ## What to know
 
 - The owner gets a letter when two-factor is turned on or off, when the recovery codes are replaced and when one of them is used.
+- Your app hears of it too, to keep a record or send an alert: `second_step_changed` of your [`oath.Hooks`](/reference/options/#oathhooks), with `AuthenticatorAdded`, `AuthenticatorRemoved` or `RecoveryCodesReplaced`. It runs inside the change and can refuse it. Deleting the account and statements of your own, as above, don't call it.
 - **Somebody who signs in only with GitHub has no password to ask for.** A thief with their session cookie, less than 15 minutes old, can turn two-factor on with an app of their own and lock them out. The owner gets a letter. A password reset doesn't undo it, your support does, as above.
 - If the key is lost, recovery codes still work. With one, a person can turn two-factor off with another and set it up again.

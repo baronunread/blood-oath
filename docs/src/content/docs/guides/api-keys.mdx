@@ -78,9 +78,30 @@ The layer above also lets people manage their own keys with the `own` list. Prov
 
 No such owner, no such key, and a person with no right to the owner all answer `404 KeyNotFound` with the same body. Someone without `key:read` or `key:change` learns nothing about the organization's keys.
 
+## A person's key for one team
+
+The key above belongs to the team: it goes on when the person who made it leaves. For a key that is one person's, for one team, and ends with their membership, give it an owner of its own: the kind `member`, with the organization and the user in the id.
+
+```json
+{ "owner": { "kind": "member", "id": "<organization id>:<user id>" }, "name": "laptop", "permissions": ["posts:read"] }
+```
+
+The manager lets only that person manage it, while they are in the organization. The layer above asks this:
+
+<Code code={part("member_key")} lang="blood" />
+
+Delete it when the membership ends, in your `oath.orgs.Hooks`. `left` runs when they leave, are removed or delete their account:
+
+<Code code={part("member_left")} lang="blood" />
+
+It doesn't run for the members of an organization that is deleted, so `deleted` below takes their keys too. A key you make with `oath.keys.Keys.create` in your own code can meet somebody leaving: look afterwards that they are still a member, and delete the key if not.
+
+- `oath.block_user` doesn't stop these keys, because their owner isn't of the kind `user`: when a key of the kind `member` comes in, refuse it if `oath.block_of` answers a block for the user in its owner id.
+- A key keeps its permissions when the person's role changes. If the new role may do less, delete the key in `role_changed` too.
+
 ## Remove an organization's keys with it
 
-Nothing deletes the keys of an organization by itself. Do it inside the transaction that deletes the organization, in your `oath.orgs.Hooks`:
+Nothing deletes the keys of an organization by itself. Do it inside the transaction that deletes the organization, in your `oath.orgs.Hooks`. The members' rows are still there then:
 
 <Code code={part("org_deleted")} lang="blood" />
 
@@ -88,7 +109,7 @@ And in `oath.Hooks`, in place of the layer from step 3:
 
 <Code code={part("user_deleted")} lang="blood" />
 
-`oath.orgs.user_deleted` removes the user's memberships and runs the organization's `deleted` hook for any organization that goes with the account, so its keys go too. Provide the two layers and `oath.orgs` together:
+`oath.orgs.user_deleted` removes the user's memberships, with `left` for each, and runs the organization's `deleted` hook for any organization that goes with the account, so its keys go too. Provide the two layers and `oath.orgs` together:
 
 <Code code={part("org_layers")} lang="blood" />
 
@@ -131,7 +152,7 @@ oath.keys.Keys.With(oath.keys.Settings { prefix: "notes", count_in_database: tru
 - `data` is for anything of your own, up to 4096 bytes. It is set by your server, with `oath.keys.Keys.create` and `update`: the person who owns the key can read it but not change it, so don't put a secret in it.
 - A key ends at the latest a hundred years from now.
 - **A changed or reset password doesn't end API keys.** After a break-in, delete them too, with `oath.keys.Keys.delete_all` or from the list.
-- A key of an organization outlives the membership of whoever made or copied it. Delete the key when somebody leaves who had it.
+- A key of an organization outlives the membership of whoever made or copied it. Delete the key when somebody leaves who had it, or use [a person's key for one team](#a-persons-key-for-one-team).
 
 ## From the browser
 

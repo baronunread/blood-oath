@@ -289,8 +289,9 @@ Auth: valid session, and the caller must be a member. No role permission is need
 Success: `204` with no body. The caller's membership goes.
 
 - The last owner cannot leave: `409 LastOwner`.
+- The app's hooks may refuse with `403 NotAllowed`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 OrganizationNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/members`
 
@@ -325,6 +326,7 @@ Success: `204` with no body.
 - Nobody gives a role that may do more than their own, or touches a member who has more than they do: `403 NotAllowed`. Only an owner gives or takes the owner's role.
 - The last owner cannot lose the owner's role: `409 LastOwner`.
 - Giving the owner's role when the user already owns as many as `Settings.owned` allows: `409 TooManyOrganizations`.
+- The app's hooks may refuse with `403 NotAllowed`.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
 
@@ -343,6 +345,7 @@ Success: `204` with no body.
 - `user` must be a member, otherwise `404 MemberNotFound`.
 - Nobody touches a member who has more than they do, and only an owner removes an owner: `403 NotAllowed`.
 - The last owner cannot be removed: `409 LastOwner`.
+- The app's hooks may refuse with `403 NotAllowed`.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
 
@@ -454,8 +457,9 @@ Success: `200` with the `Membership`. The invitation is used up and the caller j
 - Unknown, expired, used, cancelled, rejected or another user's invitation, or one whose inviter may no longer send that role: `404 InvitationNotFound`.
 - The organization is full: `409 TooManyMembers`. The user is in or owns as many organizations as the settings allow: `409 TooManyOrganizations`.
 - Accepting does not make the organization active.
+- The app's hooks may refuse with `403 NotAllowed`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 InvitationNotFound`, `409 TooManyMembers`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 InvitationNotFound`, `409 TooManyMembers`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/invitations/reject`
 

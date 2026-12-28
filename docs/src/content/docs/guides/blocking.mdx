@@ -27,6 +27,7 @@ These are calls for your own code. There is no route and no screen for them, and
 
 What doesn't stop:
 
+- API keys with an owner of any other kind, such as [a person's key for one team](/guides/api-keys/#a-persons-key-for-one-team). Delete them in the same transaction, or ask `oath.block_of` when one comes in
 - Tokens you gave out yourself, such as after a [device login](/guides/device-login/). End them in the same transaction. API keys with the user as the owner need nothing
 - Their place in an [organization](/guides/organizations/). They stay a member
 - The person. They can sign up with another address, unless your `may_sign_up` in [`oath.Hooks`](/reference/options/#oathhooks) says no

@@ -84,20 +84,21 @@ const routes = (twoFactor: TwoFactor["Service"]): ReadonlyArray<{
     post: true,
     call: twoFactor.turnOn({ code }),
     errors: [
-      ...fresh, ["SecondStepRequired", 403], ["InvalidAnswer", 401], ["TwoFactorNotStarted", 409], ["TwoFactorAlreadyOn", 409],
+      ...fresh, ["SecondStepRequired", 403], ["InvalidAnswer", 401], ["NotAllowed", 403], ["TwoFactorNotStarted", 409],
+      ["TwoFactorAlreadyOn", 409],
     ],
   },
   {
     name: "turnOff",
     post: true,
     call: twoFactor.turnOff(proof),
-    errors: [...fresh, ["InvalidAnswer", 401], ["TwoFactorNotOn", 409]],
+    errors: [...fresh, ["InvalidAnswer", 401], ["NotAllowed", 403], ["TwoFactorNotOn", 409]],
   },
   {
     name: "newRecoveryCodes",
     post: true,
     call: twoFactor.newRecoveryCodes(proof),
-    errors: [...fresh, ["InvalidAnswer", 401], ["TwoFactorNotOn", 409]],
+    errors: [...fresh, ["InvalidAnswer", 401], ["NotAllowed", 403], ["TwoFactorNotOn", 409]],
   },
 ]
 

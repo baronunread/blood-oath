@@ -57,8 +57,20 @@ Your own `oath.Hooks` is where an account deletion tidies up organizations. `Org
 <Code code={part("hooks")} lang="blood" />
 
 - `oath.Hooks.user_deleted` has to call `oath.orgs.user_deleted`. Without it, deleting an account that is in an organization fails. With it, memberships go, and invitations the user sent or was sent go. It refuses while the user is the only owner of an organization with other members; they give someone else the owner's role first. An organization with no other members goes with the account.
-- `oath.orgs.Hooks.None` is the package's own hook, for deciding whether an organization may be created, renamed or deleted. Your own layer replaces it.
+- `oath.orgs.Hooks.None` is the package's own hook. Your own layer replaces it, to decide whether an organization may be created, renamed or deleted, and to [hear about members](#hear-about-members).
 - `Queue` in the example is the mailer from [Send real letters](/guides/letters/). An invitation is a letter like the others.
+
+## Hear about members
+
+An app often has things that belong to a membership, such as [a person's API key for one team](/guides/api-keys/#a-persons-key-for-one-team). Your `oath.orgs.Hooks` is told when one starts, changes and ends:
+
+| Function | When |
+|---|---|
+| `joined(tx, organization, user_id, role)` | Somebody accepts an invitation, or makes an organization and is its first owner, right after `created`. Not when a member accepts an invitation: they keep their role |
+| `left(tx, organization, user_id, how)` | A membership ends. `how` is `Left`, `Removed` or `AccountDeleted`. Not for the members of an organization that is deleted: `deleted` covers them |
+| `role_changed(tx, organization, user_id, old, new)` | A member gets another role. Not when it stays the same |
+
+Each runs inside the transaction that makes the change, after it, so your rows change with it or not at all. Refuse with `oath.HookError.Refused` and nothing has changed: the call fails with `oath.Error.NotAllowed`. Read and write through `tx` only. [Moving from Better Auth](/guides/better-auth/) runs no hooks.
 
 ## Check a permission in your own handler
 
@@ -151,7 +163,7 @@ Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSecond
 
 | Error | When |
 |---|---|
-| `NotAllowed` | Their role doesn't allow it, or your app refused |
+| `NotAllowed` | Their role doesn't allow it, or your app refused. A [hook about members](#hear-about-members) can refuse `leave`, `members.remove`, `members.changeRole` and `invitations.accept` |
 | `SlugTaken`, `TooManyOrganizations` | `create` |
 | `LastOwner` | `leave`, `members.remove`, `members.changeRole`: somebody else has to become an owner first |
 | `AlreadyMember`, `TooManyMembers`, `TooManyInvitations` | `invitations.create` |

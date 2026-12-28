@@ -48,6 +48,9 @@ layer Strict: Hooks, Rules needs { sql.Db } {
     fn after_create(organization: Organization, owner: oath.User) -> () {
         let _ = note(book, "after_create", "${organization.slug} ${owner.email}")
     }
+    fn joined(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
+    fn left(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _how: Leaving) -> () fails { oath.HookError, sql.Error } {}
+    fn role_changed(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
     fn may_update(actor: oath.User, organization: Organization, name: str) -> () fails { oath.HookError } {
         if note(book, "may_update", "${actor.email} ${organization.name} $name") { fail .Refused }
         if told(book, "meanwhile") { demote(actor.id) }

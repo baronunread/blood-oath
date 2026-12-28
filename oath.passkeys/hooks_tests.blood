@@ -1,0 +1,153 @@
+/// The app's `second_step_changed`, as passkeys ask it.
+namespace oath.passkeys
+
+fn fresh_with_log() -> () needs { sql.Db } fails { sql.Error } {
+    fresh()?
+    checks.step_log_table()?
+}
+
+/// What the app was told of a change of this person's.
+fn line(who: Person, what: str) -> str { "${who.id} ${who.email} $what\n" }
+
+/// The act with a hook that refuses and one that fails: each leaves the passkeys as they were, and
+/// sends no letter. `act` is made anew for each, because an answer can be tried once.
+fn turned_down(token: str, id: str, adding: bool) -> ()
+    needs { oath.Auth, Passkeys, checks.StepLog, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    for answer in ["refuse", "break"] {
+        checks.StepLog.answer_with(answer)
+        let act: Act = if adding {
+            let device = checks.passkey_device(9)
+            .Add { token: token.clone(), answer: checks.passkey_registration(mut device, options_to_add(token)?, checks.Shape {}) }
+        } else {
+            .Remove { token: token.clone(), id: id.clone() }
+        }
+        let before = state()?
+        let letters = checks.Outbox.count()
+        let got = said(act)
+        if answer == "refuse" { assert got == "NotAllowed" } else { assert got.starts_with("database") }
+        assert state()? == before && checks.Outbox.count() == letters
+        assert checks.steps_heard()? == ""
+    }
+    checks.StepLog.answer_with("")
+}
+
+fn told_of_passkeys() -> ()
+    needs { oath.Auth, Passkeys, checks.StepLog, checks.Outbox, sql.Db, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    turned_down(ada.token, "", true)?
+    assert Passkeys.list(ada.token)?.is_empty()
+
+    let device = add(ada.token, 1)?
+    assert checks.steps_heard()? == line(ada, "PasskeyAdded")
+
+    // Renaming it and signing in with it change no second step.
+    let id = listed_id(device)?
+    let _ = Passkeys.rename(ada.token, id, "Laptop")?
+    assert said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) }) == "ok"
+    assert checks.steps_heard()? == ""
+
+    turned_down(ada.token, id, false)?
+    assert Passkeys.list(ada.token)?.len() == 1
+    Passkeys.remove(ada.token, id)?
+    assert checks.steps_heard()? == line(ada, "PasskeyRemoved")
+    assert said(.Remove { token: ada.token.clone(), id: id.clone() }) == "NotFound"
+    // Nor another person's.
+    let other = add(ada.token, 2)?
+    let bob = person("bob@example.com")?
+    let _ = checks.steps_heard()?
+    assert said(.Remove { token: bob.token.clone(), id: listed_id(other)? }) == "NotFound"
+    assert checks.steps_heard()? == ""
+
+    // Deleting the account asks `user_deleted`, not this.
+    checks.no_limits()?
+    oath.Auth.delete_account(ada.token)?
+    assert checks.rows("oath_passkeys")? == 0
+    assert checks.steps_heard()? == ""
+}
+
+/// Like `alone`, with the hooks that note.
+fn noted_alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn noted_crowd(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..acts.len() { tasks.push_linear(fork { noted_alone(acts[i]) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+/// Twelve at once: the app is told of the changes that happened, and of no other.
+fn told_once() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    for round in 0..ROUNDS {
+        let ada = person("ada$round@example.com")?
+        // One authenticator, a challenge for each: one passkey.
+        let device = checks.passkey_device(100 + round.to_u8())
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS {
+            acts.push(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, options_to_add(ada.token)?, checks.Shape {}) })
+        }
+        let answers = noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert checks.steps_heard()? == line(ada, "PasskeyAdded")
+
+        let id = listed_id(device)?
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Remove { token: ada.token.clone(), id: id.clone() }) }
+        let answers = noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "NotFound") == THREADS - 1
+        assert checks.steps_heard()? == line(ada, "PasskeyRemoved")
+    }
+}
+
+test "SQLite: the app hears of passkeys" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_with_log()?
+        provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_of_passkeys()? }
+    }
+}
+
+test "SQLite: the app hears once of passkey changes, twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-passkeys-hooks")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh_with_log()?
+            provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_once()? }
+        }
+    }
+}
+
+test "PostgreSQL: the app hears of passkeys, also twelve at once" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys_hooks")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys_hooks CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_passkeys_hooks".exec()?
+            fresh_with_log()?
+            provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_of_passkeys()? }
+        }
+        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+            fresh_with_log()?
+            provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_once()? }
+        }
+    }
+}

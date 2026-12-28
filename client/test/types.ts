@@ -130,7 +130,7 @@ export const orgsCancelValue: Same<Effect.Success<ReturnType<OrgsService["invita
 export const orgsRejectValue: Same<Effect.Success<ReturnType<OrgsService["invitations"]["reject"]>>, void> = true
 export const orgsLeave: Same<
   Effect.Error<ReturnType<OrgsService["leave"]>>,
-  OrgsPost | OrgsModule.OrganizationNotFound | OrgsModule.LastOwner
+  Errors.NotAllowed | OrgsPost | OrgsModule.OrganizationNotFound | OrgsModule.LastOwner
 > = true
 export const orgsActiveGet: Same<
   Effect.Error<OrgsService["active"]["get"]>,
@@ -211,7 +211,7 @@ export const orgsInvitationValue: Same<
 > = true
 export const orgsAccept: Same<
   Effect.Error<ReturnType<OrgsService["invitations"]["accept"]>>,
-  OrgsPost | OrgsModule.InvitationNotFound | OrgsModule.TooManyMembers | OrgsModule.TooManyOrganizations
+  Errors.NotAllowed | OrgsPost | OrgsModule.InvitationNotFound | OrgsModule.TooManyMembers | OrgsModule.TooManyOrganizations
 > = true
 export const orgsAcceptValue: Same<
   Effect.Success<ReturnType<OrgsService["invitations"]["accept"]>>,
@@ -312,18 +312,18 @@ export const twoFactorStart: Same<
 export const twoFactorSecret: Same<TwoFactorModule.Started["secret"], Redacted.Redacted<string>> = true
 export const twoFactorOn: Same<
   Effect.Error<ReturnType<TwoFactorService["turnOn"]>>,
-  TwoFactorPost | Errors.SecondStepRequired | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotStarted
+  Errors.NotAllowed | TwoFactorPost | Errors.SecondStepRequired | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotStarted
     | TwoFactorModule.TwoFactorAlreadyOn
 > = true
 export const twoFactorOnValue: Same<Effect.Success<ReturnType<TwoFactorService["turnOn"]>>, RecoveryCodes> = true
 export const twoFactorOff: Same<
   Effect.Error<ReturnType<TwoFactorService["turnOff"]>>,
-  TwoFactorPost | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotOn
+  Errors.NotAllowed | TwoFactorPost | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotOn
 > = true
 export const twoFactorOffValue: Same<Effect.Success<ReturnType<TwoFactorService["turnOff"]>>, void> = true
 export const twoFactorCodes: Same<
   Effect.Error<ReturnType<TwoFactorService["newRecoveryCodes"]>>,
-  TwoFactorPost | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotOn
+  Errors.NotAllowed | TwoFactorPost | Errors.InvalidAnswer | TwoFactorModule.TwoFactorNotOn
 > = true
 export const twoFactorCodesValue: Same<Effect.Success<ReturnType<TwoFactorService["newRecoveryCodes"]>>, RecoveryCodes> = true
 export const twoFactorServices: Same<Effect.Services<ReturnType<TwoFactorService["start"]>>, never> = true
@@ -340,7 +340,7 @@ export const passkeysList: Same<
 export const passkeysListValue: Same<Effect.Success<PasskeysService["list"]>, ReadonlyArray<PasskeysModule.Passkey>> = true
 export const passkeysAdd: Same<
   Effect.Error<ReturnType<PasskeysService["add"]>>,
-  PasskeyFresh | Errors.InvalidCredentials | PasskeysModule.TooManyPasskeys | PasskeysModule.PasskeyRefused | Browsers
+  Errors.NotAllowed | PasskeyFresh | Errors.InvalidCredentials | PasskeysModule.TooManyPasskeys | PasskeysModule.PasskeyRefused | Browsers
     | PasskeysModule.PasskeyAlreadyAdded
 > = true
 export const passkeysAddValue: Same<Effect.Success<ReturnType<PasskeysService["add"]>>, PasskeysModule.Passkey> = true
@@ -350,7 +350,7 @@ export const passkeysRename: Same<
 > = true
 export const passkeysRemove: Same<
   Effect.Error<ReturnType<PasskeysService["remove"]>>,
-  PasskeyFresh | PasskeysModule.PasskeyNotFound
+  Errors.NotAllowed | PasskeyFresh | PasskeysModule.PasskeyNotFound
 > = true
 export const passkeysRemoveValue: Same<Effect.Success<ReturnType<PasskeysService["remove"]>>, void> = true
 export const passkeysSignIn: Same<

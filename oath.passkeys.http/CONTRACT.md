@@ -70,7 +70,7 @@ Answer `200`: the new passkey. The owner gets a letter.
 
 `SecondStepRequired` here means that the user has a second step by now and this session never passed one, for example because two-factor was turned on in between. An old one is enough. The options stay good.
 
-Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `SecondStepRequired`, `PasskeyRefused`, `TooManyPasskeys`. Also `RateLimited` and `ServerError`.
+Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `SecondStepRequired`, `PasskeyRefused`, `TooManyPasskeys`, `NotAllowed`. Also `RateLimited` and `ServerError`.
 
 ### POST /passkeys/rename
 
@@ -90,7 +90,7 @@ Errors: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `PasskeyNotFound`,
 
 Needs a recent sign-in and a recent second step. Answer `204`. The owner gets a letter. Sessions that the passkey opened stay open. A person always has a password or GitHub besides, so the last passkey can be removed too.
 
-Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `SecondStepRequired`, `PasskeyNotFound`. Also `RateLimited` and `ServerError`.
+Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `SecondStepRequired`, `PasskeyNotFound`, `NotAllowed`. Also `RateLimited` and `ServerError`.
 
 ### POST /sign-in/passkey/start
 
@@ -136,6 +136,7 @@ Errors: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `RateLimited`, `Se
 | `OriginNotAllowed` | 403 | Failed the Origin, Content-Type or Sec-Fetch-Site check on a POST |
 | `FreshSignInRequired` | 403 | The sign-in is older than 15 minutes |
 | `SecondStepRequired` | 403 | The user has a second step and this session hasn't passed it in the last 15 minutes, or for `add/finish` never |
+| `NotAllowed` | 403 | The app's `oath.Hooks` refused to add or remove it (`second_step_changed`). Nothing has changed |
 | `PasskeyNotFound` | 404 | The user has no passkey with this id |
 | `TooManyPasskeys` | 409 | The user has 25 already |
 | `RateLimited` | 429 | Too many attempts by this user, or too many requests from this client address |

@@ -176,6 +176,7 @@ That also means a reset doesn't remove a passkey somebody else added. If another
 ## What to know
 
 - The owner gets a letter when a passkey is added and when one is removed.
+- Your app hears of both too: `second_step_changed` of your [`oath.Hooks`](/reference/options/#oathhooks), with `PasskeyAdded` or `PasskeyRemoved`. It runs inside the change and can refuse it. Renaming a passkey and deleting the account don't call it.
 - A person can have 25. One more fails with `TooManyPasskeys`.
 - Deleting an account removes its passkeys.
 - An answer counts once, for 5 minutes. The server keeps a hash of its challenge and never the passkey's private key, which stays on the device.
