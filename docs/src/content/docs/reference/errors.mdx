@@ -24,7 +24,8 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 | `InvalidAnswer` (401) | The answer to a second step is wrong or used | Let them try again. An open step takes 5 wrong answers |
 | `InvalidState` (400) | At `/second-step`: nothing is waiting. It took more than 5 minutes, had 5 wrong answers, was used, or the password changed | Let them sign in again |
 | `LastSignInMethod` (409) | They would have no way left to sign in | Let them add another one first |
-| `EmailTaken` (409) | The address already has an account | Send them to sign in. After a sign-in they can add GitHub. At `/new-email`, somebody took the address first: let them choose another |\n| `NoPassword` (409) | They asked for a new address and sign in with GitHub alone | Let them set a password with a reset link |
+| `EmailTaken` (409) | The address already has an account | Send them to sign in. After a sign-in they can add GitHub. At `/new-email`, somebody took the address first: let them choose another |
+| `NoPassword` (409) | They asked for a new address and sign in with GitHub alone | Let them set a password with a reset link |
 | `SessionNotFound` (404) | That session has already ended | Load the list again |
 | `AccountNotFound` (404) | That way to sign in is not there | Load the list again |
 | `Unauthorized` (401) | Nobody is signed in | Show the sign-in form. At `/new-email`, keep the token and confirm after the sign-in |
