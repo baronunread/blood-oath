@@ -133,8 +133,16 @@ layer KeysPeopleHooks: oath.Hooks needs { oath.keys.Keys } {
 // #endregion
 
 // #region read_posts
+/// Whether this is a person's key for one team and the person is blocked. `check` looks only at owners
+/// of the kind `user`.
+fn keys_member_blocked(owner: oath.keys.Owner) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if owner.kind != "member" { return false }
+    let colon = owner.id.find(":") ?? return true
+    oath.block_of(owner.id[colon + 1..].clone())? is .Some(_)
+}
+
 /// Your own handler that takes an API key, never a session cookie.
-fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Keys } fails { sql.Error } {
+fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Keys, sql.Db, std.sys.Clock } fails { sql.Error } {
     let header = req.header("authorization") ?? ""
     let .Some(key) = oath.keys.from_authorization(header, KEYS_PREFIX) else { return http.Response.status(401) }
     let info = try { oath.keys.Keys.check(key.expose().to_owned())? } catch {
@@ -143,6 +151,7 @@ fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Key
         oath.keys.Refusal.Expired => return http.Response.status(401),
         _ => ?,
     }
+    if keys_member_blocked(info.owner)? { return http.Response.status(401) }
     if !info.permissions.contains("posts:read") { return http.Response.status(403) }
     http.Response.json(200, info)
 }

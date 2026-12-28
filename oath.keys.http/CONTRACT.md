@@ -39,7 +39,7 @@ Managers.may(current, owner, deed) -> Option<Vec<str>>
 
 ## Freshness and the second step
 
-- `POST /api-key/create` needs a session signed in within the last 15 minutes and, when the user has a second step, passed within the last 15 minutes. Otherwise it answers `403 FreshSignInRequired` or `403 SecondStepRequired`.
+- `POST /api-key/create` needs a session signed in within the last 15 minutes and, when the user has a second step, passed within the last 15 minutes. That time is the app's `recent_ms`, here and below. Otherwise it answers `403 FreshSignInRequired` or `403 SecondStepRequired`.
 - `POST /api-key/update` needs the same when the body changes what the key opens or how long: when it has `permissions` (not `null`) or `endsAt` (`null` too). Renaming needs only a valid session.
 - `GET /api-key/list` and `POST /api-key/delete` need only a valid session.
 - Check order is fixed. For create: the session with its freshness and second step, then `Managers.may`, then everything else. For update: the session, then `Managers.may`, then the body, then freshness and second step when the body asks for them, then the key and the rules. A request that fails an earlier check never reaches a later one.

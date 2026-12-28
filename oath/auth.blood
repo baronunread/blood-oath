@@ -206,10 +206,11 @@ priv fn start_session(config: Config, user: UserRow, user_agent: Option<str>, no
     made
 }
 
-/// The session a token opens, if it is known, unexpired and from the current password.
+/// The session a token opens, if it is known, unexpired, from the current password and of nobody who is
+/// blocked. [[block_user]] ends every session, but a server that still runs 0.1 opens new ones.
 priv fn read_session(token: str, now: i64) -> Option<SessionUser> needs { sql.Db } fails { sql.Error } {
     if oath.token.parse(token) is .None { return .None }
-    sql"SELECT s.id, s.user_id, s.user_agent, s.created_at, s.signed_in_at, s.last_seen_at, s.idle_expires_at, s.expires_at, s.second_step_at, u.email, u.name, u.image, u.created_at AS user_created_at, u.updated_at AS user_updated_at, u.credential_version FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.token_hash = ${oath.token.hash_hex(token)} AND s.idle_expires_at > $now AND s.expires_at > $now".query_opt<SessionUser>()?
+    sql"SELECT s.id, s.user_id, s.user_agent, s.created_at, s.signed_in_at, s.last_seen_at, s.idle_expires_at, s.expires_at, s.second_step_at, u.email, u.name, u.image, u.created_at AS user_created_at, u.updated_at AS user_updated_at, u.credential_version FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.token_hash = ${oath.token.hash_hex(token)} AND s.idle_expires_at > $now AND s.expires_at > $now AND u.blocked_until <= $now".query_opt<SessionUser>()?
 }
 
 priv fn open_session(token: str, now: i64) -> SessionUser needs { sql.Db } fails { Error, sql.Error } {

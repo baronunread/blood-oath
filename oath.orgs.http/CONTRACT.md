@@ -62,7 +62,7 @@ GET routes skip this check. They never change anything. There are no CORS header
 
 Every route uses the session cookie from `oath.http`: `__Host-blood_oath_session` on HTTPS or `blood_oath_session` on `http://localhost`. The token in it is passed to `oath.orgs.Orgs`, which checks the session on every call. An invalid, expired or unknown session is `401 Unauthorized`.
 
-These also need a sign-in from the last 15 minutes (`403 FreshSignInRequired`) and, when the user has a second step, a second step from the last 15 minutes (`403 SecondStepRequired`). A missing or stale sign-in is answered first.
+These also need a sign-in from the last 15 minutes (`403 FreshSignInRequired`; the time is the app's `recent_ms`, here and below) and, when the user has a second step, a second step from the last 15 minutes (`403 SecondStepRequired`). A missing or stale sign-in is answered first.
 
 | Route | When | Where the check comes |
 |---|---|---|

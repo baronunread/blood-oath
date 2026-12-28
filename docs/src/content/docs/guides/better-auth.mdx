@@ -53,7 +53,7 @@ Somebody whose passkey doesn't work signs in another way and adds a new one. If 
 |---|---|
 | Users with a confirmed address | Moved, with the same id, name and times. The image only if it is an `https://` address |
 | Users who never confirmed their address | Not moved. The address could be somebody else's. They sign up again |
-| Banned users (admin plugin) | Moved, and [blocked](/guides/blocking/) with the same reason and end. A ban that has ended is gone |
+| Banned users (admin plugin) | Moved, and [blocked](/guides/blocking/) with the same reason and end. A ban that has ended is gone. One who can't move, such as for an address never confirmed, is in the report as `Banned`: refuse that address in `may_sign_up` of your [`oath.Hooks`](/reference/options/#oathhooks), or they can sign up again |
 | Passwords | Moved. The first sign-in turns each into our own kind of hash |
 | GitHub sign-ins | Moved, without their tokens |
 | Other providers | Not moved |

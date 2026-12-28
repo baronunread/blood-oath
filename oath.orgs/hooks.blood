@@ -22,7 +22,8 @@ pub enum Leaving {
 /// change, after it is written (`deleted` before the rows go), and can undo it. An app's own rows
 /// about an organization and its members are made and removed there. Read and write through `tx`
 /// only: another query would wait for this transaction. Don't wait for anything outside the database,
-/// and don't lock another user's row: we lock users before organizations.
+/// and don't lock the row of a user the call isn't about: we lock users before organizations. On
+/// PostgreSQL a new row of yours that refers to a user locks theirs.
 ///
 /// Moving data in with [[add_moved]] and the calls beside it runs no hooks.
 pub service Hooks {

@@ -41,6 +41,11 @@ fn messy_users() -> () needs { sql.Db } fails { sql.Error } {
     person("banned-odd")?
     yes("banned-odd", "banned")?
     set("banned-odd", "banExpires", "infinity")?
+    old_user("banned-unconfirmed", "banned-unconfirmed@x.example", false)?
+    yes("banned-unconfirmed", "banned")?
+    old_user("ban-over-unconfirmed", "ban-over-unconfirmed@x.example", false)?
+    yes("ban-over-unconfirmed", "banned")?
+    set("ban-over-unconfirmed", "banExpires", LATER)?
     // Better Auth lifts this one.
     person("ban-over")?
     yes("ban-over", "banned")?
@@ -86,6 +91,8 @@ fn expected_left() -> str {
     of([
         "User ${LONG_ID[..64]} BadId",
         "User unconfirmed Unconfirmed",
+        "User banned-unconfirmed Banned",
+        "User ban-over-unconfirmed Unconfirmed",
         "User bad-address BadAddress",
         "User same-a SameAddress",
         "User same-b SameAddress",
@@ -120,7 +127,7 @@ fn users_left() -> ()
     messy_users()?
     let report = check_then_move(everything_of())?
     assert left(report) == expected_left()
-    assert report.left_count == 17
+    assert report.left_count == 19
     // ok, the four with a ban, bad-hash, no-password, two-passwords, password-time, bad-github, gh-a, gh-b,
     // gh-taken, gh-two, gh-time, google and two-step move. `here` is there.
     assert counts(report) == "17+1 2+0 2+0 0+0 0+0 0+0 0+0"

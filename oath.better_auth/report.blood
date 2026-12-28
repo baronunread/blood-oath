@@ -38,6 +38,9 @@ pub enum Why {
     BadId,
     /// The address was never confirmed, so it may be somebody else's.
     Unconfirmed,
+    /// They were banned, and can't move for one of the other reasons here. So there is nobody to block:
+    /// refuse their address in `may_sign_up` of `oath.Hooks`, or they can sign up again.
+    Banned,
     BadAddress,
     /// Two users here have the same address once it is written our way. Neither is moved.
     SameAddress,

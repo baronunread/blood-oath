@@ -96,7 +96,8 @@ Delete it when the membership ends, in your `oath.orgs.Hooks`. `left` runs when 
 
 It doesn't run for the members of an organization that is deleted, so `deleted` below takes their keys too. A key you make with `oath.keys.Keys.create` in your own code can meet somebody leaving: look afterwards that they are still a member, and delete the key if not.
 
-- `oath.block_user` doesn't stop these keys, because their owner isn't of the kind `user`: when a key of the kind `member` comes in, refuse it if `oath.block_of` answers a block for the user in its owner id.
+- `oath.block_user` doesn't stop these keys, because their owner isn't of the kind `user`. Ask `oath.block_of` when one comes in, as [the handler below](#check-a-key-in-your-own-handler) does.
+- The key is for one team. Take the organization from its owner id, and answer with nothing of another one.
 - A key keeps its permissions when the person's role changes. If the new role may do less, delete the key in `role_changed` too.
 
 ## Remove an organization's keys with it

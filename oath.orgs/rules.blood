@@ -162,9 +162,10 @@ priv struct ReceivedRow {
     organization_updated_at: i64
 }
 
-/// The standing invitations to an address, the latest first. `one` is an id, or empty for all.
+/// The standing invitations to an address, the latest first. `one` is an id, or empty for all. None
+/// from somebody who is blocked.
 priv fn received_by(settings: Settings, email: str, one: str, now: i64) -> Vec<Received> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT i.id, i.role, i.expires_at, u.email AS inviter_email, u.name AS inviter_name, m.role AS inviter_role, o.id AS organization_id, o.slug, o.name AS organization_name, o.created_at AS organization_created_at, o.updated_at AS organization_updated_at FROM oath_orgs_invitations i JOIN oath_orgs o ON o.id = i.organization_id JOIN oath_users u ON u.id = i.inviter_id LEFT JOIN oath_orgs_members m ON m.organization_id = i.organization_id AND m.user_id = i.inviter_id WHERE i.email = $email AND i.expires_at > $now AND (i.id = $one OR $one = '') ORDER BY i.created_at DESC, i.id LIMIT $MOST_RECEIVED".query_as<ReceivedRow>()?
+    let rows = sql"SELECT i.id, i.role, i.expires_at, u.email AS inviter_email, u.name AS inviter_name, m.role AS inviter_role, o.id AS organization_id, o.slug, o.name AS organization_name, o.created_at AS organization_created_at, o.updated_at AS organization_updated_at FROM oath_orgs_invitations i JOIN oath_orgs o ON o.id = i.organization_id JOIN oath_users u ON u.id = i.inviter_id LEFT JOIN oath_orgs_members m ON m.organization_id = i.organization_id AND m.user_id = i.inviter_id WHERE i.email = $email AND i.expires_at > $now AND u.blocked_until <= $now AND (i.id = $one OR $one = '') ORDER BY i.created_at DESC, i.id LIMIT $MOST_RECEIVED".query_as<ReceivedRow>()?
     let out: Vec<Received> = []
     for r in move rows {
         if !stands(settings, r.inviter_role.clone(), r.role) { continue }
@@ -314,7 +315,8 @@ pub layer Orgs.With(settings: Settings): Orgs
         let unproven = not_proven(token)?
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            // The removed user's row too: a row of the app's that refers to them, written in `left`, locks it.
+            let held = match hold(mut tx, me.user.id, .Some(user.clone()), organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, REMOVE) { return .Err(.Core(oath.Error.NotAllowed)) }
             let .Some(theirs) = role_in(mut tx, organization, user)? else { return .Err(.Orgs(Error.MemberNotFound)) }
             if !reaches(rules, held.role, theirs) { return .Err(.Core(oath.Error.NotAllowed)) }
@@ -418,7 +420,8 @@ pub layer Orgs.With(settings: Settings): Orgs
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Membership, No> {
             if !lock_user(mut tx, me.user.id, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
             let .Some(joining) = lock_organization(mut tx, organization, postgres)? else { return .Err(.Orgs(Error.InvitationNotFound)) }
-            let sent = tx.query_opt<SentRow>(sql"SELECT i.role, i.inviter_id FROM oath_orgs_invitations i JOIN oath_users u ON u.email = i.email WHERE i.id = $invitation AND u.id = ${me.user.id} AND i.expires_at > $now")?
+            // Nor does one count from somebody who is blocked by now.
+            let sent = tx.query_opt<SentRow>(sql"SELECT i.role, i.inviter_id FROM oath_orgs_invitations i JOIN oath_users u ON u.email = i.email JOIN oath_users inviter ON inviter.id = i.inviter_id WHERE i.id = $invitation AND u.id = ${me.user.id} AND i.expires_at > $now AND inviter.blocked_until <= $now")?
             let .Some(sent) = sent else { return .Err(.Orgs(Error.InvitationNotFound)) }
             // Somebody can invite a member at the address they change to later. They keep their role.
             if role_in(mut tx, organization, me.user.id)? is .Some(role) {

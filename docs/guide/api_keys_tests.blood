@@ -32,6 +32,13 @@ fn keys_account(email: str) -> oath.NewSession needs { oath.Auth, KeysLetters } 
     oath.Auth.confirm(KeysLetters.token(), "correct horse", .None)?
 }
 
+fn keys_signed_in(email: str) -> oath.NewSession needs { oath.Auth } fails { oath.Error, sql.Error } {
+    match oath.Auth.sign_in(email, "correct horse", "", .None)? {
+        .Session(made) => made,
+        .SecondStep(_) => fail oath.Error.Internal,
+    }
+}
+
 fn keys_cookie(token: str) -> str { "__Host-blood_oath_session=$token" }
 
 fn keys_post(path: str, body: str, cookie: str = "", origin: str = KEYS_ORIGIN, kind: str = KEYS_JSON) -> http.TestReq {
@@ -63,7 +70,7 @@ fn keys_made_body(r: http.TestRes) -> KeysMadeBody fails { std.json.Bad } {
 }
 
 /// Your own exchange with a page that takes an API key.
-layer KeysPages: http.Exchange needs { oath.keys.Keys } {
+layer KeysPages: http.Exchange needs { oath.keys.Keys, sql.Db, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/posts", 1)?
     }
@@ -223,6 +230,15 @@ test "a person's key for a team ends with their membership" {
                 assert keys_said(http.call_exchange(keys_post("/api/auth/api-key/create", keys_member_body(acme, bob_id), ada_jar))) == "404 KeyNotFound"
                 let hers = keys_member_key(acme, ada_id, ada_jar)?
                 let elsewhere = keys_member_key(beta, bob_id, bob_jar)?
+
+                // A block stops them while it lasts.
+                assert keys_read(elsewhere) == 200
+                assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, bob_id)? })?
+                assert keys_read(elsewhere) == 401 && keys_read(hers) == 200
+                assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, bob_id)? })?
+                let bob_token = keys_session_token(keys_signed_in("bob@example.com")?)
+                let bob_jar = keys_cookie(bob_token.clone())
+                assert keys_read(elsewhere) == 200
 
                 // Leaving, being removed and deleting the account each end it, and no other key.
                 let left = keys_member_key(acme, bob_id, bob_jar)?

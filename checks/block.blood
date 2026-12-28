@@ -102,6 +102,12 @@ pub fn blocking() -> ()
     } catch { oath.Error.Internal => "yes", _ => "other" }
     assert undone == "yes" && opens(key(again))? && oath.block_of(id)? is .None
 
+    // A server that still runs 0.1 knows no blocks and opens a session. It isn't taken here.
+    let _ = sql"UPDATE oath_users SET blocked_until = ${until + 3_600_000} WHERE id = $id".exec()?
+    assert !opens(key(again))? && opens(key(ben))?
+    let _ = sql"UPDATE oath_users SET blocked_until = 0 WHERE id = $id".exec()?
+    assert opens(key(again))?
+
     // Signed out everywhere, and free to come back.
     assert sign_out_all(id)? && !opens(key(again))? && opens(key(ben))?
     assert ways_in(id)? == "ok ok ok"

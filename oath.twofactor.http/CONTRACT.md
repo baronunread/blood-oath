@@ -19,7 +19,7 @@ Routes are relative to the path of the auth routes, whose default is `/api/auth`
 - POST bodies are JSON objects. Malformed JSON, a non-object body, a missing field or a field with the wrong type is `400 InvalidRequest`. Unknown extra fields are ignored. A body larger than 16384 bytes is `413` without a JSON body. When too many requests wait for a thread, the answer is `503` without a JSON body. The client reports both as `RequestFailed`.
 - Too many requests from one client address answer `429 RateLimited` on every route here, `GET` included.
 - All times are Unix epoch milliseconds as JSON numbers.
-- A **recent sign-in** means the session's `signedInAt` is at most 15 minutes old. Otherwise the answer is `403 FreshSignInRequired`.
+- A **recent sign-in** means the session's `signedInAt` is at most 15 minutes old, or as old as the app's `recent_ms` allows. Every 15 minutes below are that time. Otherwise the answer is `403 FreshSignInRequired`.
 
 ## Values
 

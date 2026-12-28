@@ -128,6 +128,8 @@ priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, 
         for i in 0..page.len() {
             let there = looked[i].user == .There
             let why: Option<Why> = if there { .None } else { why_left(run, page[i], looked[i].user) }
+            // Who stays behind can sign up again, so the report says that they were banned.
+            let why: Option<Why> = if why is .Some(_) && block_of_ban(page[i], now) is .Some(_) { .Some(.Banned) } else { why }
             if why is .Some(reason) {
                 leave(mut run.report, .User, page[i].id, reason)
                 continue

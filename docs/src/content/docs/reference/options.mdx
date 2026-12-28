@@ -20,7 +20,7 @@ Goes into `oath.Auth.With(config)`. Only `origin` is required.
 | `hashes_at_once` | 2 | Each takes the memory in `hash` |
 | `shortest_password` | 8 | The fewest characters of a new password, from 8 to 128. Older, shorter ones still sign in |
 | `session_ms` | 30 days | The most a session lasts, however much it is used. From 5 minutes to 400 days. Open sessions keep the end they were made with |
-| `idle_ms` | 7 days | A session that isn't used for this long ends. From 5 minutes to 400 days |
+| `idle_ms` | 7 days | A session that isn't used for this long ends. From 5 minutes to 400 days. Open sessions keep the end they have until they are used again. To end them now, call `oath.sign_out_user` |
 | `recent_ms` | 15 minutes | How long a sign-in or a second step counts as recent, for calls that ask for one. From 1 minute to 1 day. A stolen cookie is that powerful for as long |
 | `link_ms` | 30 minutes | How long a link in a letter works. From 5 minutes to 1 day |
 

@@ -129,7 +129,7 @@ All are under your auth path, `/api/auth` by default. Every POST takes a JSON bo
 | `POST /org/invitations/reject` | `invitation` | The invited address | `204` |
 
 - `GET /org` takes exactly one of `id` or `slug`; both or neither is `400 InvalidRequest`.
-- "Recent sign-in" is 15 minutes, and "recent second step" is one passed in the last 15 minutes by a user who has one. Deleting an organization and everything about the owner's role ask for both, so that an old cookie somebody got hold of can't take an organization over. Leaving asks for neither.
+- "Recent sign-in" is 15 minutes unless you set [`recent_ms`](/reference/options/), and "recent second step" is one passed in that time by a user who has one. Deleting an organization and everything about the owner's role ask for both, so that an old cookie somebody got hold of can't take an organization over. Leaving asks for neither.
 - Somebody who isn't a member gets `OrganizationNotFound`, the same as for an organization that doesn't exist. Members can see the other members' addresses.
 
 Every error `_tag`, status and body is in [the contract](https://github.com/baronunread/blood-oath/blob/main/oath.orgs.http/CONTRACT.md).
