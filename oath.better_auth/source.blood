@@ -13,7 +13,7 @@
 /// Blood is pre-alpha and its cryptography is unaudited. Not for real users.
 namespace oath.better_auth
 
-/// Better Auth's `user`. The last three columns are of its plugins, and are `None` without them.
+/// Better Auth's `user`. The last four columns are of its plugins, and are `None` without them.
 pub struct UserTable {
     pub table: str = "user"
     pub id: str = "id"
@@ -26,9 +26,12 @@ pub struct UserTable {
     /// The two-factor plugin's `twoFactorEnabled`. Without [[Source]]'s `two_factor` nobody's second
     /// step moves, and the report lists who had one.
     pub two_factor_enabled: Option<str> = .None
-    /// The admin plugin's `banned`. Set it with that plugin: banned users are then not moved.
+    /// The admin plugin's `banned`. Set it with that plugin: banned users then move as blocked.
+    /// See `oath.block_user`.
     pub banned: Option<str> = .None
-    /// The admin plugin's `banExpires`. A ban that has ended doesn't count.
+    /// The admin plugin's `banReason`, for your staff.
+    pub ban_reason: Option<str> = .None
+    /// The admin plugin's `banExpires`. Without it no block has an end. A ban that has ended doesn't count.
     pub ban_expires: Option<str> = .None
 }
 
@@ -205,7 +208,7 @@ pub enum Error {
     /// the old secret is lost, give any other text for it: what it encrypted is then left.
     MissingSecret { version: Option<i64> },
     /// A table has this column of a plugin and the [[Source]] doesn't name it. Without that, banned
-    /// users would come back, nobody would hear of a second step that is gone, or one that was never
+    /// users could sign in again, nobody would hear of a second step that is gone, or one that was never
     /// finished would be turned on.
     NotNamed { column: str },
 }

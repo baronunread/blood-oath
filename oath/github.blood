@@ -81,6 +81,7 @@ priv fn return_from_github(handle: str, state: str, code: str, token: str, user_
         return Arrival { redirect_to: flow.redirect_to, made: .None }
     }
     let user = github_user(person, now)?
+    not_blocked(user, now)?
     let kinds = SecondStep.kinds(user.id)?
     if !kinds.is_empty() {
         let open = leave_open(user, kinds, .Github, .Some(flow.redirect_to.clone()), now)?
@@ -136,7 +137,7 @@ priv fn has_github(user_id: str, subject: str) -> bool needs { sql.Db } fails { 
 priv fn verified_email(person: GithubUser) -> Option<str> { oath.email.normalize(person.email.clone() ?? "") }
 
 priv fn github_owner(subject: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, a.password_hash FROM oath_accounts a JOIN oath_users u ON u.id = a.user_id WHERE a.provider = 'github' AND a.subject = $subject".query_opt<UserRow>()?
+    sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, u.blocked_until, a.password_hash FROM oath_accounts a JOIN oath_users u ON u.id = a.user_id WHERE a.provider = 'github' AND a.subject = $subject".query_opt<UserRow>()?
 }
 
 /// The user of this GitHub account, made now if there is none.
@@ -151,7 +152,7 @@ priv fn github_user(person: GithubUser, now: i64) -> UserRow
     ask_to_sign_up(email, name, .Github)?
     let user = UserRow {
         id: new_id()?, email, name, image: person.image.clone(), credential_version: 1
-        created_at: now, updated_at: now, password_hash: .None
+        created_at: now, updated_at: now, blocked_until: 0, password_hash: .None
     }
     let account = new_id()?
     let made = sql.tx_write(|mut tx: sql.Tx| -> bool {

@@ -70,7 +70,7 @@ class PasskeysApiGroup extends HttpApiGroup.make("passkeys")
     HttpApiEndpoint.post("signIn", "/sign-in/passkey", {
       payload: Schema.Struct({ answer: Secret }),
       success: Current,
-      error: [...post, PasskeyRefused],
+      error: [...post, PasskeyRefused, Errors.Blocked],
     }),
     HttpApiEndpoint.post("secondStepStart", "/passkeys/second-step", {
       payload: Nothing,

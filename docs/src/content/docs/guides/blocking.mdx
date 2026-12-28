@@ -1,0 +1,46 @@
+---
+title: Block a user
+description: Keep somebody out, for good or until a date, or sign them out everywhere.
+---
+import { Code } from "@astrojs/starlight/components"
+import { blocking } from "../../../code.ts"
+
+These are calls for your own code. There is no route and no screen for them, and **they don't ask who is calling**: check first that this person may do it.
+
+## Block
+
+<Code code={blocking("block")} lang="blood" />
+
+- `block_user` works inside your transaction. If that fails, nobody is blocked.
+- The reason is for your staff. The user is never told.
+- Leave out the last value for a block without an end. When there is one, the user can sign in again from then on. Nothing of yours runs at that moment.
+- Blocking again replaces the reason and the end.
+
+`oath.block_of(user_id)` answers with the reason, the start and the end, or with nothing.
+
+## What stops
+
+- Every session, at once
+- Links in letters, an open second step, and a device they approved that hasn't fetched its answer yet
+- Signing in with a password, GitHub or a passkey. No reset link is sent
+- Their API keys: those with an owner of kind `user`. The keys of an organization go on, also those they made
+
+What doesn't stop:
+
+- Tokens you gave out yourself, such as after a [device login](/guides/device-login/). End them in the same transaction. API keys with the user as the owner need nothing
+- Their place in an [organization](/guides/organizations/). They stay a member
+- The person. They can sign up with another address, unless your `may_sign_up` in [`oath.Hooks`](/reference/options/#oathhooks) says no
+
+## What they see
+
+Whoever gives the right password, GitHub account or passkey gets [`Blocked`](/reference/errors/). With a wrong password the answer is `InvalidCredentials`, as for anybody. So a stranger can't find out who is blocked.
+
+## Unblock
+
+<Code code={blocking("unblock")} lang="blood" />
+
+They sign in as before, with the same password. Sessions from before the block stay closed, and their API keys work again.
+
+## Sign somebody out
+
+`oath.sign_out_user(mut tx, user_id)` ends all their sessions and open links without blocking them. API keys go on. Somebody who knows the password can sign in again, so when it may be stolen, have it changed too.

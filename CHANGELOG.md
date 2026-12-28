@@ -4,6 +4,9 @@ The server packages and the browser client carry the same version. Use the same 
 
 ## Unreleased
 
+- Your app can block a user, for good or until a date: `oath.block_user`, `oath.unblock_user` and `oath.block_of`. Their sessions end at once, no way to sign in works, and their API keys stop. `oath.sign_out_user` ends every session without blocking. [The guide](https://oath.bloodpkgs.org/guides/blocking/). `oath.migrate()` adds three columns to `oath_users`.
+- Moving from Better Auth: banned users now move, and are blocked with the same reason and end. They were left behind before. Name `banReason` in `UserTable.ban_reason` to keep the reason. `Why.Banned` is gone.
+- New error: `Blocked`, in `oath.Error` and in the client, for somebody who gives the right password, GitHub account or passkey and is blocked. Code that lists every error has to add it.
 - API keys: several servers can share the request limit of a key. Set `oath.keys.Settings.count_in_database`, which is off by default, and a restart keeps the counts too. Every request with a key that is let through then writes to the database, and on SQLite those writes queue. `oath.keys.migrate()` adds two columns to `oath_keys`.
 - API keys: two requests in the same moment could start a new window over and get a few extra requests through. They no longer can.
 

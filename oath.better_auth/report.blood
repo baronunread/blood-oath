@@ -38,7 +38,6 @@ pub enum Why {
     BadId,
     /// The address was never confirmed, so it may be somebody else's.
     Unconfirmed,
-    Banned,
     BadAddress,
     /// Two users here have the same address once it is written our way. Neither is moved.
     SameAddress,

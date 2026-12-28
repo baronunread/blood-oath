@@ -3,7 +3,8 @@ namespace oath
 
 /// Opens a session for this user. **Nothing here asks who it is**: the caller has made sure, with
 /// something worth as much as a password and a second step together, because the session counts as
-/// having passed both. Fails with `InvalidCredentials` when `use_up` doesn't change its row.
+/// having passed both. Fails with `InvalidCredentials` when `use_up` doesn't change its row,
+/// and with `Blocked` for a user who is blocked.
 ///
 /// `use_up` marks what the caller checked as used. It runs in the transaction that makes the session,
 /// after the user's row is locked, and has to change exactly one row. Write it so that it changes
@@ -16,6 +17,7 @@ pub fn sign_in_as(user_id: str, how: Provider, use_up: sql.Query, browser: str, 
 {
     let now = now_ms()
     let .Some(user) = user_by_id(user_id)? else { fail Error.InvalidCredentials }
+    not_blocked(user, now)?
     let made = new_session(user, user_agent, .Some(now), now)?
     let token_hash = oath.token.hash_hex(made.token.expose())
     let postgres = sql.Db.dialect() == sql.Dialect.Postgres

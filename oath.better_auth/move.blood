@@ -41,7 +41,7 @@ priv fn look_over(from: Source) -> () needs { sql.Db } fails { Error, sql.Error 
     }
     let u = from.user
     let columns: Vec<str> = [u.id.clone(), u.name.clone(), u.email.clone(), u.email_verified.clone(), u.image.clone(), u.created_at.clone(), u.updated_at.clone()]
-    for column in [u.two_factor_enabled.clone(), u.banned.clone(), u.ban_expires.clone()] {
+    for column in [u.two_factor_enabled.clone(), u.banned.clone(), u.ban_reason.clone(), u.ban_expires.clone()] {
         if column is .Some(name) { columns.push(name.clone()) }
     }
     look_for(u.table, columns)?

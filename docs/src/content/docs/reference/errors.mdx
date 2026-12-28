@@ -24,10 +24,12 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 | `InvalidAnswer` (401) | The answer to a second step is wrong or used | Let them try again. An open step takes 5 wrong answers |
 | `InvalidState` (400) | At `/second-step`: nothing is waiting. It took more than 5 minutes, had 5 wrong answers, was used, or the password changed | Let them sign in again |
 | `LastSignInMethod` (409) | They would have no way left to sign in | Let them add another one first |
-| `EmailTaken` (409) | The address already has an account | Send them to sign in. After a sign-in they can add GitHub. At `/new-email`, somebody took the address first: let them choose another |\n| `NoPassword` (409) | They asked for a new address and sign in with GitHub alone | Let them set a password with a reset link |
+| `EmailTaken` (409) | The address already has an account | Send them to sign in. After a sign-in they can add GitHub. At `/new-email`, somebody took the address first: let them choose another |
+| `NoPassword` (409) | They asked for a new address and sign in with GitHub alone | Let them set a password with a reset link |
 | `SessionNotFound` (404) | That session has already ended | Load the list again |
 | `AccountNotFound` (404) | That way to sign in is not there | Load the list again |
 | `Unauthorized` (401) | Nobody is signed in | Show the sign-in form. At `/new-email`, keep the token and confirm after the sign-in |
+| `Blocked` (403) | You have [blocked](/guides/blocking/) this user. Only the right password or passkey is told | Say how they can reach you |
 | `NotAllowed` (403) | Your `oath.Hooks`, or a package, said no | You know why, so say it on your page |
 
 ## From passkeys
@@ -57,7 +59,7 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 | `GithubError` | GitHub said no or didn't answer | Try again. If it stays, check the id, the secret and the callback address |
 | `InvalidRequest` | They pressed "Cancel" at GitHub | Nothing |
 
-`Unauthorized`, `NotAllowed`, `RateLimited`, `GithubNotConfigured` and `ServerError` can come this way too.
+`Blocked`, `Unauthorized`, `NotAllowed`, `RateLimited`, `GithubNotConfigured` and `ServerError` can come this way too.
 
 ## Fix your setup
 

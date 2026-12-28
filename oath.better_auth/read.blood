@@ -73,6 +73,11 @@ priv fn optional(column: Option<str>, dialect: sql.Dialect) -> sql.Query {
     match column { .Some(name) => text_of(name, dialect), .None => sql.frag("NULL") }
 }
 
+/// [[optional]], for text that a user chose.
+priv fn optional_chosen(column: Option<str>, dialect: sql.Dialect) -> sql.Query {
+    match column { .Some(name) => chosen_of(name, dialect), .None => sql.frag("NULL") }
+}
+
 /// The condition for the page after the row `last`.
 priv fn after(column: str, last: Option<str>) -> sql.Query {
     match last {

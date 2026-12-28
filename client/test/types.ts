@@ -14,7 +14,7 @@ type Service = Auth["Service"]
 export const signIn: Same<
   Effect.Error<ReturnType<Service["signIn"]["email"]>>,
   | Errors.InvalidRequest | Errors.OriginNotAllowed | Errors.RateLimited | Errors.ServerError
-  | Errors.InvalidCredentials | Errors.RequestFailed
+  | Errors.InvalidCredentials | Errors.Blocked | Errors.RequestFailed
 > = true
 export const value: Same<Effect.Success<ReturnType<Service["signIn"]["email"]>>, SignIn> = true
 export const services: Same<Effect.Services<ReturnType<Service["signIn"]["email"]>>, never> = true
@@ -355,7 +355,7 @@ export const passkeysRemove: Same<
 export const passkeysRemoveValue: Same<Effect.Success<ReturnType<PasskeysService["remove"]>>, void> = true
 export const passkeysSignIn: Same<
   Effect.Error<PasskeysService["signIn"]>,
-  Post | PasskeysModule.PasskeyRefused | Browsers
+  Post | PasskeysModule.PasskeyRefused | Errors.Blocked | Browsers
 > = true
 export const passkeysSignInValue: Same<Effect.Success<PasskeysService["signIn"]>, Current> = true
 export const passkeysAutofill: Same<PasskeysService["signInFromAutofill"], PasskeysService["signIn"]> = true

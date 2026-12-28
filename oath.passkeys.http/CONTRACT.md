@@ -108,7 +108,7 @@ Errors: `OriginNotAllowed`, `InvalidRequest`, `RateLimited`, `ServerError`.
 
 Answer `200`: the user and the session, exactly as `POST /sign-in/email` of the core answers them, with the same cookies. The person unlocked the passkey, so this counts as a sign-in and a second step in one: `secondStepAt` is set and no second step is asked for.
 
-Errors: `OriginNotAllowed`, `InvalidRequest`, `PasskeyRefused`, `RateLimited`, `ServerError`.
+Errors: `OriginNotAllowed`, `InvalidRequest`, `PasskeyRefused`, `Blocked` when the app has blocked the user, `RateLimited`, `ServerError`.
 
 ### POST /passkeys/second-step
 

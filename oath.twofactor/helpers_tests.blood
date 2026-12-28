@@ -120,6 +120,7 @@ fn refusal_or_ok(act: Act) -> str needs { oath.Auth, TwoFactor } fails { sql.Err
         Error.NotOn => "NotOn"
         Error.NotStarted => "NotStarted"
         oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.Blocked => "Blocked"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
         oath.Error.SecondStepRequired => "SecondStepRequired"
         oath.Error.InvalidAnswer => "InvalidAnswer"

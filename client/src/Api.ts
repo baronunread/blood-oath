@@ -81,7 +81,7 @@ export class SignInApi extends HttpApiGroup.make("signIn")
     HttpApiEndpoint.post("email", "/sign-in/email", {
       payload: Schema.Struct({ email: Schema.String, password: Secret }),
       success: [Current, SecondStepNeeded],
-      error: [...post, Errors.InvalidCredentials],
+      error: [...post, Errors.InvalidCredentials, Errors.Blocked],
     }),
     HttpApiEndpoint.post("github", "/sign-in/github", {
       payload: Github,

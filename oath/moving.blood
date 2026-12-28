@@ -63,6 +63,8 @@ pub struct MovedUser {
     pub updated_at: i64
     pub password: Option<MovedPassword>
     pub github: Option<MovedGithub>
+    /// As [[block_user]] would have left it. The reason is cut to 500 characters.
+    pub blocked: Option<Block> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -160,7 +162,11 @@ pub fn add_moved_user(mut tx: sql.Tx, user: MovedUser, write: bool = true) -> Us
         if write {
             let name = cut(user.name, NAME_CHARS)
             let image = moved_image(user.image)
-            let _ = tx.exec(sql"INSERT INTO oath_users(id, email, name, image, credential_version, created_at, updated_at) VALUES(${user.id}, $email, $name, $image, 1, ${user.created_at}, ${user.updated_at})")?
+            let (until, at, why): (i64, Option<i64>, Option<str>) = match user.blocked {
+                .Some(b) => (b.until ?? NO_END, .Some(b.at), cut(b.reason, REASON_CHARS)),
+                .None => (0, .None, .None),
+            }
+            let _ = tx.exec(sql"INSERT INTO oath_users(id, email, name, image, credential_version, created_at, updated_at, blocked_until, blocked_at, blocked_reason) VALUES(${user.id}, $email, $name, $image, 1, ${user.created_at}, ${user.updated_at}, $until, $at, $why)")?
         }
     }
     let password: Option<Move<UserProblem>> = match user.password {

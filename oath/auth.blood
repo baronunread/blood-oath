@@ -56,6 +56,8 @@ priv struct UserRow {
     credential_version: i64
     created_at: i64
     updated_at: i64
+    /// 0, or when a block ends. See [[block_user]].
+    blocked_until: i64
     password_hash: Option<str>
 }
 
@@ -237,7 +239,7 @@ priv fn SessionUser.current(move s: SessionUser) -> Current {
 }
 
 priv fn user_with_password(email: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, a.password_hash FROM oath_users u LEFT JOIN oath_accounts a ON a.user_id = u.id AND a.provider = 'password' WHERE u.email = $email".query_opt<UserRow>()?
+    sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, u.blocked_until, a.password_hash FROM oath_users u LEFT JOIN oath_accounts a ON a.user_id = u.id AND a.provider = 'password' WHERE u.email = $email".query_opt<UserRow>()?
 }
 
 /// A link may only lead to an address the app listed, whatever the caller was told.
@@ -246,7 +248,7 @@ priv fn listed_address(config: Config, address: str) -> () fails { Error } {
 }
 
 priv fn user_by_id(id: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, a.password_hash FROM oath_users u LEFT JOIN oath_accounts a ON a.user_id = u.id AND a.provider = 'password' WHERE u.id = $id".query_opt<UserRow>()?
+    sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, u.blocked_until, a.password_hash FROM oath_users u LEFT JOIN oath_accounts a ON a.user_id = u.id AND a.provider = 'password' WHERE u.id = $id".query_opt<UserRow>()?
 }
 
 priv fn send(move mail: Mail) -> () needs { Mailer } fails { Error } {
@@ -324,7 +326,7 @@ pub layer Auth.With(config: Config): Auth
         ask_to_sign_up(waiting.email, waiting.name, .Password)?
         let user = UserRow {
             id: new_id()?, email: waiting.email, name: waiting.name, image: .None, credential_version: 1
-            created_at: now, updated_at: now, password_hash: .Some(waiting.password_hash)
+            created_at: now, updated_at: now, blocked_until: 0, password_hash: .Some(waiting.password_hash)
         }
         let account = new_id()?
         refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
@@ -354,6 +356,7 @@ pub layer Auth.With(config: Config): Auth
         if moved { let _ = password_matches(turns, password, if oath.phc.moved(stored) { decoy } else { oath.phc.MOVED_DECOY })? }
         let .Some(user) = user else { fail Error.InvalidCredentials }
         if !right || user.password_hash is .None { fail Error.InvalidCredentials }
+        not_blocked(user, now)?
         // Only this browser sees its own count. The shared one stays as it is. See limits.blood.
         if known { forget_attempts(limit)? }
         if oath.phc.outdated(stored, config.hash) {
@@ -435,11 +438,11 @@ pub layer Auth.With(config: Config): Auth
         let token = new_token()?
         let user = user_with_password(email)?
         let (kind, id, version): (str, Option<str>, Option<i64>) = match user {
-            .Some(u) => ("reset", .Some(u.id.clone()), .Some(u.credential_version)),
-            .None => ("nothing", .None, .None),
+            .Some(u) if u.blocked_until <= now => ("reset", .Some(u.id.clone()), .Some(u.credential_version)),
+            _ => ("nothing", .None, .None),
         }
         let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(token)}, $kind, $id, $version, 0, $now, ${now + LINK_MS})".exec()?
-        if user is .None { return }
+        if id is .None { return }
         let link = std.Redacted.new("$address${config.reset_path}#token=$token")
         // A failure here would say that the address has an account. The app's mailer reports its own.
         try { Mailer.send(Mail { to: email, letter: .ResetPassword { link } })? } catch { MailError.Refused => () }

@@ -138,7 +138,8 @@ pub enum Error {
 /// Why a key doesn't open anything.
 @derive(Copy, Eq, Show)
 pub enum Refusal {
-    /// Never made, deleted, or not a key at all.
+    /// Never made, deleted, or not a key at all. Also a key of a user who is blocked, with an owner of
+    /// kind `user`: see `oath.block_user`.
     Unknown,
     Expired,
     RateLimited { retry_after_seconds: u64 },
@@ -295,9 +296,9 @@ pub layer Keys.With(settings: Settings): Keys
     fn check(key: str) -> Key fails { Refusal, sql.Error } {
         // Nothing else reaches the database.
         if !shaped(key, settings.prefix) && !moved_shaped(key, settings.moved) { fail Refusal.Unknown }
-        let found = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE token_hash = ${oath.token.hash_hex(key)}".query_opt<KeyRow>()?
-        let .Some(found) = found else { fail Refusal.Unknown }
         let now = now_ms()
+        let found = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys k WHERE token_hash = ${oath.token.hash_hex(key)} AND NOT (owner_kind = 'user' AND EXISTS (SELECT 1 FROM oath_users u WHERE u.id = k.owner_id AND u.blocked_until > $now))".query_opt<KeyRow>()?
+        let .Some(found) = found else { fail Refusal.Unknown }
         if ended(found.ends_at, now) { fail Refusal.Expired }
         let info = found.key()
         // A database that can't count lets nobody through.

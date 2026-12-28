@@ -172,6 +172,9 @@ pub enum Error {
     SecondStepRequired,
     /// The answer to a second step is wrong or used.
     InvalidAnswer,
+    /// The app has blocked this user: see [[block_user]]. Only somebody who has just shown who they are
+    /// is told, with the right password, GitHub account or passkey.
+    Blocked,
     /// [[Hooks]], or a package, doesn't let this person do this.
     NotAllowed,
     SessionNotFound,

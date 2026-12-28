@@ -1,0 +1,11 @@
+namespace proofs
+
+test "a blocked user has no session in every order of events" {
+    check_all<Block, BlockState, BlockStep>(Block { raise_version: true }).assert_proved()
+}
+
+test "without the new version a sign-in on its way gets past the block" {
+    verify.assert_all_break([
+        verify.breaks("block", check_all<Block, BlockState, BlockStep>(Block { raise_version: false }), op: .Some("rule")),
+    ])
+}

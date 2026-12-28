@@ -39,6 +39,7 @@ export const explain = (error: Failure) => {
     case "FreshSignInRequired": return "Sign out and in again first."
     case "RateLimited": return `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`
     case "InvalidRequest": return "Check what you typed."
+    case "Blocked": return "This account is blocked."
     case "NotAllowed": return "You are not allowed to do that."
     case "SessionNotFound": return "That session has ended already."
     case "OrganizationNotFound": return "There is no such organization, or you are not in it."

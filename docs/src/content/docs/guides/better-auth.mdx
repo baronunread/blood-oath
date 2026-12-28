@@ -53,7 +53,7 @@ Somebody whose passkey doesn't work signs in another way and adds a new one. If 
 |---|---|
 | Users with a confirmed address | Moved, with the same id, name and times. The image only if it is an `https://` address |
 | Users who never confirmed their address | Not moved. The address could be somebody else's. They sign up again |
-| Banned users (admin plugin) | Not moved, unless the ban has ended |
+| Banned users (admin plugin) | Moved, and [blocked](/guides/blocking/) with the same reason and end. A ban that has ended is gone |
 | Passwords | Moved. The first sign-in turns each into our own kind of hash |
 | GitHub sign-ins | Moved, without their tokens |
 | Other providers | Not moved |
@@ -158,7 +158,7 @@ For `User`, `Password`, `Github`, `Provider`, `SecondStep` and `RecoveryCodes` t
 
 | `why` | What it means |
 |---|---|
-| `Unconfirmed`, `Banned` | See the table above |
+| `Unconfirmed` | See the table above |
 | `BadId` | The id is empty, longer than 64 bytes, or has a control character |
 | `BadAddress` | We don't take the address |
 | `SameAddress` | Two old users have it. Both are left |

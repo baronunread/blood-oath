@@ -1,0 +1,56 @@
+namespace proofs
+
+/// Somebody signs in while the app blocks them, and perhaps unblocks them again.
+///
+/// The rule: blocking raises the version, and a session carries the version read together with the
+/// block. Broken, blocking only marks the user and deletes the sessions there are.
+@derive(Copy)
+struct Block { raise_version: bool }
+
+@derive(Copy, Eq, Hash)
+enum Visit { Outside, LetIn { version: u8 }, SignedIn { version: u8 } }
+
+@derive(Copy, Eq, Hash)
+struct BlockState { version: u8, blocked: bool, blocks: u8, entry: Visit }
+
+@derive(Copy, Eq, Hash)
+enum BlockStep { Look, Save, Block, Unblock }
+
+impl verify.Model<BlockState, BlockStep> for Block {
+    fn init(_m: Self, mut out: Vec<BlockState>) {
+        out.push(BlockState { version: 0, blocked: false, blocks: 0, entry: .Outside })
+    }
+
+    fn actions(_m: Self, s: BlockState, mut out: Vec<BlockStep>) {
+        if s.entry == Visit.Outside && !s.blocked { out.push(.Look) }
+        if s.entry is .LetIn { .. } { out.push(.Save) }
+        if !s.blocked && s.blocks < 2 { out.push(.Block) }
+        if s.blocked { out.push(.Unblock) }
+    }
+
+    fn step(m: Self, s: BlockState, a: BlockStep) -> Option<BlockState> {
+        let next = s
+        match a {
+            .Look => { next.entry = .LetIn { version: s.version } },
+            .Save => {
+                let .LetIn { version } = s.entry else { return .None }
+                next.entry = .SignedIn { version }
+            },
+            .Block => {
+                next.blocked = true
+                next.blocks = s.blocks + 1
+                if m.raise_version { next.version = s.version + 1 }
+                if s.entry is .SignedIn { .. } { next.entry = .Outside }
+            },
+            .Unblock => { next.blocked = false },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: BlockState, mut broken: Vec<verify.FailureId>) {
+        // The server accepts a session whose version is the current one.
+        if s.blocked && s.entry is .SignedIn { version } && version == s.version {
+            broken.push(rule("a blocked user is signed in"))
+        }
+    }
+}

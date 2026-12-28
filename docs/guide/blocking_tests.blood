@@ -1,0 +1,24 @@
+namespace guide
+
+test "blocking for a week, with a note of who did it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = oath.migrate()?
+        let _ = sql"CREATE TABLE staff_log(staff_id TEXT NOT NULL, user_id TEXT NOT NULL, at BIGINT NOT NULL)".exec()?
+        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
+            let staff = oath.testing.signed_in("staff@example.com")?
+            let ada = oath.testing.signed_in("ada@example.com")?
+            let .Some(boss) = oath.Auth.current(staff.token)? else { fail oath.Error.Internal }
+            let .Some(user) = oath.Auth.current(ada.token)? else { fail oath.Error.Internal }
+
+            assert block_for_a_week(boss.user, user.user.id, "spam")?
+            assert oath.Auth.current(ada.token)? is .None
+            let .Some(block) = oath.block_of(user.user.id)? else { fail oath.Error.Internal }
+            assert block.reason == .Some("spam") && block.until == .Some(block.at + WEEK_MS)
+            assert sql"SELECT count(*) FROM staff_log".scalar<i64>()? == 1
+
+            assert !block_for_a_week(boss.user, "nobody", "spam")?
+            assert sql"SELECT count(*) FROM staff_log".scalar<i64>()? == 1
+            assert unblock(user.user.id)? && oath.block_of(user.user.id)? is .None
+        }
+    }
+}

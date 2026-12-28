@@ -347,7 +347,7 @@ pub fn package_tables() -> () needs { sql.Db, std.test.Asserts } fails { sql.Err
     // Each counts for itself, and ours stays as it was.
     let others: Vec<str> = ["CREATE TABLE check_other(id BIGINT)"]
     assert oath.migrate_package("other", others)? == 1
-    assert oath.migrate()? == 0 && rows("oath_migrations")? == 2
+    assert oath.migrate()? == 0 && rows("oath_migrations")? == 3
     for name in ["", "Check", "check_a", "check2", "a b", "a\"b"] { assert migrating(name) == "refused" }
 }
 

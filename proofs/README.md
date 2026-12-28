@@ -9,6 +9,7 @@ Our sign-in rules as small models, checked by Blood's own checker (`pkg/verify`)
 | `unlink.blood` | Lock the user's row before counting sign-in methods | Two tabs remove both, and nobody can sign in |
 | `confirm.blood` | The confirmation link works only with the password chosen at sign-up | A thief gets into an account with your address |
 | `github.blood` | The returned state must match a cookie in the same browser | You end up inside the thief's account |
+| `block.blood` | Blocking raises the version that a session carries | A sign-in on its way gets past the block |
 | `device.blood` | A device gets an approval only if its own delete removed the request | One approval signs in two devices |
 | `owner.blood` | Lock the organization's row before counting its owners | Two owners leave at once, and nobody owns it |
 | `passkey.blood` | A passkey's challenge is deleted, and only while it has not run out, before the answer is checked | One answer opens two sessions, or counts after five minutes |

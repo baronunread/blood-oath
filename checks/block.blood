@@ -1,0 +1,134 @@
+/// Blocking a user, unblocking and signing them out.
+namespace checks
+
+fn block(id: str, reason: Option<str>, until: Option<i64>) -> str needs { sql.Db, std.sys.Clock } {
+    try {
+        if sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, id, reason, until)? })? { "ok" } else { "nobody" }
+    } catch { oath.Error.InvalidRequest => "InvalidRequest", _ => "other" }
+}
+
+fn unblock(id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, id)? })?
+}
+
+fn sign_out_all(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool { oath.sign_out_user(mut tx, id)? })?
+}
+
+/// `ada@example.com` with a password and GitHub `7`, in every way there is.
+fn ways_in(id: str) -> str needs { oath.Auth, oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    no_limits()?
+    give_proof(id, "way")?
+    let password = attempt(.SignIn { email: "ada@example.com", password: PASSWORD })
+    let github = attempt(.WithGithub { who: "7~ada@example.com" })
+    let passkey = try { let _ = oath.sign_in_as(id, .Passkey, spend("way"), "", .None)?; "ok" } catch {
+        oath.Error.Blocked => "Blocked"
+        _ => "other"
+    }
+    let _ = sql"DELETE FROM check_proofs".exec()?
+    "$password $github $passkey"
+}
+
+pub fn blocking() -> ()
+    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    proof_table()?
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    let id = ada.current.user.id.clone()
+    let ben = account("ben@example.com")?
+    assert attempt(.LinkGithub { token: key(ada), who: "7~ada@example.com" }) == "ok"
+    assert ways_in(id)? == "ok ok ok"
+    assert oath.block_of(id)? is .None && !unblock(id)?
+
+    // Links on their way: one that resets her password, one to a new address, one trip to GitHub.
+    no_limits()?
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    let resetting = mailed_token()
+    oath.Auth.change_email(key(ada), "new@example.com", PASSWORD, HOME)?
+    let _ = oath.Auth.github_link(key(ada), .None, CALLBACK)?
+    assert sql"SELECT count(*) FROM oath_challenges WHERE user_id = $id".scalar<i64>()? == 3
+
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    assert block(id, .Some("spam\n"), .None) == "ok"
+    assert !opens(key(ada))? && opens(key(ben))?
+    assert sql"SELECT count(*) FROM oath_sessions WHERE user_id = $id".scalar<i64>()? == 0
+    assert sql"SELECT count(*) FROM oath_challenges WHERE user_id = $id".scalar<i64>()? == 0
+    assert ways_in(id)? == "Blocked Blocked Blocked"
+    assert sql"SELECT count(*) FROM oath_sessions WHERE user_id = $id".scalar<i64>()? == 0
+    assert oath.block_of(id)? == .Some(oath.Block { reason: .Some("spam"), at: now, until: .None })
+    assert attempt(.Reset { token: resetting.clone(), password: "a new password" }) == "InvalidToken"
+
+    // Who doesn't know the password hears what they always hear.
+    assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
+    // Asking for a reset link answers as always too, and sends nothing.
+    no_limits()?
+    let letters = Outbox.count()
+    assert attempt(.Forgot { email: "ada@example.com" }) == "ok" && Outbox.count() == letters
+    // Her address stays hers.
+    assert attempt(.SignUp { email: "ada@example.com", password: PASSWORD }) == "ok"
+    assert Outbox.last_to() == "ada@example.com" && mailed_token() == ""
+
+    assert unblock(id)? && !unblock(id)?
+    assert !opens(key(ada))? && oath.block_of(id)? is .None
+    assert attempt(.Reset { token: resetting.clone(), password: "a new password" }) == "InvalidToken"
+    assert ways_in(id)? == "ok ok ok"
+
+    // With an end, it ends by itself. Blocking again replaces the reason and the end.
+    let until = now + 3_600_000
+    assert block(id, .Some("first"), .None) == "ok" && block(id, .None, .Some(until)) == "ok"
+    assert oath.block_of(id)? == .Some(oath.Block { reason: .None, at: now, until: .Some(until) })
+    forward(59)
+    assert ways_in(id)? == "Blocked Blocked Blocked"
+    forward(1)
+    assert ways_in(id)? == "ok ok ok" && oath.block_of(id)? is .None && !unblock(id)?
+
+    // An end that has passed, and nobody.
+    assert block(id, .None, .Some(until)) == "InvalidRequest" && block(id, .None, .Some(until + 1)) == "ok"
+    assert unblock(id)?
+    assert block("nobody", .None, .None) == "nobody" && block("a\u{0}b", .None, .None) == "nobody"
+    assert !unblock("a\u{0}b")? && !sign_out_all("a\u{0}b")? && !sign_out_all("nobody")? && oath.block_of("a\u{0}b")? is .None
+
+    // Undone with the app's transaction.
+    no_limits()?
+    let again = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
+    let undone = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = oath.block_user(mut tx, id)?
+            fail oath.Error.Internal
+        })?
+        "no"
+    } catch { oath.Error.Internal => "yes", _ => "other" }
+    assert undone == "yes" && opens(key(again))? && oath.block_of(id)? is .None
+
+    // Signed out everywhere, and free to come back.
+    assert sign_out_all(id)? && !opens(key(again))? && opens(key(ben))?
+    assert ways_in(id)? == "ok ok ok"
+}
+
+/// Nobody has a second step. But when a row says so, looking blocks the user: that is after `sign_in`
+/// has found that they aren't blocked, and before it writes the session.
+layer BlockedMeanwhile: oath.SecondStep needs { sql.Db, std.sys.Clock } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
+        if sql"DELETE FROM check_armed".exec()? > 0 {
+            if block(user_id, .None, .None) == "ok" { let _ = sql"INSERT INTO check_done VALUES(1)".exec()? }
+        }
+        []
+    }
+    fn check(mut _tx: sql.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } { false }
+}
+
+fn blocked_on_the_way() -> ()
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    sql.exec_script("DROP TABLE IF EXISTS check_armed; DROP TABLE IF EXISTS check_done; CREATE TABLE check_armed(x BIGINT); CREATE TABLE check_done(x BIGINT)")?
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    let _ = sql"INSERT INTO check_armed VALUES(1)".exec()?
+    let late = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
+    assert rows("check_done")? == 1 && !opens(key(late))?
+    // Nor does it come back to life afterwards.
+    assert unblock(ada.current.user.id)? && !opens(key(late))?
+}

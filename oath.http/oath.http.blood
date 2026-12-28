@@ -211,6 +211,7 @@ priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, 
         oath.Error.FreshSignInRequired => .Err(Refusal { status: 403, tag: "FreshSignInRequired", message: "Sign in again first" })
         oath.Error.SecondStepRequired => .Err(Refusal { status: 403, tag: "SecondStepRequired", message: "Pass your second step again first" })
         oath.Error.InvalidAnswer => .Err(Refusal { status: 401, tag: "InvalidAnswer", message: "That is wrong or used" })
+        oath.Error.Blocked => .Err(Refusal { status: 403, tag: "Blocked", message: "This account is blocked" })
         oath.Error.NotAllowed => .Err(Refusal { status: 403, tag: "NotAllowed", message: "This is not allowed" })
         oath.Error.SessionNotFound => .Err(Refusal { status: 404, tag: "SessionNotFound", message: "No such session" })
         oath.Error.AccountNotFound => .Err(Refusal { status: 404, tag: "AccountNotFound", message: "No such sign-in method" })

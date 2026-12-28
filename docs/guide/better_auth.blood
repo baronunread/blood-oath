@@ -20,6 +20,7 @@ fn better_auth_source(two_factor: oath.twofactor.Settings, secret: str) -> oath.
         // The columns of the admin and two-factor plugins.
         user: oath.better_auth.UserTable {
             banned: .Some("banned")
+            ban_reason: .Some("banReason")
             ban_expires: .Some("banExpires")
             two_factor_enabled: .Some("twoFactorEnabled")
         }

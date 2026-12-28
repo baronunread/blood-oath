@@ -145,6 +145,7 @@ fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } fails { sql.Error } 
         Error.TooManyInvitations => "TooManyInvitations"
         oath.Error.InvalidRequest => "InvalidRequest"
         oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.Blocked => "Blocked"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
         oath.Error.SecondStepRequired => "SecondStepRequired"
         oath.Error.InvalidAnswer => "InvalidAnswer"
