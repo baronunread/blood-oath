@@ -1,0 +1,72 @@
+---
+title: Upgrade from 0.1
+description: Move an app from Blood Oath 0.1 to 0.2, update the code and database, and deploy without losing sessions or blocking anyone too early.
+---
+
+0.2 needs Blood 0.0.25. The changes to your database add columns; existing sessions, links in letters, second steps, API keys, organizations and invitations carry over. Your code needs a few small changes.
+
+:::caution[Not for real users]
+Blood is early pre-alpha, and its cryptography and TLS are unaudited. [What has to change first](/before/).
+:::
+
+## Before you start
+
+- **Back up your database.** The migrations only add columns, but a backup is still the first step.
+- **Update every server before you block anyone.** A server running 0.1 knows nothing about blocks and still signs a blocked user in. See [Blocking](/guides/blocking/) and [Rolling back](#rolling-back-to-01).
+- **Coming from Better Auth with 0.1?** 0.1 left banned users behind and did not block them. After every server runs 0.2, look up their addresses in your old `user` table. Block whoever has an account here, and refuse the rest in `may_sign_up`. Do not run the move again for this.
+
+## Update the packages and client
+
+Change the tag to `v0.2.0` in every `oath` package line of your `package.blood`, then update the lockfile:
+
+```sh
+blood pkg lock
+```
+
+Update the browser client to the same version:
+
+```sh
+bun add blood-oath@0.2.0
+```
+
+The 0.1 client still works, but shows a blocked user a failed request. Update it.
+
+## Change your code
+
+- **Hooks:** add `second_step_changed` to your `oath.Hooks`, and `joined`, `left` and `role_changed` to your `oath.orgs.Hooks`. Empty ones are enough to compile:
+
+  ```blood
+  // oath.Hooks
+  fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+
+  // oath.orgs.Hooks
+  fn joined(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
+  fn left(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _how: oath.orgs.Leaving) -> () fails { oath.HookError, sql.Error } {}
+  fn role_changed(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
+  ```
+
+  They run inside the change and can refuse it.
+
+- **Errors:** a `match` over every `oath.Error` needs `Blocked`. A `match` over every `oath.ConfigError` needs `Lasting`.
+- **`oath.sign_in_as`:** it now needs `oath.Auth`. Add it to the `needs` of the call and to the surrounding `provide`.
+- **Client errors:** if you match on every error of `orgs.leave`, `orgs.invitations.accept`, `twoFactor.turnOn`, `turnOff` or `newRecoveryCodes`, or `passkeys.add` or `remove`, add `NotAllowed`. Those calls can be refused by your hooks now.
+
+Run `blood check` until it is clean.
+
+## Migrate and deploy
+
+Call `migrate()` of every package you use before you serve. `oath.migrate()` adds three columns to `oath_users`, and `oath.keys.migrate()` adds two columns to `oath_keys`. Other packages keep their schema.
+
+Deploy 0.2 to every server before calling `oath.block_user`. Until the last 0.1 server is replaced, a blocked user can still sign in through it.
+
+## After every server runs 0.2
+
+- You can now block users. The [blocking guide](/guides/blocking/) lists what stops and what stays, such as an organization's own keys.
+- Session, recent sign-in and letter link lifetimes keep the times of 0.1 unless you set `session_ms`, `idle_ms`, `recent_ms` or `link_ms` in `oath.Config`.
+- To share API key limits across servers, set `count_in_database: true` in `oath.keys.Settings` on every server. See [Share the limit between servers](/guides/api-keys/#share-the-limit-between-servers).
+
+## Rolling back to 0.1
+
+The new columns stay in the database and 0.1 ignores them. No block counts while 0.1 runs: it can sign a blocked user in again. After you roll back, call `oath.sign_out_user` for everybody whose `blocked_until` is later than now, to end the sessions 0.1 gave them. Also review API keys and organizations they made while 0.1 was serving.
+
+[The changelog](https://github.com/baronunread/blood-oath/blob/v0.2.0/CHANGELOG.md) has the complete list of changes.
