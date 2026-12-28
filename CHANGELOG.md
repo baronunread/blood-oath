@@ -2,7 +2,9 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## Unreleased
+## 0.2.0-rc.1 (2026-12-28)
+
+A release candidate: for trying, before 0.2.0. Needs **Blood 0.0.25**.
 
 Upgrading from 0.1:
 
@@ -19,7 +21,7 @@ Upgrading from 0.1:
   fn role_changed(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
   ```
 - A `match` over every `oath.Error` needs `Blocked`, and one over every `oath.ConfigError` needs `Lasting`. A call of `oath.sign_in_as` needs `oath.Auth`.
-- **Block nobody until every server runs this version.** 0.1 knows nothing about blocks and signs a blocked user in. If you go back to 0.1, no block counts while it runs. Afterwards call `oath.block_user` once more for everybody who is blocked, which ends the sessions 0.1 gave them, and look for API keys and organizations they made meanwhile.
+- **Block nobody until every server runs this version.** 0.1 knows nothing about blocks and signs a blocked user in. If you go back to 0.1, no block counts while it runs. Afterwards call `oath.sign_out_user` for everybody who is blocked: those in `oath_users` whose `blocked_until` is later than now. It ends the sessions 0.1 gave them, and leaves the block as it is. Also look for API keys and organizations they made meanwhile.
 - Did you move from Better Auth with 0.1? It left banned users behind and didn't block them. Look up their addresses in your old `user` table: block whoever has one here, and refuse the others in `may_sign_up`. Don't run the move again for this.
 - Update the client too. The one of 0.1 goes on working, but shows a blocked user a failed request.
 

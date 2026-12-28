@@ -45,4 +45,4 @@ They sign in as before, with the same password. Sessions from before the block s
 
 ## Sign somebody out
 
-`oath.sign_out_user(mut tx, user_id)` ends all their sessions and open links without blocking them. API keys go on, and so do invitations they sent to an organization: cancel those with `oath.orgs.cancel_invitations_of(mut tx, user_id)`. Somebody who knows the password can sign in again, so when it may be stolen, have it changed too.
+`oath.sign_out_user(mut tx, user_id)` ends all their sessions and open links without blocking them. API keys go on, and so do invitations they sent to an organization: cancel those with `oath.orgs.cancel_invitations_of(mut tx, user_id)`, after `sign_out_user` in the same transaction. Somebody who knows the password can sign in again, so when it may be stolen, have it changed too.

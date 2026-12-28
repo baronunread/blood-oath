@@ -134,9 +134,10 @@ pub struct Report {
     /// What was left behind, at most 1000. Nothing about the accounts of a user who was left.
     pub left: Vec<Left> = []
     pub left_count: u64 = 0
-    /// All who are banned in Better Auth and whom this run can't block. Look their addresses up in the old
-    /// table: block whoever has one here with `oath.block_user`, and refuse the others in `may_sign_up` of
-    /// `oath.Hooks`. Somebody moved earlier is here too, if they were banned later or you unblocked them.
+    /// All who are banned in Better Auth and whom this run can't block. Without a `why` they are here with
+    /// this id, banned after they moved or unblocked since: block the id with `oath.block_user`. With one,
+    /// look their address up in the old table: block whoever has it here, or refuse it in `may_sign_up` of
+    /// `oath.Hooks`.
     pub banned: Vec<Banned> = []
 }
 

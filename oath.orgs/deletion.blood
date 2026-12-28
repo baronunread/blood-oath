@@ -45,8 +45,9 @@ pub fn user_deleted(mut tx: sql.Tx, user: oath.User, settings: Settings) -> ()
 }
 
 /// Cancels every open invitation the user sent, and answers how many. Call it in the transaction of
-/// `oath.block_user` or `oath.sign_out_user` when somebody else may have had the account: whoever that
-/// was can have invited an address of their own, as an owner too.
+/// `oath.block_user` or `oath.sign_out_user`, **after** that call, when somebody else may have had the
+/// account: whoever that was can have invited an address of their own, as an owner too. Before it, one
+/// more can be sent in between.
 ///
 /// Without it, those of a blocked user don't count while the block lasts, and do again afterwards.
 pub fn cancel_invitations_of(mut tx: sql.Tx, user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {

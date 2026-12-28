@@ -383,9 +383,9 @@ Success: `200` with the `Invitation`, and a letter is sent to `email` through `o
 
 - `email` must be a valid address after trimming and lower-casing, otherwise `400 InvalidRequest`. The normalized form is stored and sent.
 - `role` must be a known role in `Settings.roles`, otherwise `400 InvalidRequest`.
-- Inviting an address that already has an open invitation from this organization replaces that invitation and sends a new letter, if the caller may give both the old and the new role. Otherwise `403 NotAllowed`.
+- Inviting an address that already has an open invitation from this organization replaces that invitation and sends a new letter, if the caller may give both the old and the new role. Otherwise `403 NotAllowed`. One whose sender is blocked can be replaced by anybody who may invite.
 - An address that already belongs to a member: `409 AlreadyMember`. The check is only among the members of this organization, so the answer never says whether the address has an account.
-- At `Settings.members` members: `409 TooManyMembers`. At `Settings.invitations` other open invitations: `409 TooManyInvitations`.
+- At `Settings.members` members: `409 TooManyMembers`. At `Settings.invitations` other open invitations, without those of blocked senders: `409 TooManyInvitations`.
 - If the mailer refuses, the answer is `500 ServerError` and the invitation stays.
 - Attempts and letters to one mailbox are limited: `429 RateLimited`. `ada+1@` and `ada+2@` count as one mailbox for this limit.
 

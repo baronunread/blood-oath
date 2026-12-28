@@ -82,11 +82,11 @@ Two users whose addresses become one once written our way (capitals, for example
 1. Add these to `deps` in `package.blood`, also the ones you have no use for: the move is made of all of them.
 
    ```blood
-   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0-rc.1", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0-rc.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0-rc.1", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0-rc.1", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0-rc.1", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
    ```
 
    This line goes in `grants`, because Blood's cryptography asks for files. Then run `blood pkg lock`.
@@ -154,10 +154,10 @@ A move that stops halfway goes on when you run it again: what is there already i
 
 `check` and `run` answer the same `Report`: for users, passwords, GitHub accounts, second steps, organizations, members, invitations, keys and passkeys, how many `moved` and how many were `there` already. `left` lists up to 1000 rows that stayed behind, and `left_count` counts all of them. An entry has ids only, never an address, a name, a hash or a key.
 
-`banned` lists everybody who is banned in Better Auth and not blocked here, with the end of the ban and why they weren't moved. Look up their addresses in the old `user` table:
+`banned` lists who is banned in Better Auth and can't be blocked by this run, with the end of the ban:
 
-- Somebody has the address here: block them with [`oath.block_user`](/guides/blocking/).
-- Nobody has: refuse it in `may_sign_up` of your [`oath.Hooks`](/reference/options/#oathhooks), or they can sign up again.
+- **Without a `why`** they are here already, with the same id. Block that id with [`oath.block_user`](/guides/blocking/), unless your staff unblocked them.
+- **With a `why`** they weren't moved. Look up their address in the old `user` table. If somebody has it here, block them. If not, refuse it in `may_sign_up` of your [`oath.Hooks`](/reference/options/#oathhooks), or they can sign up again.
 
 For `User`, `Password`, `Github`, `Provider`, `SecondStep` and `RecoveryCodes` the id is the user's. For the others it is the row's.
 
