@@ -49,7 +49,7 @@ export const confirm = (password: string) =>
     Effect.as("Welcome."),
     Effect.catchTags({
       InvalidCredentials: () => Effect.succeed("That is not the password you chose when you signed up."),
-      InvalidToken: () => Effect.succeed("This link is used or older than 30 minutes. Sign up again."),
+      InvalidToken: () => Effect.succeed("This link is used or too old. Sign up again."),
     }),
   )
 // #endregion

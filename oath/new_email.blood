@@ -22,7 +22,7 @@ priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token:
     needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, sql.Error }
 {
     let now = now_ms()
-    let me = sensitive_session(token, now)?
+    let me = sensitive_session(config, token, now)?
     let .Some(email) = oath.email.normalize(email) else { fail Error.InvalidRequest }
     if email == me.email { fail Error.InvalidRequest }
     // With GitHub alone there is nothing to ask for, and a stolen cookie would be enough to take the
@@ -39,11 +39,11 @@ priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token:
     let link_token = new_token()?
     let known = user_with_password(email)?.is_some()
     let kind = if known { "nothing" } else { "new_email" }
-    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, email, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(link_token)}, $kind, ${me.user_id}, ${me.credential_version}, $email, 0, $now, ${now + LINK_MS})".exec()?
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, email, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(link_token)}, $kind, ${me.user_id}, ${me.credential_version}, $email, 0, $now, ${now + config.link_ms})".exec()?
     let link = std.Redacted.new("$address${config.new_email_path}#token=$link_token")
     // While the owner can still stop it. First, so that no link leaves without it when the queue is full.
     tell(me.email, .EmailChanging)
-    send(Mail { to: email, letter: if known { .EmailInUse } else { .ConfirmEmail { link } } })?
+    send(Mail { to: email, letter: if known { .EmailInUse } else { .ConfirmEmail { link } }, link_ms: config.link_ms })?
 }
 
 /// Answers the session with its new token. Everybody starts over, as after a new password. A reset link

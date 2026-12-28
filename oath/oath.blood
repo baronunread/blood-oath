@@ -30,6 +30,17 @@ pub struct Config {
     pub hashes_at_once: u64 = 2
     /// The fewest characters of a new password, from 8 to 128. Older, shorter ones still sign in.
     pub shortest_password: u64 = oath.phc.MIN_PASSWORD_CHARS
+    /// The most a session lasts, however much it is used: 30 days, or anything from 5 minutes to 400
+    /// days, the longest a browser keeps a cookie. A session keeps the end it was made with.
+    pub session_ms: i64 = 2_592_000_000
+    /// A session that isn't used for this long ends: 7 days, or anything from 5 minutes to 400 days. It
+    /// can end up to a minute early, because we don't write down every use.
+    pub idle_ms: i64 = 604_800_000
+    /// How long a sign-in or a second step counts as recent, which risky changes ask for: 15 minutes,
+    /// or anything from 1 minute to 1 day. Whoever steals a cookie can use it for them for as long.
+    pub recent_ms: i64 = 900_000
+    /// How long a link in a letter works: 30 minutes, or anything from 5 minutes to 1 day.
+    pub link_ms: i64 = 1_800_000
 }
 
 @derive(Copy, Eq, Show)
@@ -44,6 +55,8 @@ pub enum ConfigError {
     Hash,
     /// `shortest_password` is below 8 or above 128.
     ShortestPassword,
+    /// `session_ms`, `idle_ms`, `recent_ms` or `link_ms` is too short or too long.
+    Lasting,
 }
 
 priv fn secure(origin: str) -> bool { origin.starts_with("https://") }
@@ -83,6 +96,11 @@ priv fn on_our_address(c: Config, url: str) -> bool {
     false
 }
 
+priv const MINUTE_MS: i64 = 60_000
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn between(ms: i64, least: i64, most: i64) -> bool { ms >= least && ms <= most }
+
 pub fn Config.check(c: Config) fails { ConfigError } {
     check_origin(c.origin)?
     for other in c.also {
@@ -94,6 +112,8 @@ pub fn Config.check(c: Config) fails { ConfigError } {
     }
     if c.hashes_at_once == 0 { fail .Hash }
     if c.shortest_password < oath.phc.MIN_PASSWORD_CHARS || c.shortest_password > oath.phc.MAX_PASSWORD_CHARS { fail .ShortestPassword }
+    if !between(c.session_ms, 5 * MINUTE_MS, 400 * DAY_MS) || !between(c.idle_ms, 5 * MINUTE_MS, 400 * DAY_MS) { fail .Lasting }
+    if !between(c.recent_ms, MINUTE_MS, DAY_MS) || !between(c.link_ms, 5 * MINUTE_MS, DAY_MS) { fail .Lasting }
     try { oath.phc.validate_params(c.hash)? } catch { _ => fail .Hash }
 }
 
@@ -168,7 +188,7 @@ pub enum Error {
     InvalidCredentials,
     Unauthorized,
     FreshSignInRequired,
-    /// The user has a second step, and this session hasn't passed it in the last 15 minutes.
+    /// The user has a second step, and this session hasn't passed it recently: see `Config.recent_ms`.
     SecondStepRequired,
     /// The answer to a second step is wrong or used.
     InvalidAnswer,
@@ -229,6 +249,15 @@ pub enum Letter {
 pub struct Mail {
     pub to: str
     pub letter: Letter
+    /// How long the link in it works, for [[Mail.text]]. It is `Config.link_ms`.
+    pub link_ms: i64 = 1_800_000
+}
+
+/// A time as people say it, such as `30 minutes`.
+priv fn spoken(ms: i64) -> str {
+    let minutes = ms / MINUTE_MS
+    let (count, unit): (i64, str) = if minutes % 60 == 0 { (minutes / 60, "hour") } else { (minutes, "minute") }
+    if count == 1 { "1 $unit" } else { "$count ${unit}s" }
 }
 
 pub fn Mail.subject(m: Mail) -> str {
@@ -259,10 +288,10 @@ priv fn Provider.title(p: Provider) -> str {
 /// Plain text. It may contain the link, so never log it.
 pub fn Mail.text(m: Mail) -> str {
     match m.letter {
-        .ConfirmSignUp { link } => "Open this link and enter the password you chose:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If you did not sign up, ignore this message.\n",
+        .ConfirmSignUp { link } => "Open this link and enter the password you chose:\n\n${link.expose()}\n\nIt works once, for ${spoken(m.link_ms)}. If you did not sign up, ignore this message.\n",
         .AlreadyRegistered => "Someone tried to sign up with this address, which already has an account. If it was you, sign in or reset your password.\n",
-        .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for 30 minutes. If someone else asked for it, nothing has changed, and you can ignore this message. If you can't sign in because someone keeps guessing your password, this link lets you in.\n",
-        .ConfirmEmail { link } => "Open this link to use this address for your account:\n\n${link.expose()}\n\nIt works once, for 30 minutes, in a browser where you are signed in. If you did not ask for it, ignore this message.\n",
+        .ResetPassword { link } => "Open this link to choose a new password:\n\n${link.expose()}\n\nIt works once, for ${spoken(m.link_ms)}. If someone else asked for it, nothing has changed, and you can ignore this message. If you can't sign in because someone keeps guessing your password, this link lets you in.\n",
+        .ConfirmEmail { link } => "Open this link to use this address for your account:\n\n${link.expose()}\n\nIt works once, for ${spoken(m.link_ms)}, in a browser where you are signed in. If you did not ask for it, ignore this message.\n",
         .EmailInUse => "Somebody asked to change the address of their account to this one, which already has an account. Nothing has changed. If it was you, sign in with this address.\n",
         .PasswordChanged => "The password of your account was changed. $WARNING",
         .EmailChanging => "Somebody who knows your password asked to change the address of your account. It only changes once a link is opened that goes to the new address. If this was not you, reset your password now. Until then, that stops the change, and it ends every session. Then look at the ways to sign in to your account and remove what is not yours.\n",
@@ -308,10 +337,11 @@ pub service Auth {
     /// Who is signed in, for other packages and server code. Fails with `Unauthorized` when nobody
     /// is. Unlike [[current]] it doesn't count as a use of the session.
     fn signed_in(token: str) -> Current fails { Error, sql.Error }
-    /// [[signed_in]] for what needs a sign-in from the last 15 minutes: fails with `FreshSignInRequired`.
+    /// [[signed_in]] for what needs a recent sign-in, by `Config.recent_ms`: fails with
+    /// `FreshSignInRequired`.
     fn signed_in_recently(token: str) -> Current fails { Error, sql.Error }
     /// [[signed_in]] for something risky: fails with `SecondStepRequired` when the user has a second
-    /// step and this session hasn't passed it in the last 15 minutes. It doesn't ask for a recent
+    /// step and this session hasn't passed it as recently as that. It doesn't ask for a recent
     /// sign-in.
     fn signed_in_with_second_step(token: str) -> Current fails { Error, sql.Error }
     /// [[signed_in_recently]] for what a stolen cookie must not be enough for: whoever has a password
@@ -325,7 +355,7 @@ pub service Auth {
     /// Ends every session of the user and forgets the browsers. GitHub sign-in stays. Answers a `browser` for [[NewSession]].
     fn reset_password(token: str, password: str) -> std.Redacted<str> fails { Error, sql.Error }
     /// Ends every other session, forgets the browsers, and gives this session a new token. Needs a
-    /// sign-in from the last 15 minutes, and a second step as recent from whoever has one.
+    /// sign-in as recent as `Config.recent_ms`, and a second step as recent from whoever has one.
     fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error }
 
     /// Sends a link to the new address, and a letter to the old one. Needs what [[change_password]]

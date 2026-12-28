@@ -64,7 +64,7 @@ priv fn leave_for_github(user_id: Option<str>, redirect_to: Option<str>, callbac
     Departure { url, handle: std.Redacted.new(handle) }
 }
 
-priv fn return_from_github(handle: str, state: str, code: str, token: str, user_agent: Option<str>) -> Arrival
+priv fn return_from_github(config: Config, handle: str, state: str, code: str, token: str, user_agent: Option<str>) -> Arrival
     needs { sql.Db, std.sys.Clock, std.sys.Random, Github, Mailer, Hooks, SecondStep } fails { Error, sql.Error }
 {
     let now = now_ms()
@@ -87,7 +87,7 @@ priv fn return_from_github(handle: str, state: str, code: str, token: str, user_
         let open = leave_open(user, kinds, .Github, .Some(flow.redirect_to.clone()), now)?
         return Arrival { redirect_to: flow.redirect_to, made: .Some(.SecondStep(open)) }
     }
-    let session = start_session(user, user_agent, now)?
+    let session = start_session(config, user, user_agent, now)?
     Hooks.signed_in(session.current, .Github)
     Arrival { redirect_to: flow.redirect_to, made: .Some(.Session(session)) }
 }

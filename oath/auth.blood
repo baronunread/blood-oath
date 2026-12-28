@@ -1,11 +1,7 @@
 /// The rules. Where two requests can meet, the order of steps follows the models in `proofs/`.
 namespace oath
 
-priv const LINK_MS: i64 = 1_800_000
 priv const LINK_ATTEMPTS: i64 = 10
-priv const IDLE_MS: i64 = 604_800_000
-priv const SESSION_MS: i64 = 2_592_000_000
-priv const FRESH_MS: i64 = 900_000
 /// A session's last use is written at most this often, not on every request.
 priv const TOUCH_MS: i64 = 60_000
 /// Rows deleted at a time by [[clean_up]].
@@ -163,7 +159,7 @@ priv fn long_enough(password: str, config: Config) -> bool {
 }
 
 /// A session and its token, not yet written down.
-priv fn new_session(user: UserRow, user_agent: Option<str>, second_step_at: Option<i64>, now: i64) -> NewSession
+priv fn new_session(config: Config, user: UserRow, user_agent: Option<str>, second_step_at: Option<i64>, now: i64) -> NewSession
     needs { std.sys.Clock, std.sys.Random } fails { Error }
 {
     let token = new_token()?
@@ -174,8 +170,8 @@ priv fn new_session(user: UserRow, user_agent: Option<str>, second_step_at: Opti
         created_at: now
         signed_in_at: now
         last_seen_at: now
-        idle_expires_at: now + IDLE_MS
-        expires_at: now + SESSION_MS
+        idle_expires_at: now + std.num.min(config.idle_ms, config.session_ms)
+        expires_at: now + config.session_ms
         second_step_at
     }
     NewSession {
@@ -199,10 +195,10 @@ priv fn trim_sessions(user_id: str, keep: str) -> () needs { sql.Db } fails { sq
 }
 
 /// A session for somebody who needs no second step, or has none to pass yet.
-priv fn start_session(user: UserRow, user_agent: Option<str>, now: i64) -> NewSession
+priv fn start_session(config: Config, user: UserRow, user_agent: Option<str>, now: i64) -> NewSession
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, sql.Error }
 {
-    let made = new_session(user, user_agent, .None, now)?
+    let made = new_session(config, user, user_agent, .None, now)?
     // Stamped with the version read together with the password hash. If the password has changed
     // since, this session is dead on arrival. See proofs/password.blood.
     let _ = session_insert(made.current.session, oath.token.hash_hex(made.token.expose()), user.credential_version).exec()?
@@ -221,9 +217,9 @@ priv fn open_session(token: str, now: i64) -> SessionUser needs { sql.Db } fails
     found
 }
 
-priv fn fresh_session(token: str, now: i64) -> SessionUser needs { sql.Db } fails { Error, sql.Error } {
+priv fn fresh_session(config: Config, token: str, now: i64) -> SessionUser needs { sql.Db } fails { Error, sql.Error } {
     let found = open_session(token, now)?
-    if now - found.signed_in_at > FRESH_MS { fail Error.FreshSignInRequired }
+    if now - found.signed_in_at > config.recent_ms { fail Error.FreshSignInRequired }
     found
 }
 
@@ -309,9 +305,9 @@ pub layer Auth.With(config: Config): Auth
         let token = new_token()?
         let known = user_with_password(email)?.is_some()
         let kind = if known { "nothing" } else { "sign_up" }
-        let _ = sql"INSERT INTO oath_challenges(token_hash, kind, email, name, password_hash, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(token)}, $kind, $email, $name, $hash, 0, $now, ${now + LINK_MS})".exec()?
+        let _ = sql"INSERT INTO oath_challenges(token_hash, kind, email, name, password_hash, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(token)}, $kind, $email, $name, $hash, 0, $now, ${now + config.link_ms})".exec()?
         let link = std.Redacted.new("$address${config.confirm_path}#token=$token")
-        send(Mail { to: email, letter: if known { .AlreadyRegistered } else { .ConfirmSignUp { link } } })?
+        send(Mail { to: email, letter: if known { .AlreadyRegistered } else { .ConfirmSignUp { link } }, link_ms: config.link_ms })?
     }
 
     fn confirm(token: str, password: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error } {
@@ -339,7 +335,7 @@ pub layer Auth.With(config: Config): Auth
             user_created(mut tx, public_user(user))?
             .None
         })?)?
-        let session = start_session(user, user_agent, now)?
+        let session = start_session(config, user, user_agent, now)?
         session.browser = .Some(remember_browser(user.id, user.credential_version, .None, false, now)?)
         Hooks.signed_in(session.current, .Password)
         session
@@ -370,7 +366,7 @@ pub layer Auth.With(config: Config): Auth
         // No session, and nothing for the browser to keep: a remembered browser gets guesses of its
         // own, also at the second step.
         if !kinds.is_empty() { return .SecondStep(leave_open(user, kinds, .Password, .None, now)?) }
-        let session = start_session(user, user_agent, now)?
+        let session = start_session(config, user, user_agent, now)?
         session.browser = .Some(remember_browser(user.id, user.credential_version, if known { Option.Some(browser.clone()) } else { .None }, false, now)?)
         Hooks.signed_in(session.current, .Password)
         .Session(session)
@@ -382,7 +378,7 @@ pub layer Auth.With(config: Config): Auth
     }
 
     fn finish_sign_in(handle: str, answer: Answer, browser: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error } {
-        answer_step(handle, answer, browser, user_agent)?
+        answer_step(config, handle, answer, browser, user_agent)?
     }
 
     fn pass_second_step(token: str, answer: Answer) -> Current fails { Error, sql.Error } {
@@ -399,7 +395,7 @@ pub layer Auth.With(config: Config): Auth
         let .Some(found) = read_session(token, now)? else { return .None }
         if now - found.last_seen_at >= TOUCH_MS {
             found.last_seen_at = now
-            found.idle_expires_at = std.num.min(now + IDLE_MS, found.expires_at)
+            found.idle_expires_at = std.num.min(now + config.idle_ms, found.expires_at)
             let _ = sql"UPDATE oath_sessions SET last_seen_at = $now, idle_expires_at = ${found.idle_expires_at} WHERE id = ${found.id}".exec()?
         }
         .Some(found.current())
@@ -410,19 +406,19 @@ pub layer Auth.With(config: Config): Auth
     }
 
     fn signed_in_recently(token: str) -> Current fails { Error, sql.Error } {
-        fresh_session(token, now_ms())?.current()
+        fresh_session(config, token, now_ms())?.current()
     }
 
     fn signed_in_with_second_step(token: str) -> Current fails { Error, sql.Error } {
         let now = now_ms()
         let me = open_session(token, now)?
-        stepped_recently(me, now)?
+        stepped_recently(config, me, now)?
         me.current()
     }
 
     fn signed_in_with_password(token: str, password: Option<str>) -> Current fails { Error, sql.Error } {
         let now = now_ms()
-        let me = fresh_session(token, now)?
+        let me = fresh_session(config, token, now)?
         password_again(turns, me.user_id, password, now)?
         me.current()
     }
@@ -441,11 +437,11 @@ pub layer Auth.With(config: Config): Auth
             .Some(u) if u.blocked_until <= now => ("reset", .Some(u.id.clone()), .Some(u.credential_version)),
             _ => ("nothing", .None, .None),
         }
-        let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(token)}, $kind, $id, $version, 0, $now, ${now + LINK_MS})".exec()?
+        let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(token)}, $kind, $id, $version, 0, $now, ${now + config.link_ms})".exec()?
         if id is .None { return }
         let link = std.Redacted.new("$address${config.reset_path}#token=$token")
         // A failure here would say that the address has an account. The app's mailer reports its own.
-        try { Mailer.send(Mail { to: email, letter: .ResetPassword { link } })? } catch { MailError.Refused => () }
+        try { Mailer.send(Mail { to: email, letter: .ResetPassword { link }, link_ms: config.link_ms })? } catch { MailError.Refused => () }
     }
 
     fn reset_password(token: str, password: str) -> std.Redacted<str> fails { Error, sql.Error } {
@@ -482,7 +478,7 @@ pub layer Auth.With(config: Config): Auth
 
     fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error } {
         let now = now_ms()
-        let me = sensitive_session(token, now)?
+        let me = sensitive_session(config, token, now)?
         if !long_enough(new, config) { fail Error.WeakPassword }
         // One count for all of the user's sessions. Only someone signed in can add to it.
         let limit = limit_key("change", me.user_id)
@@ -567,7 +563,7 @@ pub layer Auth.With(config: Config): Auth
 
     fn unlink(token: str, provider: Provider, password: Option<str>) -> () fails { Error, sql.Error } {
         let now = now_ms()
-        let me = sensitive_session(token, now)?
+        let me = sensitive_session(config, token, now)?
         // Without it, whoever has the cookie could take the password away, and with it what the other
         // calls ask for.
         if provider == .Password { password_again(turns, me.user_id, password, now)? }
@@ -588,7 +584,7 @@ pub layer Auth.With(config: Config): Auth
 
     fn delete_account(token: str) -> () fails { Error, sql.Error } {
         let now = now_ms()
-        let me = sensitive_session(token, now)?
+        let me = sensitive_session(config, token, now)?
         // The app may refuse below, which takes a rollback. See [[refuse]] for why those are rationed.
         count_attempt(PASSWORD_LIMIT, limit_key("delete", me.user_id), now)?
         let session_id = me.id.clone()
@@ -616,12 +612,12 @@ pub layer Auth.With(config: Config): Auth
 
     fn github_link(token: str, redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error } {
         if !on_our_address(config, callback) { fail Error.InvalidRequest }
-        let me = sensitive_session(token, now_ms())?
+        let me = sensitive_session(config, token, now_ms())?
         leave_for_github(.Some(me.user_id), redirect_to, callback)?
     }
 
     fn github_return(handle: str, state: str, code: str, token: str, user_agent: Option<str>) -> Arrival fails { Error, sql.Error } {
-        return_from_github(handle, state, code, token, user_agent)?
+        return_from_github(config, handle, state, code, token, user_agent)?
     }
 
     fn clean_up() -> bool fails { sql.Error } {

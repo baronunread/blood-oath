@@ -48,7 +48,7 @@ const confirmEmail = Auth.use((auth) =>
   Effect.as("Your address was changed."),
   Effect.catchTags({
     Unauthorized: () => Effect.succeed("Sign in first."),
-    InvalidToken: () => Effect.succeed("This link is used, older than 30 minutes, or for another account."),
+    InvalidToken: () => Effect.succeed("This link is used, too old, or for another account."),
     EmailTaken: () => Effect.succeed("Somebody else has that address now."),
   }),
 )

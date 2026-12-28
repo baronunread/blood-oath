@@ -4,6 +4,7 @@ The server packages and the browser client carry the same version. Use the same 
 
 ## Unreleased
 
+- You choose how long things last, with `session_ms`, `idle_ms`, `recent_ms` and `link_ms` in `oath.Config`. [The defaults](https://oath.bloodpkgs.org/reference/options/) are the times of 0.1. The session cookie and the letters follow. `oath.sign_in_as` now also needs `oath.Auth`.
 - Your app can block a user, for good or until a date: `oath.block_user`, `oath.unblock_user` and `oath.block_of`. Their sessions end at once, no way to sign in works, and their API keys stop. `oath.sign_out_user` ends every session without blocking. [The guide](https://oath.bloodpkgs.org/guides/blocking/). `oath.migrate()` adds three columns to `oath_users`.
 - Moving from Better Auth: banned users now move, and are blocked with the same reason and end. They were left behind before. Name `banReason` in `UserTable.ban_reason` to keep the reason. `Why.Banned` is gone.
 - New error: `Blocked`, in `oath.Error` and in the client, for somebody who gives the right password, GitHub account or passkey and is blocked. Code that lists every error has to add it.

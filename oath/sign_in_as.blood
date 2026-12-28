@@ -13,12 +13,12 @@ namespace oath
 ///
 /// `browser` and `user_agent` are as for [[Auth]].
 pub fn sign_in_as(user_id: str, how: Provider, use_up: sql.Query, browser: str, user_agent: Option<str>) -> NewSession
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks } fails { Error, sql.Error }
+    needs { Auth, sql.Db, std.sys.Clock, std.sys.Random, Hooks } fails { Error, sql.Error }
 {
     let now = now_ms()
     let .Some(user) = user_by_id(user_id)? else { fail Error.InvalidCredentials }
     not_blocked(user, now)?
-    let made = new_session(user, user_agent, .Some(now), now)?
+    let made = new_session(Auth.config(), user, user_agent, .Some(now), now)?
     let token_hash = oath.token.hash_hex(made.token.expose())
     let postgres = sql.Db.dialect() == sql.Dialect.Postgres
     refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
