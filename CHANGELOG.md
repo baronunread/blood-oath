@@ -2,9 +2,9 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## 0.2.0-rc.1 (2026-12-28)
+## 0.2.0 (2026-12-29)
 
-A release candidate: for trying, before 0.2.0. Needs **Blood 0.0.25**.
+Needs **Blood 0.0.25**.
 
 Upgrading from 0.1:
 
