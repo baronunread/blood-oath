@@ -1,5 +1,7 @@
 # Blood Oath
 
+[![BloodPkg](https://bloodpkg.org/badge/baronunread/blood-oath.svg)](https://bloodpkg.org/pkg/baronunread/blood-oath/)
+
 Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the spirit of Better Auth.
 
 **[Get started](https://oath.bloodpkgs.org/start/)** · **[Docs](https://oath.bloodpkgs.org)** · **[Demo](https://demo.blood-oath.dev)**
