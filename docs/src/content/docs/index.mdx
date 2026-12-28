@@ -35,17 +35,23 @@ New here? [Get started](/start/) goes from an empty folder to a signed-in user.
 
 ## What it is made of
 
-| Package | What it is | Where |
+| Package | What it is | What it can reach |
 |---|---|---|
-| `oath` | The rules and the tables. Knows nothing about HTTP | Your server |
-| `oath.http` | Routes, cookies and cross-site checks for Blood's HTTP server | Your server |
-| `oath.github` | The three requests to GitHub. Leave it out if you don't need it | Your server |
-| `oath.twofactor`, `oath.twofactor.http` | [Two-factor sign-in](/guides/two-factor/) | Your server |
-| `oath.passkeys`, `oath.passkeys.http` | [Passkeys](/guides/passkeys/) | Your server |
-| `oath.orgs`, `oath.orgs.http` | [Organizations](/guides/organizations/). Leave them out if you don't need them | Your server |
-| `oath.keys`, `oath.keys.http` | [API keys](/guides/api-keys/) | Your server |
-| `oath.device`, `oath.device.http` | [Device login](/guides/device-login/) | Your server |
-| `oath.better_auth` | [Moves an app](/guides/better-auth/) from Better Auth. For one run | Your server |
-| `blood-oath` on npm | A client for your pages, written for [Effect](https://effect.website) | The browser |
+| `oath` | The rules and the tables. Knows nothing about HTTP | Clock, random numbers |
+| `oath.http` | Routes, cookies and cross-site checks for Blood's HTTP server | What that server needs |
+| `oath.github` | The three requests to [GitHub](/guides/github/) | The network, and what else `oath.http` can |
+| `oath.mail` | [Sends letters](/guides/email/) from a queue in memory, and tries again | Clock, random numbers, threads |
+| `oath.mail.cloudflare` | The request to Cloudflare Email Sending | The network, and what else `oath.http` can |
+| `oath.twofactor` | [Two-factor sign-in](/guides/two-factor/) | Clock, random numbers |
+| `oath.passkeys` | [Passkeys](/guides/passkeys/), checked by [blood-passkey](https://github.com/ericfode/blood-passkey) | Clock, random numbers, and files because Blood's `tls` asks for them |
+| `oath.orgs` | [Organizations](/guides/organizations/) | Clock, random numbers |
+| `oath.keys` | [API keys](/guides/api-keys/). Stores only their hash | Clock, random numbers |
+| `oath.device` | [Device login](/guides/device-login/) | Clock, random numbers |
+| `oath.better_auth` | [Moves an app](/guides/better-auth/) from Better Auth. For one run | Clock, random numbers, and files because `oath.passkeys` asks for them |
+| `oath.testing` | Helpers for the [tests of your app](/guides/testing/) | What `oath.http` can. Only in tests |
+
+- You need `oath` and `oath.http`. Leave out the rest until you want it.
+- The routes of two-factor, passkeys, organizations, API keys and device login are in packages of their own, such as `oath.orgs.http`. They reach what the server needs.
+- `blood-oath` on npm is the [client for your pages](/guides/pages/), written for [Effect](https://effect.website).
 
 Blood makes you say what each package may reach. `oath`, which holds the passwords, gets the clock and random numbers, and no network or files.
