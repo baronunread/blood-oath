@@ -8,7 +8,7 @@ A release candidate: for trying, before 0.2.0. Needs **Blood 0.0.25**.
 
 Upgrading from 0.1:
 
-- People notice nothing. Sessions, links in letters, second steps, API keys, organizations and invitations carry over. The migrations add columns when the app starts.
+- People notice nothing. Sessions, links in letters, second steps, API keys, organizations and invitations carry over. The migrations add columns when the app starts. Call `migrate()` of every package you use before you serve.
 - **Your own `oath.Hooks` needs one more function, and your own `oath.orgs.Hooks` three.** Empty ones do:
 
   ```blood

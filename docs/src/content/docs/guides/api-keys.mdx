@@ -143,6 +143,7 @@ oath.keys.Keys.With(oath.keys.Settings { prefix: "notes", count_in_database: tru
 - If the database can't count a request, `check` fails with `sql.Error`, so nobody gets in uncounted.
 - On PostgreSQL the database's clock counts, so your servers' clocks may differ. Servers that share a SQLite file share a machine, and so its clock.
 - If that clock is set back, a running window lasts that much longer. One that then starts more than a minute ahead of the clock starts over.
+- In your tests, moving `std.sys.Clock.Test` doesn't end a window counted in the database. Leave `count_in_database` off in a test that moves the clock past one.
 
 ## What to know
 
