@@ -434,6 +434,7 @@ Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` de
 - **`oath.Hooks`**, a service next to `oath.Mailer`, with `oath.Hooks.None` for apps that need none:
   - `may_sign_up(who)` can refuse. It gets the address, the name and how they sign up. It runs before the database is read, for known and unknown addresses alike, so a refusal says nothing about accounts. It runs again when the account is made, and for GitHub sign-up.
   - `user_created(tx, user)` and `user_deleted(tx, user)` run inside the transaction and can undo it. An app's own rows about a user are made and removed here. They must not wait for anything outside the database.
+  - `second_step_changed(tx, user, change)` runs inside the transaction of `oath.twofactor` or `oath.passkeys` that adds or removes a second step or replaces the recovery codes, and can undo it. It never gets a secret.
   - `signed_in(current, how)` runs afterwards and can't refuse.
 - **Extra user fields** are the app's own table with `user_id REFERENCES oath_users(id)`, filled in `user_created`. We add no columns for others.
 - **Refusal:** a new `Error.NotAllowed`, status 403.
@@ -461,13 +462,14 @@ Route ids: `0x4F41` core, `0x4F42` organizations, `0x4F43` API keys, `0x4F44` de
 - Invitations expire, can be cancelled and rejected, and can be accepted only by the user with that address. Our addresses are always confirmed.
 - The app can refuse a URL name, and set how many organizations a user can own. The count and the insert happen under the same lock.
 - Hooks before and after create, update and delete. Those before can refuse, those that change data run in the transaction.
+- Hooks when a member joins, leaves or changes role, in the transaction of the change, also when an account is deleted. They can undo it.
 
 ### API keys
 
 - `prefix_` and 256 random bits. Only the hash is stored, with the first characters so people recognize a key in a list. The key is shown once.
 - A key belongs to an owner, a kind and an id, such as a user or an organization. The package doesn't know organizations. The app deletes an owner's keys in its hooks.
 - Name, permissions, an optional end, and data of the app's own. The caller says which permissions are the most the new key can have, usually those of the person who makes it.
-- Checking a key is one read. The limit for each key is counted in memory by each server, because a write for every request would be the slowest part. The last use is written at most once a minute.
+- Checking a key is one read. The limit for each key is counted in memory by each server, because a write for every request would be the slowest part. An app with several servers can count it in the database instead (`Settings.count_in_database`), and pays that write. The last use is written at most once a minute.
 - A key is only ever read from `Authorization`. A request with a key never counts as signed in with a cookie, and a cookie route never skips its cross-site check because a key is there.
 
 ### Device login

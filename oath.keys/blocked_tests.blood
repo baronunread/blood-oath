@@ -1,0 +1,41 @@
+/// Keys of a user the app has blocked with `oath.block_user`.
+namespace oath.keys
+
+fn add_user(id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES($id, ${"$id@example.com"}, 1, 0, 0)".exec()?
+}
+
+fn block(id: str, until: Option<i64>) -> bool needs { sql.Db, std.sys.Clock } fails { oath.Error, sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, id, .None, until)? })?
+}
+
+test "keys: a blocked user's keys stop, and an organization's go on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = oath.migrate()?
+        let _ = migrate()?
+        provide { Keys.With(settings()) } {
+            wait(1_000_000_000)
+            add_user("ada")?
+            add_user("ben")?
+            let hers = key(Keys.create(request("ada"))?)
+            let his = key(Keys.create(request("ben"))?)
+            // An organization with the same id, whose key she made.
+            let team = request("ada")
+            team.owner = Owner { kind: "organization", id: "ada" }
+            let teams = key(Keys.create(team)?)
+            assert said(hers) == "ok" && said(his) == "ok" && said(teams) == "ok"
+
+            assert block("ada", .None)?
+            assert said(hers) == "unknown" && said(his) == "ok" && said(teams) == "ok"
+            assert Keys.list(user("ada"))?.len() == 1
+            assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, "ada")? })?
+            assert said(hers) == "ok"
+
+            assert block("ada", .Some(now() + 5_000))?
+            wait(4_999)
+            assert said(hers) == "unknown"
+            wait(1)
+            assert said(hers) == "ok"
+        }
+    }
+}

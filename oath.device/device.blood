@@ -168,8 +168,8 @@ priv fn take(hashed: str, client_id: str, now: i64) -> Poll needs { sql.Db } fai
     sql.tx_write(|mut tx: sql.Tx| -> Poll {
         let row = tx.returning_opt<ApprovedRow>(sql"DELETE FROM oath_device_requests WHERE device_code_hash = $hashed AND client_id = $client_id AND status = 'approved' AND expires_at > $now RETURNING user_id, credential_version, app_data")?
         let .Some(row) = row else { return .Unknown }
-        // The password has changed since: the approval is used up and gives nothing.
-        let user = tx.query_opt<UserRow>(sql"SELECT id, email, name, image, created_at, updated_at FROM oath_users WHERE id = ${row.user_id} AND credential_version = ${row.credential_version}")?
+        // The password has changed since, or the user is blocked: the approval is used up and gives nothing.
+        let user = tx.query_opt<UserRow>(sql"SELECT id, email, name, image, created_at, updated_at FROM oath_users WHERE id = ${row.user_id} AND credential_version = ${row.credential_version} AND blocked_until <= $now")?
         let .Some(u) = user else { return .Unknown }
         .Approved {
             user: oath.User { id: u.id.clone(), email: u.email.clone(), name: u.name.clone(), image: u.image.clone(), created_at: u.created_at, updated_at: u.updated_at }

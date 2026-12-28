@@ -33,6 +33,7 @@ fn messy_users() -> () needs { sql.Db } fails { sql.Error } {
     old_user("unconfirmed", "unconfirmed@x.example", false)?
     person("banned")?
     yes("banned", "banned")?
+    set("banned", "banReason", "spam\n\u{1F98A}")?
     person("banned-still")?
     yes("banned-still", "banned")?
     set("banned-still", "banExpires", SOON)?
@@ -40,6 +41,11 @@ fn messy_users() -> () needs { sql.Db } fails { sql.Error } {
     person("banned-odd")?
     yes("banned-odd", "banned")?
     set("banned-odd", "banExpires", "infinity")?
+    old_user("banned-unconfirmed", "banned-unconfirmed@x.example", false)?
+    yes("banned-unconfirmed", "banned")?
+    old_user("ban-over-unconfirmed", "ban-over-unconfirmed@x.example", false)?
+    yes("ban-over-unconfirmed", "banned")?
+    set("ban-over-unconfirmed", "banExpires", LATER)?
     // Better Auth lifts this one.
     person("ban-over")?
     yes("ban-over", "banned")?
@@ -85,9 +91,8 @@ fn expected_left() -> str {
     of([
         "User ${LONG_ID[..64]} BadId",
         "User unconfirmed Unconfirmed",
-        "User banned Banned",
-        "User banned-still Banned",
-        "User banned-odd Banned",
+        "User banned-unconfirmed Unconfirmed",
+        "User ban-over-unconfirmed Unconfirmed",
         "User bad-address BadAddress",
         "User same-a SameAddress",
         "User same-b SameAddress",
@@ -122,11 +127,11 @@ fn users_left() -> ()
     messy_users()?
     let report = check_then_move(everything_of())?
     assert left(report) == expected_left()
-    assert report.left_count == 20
-    // ok, ban-over, bad-hash, no-password, two-passwords, password-time, bad-github, gh-a, gh-b,
+    assert report.left_count == 19
+    // ok, the four with a ban, bad-hash, no-password, two-passwords, password-time, bad-github, gh-a, gh-b,
     // gh-taken, gh-two, gh-time, google and two-step move. `here` is there.
-    assert counts(report) == "14+1 2+0 2+0 0+0 0+0 0+0 0+0"
-    assert rows("oath_users")? == 16
+    assert counts(report) == "17+1 2+0 2+0 0+0 0+0 0+0 0+0"
+    assert rows("oath_users")? == 19
     let first = match (try oath.phc.from_better_auth(OLD_HASH)) { .Ok(written) => written, .Err(_) => "" }
     assert hash_of("ok")? == first
     assert hash_of("two-passwords")? == first
@@ -142,11 +147,35 @@ fn users_left() -> ()
     assert sql"SELECT email FROM oath_users WHERE id = 'here'".scalar<str>()? == "here@x.example"
     assert sql"SELECT created_at FROM oath_users WHERE id = 'ok'".scalar<i64>()? == THEN_MS
 
-    // Without the end of a ban, every ban counts.
+    // Who is banned and stays behind is listed apart.
+    assert report.banned == [Banned { id: "banned-unconfirmed", until: .None, why: .Some(.Unconfirmed) }]
+
+    // A ban moves as a block.
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    assert oath.block_of("banned")? == .Some(oath.Block { reason: .Some("spam\u{1F98A}"), at: now, until: .None })
+    assert oath.block_of("banned-still")? == .Some(oath.Block { reason: .None, at: now, until: .Some(1_798_761_600_000) })
+    assert oath.block_of("banned-odd")? == .Some(oath.Block { reason: .None, at: now, until: .None })
+    assert oath.block_of("ban-over")? is .None && oath.block_of("ok")? is .None
+
+    // Banned after the move, or unblocked by the app's staff: a second run lists them and blocks nobody.
+    yes("ok", "banned")?
+    set("ok", "banExpires", SOON)?
+    assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, "banned")? })?
+    let second = run(everything_of())?
+    assert second.banned == [
+        Banned { id: "banned", until: .None, why: .None },
+        Banned { id: "banned-unconfirmed", until: .None, why: .Some(.Unconfirmed) },
+        Banned { id: "ok", until: .Some(1_798_761_600_000), why: .None },
+    ]
+    assert oath.block_of("ok")? is .None && oath.block_of("banned")? is .None
+
+    // Without the end of a ban, none has one.
     let _ = sql"DELETE FROM oath_accounts WHERE user_id NOT IN ('someone', 'here')".exec()?
     let _ = sql"DELETE FROM oath_users WHERE id NOT IN ('someone', 'here')".exec()?
-    let no_end = check(Source { user: UserTable { banned: .Some("banned"), two_factor_enabled: .Some("twoFactorEnabled") } })?
-    assert no_end.users.moved == 13
+    let no_end = run(Source { user: UserTable { banned: .Some("banned"), two_factor_enabled: .Some("twoFactorEnabled") } })?
+    assert no_end.users.moved == 17
+    let .Some(over) = oath.block_of("ban-over")? else { fail oath.Error.Internal }
+    assert over.until is .None && over.reason is .None
 }
 
 priv fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } { checks.rows(table)? }

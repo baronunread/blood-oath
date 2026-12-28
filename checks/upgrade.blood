@@ -112,7 +112,7 @@ pub fn upgrade() -> ()
     let guessed = oath.token.hash_hex("password:ada@example.com")
     let _ = sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($guessed, 9, $later, $later)".exec()?
 
-    assert oath.migrate()? == 1
+    assert oath.migrate()? == 2
     assert oath.migrate()? == 0
     assert rows("oath_users")? == 2 && rows("oath_accounts")? == 2 && rows("oath_sessions")? == 1 && rows("oath_challenges")? == 3
 

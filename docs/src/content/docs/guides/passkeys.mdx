@@ -21,8 +21,8 @@ Browsers offer passkeys only on **HTTPS**, or on `http://localhost` while you bu
 1. Add the two packages to `deps` in `package.blood`, and allow `blood-passkey` to read files, which Blood's cryptography asks for. Then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
    ```
 
    This line goes in `grants`:
@@ -176,6 +176,7 @@ That also means a reset doesn't remove a passkey somebody else added. If another
 ## What to know
 
 - The owner gets a letter when a passkey is added and when one is removed.
+- Your app hears of both too: `second_step_changed` of your [`oath.Hooks`](/reference/options/#oathhooks), with `PasskeyAdded` or `PasskeyRemoved`. It runs inside the change and can refuse it. Renaming a passkey and deleting the account don't call it.
 - A person can have 25. One more fails with `TooManyPasskeys`.
 - Deleting an account removes its passkeys.
 - An answer counts once, for 5 minutes. The server keeps a hash of its challenge and never the passkey's private key, which stays on the device.

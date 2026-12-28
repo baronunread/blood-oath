@@ -25,6 +25,7 @@ const explain = (error: Failure) => {
     case "FreshSignInRequired": return "Sign in again first."
     case "RateLimited": return `Too many attempts. Try again in ${error.retryAfterSeconds} seconds.`
     case "InvalidRequest": return "Check what you typed."
+    case "Blocked": return "This account is blocked."
     case "NotAllowed": return "You are not allowed to do that."
     case "SlugTaken": return "That URL name is taken."
     case "AlreadyMember": return "That address is already a member."

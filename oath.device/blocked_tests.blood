@@ -1,0 +1,27 @@
+/// An approval that a server which still runs 0.1 let a blocked user give.
+namespace oath.device
+
+fn approved_on_old()
+    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = checks.account("ada@example.com")?
+    let id = ada.current.user.id.clone()
+    let started = Devices.ask("cli", .Some("laptop"))?
+    Devices.approve(checks.key(ada), started.user_code, .None)?
+    let later = std.sys.Clock.wall().ns / 1_000_000 + 3_600_000
+    // What 0.1 leaves: the approval of a blocked user, with the version as it is now.
+    let _ = sql"UPDATE oath_users SET blocked_until = $later WHERE id = $id".exec()?
+    assert polled(started)? == "unknown"
+}
+
+test "SQLite: a device approved on 0.1 by a blocked user" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        checks.fresh_tables()?
+        let _ = sql.exec_script("DROP TABLE IF EXISTS oath_device_requests; DROP TABLE IF EXISTS oath_device_migrations")?
+        let _ = migrate()?
+        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { Devices.With(settings()) } { approved_on_old()? }
+        }
+    }
+}

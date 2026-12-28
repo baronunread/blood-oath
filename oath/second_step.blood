@@ -97,7 +97,7 @@ priv fn check_answer(mut tx: sql.Tx, user_id: str, answer: Answer) -> bool needs
     try { SecondStep.check(mut tx, user_id, answer)? } catch { StepError.Failed => fail Error.Internal, _ => ? }
 }
 
-priv fn answer_step(handle: str, answer: Answer, browser: str, user_agent: Option<str>) -> NewSession
+priv fn answer_step(config: Config, handle: str, answer: Answer, browser: str, user_agent: Option<str>) -> NewSession
     needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, sql.Error }
 {
     let now = now_ms()
@@ -106,7 +106,9 @@ priv fn answer_step(handle: str, answer: Answer, browser: str, user_agent: Optio
     let (limit, ours, counted_apart) = step_limited_by(step.user_id, browser, now)?
     count_attempt(PASSWORD_LIMIT, limit, now)?
     let .Some(user) = user_by_id(step.user_id)? else { fail Error.InvalidState }
-    let session = new_session(user, user_agent, .Some(now), now)?
+    // A block ends every open step. This one is from a server that still runs 0.1 and knows no blocks.
+    if user.blocked_until > now { fail Error.InvalidState }
+    let session = new_session(config, user, user_agent, .Some(now), now)?
     let hashed = oath.token.hash_hex(handle)
     let token_hash = oath.token.hash_hex(session.token.expose())
     let postgres = sql.Db.dialect() == sql.Dialect.Postgres
@@ -166,15 +168,15 @@ priv fn answer_again(token: str, answer: Answer) -> SessionUser
     me
 }
 
-/// For what is risky: somebody who has a second step must have passed it in the last 15 minutes.
-priv fn stepped_recently(me: SessionUser, now: i64) -> () needs { sql.Db, SecondStep } fails { Error, sql.Error } {
-    if me.second_step_at is .Some(at) && now - at <= FRESH_MS { return }
+/// For what is risky: somebody who has a second step must have passed it recently.
+priv fn stepped_recently(config: Config, me: SessionUser, now: i64) -> () needs { sql.Db, SecondStep } fails { Error, sql.Error } {
+    if me.second_step_at is .Some(at) && now - at <= config.recent_ms { return }
     if !SecondStep.kinds(me.user_id)?.is_empty() { fail Error.SecondStepRequired }
 }
 
 /// A recent sign-in, and a recent second step when the user has one.
-priv fn sensitive_session(token: str, now: i64) -> SessionUser needs { sql.Db, SecondStep } fails { Error, sql.Error } {
-    let me = fresh_session(token, now)?
-    stepped_recently(me, now)?
+priv fn sensitive_session(config: Config, token: str, now: i64) -> SessionUser needs { sql.Db, SecondStep } fails { Error, sql.Error } {
+    let me = fresh_session(config, token, now)?
+    stepped_recently(config, me, now)?
     me
 }

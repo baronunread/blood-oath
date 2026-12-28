@@ -14,6 +14,7 @@ priv struct OldUser {
     updated: Option<str>
     second_step: Option<str>
     banned: Option<str>
+    ban_reason: Option<Chosen>
     ban_expires: Option<str>
 }
 
@@ -39,7 +40,7 @@ priv struct Claim {
 
 priv fn users_after(t: UserTable, last: Option<str>) -> Vec<OldUser> needs { sql.Db } fails { sql.Error } {
     let d = sql.Db.dialect()
-    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${chosen_of(t.name, d)} AS name, ${text_of(t.email, d)} AS email, ${text_of(t.email_verified, d)} AS verified, ${chosen_of(t.image, d)} AS image, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${optional(t.two_factor_enabled, d)} AS second_step, ${optional(t.banned, d)} AS banned, ${optional(t.ban_expires, d)} AS ban_expires FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldUser>()?
+    sql"SELECT CAST(t.${sql.ident(t.id)} AS TEXT) AS id, ${chosen_of(t.name, d)} AS name, ${text_of(t.email, d)} AS email, ${text_of(t.email_verified, d)} AS verified, ${chosen_of(t.image, d)} AS image, ${text_of(t.created_at, d)} AS created, ${text_of(t.updated_at, d)} AS updated, ${optional(t.two_factor_enabled, d)} AS second_step, ${optional(t.banned, d)} AS banned, ${optional_chosen(t.ban_reason, d)} AS ban_reason, ${optional(t.ban_expires, d)} AS ban_expires FROM ${sql.ident(t.table)} AS t WHERE ${after(t.id, last)} ORDER BY t.${sql.ident(t.id)} LIMIT $PAGE".query_as<OldUser>()?
 }
 
 /// The rows of one provider, a page of them.
@@ -76,34 +77,33 @@ priv fn addresses(mut run: Run, t: UserTable) -> () needs { sql.Db } fails { sql
     }
 }
 
-priv fn banned(user: OldUser, t: UserTable, now: i64) -> bool {
-    if t.banned is .None { return false }
-    let .Some(text) = user.banned else { return false }
-    if flag(text) == .Some(false) { return false }
+/// A ban, as our block. Better Auth doesn't keep when it began, so that is now. An end that can't be
+/// read is no end.
+priv fn block_of_ban(user: OldUser, now: i64) -> Option<oath.Block> {
+    let .Some(text) = user.banned else { return .None }
+    if flag(text) == .Some(false) { return .None }
+    let until = time_of(user.ban_expires)
     // Better Auth lifts a ban that has ended when its owner signs in.
-    match time_of(user.ban_expires) {
-        .Some(end) => end >= now,
-        .None => true,
-    }
+    if until is .Some(end) && end <= now { return .None }
+    .Some(oath.Block { reason: chosen(user.ban_reason), at: now, until })
 }
 
 /// The user without their accounts, for a look at whether they can be added.
-priv fn moved_user(user: OldUser) -> oath.MovedUser {
+priv fn moved_user(user: OldUser, now: i64) -> oath.MovedUser {
     oath.MovedUser {
         id: user.id.clone(), email: user.email.clone() ?? "", name: chosen(user.name), image: chosen(user.image)
         created_at: time_of(user.created) ?? 0, updated_at: time_of(user.updated) ?? 0
-        password: .None, github: .None
+        password: .None, github: .None, blocked: block_of_ban(user, now)
     }
 }
 
 /// Why this user stays behind, given what [[oath.add_moved_user]] says about them.
-priv fn why_left(run: Run, user: OldUser, t: UserTable, looked: oath.Move<oath.UserProblem>) -> Option<Why> {
+priv fn why_left(run: Run, user: OldUser, looked: oath.Move<oath.UserProblem>) -> Option<Why> {
     let problem: Option<oath.UserProblem> = match looked {
         .Refused(problem) => .Some(problem),
         _ => .None,
     }
     if problem == .Some(.BadId) { return .Some(.BadId) }
-    if banned(user, t, run.now) { return .Some(.Banned) }
     if flag(user.verified ?? "") != .Some(true) { return .Some(.Unconfirmed) }
     if problem == .Some(.BadAddress) { return .Some(.BadAddress) }
     if (run.addresses.get_cloned_str(address_hash(user.email)) ?? 0) > 1 { return .Some(.SameAddress) }
@@ -119,14 +119,19 @@ priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, 
         let page = users_after(t, last)?
         if page.is_empty() { break }
         last = .Some(page[page.len() - 1].id.clone())
+        let now = run.now
         let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<oath.UserMoved> {
             let out: Vec<oath.UserMoved> = []
-            for user in page { out.push(oath.add_moved_user(mut tx, moved_user(user), false)?) }
+            for user in page { out.push(oath.add_moved_user(mut tx, moved_user(user, now), false)?) }
             out
         })?
         for i in 0..page.len() {
             let there = looked[i].user == .There
-            let why: Option<Why> = if there { .None } else { why_left(run, page[i], t, looked[i].user) }
+            let why: Option<Why> = if there { .None } else { why_left(run, page[i], looked[i].user) }
+            // Who stays behind can sign up again, and who is there already isn't changed.
+            if block_of_ban(page[i], now) is .Some(ban) && (why is .Some(_) || (there && oath.block_of(page[i].id)? is .None)) {
+                run.report.banned.push(Banned { id: printable(page[i].id), until: ban.until, why })
+            }
             if why is .Some(reason) {
                 leave(mut run.report, .User, page[i].id, reason)
                 continue
@@ -263,7 +268,7 @@ priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Cloc
         let with_step: Vec<str> = []
         for user in page {
             if !run.present.contains_str(user.id) { continue }
-            let one = moved_user(user)
+            let one = moved_user(user, run.now)
             one.password = password_of(mut run, user.id, rows)
             one.github = run.github.get_cloned_str(user.id)
             if from.user.two_factor_enabled is .Some(_) {

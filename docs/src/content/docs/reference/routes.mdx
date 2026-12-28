@@ -34,7 +34,7 @@ All are under `/api/auth`. Change that with `oath.http.Options.path`.
 | `POST /account/delete` (fresh) | | 204. The account is gone |
 | `GET /callback/github` | | For GitHub only |
 
-"Fresh" means a sign-in from the last 15 minutes. Somebody with a second step also needs one from the last 15 minutes for those routes. Errors are on [their own page](/reference/errors/).
+"Fresh" means a sign-in from the last 15 minutes. Somebody with a second step also needs one as recent for those routes. This time and the others on this page are the defaults: [change them](/reference/options/) with `recent_ms`, `session_ms` and `idle_ms`. Errors are on [their own page](/reference/errors/).
 
 ## Second step
 

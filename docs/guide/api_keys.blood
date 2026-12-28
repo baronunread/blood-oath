@@ -38,15 +38,34 @@ fn keys_org_settings() -> oath.orgs.Settings {
 }
 // #endregion
 
+// #region member_key
+/// The owner of a person's key for one team. The app ends it together with their membership.
+fn keys_member(organization_id: str, user_id: str) -> oath.keys.Owner {
+    oath.keys.Owner { kind: "member", id: "$organization_id:$user_id" }
+}
+
+/// Only the person themselves, while they are in the organization, with what their role may do.
+fn keys_member_may(current: oath.Current, owner: oath.keys.Owner) -> Option<Vec<str>>
+    needs { oath.orgs.Orgs } fails { sql.Error }
+{
+    let colon = owner.id.find(":") ?? return .None
+    let organization = owner.id[..colon].clone()
+    if owner != keys_member(organization, current.user.id) { return .None }
+    let .Some(access) = oath.orgs.Orgs.access_of(current.user.id, organization)? else { return .None }
+    .Some(access.may)
+}
+// #endregion
+
 // #region org_managers
 /// People manage their own keys with `own`. Members manage an organization's keys when their role
 /// has `key:read` to list them, or `key:change` to create, update and delete them. They may give a
-/// key the permissions they have.
+/// key the permissions they have. A person's key for one team is theirs alone.
 layer KeysOrgManagers(own: Vec<str>): oath.keys.http.Managers needs { oath.orgs.Orgs } {
     fn may(current: oath.Current, owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { sql.Error } {
         if owner.kind == "user" {
             if owner.id == current.user.id { return .Some(own.clone()) } else { return .None }
         }
+        if owner.kind == "member" { return keys_member_may(current, owner)? }
         if owner.kind != "organization" { return .None }
         let .Some(access) = oath.orgs.Orgs.access_of(current.user.id, owner.id.clone())? else { return .None }
         let needed = if deed is .Read { "key:read" } else { "key:change" }
@@ -55,15 +74,30 @@ layer KeysOrgManagers(own: Vec<str>): oath.keys.http.Managers needs { oath.orgs.
 }
 // #endregion
 
-layer KeysOrgHooks: oath.orgs.Hooks needs { oath.keys.Keys } {
+@derive(sql.Row)
+priv struct KeysMemberRow { user_id: str }
+
+layer KeysOrgHooks: oath.orgs.Hooks needs { sql.Db, oath.keys.Keys } {
     fn may_create(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
     fn created(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn after_create(_organization: oath.orgs.Organization, _owner: oath.User) {}
+    fn joined(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
+    // #region member_left
+    fn left(mut tx: sql.Tx, organization: oath.orgs.Organization, user_id: str, _how: oath.orgs.Leaving) -> () fails { oath.HookError, sql.Error } {
+        let _ = oath.keys.Keys.delete_all(mut tx, keys_member(organization.id, user_id))?
+    }
+    // #endregion
+    fn role_changed(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
     fn may_update(_actor: oath.User, _organization: oath.orgs.Organization, _name: str) -> () fails { oath.HookError } {}
     fn may_delete(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
     // #region org_deleted
     fn deleted(mut tx: sql.Tx, organization: oath.orgs.Organization) -> () fails { oath.HookError, sql.Error } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "organization", id: organization.id.clone() })?
+        // `left` isn't called for these members. Their rows are still there, so read who they are
+        // through `tx`.
+        for member in tx.query_as<KeysMemberRow>(sql"SELECT user_id FROM oath_orgs_members WHERE organization_id = ${organization.id}")? {
+            let _ = oath.keys.Keys.delete_all(mut tx, keys_member(organization.id, member.user_id))?
+        }
     }
     // #endregion
 }
@@ -79,6 +113,7 @@ layer KeysAppHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks, oath.keys.Keys }
         oath.orgs.user_deleted(mut tx, user, keys_org_settings())?
     }
     // #endregion
+    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) {}
 }
 
@@ -92,13 +127,22 @@ layer KeysPeopleHooks: oath.Hooks needs { oath.keys.Keys } {
     fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
     }
+    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) {}
 }
 // #endregion
 
 // #region read_posts
+/// Whether this is a person's key for one team and the person is blocked. `check` looks only at owners
+/// of the kind `user`.
+fn keys_member_blocked(owner: oath.keys.Owner) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if owner.kind != "member" { return false }
+    let colon = owner.id.find(":") ?? return true
+    oath.block_of(owner.id[colon + 1..].clone())? is .Some(_)
+}
+
 /// Your own handler that takes an API key, never a session cookie.
-fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Keys } fails { sql.Error } {
+fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Keys, sql.Db, std.sys.Clock } fails { sql.Error } {
     let header = req.header("authorization") ?? ""
     let .Some(key) = oath.keys.from_authorization(header, KEYS_PREFIX) else { return http.Response.status(401) }
     let info = try { oath.keys.Keys.check(key.expose().to_owned())? } catch {
@@ -107,6 +151,7 @@ fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Key
         oath.keys.Refusal.Expired => return http.Response.status(401),
         _ => ?,
     }
+    if keys_member_blocked(info.owner)? { return http.Response.status(401) }
     if !info.permissions.contains("posts:read") { return http.Response.status(403) }
     http.Response.json(200, info)
 }

@@ -1,0 +1,27 @@
+namespace checks
+
+test "the times an app can choose" { lasting_limits() }
+
+test "SQLite: chosen times" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(hurried()) } { lasting()? }
+        fresh_tables()?
+        step_tables()?
+        provide { Memory, FakeGithub, oath.Hooks.None, Codes, oath.Auth.With(hurried()) } { lasting_step()? }
+    }
+}
+
+test "HTTP: the cookie lasts as long as a session" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(hurried()) } {
+            provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
+                forward(1_000)
+                let _ = account("ada@example.com")?
+                let made = http.call_exchange(post("/sign-in/email", "{\"email\":\"ada@example.com\",\"password\":\"$PASSWORD\"}"))
+                assert made.status == 200 && set_cookie(made).contains("; Max-Age=3600;")
+            } }
+        }
+    }
+}

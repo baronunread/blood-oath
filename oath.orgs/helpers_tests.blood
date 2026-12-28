@@ -29,6 +29,7 @@ layer AppHooks(settings: Settings): oath.Hooks needs { sql.Db, Hooks } {
     fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
         user_deleted(mut tx, user, settings)?
     }
+    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
 }
 
@@ -145,6 +146,7 @@ fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } fails { sql.Error } 
         Error.TooManyInvitations => "TooManyInvitations"
         oath.Error.InvalidRequest => "InvalidRequest"
         oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.Blocked => "Blocked"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
         oath.Error.SecondStepRequired => "SecondStepRequired"
         oath.Error.InvalidAnswer => "InvalidAnswer"

@@ -45,6 +45,7 @@ fn run(session: str, code: str, act: Act) -> () needs { Devices } fails { oath.E
 fn tried(session: str, code: str, act: Act) -> str needs { Devices } {
     try { run(session, code, act)?; "ok" } catch {
         oath.Error.Unauthorized => "Unauthorized"
+        oath.Error.Blocked => "Blocked"
         oath.Error.FreshSignInRequired => "FreshSignInRequired"
         oath.Error.SecondStepRequired => "SecondStepRequired"
         oath.Error.RateLimited { .. } => "RateLimited"

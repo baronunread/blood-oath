@@ -19,6 +19,10 @@ Goes into `oath.Auth.With(config)`. Only `origin` is required.
 | `hash` | 19 MiB, 2 rounds | How hard a password is to guess from a stolen database (Argon2id). After you raise it, each password is hashed again when its owner signs in |
 | `hashes_at_once` | 2 | Each takes the memory in `hash` |
 | `shortest_password` | 8 | The fewest characters of a new password, from 8 to 128. Older, shorter ones still sign in |
+| `session_ms` | 30 days | The most a session lasts, however much it is used. From 5 minutes to 400 days. Open sessions keep the end they were made with |
+| `idle_ms` | 7 days | A session that isn't used for this long ends. From 5 minutes to 400 days. Only `oath.http.session`, `oath.Auth.current` and the client asking who is signed in count as use. Open sessions keep the end they have until then. To end them now, call `oath.sign_out_user` |
+| `recent_ms` | 15 minutes | How long a sign-in or a second step counts as recent, for calls that ask for one. From 1 minute to 1 day. A stolen cookie is that powerful for as long |
+| `link_ms` | 30 minutes | How long a link in a letter works. From 5 minutes to 1 day |
 
 ## `oath.Hooks`
 
@@ -31,10 +35,13 @@ A service your app provides next to `oath.Auth.With`. `oath.Hooks.None` does not
 | `user_deleted(tx, user)` | In the transaction that deletes the user, before the user goes | Yes, and nothing is deleted |
 | `may_change_email(user, email)` | When somebody asks for another address, and again when it is confirmed. `user` still has the old one | Yes |
 | `email_changed(tx, user, old)` | In the transaction that changes the address, after it. `user` has the new one | Yes, and nothing changes |
+| `second_step_changed(tx, user, change)` | In the transaction of [two-factor](/guides/two-factor/) or [passkeys](/guides/passkeys/) that changes a second step, after it | Yes, and nothing changes |
 | `signed_in(current, how)` | After a sign-in | No |
 
 - A refusal reaches the person as `NotAllowed`.
-- At sign-up `may_sign_up` runs before the database is asked about the address, so a refusal says nothing about who has an account. So does `may_change_email` when somebody asks for a new one.\n- If your app lets only some addresses sign up, check them in `may_change_email` too. Otherwise somebody signs up with one address and then moves to another.
+- `change` is `AuthenticatorAdded`, `AuthenticatorRemoved`, `RecoveryCodesReplaced`, `PasskeyAdded` or `PasskeyRemoved`. The first recovery codes come with `AuthenticatorAdded`, in one call. It never gets a secret, a code, a key or a passkey's id, and it isn't called when the account is deleted: that is `user_deleted`.
+- At sign-up `may_sign_up` runs before the database is asked about the address, so a refusal says nothing about who has an account. So does `may_change_email` when somebody asks for a new one.
+- If your app lets only some addresses sign up, check them in `may_change_email` too. Otherwise somebody signs up with one address and then moves to another.
 - Make your own rows about a user in `user_created` and remove them in `user_deleted`, through `tx` only. If they hold the address, change it in `email_changed`. Don't wait for anything outside the database there.
 - Refuse in `may_sign_up` and `may_change_email` what you can tell there. A refusal in a transaction rolls back, which can be slow on a big SQLite file.
 

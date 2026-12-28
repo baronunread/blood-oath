@@ -1,0 +1,86 @@
+/// Blocking a user, and signing one out. For the app's own code, such as a page for its staff.
+///
+/// **Nothing here asks who is calling.** Each call works inside a transaction of the app's own, so
+/// what else has to stop, or a note of who did it, goes in the same one:
+///
+/// ```
+/// sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, user_id, .Some("spam"))? })?
+/// ```
+namespace oath
+
+priv const REASON_CHARS: u64 = 500
+/// `blocked_until` of a block without an end.
+priv const NO_END: i64 = i64.MAX
+
+/// Times are Unix milliseconds.
+@derive(Eq)
+pub struct Block {
+    /// For the app's staff. The user is never told.
+    pub reason: Option<str>
+    pub at: i64
+    /// From then on the user can sign in again.
+    pub until: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct BlockRow { blocked_reason: Option<str>, blocked_at: i64, blocked_until: i64 }
+
+/// Blocks the user and answers `false` when there is none. What was open is over: sessions, links in
+/// letters, open second steps and approved devices. No way to sign in works until the block ends, and
+/// neither do API keys whose owner is of kind `user`. Unblocked, the user signs in as before.
+///
+/// `reason` is cut to 500 characters. `until` has to be later than now, or this fails with
+/// `InvalidRequest`. Blocking again replaces both. Nothing runs when the end comes.
+///
+/// The user's own calls can't undo it, but the same person can sign up with another address. That is
+/// for [[Hooks]]'s `may_sign_up`.
+pub fn block_user(mut tx: sql.Tx, user_id: str, reason: Option<str> = .None, until: Option<i64> = .None) -> bool
+    needs { sql.Db, std.sys.Clock } fails { Error, sql.Error }
+{
+    let now = now_ms()
+    let end = until ?? NO_END
+    if end <= now { fail Error.InvalidRequest }
+    if !start_over(mut tx, user_id)? { return false }
+    let why = cut(reason, REASON_CHARS)
+    tx.exec(sql"UPDATE oath_users SET blocked_until = $end, blocked_at = $now, blocked_reason = $why WHERE id = $user_id")? == 1
+}
+
+/// Ends a block and answers whether there was one. Sessions from before it stay closed.
+pub fn unblock_user(mut tx: sql.Tx, user_id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if user_id.contains("\u{0}") { return false }
+    let now = now_ms()
+    tx.exec(sql"UPDATE oath_users SET blocked_until = 0, blocked_at = NULL, blocked_reason = NULL WHERE id = $user_id AND blocked_until > $now")? == 1
+}
+
+/// Ends every session of the user, and what else [[block_user]] ends, without blocking them. Answers
+/// `false` when there is no such user. API keys go on. Whoever knows the password can sign in again.
+pub fn sign_out_user(mut tx: sql.Tx, user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    start_over(mut tx, user_id)?
+}
+
+/// The user's block, while it lasts.
+pub fn block_of(user_id: str) -> Option<Block> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if user_id.contains("\u{0}") { return .None }
+    let now = now_ms()
+    let row = sql"SELECT blocked_reason, blocked_at, blocked_until FROM oath_users WHERE id = $user_id AND blocked_until > $now".query_opt<BlockRow>()?
+    let .Some(row) = row else { return .None }
+    .Some(Block { reason: row.blocked_reason.clone(), at: row.blocked_at, until: if row.blocked_until == NO_END { .None } else { .Some(row.blocked_until) } })
+}
+
+/// Everything that carries the old version is dead from here on, also a sign-in that has read the
+/// user and not yet written its session. See proofs/block.blood. The update holds the user's row, as
+/// [[lock_user]] does.
+priv fn start_over(mut tx: sql.Tx, user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    // PostgreSQL would call a zero a broken query.
+    if user_id.contains("\u{0}") { return false }
+    let found = tx.exec(sql"UPDATE oath_users SET credential_version = credential_version + 1 WHERE id = $user_id")?
+    if found == 0 { return false }
+    let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = $user_id")?
+    let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = $user_id")?
+    true
+}
+
+/// Asked only of somebody who has shown who they are: nobody else is told that a user is blocked.
+priv fn not_blocked(user: UserRow, now: i64) -> () fails { Error } {
+    if user.blocked_until > now { fail Error.Blocked }
+}

@@ -19,7 +19,7 @@ Routes are relative to the path of the auth routes, whose default is `/api/auth`
 - POST bodies are JSON objects. Malformed JSON, a non-object body, a missing field or a field with the wrong type is `400 InvalidRequest`. Unknown extra fields are ignored. A body larger than 16384 bytes is `413` without a JSON body. When too many requests wait for a thread, the answer is `503` without a JSON body. The client reports both as `RequestFailed`.
 - Too many requests from one client address answer `429 RateLimited` on every route here, `GET` included.
 - All times are Unix epoch milliseconds as JSON numbers.
-- A **recent sign-in** means the session's `signedInAt` is at most 15 minutes old. Otherwise the answer is `403 FreshSignInRequired`.
+- A **recent sign-in** means the session's `signedInAt` is at most 15 minutes old, or as old as the app's `recent_ms` allows. Every 15 minutes below are that time. Otherwise the answer is `403 FreshSignInRequired`.
 
 ## Values
 
@@ -91,7 +91,7 @@ The session that turned it on has not passed the second step, so calls that ask 
 
 Attempts are limited for each user, right ones too: five free, then a wait that doubles from 1 second up to 5 minutes, forgotten after an hour without attempts.
 
-Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `SecondStepRequired`, `RateLimited`, `TwoFactorNotStarted`, `TwoFactorAlreadyOn`, `InvalidAnswer`. Also `ServerError`.
+Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `SecondStepRequired`, `RateLimited`, `TwoFactorNotStarted`, `TwoFactorAlreadyOn`, `InvalidAnswer`, `NotAllowed`. Also `ServerError`.
 
 Somebody whose two-factor is on already gets `SecondStepRequired` when this session has not passed it, and `TwoFactorAlreadyOn` when it has.
 
@@ -101,7 +101,7 @@ A proof. Needs a recent sign-in.
 
 Answer `204`. The secret and the recovery codes are gone, and the owner gets a letter.
 
-Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `RateLimited`, `TwoFactorNotOn`, `InvalidAnswer`. Also `ServerError`.
+Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `RateLimited`, `TwoFactorNotOn`, `InvalidAnswer`, `NotAllowed`. Also `ServerError`.
 
 Attempts are limited for each user as at `turn-on`, counted together with those of `recovery-codes` and apart from those of `turn-on`.
 
@@ -128,6 +128,7 @@ Errors and limit as for `turn-off`.
 | `OriginNotAllowed` | 403 | Failed the Origin, Content-Type or Sec-Fetch-Site check on a POST |
 | `FreshSignInRequired` | 403 | The sign-in is older than 15 minutes |
 | `SecondStepRequired` | 403 | The user has a second step and this session hasn't passed it in the last 15 minutes |
+| `NotAllowed` | 403 | The app's `oath.Hooks` refused the change (`second_step_changed`). Nothing has changed |
 | `TwoFactorAlreadyOn` | 409 | It is on. Turn it off first |
 | `TwoFactorNotOn` | 409 | There is nothing to turn off or to make codes for |
 | `TwoFactorNotStarted` | 409 | No secret was started in the last 10 minutes |

@@ -1,0 +1,121 @@
+/// An app that chooses how long sessions, links and a recent sign-in last.
+namespace checks
+
+priv const MINUTE: i64 = 60_000
+priv const DAY: i64 = 86_400_000
+
+/// Sessions of an hour that end after ten idle minutes, five minutes for risky changes, and links of
+/// two hours.
+fn hurried() -> oath.Config {
+    let c = config()
+    c.session_ms = 60 * MINUTE
+    c.idle_ms = 10 * MINUTE
+    c.recent_ms = 5 * MINUTE
+    c.link_ms = 120 * MINUTE
+    c
+}
+
+fn lasts(chosen: oath.Config) -> bool {
+    try { chosen.check()?; true } catch { oath.ConfigError.Lasting => false, _ => false }
+}
+
+pub fn lasting_limits() -> () needs { std.test.Asserts } {
+    for (ms, fine) in [(5 * MINUTE - 1, false), (5 * MINUTE, true), (400 * DAY, true), (400 * DAY + 1, false), (0, false), (-1, false)] {
+        let c = config()
+        c.session_ms = ms
+        assert lasts(c) == fine
+        let c = config()
+        c.idle_ms = ms
+        assert lasts(c) == fine
+    }
+    for (ms, fine) in [(MINUTE - 1, false), (MINUTE, true), (DAY, true), (DAY + 1, false)] {
+        let c = config()
+        c.recent_ms = ms
+        assert lasts(c) == fine
+    }
+    for (ms, fine) in [(5 * MINUTE - 1, false), (5 * MINUTE, true), (DAY, true), (DAY + 1, false)] {
+        let c = config()
+        c.link_ms = ms
+        assert lasts(c) == fine
+    }
+}
+
+/// Needs [[hurried]].
+pub fn lasting() -> ()
+    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    proof_table()?
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    let id = ada.current.user.id.clone()
+    let s = ada.current.session
+    assert s.expires_at == s.created_at + 60 * MINUTE && s.idle_expires_at == s.created_at + 10 * MINUTE
+
+    // Recent for five minutes.
+    let me = ada
+    forward(5)
+    let _ = oath.Auth.signed_in_recently(key(me))?
+    forward(1)
+    assert try { let _ = oath.Auth.signed_in_recently(key(me))?; false } catch { oath.Error.FreshSignInRequired => true, _ => false }
+
+    // Idle for ten.
+    assert opens(key(me))?
+    forward(9)
+    assert opens(key(me))?
+    forward(10)
+    assert !opens(key(me))?
+
+    // Used all the time, it ends after an hour. So does one that a passkey opened.
+    give_proof(id, "in")?
+    let busy = oath.sign_in_as(id, .Passkey, spend("in"), "", .None)?
+    for _ in 0..11 {
+        forward(5)
+        assert opens(key(busy))?
+    }
+    forward(5)
+    assert !opens(key(busy))?
+
+    // A link works for two hours, and the letter says so.
+    for (minutes, answer) in [(119i64, "ok"), (120, "InvalidToken")] {
+        no_limits()?
+        oath.Auth.forgot_password("ada@example.com", "", HOME)?
+        assert Outbox.last().contains("It works once, for 2 hours.")
+        let link = mailed_token()
+        forward(minutes)
+        assert attempt(.Reset { token: link.clone(), password: PASSWORD }) == answer
+        assert attempt(.SignUp { email: "new$minutes@example.com", password: PASSWORD }) == "ok"
+        assert Outbox.last().contains("It works once, for 2 hours.")
+        let link = mailed_token()
+        forward(minutes)
+        assert attempt(.Confirm { token: link.clone(), password: PASSWORD }) == answer
+    }
+    for (minutes, answer) in [(120i64, "InvalidToken"), (119, "ok")] {
+        no_limits()?
+        let now = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
+        oath.Auth.change_email(key(now), "next@example.com", PASSWORD, HOME)?
+        assert Outbox.last().contains("It works once, for 2 hours, in a browser")
+        let link = mailed_token()
+        forward(minutes)
+        // That session is over by now. Any other of hers will do.
+        let later = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
+        assert attempt(.ConfirmEmail { token: key(later), link: link.clone() }) == answer
+    }
+}
+
+/// A second step is recent for as long as a sign-in. Needs [[hurried]], and `Codes`.
+pub fn lasting_step() -> ()
+    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    proof_table()?
+    forward(1_000)
+    let ada = account("ada@example.com")?
+    give_proof(ada.current.user.id, "in")?
+    let me = oath.sign_in_as(ada.current.user.id, .Passkey, spend("in"), "", .None)?
+    give(ada.current.user.id, "100001")?
+    forward(5)
+    assert risky(key(me)) == "ok"
+    forward(1)
+    assert risky(key(me)) == "SecondStepRequired"
+}

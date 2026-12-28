@@ -62,7 +62,7 @@ GET routes skip this check. They never change anything. There are no CORS header
 
 Every route uses the session cookie from `oath.http`: `__Host-blood_oath_session` on HTTPS or `blood_oath_session` on `http://localhost`. The token in it is passed to `oath.orgs.Orgs`, which checks the session on every call. An invalid, expired or unknown session is `401 Unauthorized`.
 
-These also need a sign-in from the last 15 minutes (`403 FreshSignInRequired`) and, when the user has a second step, a second step from the last 15 minutes (`403 SecondStepRequired`). A missing or stale sign-in is answered first.
+These also need a sign-in from the last 15 minutes (`403 FreshSignInRequired`; the time is the app's `recent_ms`, here and below) and, when the user has a second step, a second step from the last 15 minutes (`403 SecondStepRequired`). A missing or stale sign-in is answered first.
 
 | Route | When | Where the check comes |
 |---|---|---|
@@ -289,8 +289,9 @@ Auth: valid session, and the caller must be a member. No role permission is need
 Success: `204` with no body. The caller's membership goes.
 
 - The last owner cannot leave: `409 LastOwner`.
+- The app's hooks may refuse with `403 NotAllowed`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 OrganizationNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 OrganizationNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/org/members`
 
@@ -325,6 +326,7 @@ Success: `204` with no body.
 - Nobody gives a role that may do more than their own, or touches a member who has more than they do: `403 NotAllowed`. Only an owner gives or takes the owner's role.
 - The last owner cannot lose the owner's role: `409 LastOwner`.
 - Giving the owner's role when the user already owns as many as `Settings.owned` allows: `409 TooManyOrganizations`.
+- The app's hooks may refuse with `403 NotAllowed`.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
 
@@ -343,6 +345,7 @@ Success: `204` with no body.
 - `user` must be a member, otherwise `404 MemberNotFound`.
 - Nobody touches a member who has more than they do, and only an owner removes an owner: `403 NotAllowed`.
 - The last owner cannot be removed: `409 LastOwner`.
+- The app's hooks may refuse with `403 NotAllowed`.
 
 Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 FreshSignInRequired`, `403 SecondStepRequired`, `403 NotAllowed`, `404 OrganizationNotFound`, `404 MemberNotFound`, `409 LastOwner`, `429 RateLimited`, `500 ServerError`.
 
@@ -380,9 +383,9 @@ Success: `200` with the `Invitation`, and a letter is sent to `email` through `o
 
 - `email` must be a valid address after trimming and lower-casing, otherwise `400 InvalidRequest`. The normalized form is stored and sent.
 - `role` must be a known role in `Settings.roles`, otherwise `400 InvalidRequest`.
-- Inviting an address that already has an open invitation from this organization replaces that invitation and sends a new letter, if the caller may give both the old and the new role. Otherwise `403 NotAllowed`.
+- Inviting an address that already has an open invitation from this organization replaces that invitation and sends a new letter, if the caller may give both the old and the new role. Otherwise `403 NotAllowed`. One whose sender is blocked can be replaced by anybody who may invite.
 - An address that already belongs to a member: `409 AlreadyMember`. The check is only among the members of this organization, so the answer never says whether the address has an account.
-- At `Settings.members` members: `409 TooManyMembers`. At `Settings.invitations` other open invitations: `409 TooManyInvitations`.
+- At `Settings.members` members: `409 TooManyMembers`. At `Settings.invitations` other open invitations, without those of blocked senders: `409 TooManyInvitations`.
 - If the mailer refuses, the answer is `500 ServerError` and the invitation stays.
 - Attempts and letters to one mailbox are limited: `429 RateLimited`. `ada+1@` and `ada+2@` count as one mailbox for this limit.
 
@@ -454,8 +457,9 @@ Success: `200` with the `Membership`. The invitation is used up and the caller j
 - Unknown, expired, used, cancelled, rejected or another user's invitation, or one whose inviter may no longer send that role: `404 InvitationNotFound`.
 - The organization is full: `409 TooManyMembers`. The user is in or owns as many organizations as the settings allow: `409 TooManyOrganizations`.
 - Accepting does not make the organization active.
+- The app's hooks may refuse with `403 NotAllowed`.
 
-Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `404 InvitationNotFound`, `409 TooManyMembers`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
+Errors: `400 InvalidRequest`, `401 Unauthorized`, `403 OriginNotAllowed`, `403 NotAllowed`, `404 InvitationNotFound`, `409 TooManyMembers`, `409 TooManyOrganizations`, `429 RateLimited`, `500 ServerError`.
 
 ### POST `/org/invitations/reject`
 

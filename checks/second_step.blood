@@ -35,6 +35,7 @@ layer Told: oath.Hooks needs { sql.Db } {
     fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
     fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
     fn user_deleted(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
     fn signed_in(current: oath.Current, how: oath.Provider) -> () {
         let word = if how == .Github { "github" } else { "password" }
         let _ = sql"INSERT INTO check_told(session_id, how) VALUES(${current.session.id}, $word)".exec() ?? 0

@@ -1,4 +1,4 @@
-/// What happens to organizations when a user deletes their account.
+/// What happens to organizations when a user deletes their account, is blocked or is signed out.
 namespace oath.orgs
 
 @derive(sql.Row)
@@ -14,8 +14,8 @@ priv struct OrganizationIdRow { organization_id: str }
 ///
 /// It refuses, so that the account stays, while the user is the only owner of an organization with
 /// other members. They give someone else the owner's role first. An organization with no other member
-/// goes with the account, after [[Hooks]]'s `deleted`. Otherwise the memberships go, and so do the
-/// invitations the user sent and those sent to their address.
+/// goes with the account, after [[Hooks]]'s `deleted`. Otherwise the memberships go, each with
+/// [[Hooks]]'s `left`, and so do the invitations the user sent and those sent to their address.
 ///
 /// Without it, deleting an account that is in an organization fails.
 pub fn user_deleted(mut tx: sql.Tx, user: oath.User, settings: Settings) -> ()
@@ -34,6 +34,7 @@ pub fn user_deleted(mut tx: sql.Tx, user: oath.User, settings: Settings) -> ()
             let _ = tx.exec(sql"DELETE FROM oath_orgs WHERE id = ${organization.id}")?
         } else {
             drop_member(mut tx, organization.id, user.id)?
+            Hooks.left(mut tx, organization, user.id, .AccountDeleted)?
         }
     }
     // In one order, so two accounts that invited each other can go at once.
@@ -41,4 +42,19 @@ pub fn user_deleted(mut tx: sql.Tx, user: oath.User, settings: Settings) -> ()
         let _ = tx.query_as<OrganizationIdRow>(sql"SELECT organization_id FROM oath_orgs_invitations WHERE inviter_id = ${user.id} OR email = ${user.email} ORDER BY id FOR UPDATE")?
     }
     let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = ${user.id} OR email = ${user.email}")?
+}
+
+/// Cancels every open invitation the user sent, and answers how many. Call it in the transaction of
+/// `oath.block_user` or `oath.sign_out_user`, **after** that call, when somebody else may have had the
+/// account: whoever that was can have invited an address of their own, as an owner too. Before it, one
+/// more can be sent in between.
+///
+/// Without it, those of a blocked user don't count while the block lasts, and do again afterwards.
+pub fn cancel_invitations_of(mut tx: sql.Tx, user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if !plain(user_id) { return 0 }
+    // In the order of [[user_deleted]].
+    if sql.Db.dialect() == sql.Dialect.Postgres {
+        let _ = tx.query_as<OrganizationIdRow>(sql"SELECT organization_id FROM oath_orgs_invitations WHERE inviter_id = $user_id ORDER BY id FOR UPDATE")?
+    }
+    tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = $user_id")?
 }

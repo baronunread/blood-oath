@@ -26,11 +26,14 @@ export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthoriz
 /** The request came from another website. */
 export class OriginNotAllowed extends Schema.TaggedError<OriginNotAllowed>()("OriginNotAllowed", fields, { httpApiStatus: 403 }) {}
 
-/** This action needs a sign-in from the last 15 minutes. */
+/** This action needs a recent sign-in: from the last 15 minutes, unless the app chose another time. */
 export class FreshSignInRequired extends Schema.TaggedError<FreshSignInRequired>()("FreshSignInRequired", fields, { httpApiStatus: 403 }) {}
 
-/** This action needs a second step from the last 15 minutes. */
+/** This action needs a recent second step: from the last 15 minutes, unless the app chose another time. */
 export class SecondStepRequired extends Schema.TaggedError<SecondStepRequired>()("SecondStepRequired", fields, { httpApiStatus: 403 }) {}
+
+/** The app has blocked this account. Only a right password, GitHub account or passkey is told so. */
+export class Blocked extends Schema.TaggedError<Blocked>()("Blocked", fields, { httpApiStatus: 403 }) {}
 
 /** The app or one of its packages refused. */
 export class NotAllowed extends Schema.TaggedError<NotAllowed>()("NotAllowed", fields, { httpApiStatus: 403 }) {}
@@ -69,6 +72,7 @@ export const GithubFailure = Schema.Literals([
   "AccountTaken",
   "GithubEmailUnverified",
   "GithubEmailMismatch",
+  "Blocked",
   "NotAllowed",
   "GithubError",
   "GithubNotConfigured",

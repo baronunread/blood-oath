@@ -38,7 +38,6 @@ pub enum Why {
     BadId,
     /// The address was never confirmed, so it may be somebody else's.
     Unconfirmed,
-    Banned,
     BadAddress,
     /// Two users here have the same address once it is written our way. Neither is moved.
     SameAddress,
@@ -109,6 +108,17 @@ pub struct Left {
     pub why: Why
 }
 
+/// Somebody who is banned in Better Auth and not blocked here.
+@derive(Eq, Show)
+pub struct Banned {
+    /// Of the user in the old table.
+    pub id: str
+    /// Unix milliseconds. `None` when the ban has no end.
+    pub until: Option<i64>
+    /// Why they weren't moved, or `None` when they are here with this id already.
+    pub why: Option<Why>
+}
+
 @derive(Eq, Show)
 pub struct Report {
     pub users: Tally = Tally {}
@@ -124,6 +134,11 @@ pub struct Report {
     /// What was left behind, at most 1000. Nothing about the accounts of a user who was left.
     pub left: Vec<Left> = []
     pub left_count: u64 = 0
+    /// All who are banned in Better Auth and whom this run can't block. Without a `why` they are here with
+    /// this id, banned after they moved or unblocked since: block the id with `oath.block_user`. With one,
+    /// look their address up in the old table: block whoever has it here, or refuse it in `may_sign_up` of
+    /// `oath.Hooks`.
+    pub banned: Vec<Banned> = []
 }
 
 /// An id that is safe to print: the database may hold anything.

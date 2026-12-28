@@ -1,0 +1,53 @@
+/// What a server that still runs 0.1 writes for somebody who is blocked, since it knows no blocks: an open
+/// second step and a reset link. Setting `blocked_until` alone gives the same rows.
+namespace checks
+
+fn marked(id: str, until: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE oath_users SET blocked_until = $until WHERE id = $id".exec()?
+}
+
+fn second_step_from_old()
+    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    let ada = account("ada@example.com")?
+    let id = ada.current.user.id.clone()
+    give(id, "111111")?
+    let later = std.sys.Clock.wall().ns / 1_000_000 + 3_600_000
+
+    // What 0.1 leaves after the right password of a blocked user: an open step.
+    let handle = left_open("ada@example.com")?
+    marked(id, later)?
+    let heard = told("password")?
+    let got = try { let _ = answered(handle, "111111")?; "a session" } catch { oath.Error.InvalidState => "InvalidState", _ => "other" }
+    assert got == "InvalidState" && told("password")? == heard && unused("111111")?
+    assert rows("oath_sessions")? == 1
+}
+
+fn reset_from_old()
+    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, sql.Error }
+{
+    let ada = account("ada@example.com")?
+    let id = ada.current.user.id.clone()
+    // 0.1 sends a blocked user a reset link.
+    oath.Auth.forgot_password("ada@example.com", "", HOME)?
+    let link = mailed_token()
+    marked(id, std.sys.Clock.wall().ns / 1_000_000 + 3_600_000)?
+    assert attempt(.Reset { token: link.clone(), password: "a new password" }) == "InvalidToken"
+}
+
+test "SQLite: an open second step from 0.1 doesn't count for a blocked user" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        step_tables()?
+        provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step_from_old()? }
+    }
+}
+
+test "SQLite: a reset link from 0.1 doesn't count for a blocked user" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_tables()?
+        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { reset_from_old()? }
+    }
+}

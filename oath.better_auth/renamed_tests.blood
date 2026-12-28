@@ -71,6 +71,9 @@ priv fn names_are_checked() -> () needs { sql.Db, std.sys.Clock, std.sys.Random,
     from.user.banned = .Some("nope")
     assert trying(from) == "column people nope"
     let from = renamed()
+    from.user.ban_reason = .Some("nope")
+    assert trying(from) == "column people nope"
+    let from = renamed()
     from.user.ban_expires = .Some("nope")
     assert trying(from) == "column people nope"
     let from = renamed()

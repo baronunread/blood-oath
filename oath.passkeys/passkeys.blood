@@ -201,6 +201,14 @@ priv fn turn_down(no: No) -> () fails { oath.Error, Error } {
     }
 }
 
+/// Tells the app, inside the transaction. The change is written by then, so a refusal has to roll
+/// back: it fails, and is never returned as [[No]].
+priv fn step_changed(mut tx: sql.Tx, user: oath.User, change: oath.StepChange) -> ()
+    needs { oath.Hooks, sql.Db } fails { oath.Error, sql.Error }
+{
+    try { oath.Hooks.second_step_changed(mut tx, user, change)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+}
+
 /// A passkey that has been checked and is about to be written down.
 priv struct Made {
     id: str
@@ -289,7 +297,12 @@ pub layer Passkeys.With(settings: Settings): Passkeys
         }
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            keep(mut tx, me, made, now, postgres)?
+            match keep(mut tx, me, made, now, postgres)? {
+                .Ok(_) => (),
+                .Err(no) => return .Err(no),
+            }
+            step_changed(mut tx, me.user, .PasskeyAdded)?
+            .Ok(())
         })?)?
         tell(me.user.email, .SignInAdded { provider: .Passkey })
         Passkey { id: made.id.clone(), name: made.name.clone(), created_at: now, last_used_at: .None, synced: made.backup == "backed_up" }
@@ -314,6 +327,7 @@ pub layer Passkeys.With(settings: Settings): Passkeys
             if !hold(mut tx, me, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
             let gone = tx.exec(sql"DELETE FROM oath_passkeys WHERE id = $id AND user_id = ${me.user.id}")?
             if gone != 1 { return .Err(.Ours(Error.NotFound)) }
+            step_changed(mut tx, me.user, .PasskeyRemoved)?
             .Ok(())
         })?)?
         tell(me.user.email, .SignInRemoved { provider: .Passkey })

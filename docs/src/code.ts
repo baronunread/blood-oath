@@ -1,5 +1,6 @@
 // The code on the pages comes from files that CI compiles and runs.
 import guide from "../guide/guide.blood?raw"
+import blocks from "../guide/blocking.blood?raw"
 import readme from "../../README.md?raw"
 import page from "./snippets/page.ts?raw"
 
@@ -16,6 +17,8 @@ const block = (start: string) => {
 
 /** A part of `guide/guide.blood`. */
 export const blood = (name: string) => region(guide, name)
+/** A part of `guide/blocking.blood`. */
+export const blocking = (name: string) => region(blocks, name)
 /** A part of `snippets/page.ts`. */
 export const ts = (name: string) => region(page, name)
 /** The two files of the README's "Install". */

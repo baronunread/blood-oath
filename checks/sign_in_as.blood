@@ -13,7 +13,7 @@ fn give_proof(user_id: str, code: str) -> () needs { sql.Db } fails { sql.Error 
 fn spend(code: str) -> sql.Query { sql"DELETE FROM check_proofs WHERE code = $code" }
 
 /// `ok`, or the name of the refusal.
-fn let_in(user_id: str, code: str) -> str needs { oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } {
+fn let_in(user_id: str, code: str) -> str needs { oath.Auth, oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } {
     try { let _ = oath.sign_in_as(user_id, .Passkey, spend(code), "", .None)?; "ok" } catch {
         oath.Error.InvalidCredentials => "InvalidCredentials"
         oath.Error.Internal => "Internal"
@@ -70,7 +70,7 @@ pub fn signing_in_as() -> ()
     assert let_in(id, "after") == "ok"
 }
 
-fn known_once(user_id: str, code: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn known_once(user_id: str, code: str) -> u64 needs { oath.Auth, sql.Db, std.sys.Clock, std.sys.Random } {
     let said = provide { oath.Hooks.None } { let_in(user_id, code) }
     if said == "ok" { 1 } else if said == "InvalidCredentials" { 0 } else { 1_000 }
 }

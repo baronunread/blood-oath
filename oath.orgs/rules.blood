@@ -39,15 +39,17 @@ priv struct Held {
 }
 
 /// Locks the users' rows in the order of their ids, then the organization's, and reads the actor's
-/// place in it. `other` is a second user the change is about.
-priv fn hold(mut tx: sql.Tx, actor: str, other: Option<str>, organization: str, postgres: bool) -> Result<Held, No>
+/// place in it, if their session is still open. `other` is a second user the change is about.
+priv fn hold(mut tx: sql.Tx, me: oath.Current, other: Option<str>, organization: str, postgres: bool) -> Result<Held, No>
     needs { sql.Db } fails { sql.Error }
 {
     if !plain(organization) { return .Err(.Orgs(Error.OrganizationNotFound)) }
+    let actor = me.user.id
     // By id, so two people who change each other can't deadlock.
     if other is .Some(id) && id < actor { let _ = lock_user(mut tx, id, postgres)? }
     if !lock_user(mut tx, actor, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
     if other is .Some(id) && id > actor { let _ = lock_user(mut tx, id, postgres)? }
+    if !still_open(mut tx, me.session.id)? { return .Err(.Core(oath.Error.Unauthorized)) }
     let .Some(found) = lock_organization(mut tx, organization, postgres)? else { return .Err(.Orgs(Error.OrganizationNotFound)) }
     let .Some(role) = role_in(mut tx, organization, actor)? else { return .Err(.Orgs(Error.OrganizationNotFound)) }
     .Ok(Held { organization: found, role })
@@ -114,7 +116,8 @@ priv fn permitted(settings: Settings, user: str, organization: str, permission: 
     organization_of(found)
 }
 
-priv fn found_organization(settings: Settings, user: oath.User, name: str, slug: str) -> Organization
+/// `session` is the one that asks, or nothing when the app does.
+priv fn found_organization(settings: Settings, user: oath.User, session: Option<str>, name: str, slug: str) -> Organization
     needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks } fails { oath.Error, Error, sql.Error }
 {
     let .Some(name) = clean_name(name) else { fail oath.Error.InvalidRequest }
@@ -126,6 +129,7 @@ priv fn found_organization(settings: Settings, user: oath.User, name: str, slug:
     settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
         // Two of these count one after the other.
         if !lock_user(mut tx, user.id, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+        if session is .Some(id) && !still_open(mut tx, id)? { return .Err(.Core(oath.Error.Unauthorized)) }
         if owned_by(mut tx, user.id, settings.owner)? >= settings.owned || joined_by(mut tx, user.id)? >= settings.joined {
             return .Err(.Orgs(Error.TooManyOrganizations))
         }
@@ -134,6 +138,7 @@ priv fn found_organization(settings: Settings, user: oath.User, name: str, slug:
         add_member(mut tx, organization.id, user.id, settings.owner, now)?
         // The rows are written, so a refusal here has to roll back.
         try { Hooks.created(mut tx, organization, user)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+        try { Hooks.joined(mut tx, organization, user.id, settings.owner)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
         .Ok(())
     })?)?
     Hooks.after_create(organization, user)
@@ -161,9 +166,10 @@ priv struct ReceivedRow {
     organization_updated_at: i64
 }
 
-/// The standing invitations to an address, the latest first. `one` is an id, or empty for all.
+/// The standing invitations to an address, the latest first. `one` is an id, or empty for all. None
+/// from somebody who is blocked.
 priv fn received_by(settings: Settings, email: str, one: str, now: i64) -> Vec<Received> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT i.id, i.role, i.expires_at, u.email AS inviter_email, u.name AS inviter_name, m.role AS inviter_role, o.id AS organization_id, o.slug, o.name AS organization_name, o.created_at AS organization_created_at, o.updated_at AS organization_updated_at FROM oath_orgs_invitations i JOIN oath_orgs o ON o.id = i.organization_id JOIN oath_users u ON u.id = i.inviter_id LEFT JOIN oath_orgs_members m ON m.organization_id = i.organization_id AND m.user_id = i.inviter_id WHERE i.email = $email AND i.expires_at > $now AND (i.id = $one OR $one = '') ORDER BY i.created_at DESC, i.id LIMIT $MOST_RECEIVED".query_as<ReceivedRow>()?
+    let rows = sql"SELECT i.id, i.role, i.expires_at, u.email AS inviter_email, u.name AS inviter_name, m.role AS inviter_role, o.id AS organization_id, o.slug, o.name AS organization_name, o.created_at AS organization_created_at, o.updated_at AS organization_updated_at FROM oath_orgs_invitations i JOIN oath_orgs o ON o.id = i.organization_id JOIN oath_users u ON u.id = i.inviter_id LEFT JOIN oath_orgs_members m ON m.organization_id = i.organization_id AND m.user_id = i.inviter_id WHERE i.email = $email AND i.expires_at > $now AND u.blocked_until <= $now AND (i.id = $one OR $one = '') ORDER BY i.created_at DESC, i.id LIMIT $MOST_RECEIVED".query_as<ReceivedRow>()?
     let out: Vec<Received> = []
     for r in move rows {
         if !stands(settings, r.inviter_role.clone(), r.role) { continue }
@@ -207,12 +213,12 @@ pub layer Orgs.With(settings: Settings): Orgs
     fn create(token: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error } {
         let me = oath.Auth.signed_in(token)?
         oath.limits.count(CHANGE_LIMIT, "orgs create", me.user.id, now_ms())?
-        found_organization(rules, me.user, name, slug)?
+        found_organization(rules, me.user, .Some(me.session.id.clone()), name, slug)?
     }
 
     fn create_for(user: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error } {
         let .Some(owner) = user_by_id(user)? else { fail oath.Error.Unauthorized }
-        found_organization(rules, owner, name, slug)?
+        found_organization(rules, owner, .None, name, slug)?
     }
 
     fn get(token: str, organization: str) -> Organization fails { oath.Error, Error, sql.Error } {
@@ -243,7 +249,7 @@ pub layer Orgs.With(settings: Settings): Orgs
         let now = now_ms()
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Organization, No> {
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            let held = match hold(mut tx, me, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, RENAME) { return .Err(.Core(oath.Error.NotAllowed)) }
             let _ = tx.exec(sql"UPDATE oath_orgs SET name = $name, updated_at = $now WHERE id = $organization")?
             let renamed = held.organization.clone()
@@ -262,7 +268,7 @@ pub layer Orgs.With(settings: Settings): Orgs
         try { Hooks.may_delete(me.user, found)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed }
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            let held = match hold(mut tx, me, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, DELETE) { return .Err(.Core(oath.Error.NotAllowed)) }
             try { Hooks.deleted(mut tx, held.organization)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
             // Members, invitations and active choices go with it.
@@ -288,7 +294,7 @@ pub layer Orgs.With(settings: Settings): Orgs
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
             // The other user's row too: the count of what they own must hold still.
-            let held = match hold(mut tx, me.user.id, .Some(user.clone()), organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            let held = match hold(mut tx, me, .Some(user.clone()), organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, CHANGE_ROLE) { return .Err(.Core(oath.Error.NotAllowed)) }
             let .Some(theirs) = role_in(mut tx, organization, user)? else { return .Err(.Orgs(Error.MemberNotFound)) }
             if !reaches(rules, held.role, theirs) || !reaches(rules, held.role, role) { return .Err(.Core(oath.Error.NotAllowed)) }
@@ -300,6 +306,9 @@ pub layer Orgs.With(settings: Settings): Orgs
                 return .Err(.Orgs(Error.TooManyOrganizations))
             }
             let _ = tx.exec(sql"UPDATE oath_orgs_members SET role = $role, updated_at = $now WHERE organization_id = $organization AND user_id = $user")?
+            if theirs != role {
+                try { Hooks.role_changed(mut tx, held.organization, user, theirs, role)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+            }
             .Ok(())
         })?)?
     }
@@ -310,13 +319,15 @@ pub layer Orgs.With(settings: Settings): Orgs
         let unproven = not_proven(token)?
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            // The removed user's row too: a row of the app's that refers to them, written in `left`, locks it.
+            let held = match hold(mut tx, me, .Some(user.clone()), organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, REMOVE) { return .Err(.Core(oath.Error.NotAllowed)) }
             let .Some(theirs) = role_in(mut tx, organization, user)? else { return .Err(.Orgs(Error.MemberNotFound)) }
             if !reaches(rules, held.role, theirs) { return .Err(.Core(oath.Error.NotAllowed)) }
             if theirs == rules.owner && unproven is .Some(why) { return .Err(.Core(why)) }
             if theirs == rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 { return .Err(.Orgs(Error.LastOwner)) }
             drop_member(mut tx, organization, user)?
+            try { Hooks.left(mut tx, held.organization, user, .Removed)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
             .Ok(())
         })?)?
     }
@@ -325,9 +336,10 @@ pub layer Orgs.With(settings: Settings): Orgs
         let me = oath.Auth.signed_in(token)?
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            let held = match hold(mut tx, me, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if held.role == rules.owner && owners_in(mut tx, organization, rules.owner)? <= 1 { return .Err(.Orgs(Error.LastOwner)) }
             drop_member(mut tx, organization, me.user.id)?
+            try { Hooks.left(mut tx, held.organization, me.user.id, .Left)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
             .Ok(())
         })?)?
     }
@@ -347,16 +359,17 @@ pub layer Orgs.With(settings: Settings): Orgs
         }
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         let name = settle(sql.tx_write(|mut tx: sql.Tx| -> Result<str, No> {
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            let held = match hold(mut tx, me, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, INVITE) || !reaches(rules, held.role, role) { return .Err(.Core(oath.Error.NotAllowed)) }
             // Only among the members, never among all users: that would say who has an account.
             let member = tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_members m JOIN oath_users u ON u.id = m.user_id WHERE m.organization_id = $organization AND u.email = ${invitation.email}")?
             if member > 0 { return .Err(.Orgs(Error.AlreadyMember)) }
-            // Replacing an invitation takes it away, so it needs the same reach as giving it.
-            let before = tx.scalar_opt<str>(sql"SELECT role FROM oath_orgs_invitations WHERE organization_id = $organization AND email = ${invitation.email} AND expires_at > $now")?
+            // Replacing an invitation takes it away, so it needs the same reach as giving it. One from
+            // somebody who is blocked opens nothing: anybody may replace it, and it takes no room.
+            let before = tx.scalar_opt<str>(sql"SELECT i.role FROM oath_orgs_invitations i JOIN oath_users u ON u.id = i.inviter_id WHERE i.organization_id = $organization AND i.email = ${invitation.email} AND i.expires_at > $now AND u.blocked_until <= $now")?
             if before is .Some(old) && !reaches(rules, held.role, old) { return .Err(.Core(oath.Error.NotAllowed)) }
             if members_in(mut tx, organization)? >= rules.members { return .Err(.Orgs(Error.TooManyMembers)) }
-            let others = tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_invitations WHERE organization_id = $organization AND email <> ${invitation.email} AND expires_at > $now")?
+            let others = tx.scalar<i64>(sql"SELECT count(*) FROM oath_orgs_invitations i JOIN oath_users u ON u.id = i.inviter_id WHERE i.organization_id = $organization AND i.email <> ${invitation.email} AND i.expires_at > $now AND u.blocked_until <= $now")?
             if others >= rules.invitations { return .Err(.Orgs(Error.TooManyInvitations)) }
             let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE organization_id = $organization AND (email = ${invitation.email} OR expires_at <= $now)")?
             let _ = tx.exec(sql"INSERT INTO oath_orgs_invitations(id, organization_id, email, role, inviter_id, created_at, expires_at) VALUES(${invitation.id}, $organization, ${invitation.email}, $role, ${me.user.id}, $now, ${invitation.expires_at})")?
@@ -379,7 +392,7 @@ pub layer Orgs.With(settings: Settings): Orgs
         let now = now_ms()
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            let held = match hold(mut tx, me, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             if !role_may(rules, held.role, CANCEL) { return .Err(.Core(oath.Error.NotAllowed)) }
             let role = tx.scalar_opt<str>(sql"SELECT role FROM oath_orgs_invitations WHERE id = $invitation AND organization_id = $organization AND expires_at > $now")?
             let .Some(role) = role else { return .Err(.Orgs(Error.InvitationNotFound)) }
@@ -410,9 +423,10 @@ pub layer Orgs.With(settings: Settings): Orgs
         let .Some(organization) = found else { fail Error.InvitationNotFound }
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Membership, No> {
-            if !lock_user(mut tx, me.user.id, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
+            if !lock_user(mut tx, me.user.id, postgres)? || !still_open(mut tx, me.session.id)? { return .Err(.Core(oath.Error.Unauthorized)) }
             let .Some(joining) = lock_organization(mut tx, organization, postgres)? else { return .Err(.Orgs(Error.InvitationNotFound)) }
-            let sent = tx.query_opt<SentRow>(sql"SELECT i.role, i.inviter_id FROM oath_orgs_invitations i JOIN oath_users u ON u.email = i.email WHERE i.id = $invitation AND u.id = ${me.user.id} AND i.expires_at > $now")?
+            // Nor does one count from somebody who is blocked by now.
+            let sent = tx.query_opt<SentRow>(sql"SELECT i.role, i.inviter_id FROM oath_orgs_invitations i JOIN oath_users u ON u.email = i.email JOIN oath_users inviter ON inviter.id = i.inviter_id WHERE i.id = $invitation AND u.id = ${me.user.id} AND i.expires_at > $now AND inviter.blocked_until <= $now")?
             let .Some(sent) = sent else { return .Err(.Orgs(Error.InvitationNotFound)) }
             // Somebody can invite a member at the address they change to later. They keep their role.
             if role_in(mut tx, organization, me.user.id)? is .Some(role) {
@@ -429,6 +443,7 @@ pub layer Orgs.With(settings: Settings): Orgs
             let taken = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation")?
             if taken == 0 { return .Err(.Orgs(Error.InvitationNotFound)) }
             add_member(mut tx, organization, me.user.id, sent.role, now)?
+            try { Hooks.joined(mut tx, joining, me.user.id, sent.role)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
             .Ok(Membership { organization: joining, role: sent.role.clone() })
         })?)?
     }
@@ -446,7 +461,7 @@ pub layer Orgs.With(settings: Settings): Orgs
         let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         settle(sql.tx_write(|mut tx: sql.Tx| -> Result<Membership, No> {
             // The user's row first: deleting the account takes the session while it holds that.
-            let held = match hold(mut tx, me.user.id, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
+            let held = match hold(mut tx, me, .None, organization, postgres)? { .Ok(h) => h, .Err(no) => return .Err(no) }
             // Signing out doesn't take the lock, so hold the session too.
             let still = if postgres {
                 sql"SELECT id FROM oath_sessions WHERE id = ${me.session.id} FOR KEY SHARE"

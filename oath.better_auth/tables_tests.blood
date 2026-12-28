@@ -22,7 +22,7 @@ fn key_settings() -> oath.keys.Settings {
 
 fn everything_of() -> Source {
     Source {
-        user: UserTable { two_factor_enabled: .Some("twoFactorEnabled"), banned: .Some("banned"), ban_expires: .Some("banExpires") }
+        user: UserTable { two_factor_enabled: .Some("twoFactorEnabled"), banned: .Some("banned"), ban_reason: .Some("banReason"), ban_expires: .Some("banExpires") }
         organization: .Some(OrganizationTable {}), member: .Some(MemberTable {}), invitation: .Some(InvitationTable {}), apikey: .Some(ApiKeyTable {})
         key_settings: .Some(key_settings()), key_configs: [KeyConfig { config_id: "team", owners: .Organizations }]
     }

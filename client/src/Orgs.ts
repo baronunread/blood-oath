@@ -154,7 +154,7 @@ class OrgsApiGroup extends HttpApiGroup.make("orgs")
     HttpApiEndpoint.post("leave", "/org/leave", {
       payload: OrganizationId,
       success: Done,
-      error: [...post, OrganizationNotFound, LastOwner],
+      error: [...post, Errors.NotAllowed, OrganizationNotFound, LastOwner],
     }),
     HttpApiEndpoint.get("membersList", "/org/members", {
       query: OrganizationId,
@@ -231,6 +231,7 @@ class OrgsApiGroup extends HttpApiGroup.make("orgs")
       success: Membership,
       error: [
         ...post,
+        Errors.NotAllowed,
         InvitationNotFound,
         TooManyMembers,
         TooManyOrganizations,

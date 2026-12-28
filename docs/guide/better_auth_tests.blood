@@ -4,7 +4,7 @@ namespace guide
 /// organization and a key.
 fn better_auth_tables() -> () needs { sql.Db } fails { sql.Error } {
     for table in [
-        "CREATE TABLE \"user\"(\"id\" text PRIMARY KEY, \"name\" text, \"email\" text UNIQUE, \"emailVerified\" integer, \"image\" text, \"createdAt\" date, \"updatedAt\" date, \"banned\" integer, \"banExpires\" date, \"twoFactorEnabled\" integer)",
+        "CREATE TABLE \"user\"(\"id\" text PRIMARY KEY, \"name\" text, \"email\" text UNIQUE, \"emailVerified\" integer, \"image\" text, \"createdAt\" date, \"updatedAt\" date, \"banned\" integer, \"banReason\" text, \"banExpires\" date, \"twoFactorEnabled\" integer)",
         "CREATE TABLE \"twoFactor\"(\"id\" text PRIMARY KEY, \"secret\" text, \"backupCodes\" text, \"userId\" text, \"verified\" integer)",
         "CREATE TABLE \"account\"(\"id\" text PRIMARY KEY, \"accountId\" text, \"providerId\" text, \"userId\" text, \"password\" text, \"createdAt\" date, \"updatedAt\" date)",
         "CREATE TABLE \"organization\"(\"id\" text PRIMARY KEY, \"name\" text, \"slug\" text UNIQUE, \"createdAt\" date)",

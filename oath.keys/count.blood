@@ -1,13 +1,18 @@
 /// The limit of requests for each key, counted in memory.
 ///
 /// Each server counts for itself, so behind several servers a key can make up to its limit on each.
-/// A restart forgets every count. A write to the database for every request would be the slowest
-/// part of checking a key, and a limit that is a few times too generous does no harm.
+/// A restart forgets every count. It is the default because a write to the database for every request
+/// would be the slowest part of checking a key, and a limit that is a few times too generous often
+/// does no harm. [[Settings]]' `count_in_database` counts in the database instead.
 ///
 /// Only keys that exist are counted, so made-up ones can't take room here.
 namespace oath.keys
 
 priv const MOST_COUNTED: u64 = 100_000
+
+/// A window can seem to start a little later than now: another request started it while this one
+/// waited its turn. One that starts more than this later means the clock was set back.
+priv const MOST_AHEAD_MS: i64 = 60_000
 
 /// One window: it starts with the first request and ends `window_ms` later.
 @derive(Copy)
@@ -30,17 +35,17 @@ fn Counts.new(secret: std.crypto.SipKey, most: u64 = MOST_COUNTED) -> Counts {
 }
 
 /// Counts a request of the key `id` and answers 0, or refuses it and answers how many milliseconds
-/// to wait. A refused request isn't counted.
+/// to wait, at most a window. A refused request isn't counted.
 priv fn charge(mut c: Counts, id: str, limit: Limit, now: i64) -> i64 {
     let window = Window { started: now, window_ms: limit.window_ms, count: 0 }
     if c.windows.get_cloned_str(id) is .Some(old) {
         // A clock that was set back would otherwise keep a key waiting for as long.
-        if now >= old.started && now < old.started + limit.window_ms {
+        if old.started <= now + MOST_AHEAD_MS && now < old.started + limit.window_ms {
             window.started = old.started
             window.count = old.count
         }
     }
-    if window.count >= limit.requests { return window.started + limit.window_ms - now }
+    if window.count >= limit.requests { return std.num.min(window.started + limit.window_ms - now, limit.window_ms) }
     window.count += 1
     if c.windows.len() >= c.most && !c.windows.contains_str(id) { make_room(mut c, now) }
     let _ = c.windows.insert(id.clone(), window)

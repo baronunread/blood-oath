@@ -15,8 +15,8 @@ export const part = (name) =>
 Add both to `deps` in `package.blood`, then run `blood pkg lock`:
 
 ```blood
-Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
-Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.1", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 ## Migrate
@@ -57,8 +57,20 @@ Your own `oath.Hooks` is where an account deletion tidies up organizations. `Org
 <Code code={part("hooks")} lang="blood" />
 
 - `oath.Hooks.user_deleted` has to call `oath.orgs.user_deleted`. Without it, deleting an account that is in an organization fails. With it, memberships go, and invitations the user sent or was sent go. It refuses while the user is the only owner of an organization with other members; they give someone else the owner's role first. An organization with no other members goes with the account.
-- `oath.orgs.Hooks.None` is the package's own hook, for deciding whether an organization may be created, renamed or deleted. Your own layer replaces it.
+- `oath.orgs.Hooks.None` is the package's own hook. Your own layer replaces it, to decide whether an organization may be created, renamed or deleted, and to [hear about members](#hear-about-members).
 - `Queue` in the example is the mailer from [Send real letters](/guides/letters/). An invitation is a letter like the others.
+
+## Hear about members
+
+An app often has things that belong to a membership, such as [a person's API key for one team](/guides/api-keys/#a-persons-key-for-one-team). Your `oath.orgs.Hooks` is told when one starts, changes and ends:
+
+| Function | When |
+|---|---|
+| `joined(tx, organization, user_id, role)` | Somebody accepts an invitation, or makes an organization and is its first owner, right after `created`. Not when a member accepts an invitation: they keep their role |
+| `left(tx, organization, user_id, how)` | A membership ends. `how` is `Left`, `Removed` or `AccountDeleted`. Not for the members of an organization that is deleted: `deleted` covers them |
+| `role_changed(tx, organization, user_id, old, new)` | A member gets another role. Not when it stays the same |
+
+Each runs inside the transaction that makes the change, after it, so your rows change with it or not at all. Refuse with `oath.HookError.Refused` and nothing has changed: the call fails with `oath.Error.NotAllowed`. Read and write through `tx` only. [Moving from Better Auth](/guides/better-auth/) runs no hooks.
 
 ## Check a permission in your own handler
 
@@ -117,7 +129,7 @@ All are under your auth path, `/api/auth` by default. Every POST takes a JSON bo
 | `POST /org/invitations/reject` | `invitation` | The invited address | `204` |
 
 - `GET /org` takes exactly one of `id` or `slug`; both or neither is `400 InvalidRequest`.
-- "Recent sign-in" is 15 minutes, and "recent second step" is one passed in the last 15 minutes by a user who has one. Deleting an organization and everything about the owner's role ask for both, so that an old cookie somebody got hold of can't take an organization over. Leaving asks for neither.
+- "Recent sign-in" is 15 minutes unless you set [`recent_ms`](/reference/options/), and "recent second step" is one passed in that time by a user who has one. Deleting an organization and everything about the owner's role ask for both, so that an old cookie somebody got hold of can't take an organization over. Leaving asks for neither.
 - Somebody who isn't a member gets `OrganizationNotFound`, the same as for an organization that doesn't exist. Members can see the other members' addresses.
 
 Every error `_tag`, status and body is in [the contract](https://github.com/baronunread/blood-oath/blob/main/oath.orgs.http/CONTRACT.md).
@@ -151,7 +163,7 @@ Every call can fail with `Unauthorized`, `RateLimited` (it has `retryAfterSecond
 
 | Error | When |
 |---|---|
-| `NotAllowed` | Their role doesn't allow it, or your app refused |
+| `NotAllowed` | Their role doesn't allow it, or your app refused. A [hook about members](#hear-about-members) can refuse `leave`, `members.remove`, `members.changeRole` and `invitations.accept` |
 | `SlugTaken`, `TooManyOrganizations` | `create` |
 | `LastOwner` | `leave`, `members.remove`, `members.changeRole`: somebody else has to become an owner first |
 | `AlreadyMember`, `TooManyMembers`, `TooManyInvitations` | `invitations.create` |

@@ -17,10 +17,10 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 |---|---|---|
 | `InvalidCredentials` (401) | The address or the password is wrong. We never say which | Let them try again, and offer a reset |
 | `WeakPassword` (400) | It is shorter than 8 characters, or than your `shortest_password`, or longer than 128 | Ask for another. There are no other rules |
-| `InvalidToken` (400) | The link is used, older than 30 minutes, or not complete. A link to a new address also when somebody else is signed in | Let them ask for a new one: sign up, reset or change the address again |
+| `InvalidToken` (400) | The link is used, too old (30 minutes, unless you set `link_ms`), or not complete. A link to a new address also when somebody else is signed in | Let them ask for a new one: sign up, reset or change the address again |
 | `RateLimited` (429) | Too many tries | Wait `retryAfterSeconds`. [How long](#how-long-people-wait) |
-| `FreshSignInRequired` (403) | They signed in more than 15 minutes ago | Ask for their password, sign in, and try the call again |
-| `SecondStepRequired` (403) | They have a second step and passed it more than 15 minutes ago | Ask for it, `POST /second-step/again`, and try the call again |
+| `FreshSignInRequired` (403) | They signed in more than 15 minutes ago, or what you set as `recent_ms` | Ask for their password, sign in, and try the call again |
+| `SecondStepRequired` (403) | They have a second step and passed it longer ago than that | Ask for it, `POST /second-step/again`, and try the call again |
 | `InvalidAnswer` (401) | The answer to a second step is wrong or used | Let them try again. An open step takes 5 wrong answers |
 | `InvalidState` (400) | At `/second-step`: nothing is waiting. It took more than 5 minutes, had 5 wrong answers, was used, or the password changed | Let them sign in again |
 | `LastSignInMethod` (409) | They would have no way left to sign in | Let them add another one first |
@@ -29,6 +29,7 @@ In the client you catch it by its name, with `Effect.catchTag("InvalidCredential
 | `SessionNotFound` (404) | That session has already ended | Load the list again |
 | `AccountNotFound` (404) | That way to sign in is not there | Load the list again |
 | `Unauthorized` (401) | Nobody is signed in | Show the sign-in form. At `/new-email`, keep the token and confirm after the sign-in |
+| `Blocked` (403) | You have [blocked](/guides/blocking/) this user. Only somebody with the right password, GitHub account or passkey is told | Say how they can reach you |
 | `NotAllowed` (403) | Your `oath.Hooks`, or a package, said no | You know why, so say it on your page |
 
 ## From passkeys
@@ -58,7 +59,7 @@ These come back to your page as `/?error=...`, because the person was away at Gi
 | `GithubError` | GitHub said no or didn't answer | Try again. If it stays, check the id, the secret and the callback address |
 | `InvalidRequest` | They pressed "Cancel" at GitHub | Nothing |
 
-`Unauthorized`, `NotAllowed`, `RateLimited`, `GithubNotConfigured` and `ServerError` can come this way too.
+`Blocked`, `Unauthorized`, `NotAllowed`, `RateLimited`, `GithubNotConfigured` and `ServerError` can come this way too.
 
 ## Fix your setup
 
@@ -81,6 +82,7 @@ Blood prints only the kind of error, such as `oath.ConfigError`, not which one i
 | `ConfigError.Path` | `confirm_path`, `reset_path`, `new_email_path`, `error_path` and `second_step_path` have to start with one `/` |
 | `ConfigError.Hash` | The password hash settings are out of range, or `hashes_at_once` is 0 |
 | `ConfigError.ShortestPassword` | `shortest_password` is below 8 or above 128 |
+| `ConfigError.Lasting` | `session_ms`, `idle_ms`, `recent_ms` or `link_ms` is outside its [limits](/reference/options/) |
 | `http.RouteConflict` | A route or a route id of yours is one of ours, or two packages use the same one. Ours start at `0x4F41_0000` |
 
 ## How long people wait

@@ -1,0 +1,261 @@
+/// Invitations from somebody who is blocked since, and a member who is removed while they leave.
+namespace oath.orgs
+
+fn mailed_to(who: Person) -> u64 needs { Orgs } fails { oath.Error, sql.Error } { Orgs.received(who.token)?.len() }
+
+fn blocked_inviter() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    let other = person("other@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    let sent = Orgs.invite(ada.token, acme.id, other.email, "owner")?
+    assert mailed_to(other)? == 1
+
+    assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, ada.id)? })?
+    assert mailed_to(other)? == 0
+    assert said(.See { token: other.token.clone(), invitation: sent.id.clone() }) == "InvitationNotFound"
+    assert said(.Accept { token: other.token.clone(), invitation: sent.id.clone() }) == "InvitationNotFound"
+    assert role_of(other, acme.id)? == "none"
+
+    // It is still there, as everything else of theirs.
+    assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, ada.id)? })?
+    assert mailed_to(other)? == 1
+    assert said(.Accept { token: other.token.clone(), invitation: sent.id.clone() }) == "ok"
+    assert role_of(other, acme.id)? == "owner"
+}
+
+/// An app that writes down who left, in a row that refers to the user. It waits first, so that the
+/// other request gets in between.
+layer Logged: Hooks needs { sql.Db } {
+    fn may_create(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn created(mut _tx: sql.Tx, _organization: Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn after_create(_organization: Organization, _owner: oath.User) -> () {}
+    fn joined(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
+    fn left(mut tx: sql.Tx, _organization: Organization, user_id: str, _how: Leaving) -> () fails { oath.HookError, sql.Error } {
+        let _ = tx.scalar<i64>(sql"SELECT count(*) FROM (SELECT pg_sleep(0.7)) AS waited")?
+        let _ = tx.exec(sql"INSERT INTO app_left(user_id) VALUES($user_id)")?
+    }
+    fn role_changed(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
+    fn may_update(_actor: oath.User, _organization: Organization, _name: str) -> () fails { oath.HookError } {}
+    fn may_delete(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn deleted(mut _tx: sql.Tx, _organization: Organization) -> () fails { oath.HookError, sql.Error } {}
+}
+
+fn logged_alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, Logged, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn logged_later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(300)) ?? ()
+    logged_alone(act)
+}
+
+/// PostgreSQL only: SQLite has one writer.
+fn removed_while_leaving() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    join(ada, acme.id, bob, "member")?
+    let removed = ""
+    let left = ""
+    scope {
+        let removing = fork { logged_alone(.Remove { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone() }) }
+        let leaving = fork { logged_later(.Leave { token: bob.token.clone(), organization: acme.id.clone() }) }
+        removed = removing.join_ok()
+        left = leaving.join_ok()
+    }
+    assert "$removed $left" == "ok OrganizationNotFound"
+}
+
+test "SQLite: an invitation doesn't count while its sender is blocked" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { blocked_inviter()? }
+    }
+}
+
+test "PostgreSQL: the same, and a member removed while they leave" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_blocked")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+            sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_blocked CASCADE; CREATE SCHEMA oath_orgs_blocked")?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { blocked_inviter()? }
+            sql.exec_script("DROP SCHEMA oath_orgs_blocked CASCADE; CREATE SCHEMA oath_orgs_blocked")?
+            fresh()?
+            sql.exec_script("CREATE TABLE app_left(user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE)")?
+            provide { checks.Memory, checks.FakeGithub, Logged, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { removed_while_leaving()? }
+        }
+    }
+}
+
+/// Blocks whoever asks, after `Orgs` has checked their session and before its transaction. These three
+/// run exactly there.
+layer BlockedOnTheWay: Hooks needs { sql.Db, std.sys.Clock } {
+    fn may_create(actor: oath.User, _organization: Organization) -> () fails { oath.HookError } { let _ = block_now(actor.id) }
+    fn created(mut _tx: sql.Tx, _organization: Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn after_create(_organization: Organization, _owner: oath.User) -> () {}
+    fn joined(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
+    fn left(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _how: Leaving) -> () fails { oath.HookError, sql.Error } {}
+    fn role_changed(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
+    fn may_update(actor: oath.User, _organization: Organization, _name: str) -> () fails { oath.HookError } { let _ = block_now(actor.id) }
+    fn may_delete(actor: oath.User, _organization: Organization) -> () fails { oath.HookError } { let _ = block_now(actor.id) }
+    fn deleted(mut _tx: sql.Tx, _organization: Organization) -> () fails { oath.HookError, sql.Error } {}
+}
+
+fn block_now(id: str) -> bool needs { sql.Db, std.sys.Clock } {
+    try { sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, id)? })? } catch { _ => false }
+}
+
+fn unblock_now(id: str) -> bool needs { sql.Db, std.sys.Clock } {
+    try { sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, id)? })? } catch { _ => false }
+}
+
+fn blocked_on_the_way(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, BlockedOnTheWay, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn block_in_between() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    assert blocked_on_the_way(.Create { token: ada.token.clone(), name: "Late", slug: "late" }) == "Unauthorized"
+    assert unblock_now(ada.id)
+    assert blocked_on_the_way(.Rename { token: again(ada)?, organization: acme.id.clone(), name: "Late" }) == "Unauthorized"
+    assert unblock_now(ada.id)
+    assert blocked_on_the_way(.Delete { token: again(ada)?, organization: acme.id.clone() }) == "Unauthorized"
+    assert unblock_now(ada.id)
+    let all = Orgs.mine(again(ada)?)?
+    assert all.len() == 1 && all[0].organization.name == "Acme"
+}
+
+/// The app does more in the transaction that blocks, and a request comes in meanwhile.
+fn block_slowly(id: str) -> str needs { sql.Db, std.sys.Clock } {
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let done = oath.block_user(mut tx, id)?
+            let _ = tx.scalar<i64>(sql"SELECT count(*) FROM (SELECT pg_sleep(0.9)) AS waited")?
+            done
+        })?
+        "blocked"
+    } catch { _ => "failed" }
+}
+
+fn during_block(id: str, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let blocked = ""
+    let got = ""
+    scope {
+        let blocking = fork { block_slowly(id) }
+        let asking = fork { logged_later(act) }
+        blocked = blocking.join_ok()
+        got = asking.join_ok()
+    }
+    "$blocked $got"
+}
+
+/// PostgreSQL only.
+fn requests_during_block() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    let spare = person("spare@example.com")?
+    let bea = person("bea@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    join(ada, acme.id, spare, "member")?
+    let sent = Orgs.invite(ada.token, acme.id, bea.email, "admin")?
+    checks.no_limits()?
+    assert during_block(bea.id, .Accept { token: bea.token.clone(), invitation: sent.id.clone() }) == "blocked Unauthorized"
+    assert role_of(bea, acme.id)? == "none"
+    assert during_block(ada.id, .ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: spare.id.clone(), role: "owner" }) == "blocked Unauthorized"
+    assert role_of(spare, acme.id)? == "member"
+}
+
+fn cancelled_for_good() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    let ben = person("ben@example.com")?
+    let thief = person("thief@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    join(ada, acme.id, ben, "admin")?
+    checks.no_limits()?
+    let sent = Orgs.invite(ada.token, acme.id, thief.email, "owner")?
+    let _ = Orgs.invite(ada.token, acme.id, "y@example.com", "owner")?
+    let _ = Orgs.invite(ada.token, acme.id, "z@example.com", "member")?
+
+    // Three are open, which is the most. Those of a blocked user take no room, and anybody may replace one.
+    assert said(.Invite { token: ben.token.clone(), organization: acme.id.clone(), email: "new@example.com", role: "member" }) == "TooManyInvitations"
+    assert said(.Invite { token: ben.token.clone(), organization: acme.id.clone(), email: thief.email.clone(), role: "member" }) == "NotAllowed"
+    assert block_now(ada.id)
+    let kept = Orgs.invite(ben.token, acme.id, "new@example.com", "member")?
+    assert said(.Invite { token: ben.token.clone(), organization: acme.id.clone(), email: "y@example.com", role: "member" }) == "ok"
+
+    // Of hers, two are left. They go, and Ben's stay.
+    assert sql.tx_write(|mut tx: sql.Tx| -> i64 { cancel_invitations_of(mut tx, ada.id)? })? == 2
+    assert sql.tx_write(|mut tx: sql.Tx| -> i64 { cancel_invitations_of(mut tx, "a\u{0}b")? })? == 0
+    assert unblock_now(ada.id)
+    assert said(.Accept { token: thief.token.clone(), invitation: sent.id.clone() }) == "InvitationNotFound"
+    let open = Orgs.invitations(ben.token, acme.id)?
+    assert open.len() == 2 && (open[0].id == kept.id || open[1].id == kept.id)
+}
+
+test "SQLite: a block between the look at the session and the change" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { block_in_between()? }
+    }
+}
+
+test "SQLite: the invitations of a blocked user take no room, and can be cancelled for good" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh()?
+        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { cancelled_for_good()? }
+    }
+}
+
+test "PostgreSQL: requests while somebody is being blocked, and their invitations" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_block_now")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+            provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+                empty_block_schema()?
+                block_in_between()?
+                empty_block_schema()?
+                cancelled_for_good()?
+                empty_block_schema()?
+                sql.exec_script("CREATE TABLE app_left(user_id TEXT NOT NULL)")?
+                requests_during_block()?
+            }
+        }
+    }
+}
+
+fn empty_block_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_block_now CASCADE; CREATE SCHEMA oath_orgs_block_now")?
+    fresh()?
+}

@@ -1,0 +1,387 @@
+/// The app's `joined`, `left` and `role_changed`: told of every change to who is in an organization,
+/// with the right values, only of changes that are kept, and able to stop them.
+namespace oath.orgs
+
+service MemberLog {
+    /// From now on the named hook says `refuse`, or `break`s with a database error. Empty for neither.
+    fn answer_with(hook: str, how: str)
+}
+
+/// What to say to the next change, and how many notes were written, which puts them in order.
+struct HookAnswer { hook: str, how: str, notes: i64 }
+
+/// Each note goes through `tx`, so it is kept exactly when the change is. It is written before the
+/// hook refuses, so that a rollback has something of the app's to undo.
+fn noted(mut tx: sql.Tx, answer: view std.sync.Shared<std.sync.Mutex<HookAnswer>>, hook: str, line: str) -> () needs { sql.Db } fails { oath.HookError, sql.Error } {
+    let text = "$hook $line"
+    let n = std.sync.Shared.with_mutex(answer, { mut a =>
+        a.notes += 1
+        a.notes
+    })
+    let _ = tx.exec(sql"INSERT INTO app_members(n, line) VALUES($n, $text)")?
+    let how = std.sync.Shared.with_mutex(answer, { a => if a.hook == hook { a.how.clone() } else { "" } })
+    if how == "refuse" { fail oath.HookError.Refused }
+    if how == "break" { let _ = tx.exec(sql"INSERT INTO app_missing(n) VALUES(1)")? }
+}
+
+fn leaving_name(how: Leaving) -> str {
+    match how {
+        .Left => "Left",
+        .Removed => "Removed",
+        .AccountDeleted => "AccountDeleted",
+    }
+}
+
+layer Noting: Hooks, MemberLog needs { sql.Db } {
+    let answer: std.sync.Shared<std.sync.Mutex<HookAnswer>> = std.sync.Shared.new_mutex<HookAnswer>(HookAnswer { hook: "", how: "", notes: 0 })
+
+    fn answer_with(hook: str, how: str) {
+        std.sync.Shared.with_mutex(answer, { mut a =>
+            a.hook = hook.clone()
+            a.how = how.clone()
+        })
+    }
+
+    fn may_create(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn created(mut tx: sql.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, sql.Error } {
+        noted(mut tx, answer, "created", "${organization.slug} ${owner.id}")?
+    }
+    fn after_create(_organization: Organization, _owner: oath.User) -> () {}
+    fn joined(mut tx: sql.Tx, organization: Organization, user_id: str, role: str) -> () fails { oath.HookError, sql.Error } {
+        noted(mut tx, answer, "joined", "${organization.slug} $user_id $role")?
+    }
+    fn left(mut tx: sql.Tx, organization: Organization, user_id: str, how: Leaving) -> () fails { oath.HookError, sql.Error } {
+        noted(mut tx, answer, "left", "${organization.slug} $user_id ${leaving_name(how)}")?
+    }
+    fn role_changed(mut tx: sql.Tx, organization: Organization, user_id: str, old: str, new: str) -> () fails { oath.HookError, sql.Error } {
+        noted(mut tx, answer, "role_changed", "${organization.slug} $user_id $old $new")?
+    }
+    fn may_update(_actor: oath.User, _organization: Organization, _name: str) -> () fails { oath.HookError } {}
+    fn may_delete(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn deleted(mut tx: sql.Tx, organization: Organization) -> () fails { oath.HookError, sql.Error } {
+        noted(mut tx, answer, "deleted", organization.slug)?
+    }
+}
+
+fn fresh_with_members() -> () needs { sql.Db } fails { sql.Error } {
+    fresh()?
+    sql.exec_script("DROP TABLE IF EXISTS app_members; CREATE TABLE app_members(n BIGINT NOT NULL, line TEXT NOT NULL)")?
+}
+
+@derive(sql.Row)
+priv struct TextRow { line: str }
+
+fn lines_of(query: sql.Query) -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for row in query.query_as<TextRow>()? {
+        out.push(row.line)
+        out.push("\n")
+    }
+    out
+}
+
+/// What the app was told and kept since the last time, one line each, in order.
+fn heard() -> str needs { sql.Db } fails { sql.Error } {
+    let out = lines_of(sql"SELECT line FROM app_members ORDER BY n")?
+    let _ = sql"DELETE FROM app_members".exec()?
+    out
+}
+
+/// Everything about who is where, which a refused or failed change must leave as it was.
+fn stored() -> str needs { sql.Db } fails { sql.Error } {
+    let members = lines_of(sql"SELECT organization_id || ' ' || user_id || ' ' || role || ' ' || updated_at AS line FROM oath_orgs_members ORDER BY organization_id, user_id")?
+    let invitations = lines_of(sql"SELECT id || ' ' || role AS line FROM oath_orgs_invitations ORDER BY id")?
+    let organizations = lines_of(sql"SELECT id || ' ' || slug AS line FROM oath_orgs ORDER BY id")?
+    let users = lines_of(sql"SELECT id AS line FROM oath_users ORDER BY id")?
+    "$members--\n$invitations--\n$organizations--\n$users"
+}
+
+/// The act with the hook refusing and failing: each leaves everything as it was.
+fn turned_down(hook: str, act: Act) -> () needs { Orgs, oath.Auth, MemberLog, sql.Db, std.test.Asserts } fails { sql.Error } {
+    for how in ["refuse", "break"] {
+        checks.no_limits()?
+        MemberLog.answer_with(hook, how)
+        let before = stored()?
+        let got = said(act.clone())
+        if how == "refuse" { assert got == "NotAllowed" } else { assert got.starts_with("database") }
+        assert stored()? == before
+        assert heard()? == ""
+    }
+    MemberLog.answer_with("", "")
+    checks.no_limits()?
+}
+
+fn member_hooks() -> ()
+    needs { oath.Auth, Orgs, MemberLog, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let carol = person("carol@example.com")?
+
+    // The first owner joins right after `created`, from either way of making one.
+    turned_down("joined", .Create { token: ada.token.clone(), name: "Acme", slug: "acme" })?
+    turned_down("joined", .CreateFor { user: ada.id.clone(), name: "Acme", slug: "acme" })?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    assert heard()? == "created acme ${ada.id}\njoined acme ${ada.id} owner\n"
+    let beta = Orgs.create_for(ada.id, "Beta", "beta")?
+    assert heard()? == "created beta ${ada.id}\njoined beta ${ada.id} owner\n"
+
+    // By invitation. A refusal leaves the invitation, which works afterwards.
+    checks.no_limits()?
+    let invitation = Orgs.invite(ada.token, acme.id, bob.email, "member")?
+    turned_down("joined", .Accept { token: bob.token.clone(), invitation: invitation.id.clone() })?
+    let _ = Orgs.accept(bob.token, invitation.id)?
+    assert heard()? == "joined acme ${bob.id} member\n"
+    assert said(.Accept { token: bob.token.clone(), invitation: invitation.id.clone() }) == "InvitationNotFound"
+
+    // Somebody who is a member keeps their role, and nothing is told.
+    let again_sent = Orgs.invite(ada.token, acme.id, "bob2@example.com", "admin")?
+    let _ = sql"UPDATE oath_users SET email = 'bob2@example.com' WHERE id = ${bob.id}".exec()?
+    assert Orgs.accept(bob.token, again_sent.id)?.role == "member"
+    assert heard()? == ""
+    let _ = sql"UPDATE oath_users SET email = ${bob.email} WHERE id = ${bob.id}".exec()?
+
+    // Another role, with the old and the new one. The same role again tells nothing.
+    turned_down("role_changed", .ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: "admin" })?
+    Orgs.change_role(ada.token, acme.id, bob.id, "admin")?
+    assert heard()? == "role_changed acme ${bob.id} member admin\n"
+    Orgs.change_role(ada.token, acme.id, bob.id, "admin")?
+    assert heard()? == ""
+    Orgs.change_role(ada.token, acme.id, bob.id, "member")?
+    assert heard()? == "role_changed acme ${bob.id} admin member\n"
+
+    // Leaving, and being removed.
+    turned_down("left", .Leave { token: bob.token.clone(), organization: acme.id.clone() })?
+    Orgs.leave(bob.token, acme.id)?
+    assert heard()? == "left acme ${bob.id} Left\n"
+    join(ada, acme.id, bob, "member")?
+    let _ = heard()?
+    turned_down("left", .Remove { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone() })?
+    Orgs.remove(ada.token, acme.id, bob.id)?
+    assert heard()? == "left acme ${bob.id} Removed\n"
+    assert said(.Remove { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone() }) == "MemberNotFound"
+    assert said(.Leave { token: ada.token.clone(), organization: acme.id.clone() }) == "LastOwner"
+    assert heard()? == ""
+
+    // An account that goes leaves every organization it is in, and what it sent stays when refused.
+    join(ada, acme.id, bob, "admin")?
+    join(ada, beta.id, bob, "member")?
+    let _ = Orgs.invite(bob.token, acme.id, "erin@example.com", "member")?
+    let _ = heard()?
+    turned_down("left", .DeleteAccount { token: bob.token.clone() })?
+    checks.no_limits()?
+    oath.Auth.delete_account(bob.token)?
+    let both = if acme.id < beta.id {
+        "left acme ${bob.id} AccountDeleted\nleft beta ${bob.id} AccountDeleted\n"
+    } else {
+        "left beta ${bob.id} AccountDeleted\nleft acme ${bob.id} AccountDeleted\n"
+    }
+    assert heard()? == both
+
+    // The members of an organization that is deleted are not told of one by one: `deleted` covers them.
+    join(ada, acme.id, carol, "member")?
+    let _ = heard()?
+    checks.no_limits()?
+    Orgs.delete(ada.token, acme.id)?
+    assert heard()? == "deleted acme\n"
+    // Nor the only member of one that goes with its account.
+    checks.no_limits()?
+    oath.Auth.delete_account(ada.token)?
+    assert heard()? == "deleted beta\n"
+}
+
+/// Like `alone`, with [[Noting]].
+fn noted_alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn noted_crowd(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..acts.len() { tasks.push_linear(fork { noted_alone(acts[i]) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+/// Whether the lines are role changes of `user` that follow each other from `first` to `last`, each to
+/// another role. Then each had the role that was there, and none is told that didn't happen.
+fn one_after_another(lines: str, user: str, first: str, last: str) -> bool {
+    let role = first.clone()
+    for line in lines.split("\n") {
+        if line.is_empty() { continue }
+        let said: Vec<str> = []
+        for word in line.split(" ") { said.push(word.clone()) }
+        if said.len() != 5 || said[0] != "role_changed" || said[2] != user || said[3] != role || said[4] == role { return false }
+        role = said[4].clone()
+    }
+    role == last
+}
+
+fn member_hook_races() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    for round in 0..ROUNDS {
+        // Each owns fewer organizations than the limit.
+        let ada = person("ada$round@example.com")?
+        let bob = person("bob$round@example.com")?
+        checks.no_limits()?
+        let acme = Orgs.create(ada.token, "Acme", "races-$round")?
+
+        // Twelve accept one invitation: one joins.
+        let sent = Orgs.invite(ada.token, acme.id, bob.email, "member")?
+        let _ = heard()?
+        let acts: Vec<Act> = []
+        for _ in 0..12 { acts.push(.Accept { token: bob.token.clone(), invitation: sent.id.clone() }) }
+        let answers = noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert heard()? == "joined ${acme.slug} ${bob.id} member\n"
+
+        // Role changes at once, each with the role the one before left.
+        let acts: Vec<Act> = []
+        for i in 0..12 {
+            let roles: Vec<str> = ["admin", "member", "manager", "deputy"]
+            acts.push(.ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: roles[i % 4].clone() })
+        }
+        let answers = noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 12
+        assert one_after_another(heard()?, bob.id, "member", role_of(bob, acme.id)?)
+
+        // A removal and a leave of one member: one of them happens, and that one is told.
+        let acts: Vec<Act> = []
+        for _ in 0..6 {
+            acts.push(.Remove { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone() })
+            acts.push(.Leave { token: bob.token.clone(), organization: acme.id.clone() })
+        }
+        let answers = noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        let removed = how_many([answers[0].clone(), answers[2].clone(), answers[4].clone(), answers[6].clone(), answers[8].clone(), answers[10].clone()], "ok") == 1
+        let how = if removed { "Removed" } else { "Left" }
+        assert heard()? == "left ${acme.slug} ${bob.id} $how\n"
+
+        // Leaving while the account goes: one of the two ends the membership.
+        join(ada, acme.id, bob, "member")?
+        let _ = heard()?
+        let answers = noted_crowd([.Leave { token: bob.token.clone(), organization: acme.id.clone() }, .DeleteAccount { token: bob.token.clone() }])
+        assert trouble(answers) == ""
+        let how = if answers[0] == "ok" { "Left" } else { "AccountDeleted" }
+        assert heard()? == "left ${acme.slug} ${bob.id} $how\n"
+    }
+}
+
+/// Holds the organization's lock with a change to it that isn't committed, and runs `act` meanwhile.
+/// PostgreSQL only.
+fn overtaken(statements: Vec<str>, organization: str, user: str, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let got = ""
+    scope {
+        let holding = fork { hold_organization(statements, organization, user) }
+        let acting = fork { noted_later(act) }
+        got = acting.join_ok()
+        if holding.join_ok() != "held" { got = "setup" }
+    }
+    got
+}
+
+fn hold_organization(statements: Vec<str>, organization: str, user: str) -> str needs { sql.Db, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"SELECT id FROM oath_orgs WHERE id = $organization FOR UPDATE")?
+            for statement in statements { let _ = tx.exec(sql.frag(statement.replace("USER", user)))? }
+            std.tasks.sleep(std.time.millis(900)) ?? ()
+        })?
+        "held"
+    } catch { _ => "failed" }
+}
+
+fn noted_later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(300)) ?? ()
+    noted_alone(act)
+}
+
+/// What a change finds once it has the lock is what the app is told, not what was there before.
+fn member_hooks_overtaken() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error }
+{
+    let ada = person("ada@example.com")?
+    let bob = person("bob@example.com")?
+    let cat = person("cat@example.com")?
+    let dan = person("dan@example.com")?
+    let acme = Orgs.create(ada.token, "Acme", "acme")?
+    join(ada, acme.id, bob, "member")?
+    join(ada, acme.id, cat, "member")?
+    let _ = heard()?
+
+    let promoted: Vec<str> = ["UPDATE oath_orgs_members SET role = 'manager' WHERE user_id = 'USER'"]
+    assert overtaken(promoted, acme.id, bob.id, .ChangeRole { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone(), role: "admin" }) == "ok"
+    assert heard()? == "role_changed acme ${bob.id} manager admin\n"
+
+    let gone: Vec<str> = ["DELETE FROM oath_orgs_members WHERE user_id = 'USER'"]
+    assert overtaken(gone, acme.id, bob.id, .Remove { token: ada.token.clone(), organization: acme.id.clone(), user: bob.id.clone() }) == "MemberNotFound"
+    join(ada, acme.id, bob, "member")?
+    let _ = heard()?
+    assert overtaken(gone, acme.id, bob.id, .Leave { token: bob.token.clone(), organization: acme.id.clone() }) == "OrganizationNotFound"
+    // The account still goes. It had the membership when it looked, and not under the lock.
+    assert overtaken(gone, acme.id, cat.id, .DeleteAccount { token: cat.token.clone() }) == "ok"
+    assert heard()? == ""
+
+    // Made a member on the way: they keep that role, and nothing is told.
+    checks.no_limits()?
+    let sent = Orgs.invite(ada.token, acme.id, dan.email, "admin")?
+    let added: Vec<str> = ["INSERT INTO oath_orgs_members(organization_id, user_id, role, created_at, updated_at) SELECT id, 'USER', 'member', 0, 0 FROM oath_orgs"]
+    assert overtaken(added, acme.id, dan.id, .Accept { token: dan.token.clone(), invitation: sent.id.clone() }) == "ok"
+    assert heard()? == ""
+    assert role_of(dan, acme.id)? == "member"
+}
+
+test "SQLite: the app hears of members" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        fresh_with_members()?
+        provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { member_hooks()? }
+    }
+}
+
+test "SQLite: the app hears once of member changes, twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-orgs-member-hooks")?
+        defer { dir.close() ?? () }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+            fresh_with_members()?
+            provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { member_hook_races()? }
+        }
+    }
+}
+
+/// Empty tables in a schema of our own, so this can run beside the other PostgreSQL tests.
+fn empty_member_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_member_hooks CASCADE; CREATE SCHEMA oath_orgs_member_hooks")?
+    fresh_with_members()?
+}
+
+test "PostgreSQL: the app hears of members, also when changes meet" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_member_hooks")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+            empty_member_schema()?
+            provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { member_hooks()? }
+        }
+        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+            empty_member_schema()?
+            provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { member_hook_races()? }
+            empty_member_schema()?
+            provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { member_hooks_overtaken()? }
+        }
+    }
+}

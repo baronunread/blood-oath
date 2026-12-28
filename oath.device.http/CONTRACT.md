@@ -127,7 +127,7 @@ Who is asking. Show the answer before anybody approves. It is a POST because it 
 
 `data` is the app's own, such as the team the person chose. It reaches the app's `Grants`.
 
-Needs a sign-in from the last 15 minutes, and a second step from then too when the person has one. `204`.
+Needs a sign-in from the last 15 minutes (the app's `recent_ms`), and a second step from then too when the person has one. `204`.
 
 ### POST /device/deny
 

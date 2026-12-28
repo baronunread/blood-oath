@@ -29,7 +29,6 @@ priv const CHANGE_EMAIL: u32 = 0x4F41_0015
 priv const CONFIRM_EMAIL: u32 = 0x4F41_0016
 
 priv const MAX_BODY: u64 = 16_384
-priv const SESSION_SECONDS: u64 = 2_592_000
 priv const GITHUB_SECONDS: u64 = 600
 priv const BROWSER_SECONDS: u64 = 15_552_000
 priv const STEP_SECONDS: u64 = 300
@@ -125,6 +124,11 @@ priv fn cookie(req: http.Request, name: str) -> str needs { oath.Auth } {
 /// HTTPS, which localhost doesn't have.
 priv fn prefix(config: oath.Config) -> str { if config.origin.starts_with("https://") { "__Host-" } else { "" } }
 
+/// It lasts as long as a new session. The server decides anyway whether the session is still open.
+priv fn bake_session(token: std.Redacted<str>) -> str needs { oath.Auth } {
+    bake(SESSION_COOKIE, token.expose().to_owned(), (oath.Auth.config().session_ms / 1_000).to_u64())
+}
+
 /// A `Set-Cookie` value. No seconds deletes the cookie.
 priv fn bake(name: str, value: str, seconds: u64) -> str needs { oath.Auth } {
     let before = prefix(oath.Auth.config())
@@ -211,6 +215,7 @@ priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, 
         oath.Error.FreshSignInRequired => .Err(Refusal { status: 403, tag: "FreshSignInRequired", message: "Sign in again first" })
         oath.Error.SecondStepRequired => .Err(Refusal { status: 403, tag: "SecondStepRequired", message: "Pass your second step again first" })
         oath.Error.InvalidAnswer => .Err(Refusal { status: 401, tag: "InvalidAnswer", message: "That is wrong or used" })
+        oath.Error.Blocked => .Err(Refusal { status: 403, tag: "Blocked", message: "This account is blocked" })
         oath.Error.NotAllowed => .Err(Refusal { status: 403, tag: "NotAllowed", message: "This is not allowed" })
         oath.Error.SessionNotFound => .Err(Refusal { status: 404, tag: "SessionNotFound", message: "No such session" })
         oath.Error.AccountNotFound => .Err(Refusal { status: 404, tag: "AccountNotFound", message: "No such sign-in method" })
@@ -288,7 +293,7 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
             let b = body<StepAnswer>(req)?
             let answer = oath.Answer { kind: b.kind, text: b.answer.clone() }
             let made = oath.Auth.finish_sign_in(step_handle(req), answer, cookie(req, BROWSER_COOKIE), agent)?
-            let cookies: Vec<str> = [bake(STEP_COOKIE, "", 0), bake(SESSION_COOKIE, made.token.expose().to_owned(), SESSION_SECONDS)]
+            let cookies: Vec<str> = [bake(STEP_COOKIE, "", 0), bake_session(made.token)]
             if made.browser is .Some(b) { cookies.push(browser_cookie(b)) }
             with_cookies(http.Response.json(200, made.current), cookies)
         }
@@ -364,7 +369,7 @@ priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath
 /// Answers a sign-in with who it is and the cookies, as our own routes do. For a package or a page of
 /// the app that signs people in its own way.
 pub fn signed_in(made: oath.NewSession) -> http.Response needs { oath.Auth } {
-    let cookies: Vec<str> = [bake(SESSION_COOKIE, made.token.expose().to_owned(), SESSION_SECONDS)]
+    let cookies: Vec<str> = [bake_session(made.token)]
     if made.browser is .Some(b) { cookies.push(browser_cookie(b)) }
     with_cookies(http.Response.json(200, made.current), cookies)
 }
@@ -401,7 +406,7 @@ priv fn arriving(to: str, made: Option<oath.SignIn>) -> http.Response needs { oa
     let _ = headers.push("Set-Cookie", bake(GITHUB_COOKIE, "", 0))
     if made is .Some(how) {
         let _ = headers.push("Set-Cookie", match how {
-            .Session(m) => bake(SESSION_COOKIE, m.token.expose().to_owned(), SESSION_SECONDS)
+            .Session(m) => bake_session(m.token)
             .SecondStep(open) => step_cookie(open.handle)
         })
     }

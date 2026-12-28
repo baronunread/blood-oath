@@ -18,7 +18,7 @@ Routes are relative to the path of the auth routes, whose default is `/api/auth`
 - POST bodies are JSON objects, `{}` where a route has no body. Malformed JSON, a non-object body, a missing field or a field with the wrong type is `400 InvalidRequest`. Unknown extra fields are ignored. A body larger than 16384 bytes is `413` without a JSON body. When too many requests wait for a thread, the answer is `503` without a JSON body. The client reports both as `RequestFailed`.
 - Too many requests from one client address answer `429 RateLimited` on every route here, `GET` included.
 - All times are Unix epoch milliseconds as JSON numbers.
-- A **recent sign-in** means the session's `signedInAt` is at most 15 minutes old. Otherwise the answer is `403 FreshSignInRequired`.
+- A **recent sign-in** means the session's `signedInAt` is at most 15 minutes old, or as old as the app's `recent_ms` allows. Every 15 minutes below are that time. Otherwise the answer is `403 FreshSignInRequired`.
 - A **recent second step** means that a user who has a second step has also passed it in this session in the last 15 minutes. Otherwise the answer is `403 SecondStepRequired`. Somebody without one passes.
 
 ## Values
@@ -70,7 +70,7 @@ Answer `200`: the new passkey. The owner gets a letter.
 
 `SecondStepRequired` here means that the user has a second step by now and this session never passed one, for example because two-factor was turned on in between. An old one is enough. The options stay good.
 
-Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `SecondStepRequired`, `PasskeyRefused`, `TooManyPasskeys`. Also `RateLimited` and `ServerError`.
+Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `SecondStepRequired`, `PasskeyRefused`, `TooManyPasskeys`, `NotAllowed`. Also `RateLimited` and `ServerError`.
 
 ### POST /passkeys/rename
 
@@ -90,7 +90,7 @@ Errors: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `PasskeyNotFound`,
 
 Needs a recent sign-in and a recent second step. Answer `204`. The owner gets a letter. Sessions that the passkey opened stay open. A person always has a password or GitHub besides, so the last passkey can be removed too.
 
-Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `SecondStepRequired`, `PasskeyNotFound`. Also `RateLimited` and `ServerError`.
+Errors, in the order they are checked: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `FreshSignInRequired`, `SecondStepRequired`, `PasskeyNotFound`, `NotAllowed`. Also `RateLimited` and `ServerError`.
 
 ### POST /sign-in/passkey/start
 
@@ -108,7 +108,7 @@ Errors: `OriginNotAllowed`, `InvalidRequest`, `RateLimited`, `ServerError`.
 
 Answer `200`: the user and the session, exactly as `POST /sign-in/email` of the core answers them, with the same cookies. The person unlocked the passkey, so this counts as a sign-in and a second step in one: `secondStepAt` is set and no second step is asked for.
 
-Errors: `OriginNotAllowed`, `InvalidRequest`, `PasskeyRefused`, `RateLimited`, `ServerError`.
+Errors: `OriginNotAllowed`, `InvalidRequest`, `PasskeyRefused`, `Blocked` when the app has blocked the user, `RateLimited`, `ServerError`.
 
 ### POST /passkeys/second-step
 
@@ -136,6 +136,7 @@ Errors: `OriginNotAllowed`, `InvalidRequest`, `Unauthorized`, `RateLimited`, `Se
 | `OriginNotAllowed` | 403 | Failed the Origin, Content-Type or Sec-Fetch-Site check on a POST |
 | `FreshSignInRequired` | 403 | The sign-in is older than 15 minutes |
 | `SecondStepRequired` | 403 | The user has a second step and this session hasn't passed it in the last 15 minutes, or for `add/finish` never |
+| `NotAllowed` | 403 | The app's `oath.Hooks` refused to add or remove it (`second_step_changed`). Nothing has changed |
 | `PasskeyNotFound` | 404 | The user has no passkey with this id |
 | `TooManyPasskeys` | 409 | The user has 25 already |
 | `RateLimited` | 429 | Too many attempts by this user, or too many requests from this client address |

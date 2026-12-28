@@ -35,6 +35,7 @@ Routes are relative to `basePath`, whose default is `/api/auth`. The examples us
 | `OriginNotAllowed` | 403 | Failed the Origin, Content-Type or Sec-Fetch-Site check on a POST |
 | `FreshSignInRequired` | 403 | Session is valid but `session.signedInAt` is older than 15 minutes |
 | `SecondStepRequired` | 403 | The user has a second step and `session.secondStepAt` is null or older than 15 minutes |
+| `Blocked` | 403 | The app has blocked this user. Only after the right password, GitHub account or passkey; anybody else gets `InvalidCredentials` |
 | `NotAllowed` | 403 | The app's `oath.Hooks`, or a package, refused |
 | `SessionNotFound` | 404 | Session id does not exist for this user, including already revoked ids |
 | `AccountNotFound` | 404 | The user has no account for that provider |
@@ -93,8 +94,8 @@ The server never sends `token_hash`, `credential_version`, password hashes, GitH
 ## Cookie rule
 
 - **Session cookie name:** `__Host-blood_oath_session` when the configured addresses are HTTPS. When they are `http://localhost` or `http://localhost:<port>`, the name is `blood_oath_session` without the `__Host-` prefix and without `Secure`. Any other plain-HTTP address is refused by server configuration, and so is a mix of the two.
-- **Session cookie attributes:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`. HTTPS cookies use `Secure` and the `__Host-` name. `Max-Age=2592000` (30 days) when issued. The value is the random session token; the database stores only its SHA-256.
-- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /second-step`, `POST /password/change`, `POST /email/confirm`, and the sign-in branch of `GET /callback/github`. Neither sign-in sets it while a [second step](#second-step) is open. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, `POST /account/delete`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit of 7 days and the absolute limit of 30 days are enforced on the server at every read; the cookie alone is never trusted as session state.
+- **Session cookie attributes:** `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`. HTTPS cookies use `Secure` and the `__Host-` name. `Max-Age` is `oath.Config.session_ms` in seconds, `2592000` (30 days) by default, when issued. The value is the random session token; the database stores only its SHA-256.
+- **Session cookie lifecycle:** set by `POST /sign-up/confirm`, `POST /sign-in/email`, `POST /second-step`, `POST /password/change`, `POST /email/confirm`, and the sign-in branch of `GET /callback/github`. Neither sign-in sets it while a [second step](#second-step) is open. Cleared with `Max-Age=0` (same name, path and attributes) by `POST /sign-out`, `POST /password/reset`, `POST /account/delete`, and `POST /sessions/revoke` when the revoked session is the current one. No other route clears the session cookie. The idle limit (`idle_ms`, 7 days by default) and the absolute limit (`session_ms`, 30 days by default) are enforced on the server at every read; the cookie alone is never trusted as session state.
 - **OAuth state cookie:** `__Host-blood_oath_oauth` on HTTPS or `blood_oath_oauth` on localhost, `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on HTTPS, `Max-Age=600`. Its value is an opaque random handle of a `github` challenge in `oath_challenges`; the challenge holds the hash of the GitHub `state`, the PKCE verifier, the user id when GitHub is being added to an account, and the validated `redirectTo`. It is set by `POST /sign-in/github` and `POST /accounts/link/github`, checked and cleared by `GET /callback/github`.
 - **Browser cookie:** `__Host-blood_oath_browser` on HTTPS or `blood_oath_browser` on localhost, same attributes, `Max-Age=15552000` (180 days). Set by `POST /sign-up/confirm`, `POST /sign-in/email` (not while a second step is open), `POST /second-step`, `POST /password/change` and `POST /password/reset`, and never cleared. A change or reset makes all earlier values worthless. It opens nothing. It means this browser has proved that it belongs to the user, so its attempts at that user's password and reset letters are counted apart from everybody else's. The database stores only its SHA-256.
 - **Step cookie:** `__Host-blood_oath_step` on HTTPS or `blood_oath_step` on localhost, same attributes, `Max-Age=300`. The handle of an open second step, which is not a session. Set by `POST /sign-in/email` and `GET /callback/github`, cleared by a successful `POST /second-step`.
@@ -123,7 +124,7 @@ The rejection body is the standard error body with status `403`. The server send
 
 ## Freshness
 
-A session is fresh when `session.signedInAt` is within 15 minutes (900000 ms) of the server clock. `POST /password/change`, `POST /email/change`, `POST /accounts/link/github`, `POST /accounts/unlink` and `POST /account/delete` require a valid session and a fresh one; otherwise they return `401 Unauthorized` or `403 FreshSignInRequired`. Other authenticated routes accept any valid, unexpired session.
+A session is fresh when `session.signedInAt` is within 15 minutes (900000 ms) of the server clock. This time, the 30 days and 7 days of a session and the 30 minutes of a mailed link are defaults: an app sets others with `recent_ms`, `session_ms`, `idle_ms` and `link_ms` in `oath.Config`. `POST /password/change`, `POST /email/change`, `POST /accounts/link/github`, `POST /accounts/unlink` and `POST /account/delete` require a valid session and a fresh one; otherwise they return `401 Unauthorized` or `403 FreshSignInRequired`. Other authenticated routes accept any valid, unexpired session.
 
 When the user has a second step, those five also require `session.secondStepAt` to be within 15 minutes, and return `403 SecondStepRequired` otherwise. `POST /second-step/again` sets it anew.
 
@@ -203,7 +204,9 @@ When the user has a second step: `202` plus `Set-Cookie` step cookie, and no oth
 - Every success creates a new session row and token. No tokens are reused.
 - The session is stamped with the `credential_version` read together with the password hash, not the one current when the row is written. Otherwise a password change between the two leaves the old password signed in. See `proofs/password.blood`.
 
-Errors: `400 InvalidRequest`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `429 RateLimited`, `500 ServerError`.
+- A user the app has blocked: `403 Blocked`, only after the right password.
+
+Errors: `400 InvalidRequest`, `401 InvalidCredentials`, `403 OriginNotAllowed`, `403 Blocked`, `429 RateLimited`, `500 ServerError`.
 
 ### GET `/second-step`
 
@@ -275,7 +278,7 @@ Success: `200`
 { "user": {}, "session": {} }
 ```
 
-- Reads the session cookie, hashes it, and checks the session exists, is not idle-expired, is not past its absolute expiry, and its `credential_version` matches the user's. It updates `lastSeenAt` and `idleExpiresAt` (sliding 7 days, capped by `expiresAt`) at most once a minute.
+- Reads the session cookie, hashes it, and checks the session exists, is not idle-expired, is not past its absolute expiry, and its `credential_version` matches the user's. It updates `lastSeenAt` and `idleExpiresAt` (sliding, 7 days by default, capped by `expiresAt`) at most once a minute.
 - No valid session: `401 Unauthorized` with the standard error body. The client treats this as `signed-out` with `error: null`.
 
 Errors: `401 Unauthorized`, `500 ServerError`.
@@ -530,9 +533,9 @@ Behavior:
 1. Atomically take the `github` challenge matching the state cookie handle and the `state` query value (10 minute expiry, single use). Missing, expired, used or mismatched state: `400 InvalidState`. Missing `code`/`state` or a GitHub `error` query: `400 InvalidRequest`.
 2. Exchange the code with GitHub using the stored PKCE verifier and the stored callback URL, without following redirects, then read the numeric GitHub user id and the primary verified email. GitHub failure or network error: `502 GithubError`. Not configured: `503 GithubNotConfigured`.
 3. A challenge without a user id, from `/sign-in/github`:
-   - If a `github` account with that numeric id exists, create a session for its user, set the session cookie, and redirect.
+   - If a `github` account with that numeric id exists, create a session for its user, set the session cookie, and redirect. If the app has blocked that user: `403 Blocked`.
    - Otherwise require a primary verified email (`409 GithubEmailUnverified` if absent). If a user with that email already exists, refuse with `409 EmailTaken`; the person must sign in first and link. Never link by email automatically.
    - Otherwise create the user (email, optional name and image), the `github` account and a session in one transaction, set the session cookie, and redirect. The app can refuse the new user (`403 NotAllowed`); it is asked before the address is looked up.
 4. A challenge with a user id, from `/accounts/link/github`: the current session must exist and its user id must equal the challenge's, both before and after asking GitHub (`401 Unauthorized` otherwise). If the numeric id is already linked to this user, succeed with no change. If it is linked to a different user, or this user has another GitHub account: `409 AccountTaken`. Its primary verified email must be the user's own (`409 GithubEmailUnverified` if absent, `409 GithubEmailMismatch` if different), so someone with a stolen session can't add a GitHub account of theirs. Otherwise add the `github` account to the current user, send the owner a letter and redirect. The current session stays valid and no session cookie is required.
 
-Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 GithubEmailMismatch`, `409 AccountTaken`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.
+Errors: `400 InvalidRequest`, `400 InvalidState`, `401 Unauthorized`, `409 EmailTaken`, `409 GithubEmailUnverified`, `409 GithubEmailMismatch`, `409 AccountTaken`, `403 Blocked`, `403 NotAllowed`, `429 RateLimited`, `500 ServerError`, `502 GithubError`, `503 GithubNotConfigured`.
