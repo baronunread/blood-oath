@@ -8,12 +8,12 @@ priv fn moved_person(id: str, email: str) -> oath.MovedUser {
 }
 
 priv fn adding_user(user: oath.MovedUser) -> oath.UserMoved needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> oath.UserMoved { oath.add_moved_user(mut tx, user)? })?
+    sql.tx_write(|mut tx: sql.Tx| -> oath.UserMoved { oath.sql.add_moved_user(mut tx, user)? })?
 }
 
 fn packages_refuse() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
     let ada = moved_person("ada", "Ada@X.example")
@@ -39,14 +39,14 @@ fn packages_refuse() -> ()
     let answers: Vec<str> = []
     sql.tx_write(|mut tx: sql.Tx| -> () {
         // No organization without its owner.
-        answers.push(said(oath.orgs.add_moved(mut tx, acme, oath.orgs.MovedMember { user_id: "ada", role: "member", joined_at: 1 }, settings)?))
-        answers.push(said(oath.orgs.add_moved(mut tx, acme, nobody, settings)?))
-        answers.push(said(oath.orgs.add_moved_member(mut tx, "org", owner, settings)?))
-        answers.push(said(oath.orgs.add_moved(mut tx, acme, owner, settings)?))
-        answers.push(said(oath.orgs.add_moved_member(mut tx, "org", nobody, settings)?))
-        answers.push(said(oath.orgs.add_moved_member(mut tx, "", owner, settings)?))
-        answers.push(said(oath.orgs.add_moved_member(mut tx, "org", oath.orgs.MovedMember { user_id: "bob", role: "chief", joined_at: 1 }, settings, false)?))
-        answers.push(said(oath.orgs.add_moved_invitation(mut tx, "org", ask, "owner", settings)?))
+        answers.push(said(oath.orgs.sql.add_moved(mut tx, acme, oath.orgs.MovedMember { user_id: "ada", role: "member", joined_at: 1 }, settings)?))
+        answers.push(said(oath.orgs.sql.add_moved(mut tx, acme, nobody, settings)?))
+        answers.push(said(oath.orgs.sql.add_moved_member(mut tx, "org", owner, settings)?))
+        answers.push(said(oath.orgs.sql.add_moved(mut tx, acme, owner, settings)?))
+        answers.push(said(oath.orgs.sql.add_moved_member(mut tx, "org", nobody, settings)?))
+        answers.push(said(oath.orgs.sql.add_moved_member(mut tx, "", owner, settings)?))
+        answers.push(said(oath.orgs.sql.add_moved_member(mut tx, "org", oath.orgs.MovedMember { user_id: "bob", role: "chief", joined_at: 1 }, settings, false)?))
+        answers.push(said(oath.orgs.sql.add_moved_invitation(mut tx, "org", ask, "owner", settings)?))
     })?
     let expected: [oath.Move<oath.orgs.MoveProblem>; 8] = [
         .Refused(.NoOwner), .Refused(.NoOwner), .Refused(.NoUser), .Added, .Refused(.NoUser), .Refused(.BadId), .Refused(.BadRole), .Refused(.BadId)

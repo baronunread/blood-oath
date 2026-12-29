@@ -26,12 +26,12 @@ fn told(book: view std.sync.Shared<std.sync.Mutex<Book>>, what: str) -> bool {
 }
 
 /// Takes the role away while the app's hook is looking.
-fn demote(user: str) -> () needs { sql.Db } {
+fn demote(user: str) -> () needs { oath.Store, Store, sql.Db } {
     let role = "member"
     try { let _ = sql"UPDATE oath_orgs_members SET role = $role WHERE user_id = $user".exec()? } catch { _ => () }
 }
 
-layer Strict: Hooks, Rules needs { sql.Db } {
+layer Strict: Hooks, Rules needs { oath.Store, Store, sql.Db } {
     let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book { refusing: "", heard: "" })
 
     fn refuse(what: str) { std.sync.Shared.with_mutex(book, { mut b => b.refusing = what.clone() }) }
@@ -41,16 +41,20 @@ layer Strict: Hooks, Rules needs { sql.Db } {
         if note(book, "may_create", "${actor.email} ${organization.slug}") { fail .Refused }
     }
     // Both write before they refuse, so that a rollback has something of the app's to undo.
-    fn created(mut tx: sql.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, sql.Error } {
-        let _ = tx.exec(sql"INSERT INTO app_projects(organization_id) VALUES(${organization.id})")?
+    fn created(mut tx: oath.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"INSERT INTO app_projects(organization_id) VALUES(${organization.id})".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
         if note(book, "created", "${organization.slug} ${owner.email}") { fail oath.HookError.Refused }
     }
     fn after_create(organization: Organization, owner: oath.User) -> () {
         let _ = note(book, "after_create", "${organization.slug} ${owner.email}")
     }
-    fn joined(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
-    fn left(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _how: Leaving) -> () fails { oath.HookError, sql.Error } {}
-    fn role_changed(mut _tx: sql.Tx, _organization: Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
+    fn joined(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _role: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn left(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _how: Leaving) -> () fails { oath.HookError, oath.StoreError } {}
+    fn role_changed(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, oath.StoreError } {}
     fn may_update(actor: oath.User, organization: Organization, name: str) -> () fails { oath.HookError } {
         if note(book, "may_update", "${actor.email} ${organization.name} $name") { fail .Refused }
         if told(book, "meanwhile") { demote(actor.id) }
@@ -59,20 +63,24 @@ layer Strict: Hooks, Rules needs { sql.Db } {
         if note(book, "may_delete", "${actor.email} ${organization.slug}") { fail .Refused }
         if told(book, "meanwhile") { demote(actor.id) }
     }
-    fn deleted(mut tx: sql.Tx, organization: Organization) -> () fails { oath.HookError, sql.Error } {
-        let _ = tx.exec(sql"DELETE FROM app_projects WHERE organization_id = ${organization.id}")?
+    fn deleted(mut tx: oath.Tx, organization: Organization) -> () fails { oath.HookError, oath.StoreError } {
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"DELETE FROM app_projects WHERE organization_id = ${organization.id}".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
         if note(book, "deleted", organization.slug) { fail oath.HookError.Refused }
     }
 }
 
 /// No ON DELETE CASCADE, so deleting an organization works only if `deleted` runs first.
-fn app_tables() -> () needs { sql.Db } fails { sql.Error } {
+fn app_tables() -> () needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     sql.exec_script("CREATE TABLE app_projects(organization_id TEXT PRIMARY KEY REFERENCES oath_orgs(id))")?
 }
 
 fn hooks() -> ()
-    needs { oath.Auth, Orgs, Rules, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, Rules, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -142,8 +150,8 @@ fn hooks() -> ()
 
 /// What the user_deleted hook of an app that calls [[user_deleted]] does.
 fn deletion() -> ()
-    needs { oath.Auth, Orgs, Rules, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, Rules, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?

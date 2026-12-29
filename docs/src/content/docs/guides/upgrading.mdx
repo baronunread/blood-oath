@@ -1,13 +1,88 @@
 ---
-title: Upgrade from 0.1
-description: Move an app from Blood Oath 0.1 to 0.2, update the code and database, and deploy without losing sessions or blocking anyone too early.
+title: Upgrade from 0.1 or 0.2
+description: Move an app from Blood Oath 0.1 or 0.2 to the current release, add the storage provider layers, and update hooks and error types.
 ---
 
-0.2 needs Blood 0.0.25. The changes to your database add columns; existing sessions, links in letters, second steps, API keys, organizations and invitations carry over. Your code needs a few small changes.
+This page covers **0.2 to 0.3** first, then **0.1 to 0.2**. Existing sessions, links in letters, second steps, API keys, organizations and invitations carry over on all three databases. Your code needs small changes.
 
 :::caution[Not for real users]
 Blood is early pre-alpha, and its cryptography and TLS are unaudited. [What has to change first](/before/).
 :::
+
+## Upgrade from 0.2 to 0.3
+
+0.3 separates the rules from the database. `oath` and the feature rules packages no longer depend on SQL, and every backend has a provider package. SQLite and PostgreSQL behaviour is unchanged. MongoDB is new, and requires a replica set.
+
+### 1. Add the storage providers
+
+In `package.blood`, add `oath.sql` and the `.sql` provider of every feature you use to `deps`:
+
+```blood
+Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
+Dep { name: "oath.device.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.device.sql" }, caps: [.Clock, .Random] }
+```
+
+Provide the matching layers where `sql.Db` is already provided, next to `sql.sqlite.Open(...)` or `sql.pg.Pooled(pool)`:
+
+```blood
+provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, oath.device.sql.Sql } {
+    // migrations and serve
+}
+```
+
+- The rules packages still provide the same services (`oath.Auth`, `oath.orgs.Orgs`, `oath.keys.Keys`, `oath.twofactor.TwoFactor`, `oath.passkeys.Passkeys`, `oath.device.Devices`). Their layers now take their feature `Store` from the provider layer in the same `provide`.
+- Remove the old `Grant { via: ["oath", "sql"], ... }`; rules no longer depend on `sql`. Apps that write their own SQL tables still depend on `sql` itself.
+- `oath.testing` and its tests also need `oath.sql.Sql` (and feature provider layers) in each test.
+
+### 2. Update hooks and transactions
+
+`oath.Hooks` and `oath.orgs.Hooks` transactional methods now take a neutral `mut tx: oath.Tx` and fail `{ oath.HookError, oath.StoreError }` instead of `sql.Tx` and `sql.Error`.
+
+```blood
+fn user_created(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+    try {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = sql"INSERT INTO app_profiles(user_id) VALUES(${user.id})".exec()?
+        }
+    } catch { e => fail oath.sql.store_error(e) }
+}
+```
+
+- On SQL, app queries inside a hook run through the provider's transaction handle: `provide { sql.InTx(oath.sql.in_tx(tx)) } { ... }`. Map raw `sql.Error` with `oath.sql.store_error(e)`.
+- On MongoDB, write your own collections with the `oath.mongo` document helpers inside the same transaction.
+- `oath.SecondStep.kinds` and `check(tx, ...)` are neutral too: `StoreError` and `oath.Tx`.
+- `oath.orgs.user_deleted(mut tx, user, settings)` and `oath.orgs.cancel_invitations_of(mut tx, user_id)` take an `oath.Tx`; calling them needs `oath.orgs.Store` from the provider layer.
+
+### 3. Replace `sql.Error` with `oath.StoreError`
+
+Public rule functions no longer fail `sql.Error`; they fail `oath.StoreError` (variants `Unavailable`, `Conflict`, `Retry`, `UnknownOutcome`, `Internal`). `oath.http` maps every `StoreError` to the same HTTP 500 `ServerError` as before; refusals such as `NotAllowed`, `Blocked`, `RateLimited` are unchanged.
+
+- In your own functions, change `fails { ..., sql.Error }` to `fails { ..., oath.StoreError }` where they call rule functions.
+- `oath.Auth` methods, `oath.http.session`, `oath.http.Routes.answer`, `oath.keys.Keys.*`, `oath.orgs.Orgs.*` and feature services all follow this.
+- `oath.block_user`, `oath.unblock_user` and `oath.sign_out_user` take `oath.Tx`. Use `oath.with_write` for the transaction, as in the [blocking guide](/guides/blocking/).
+
+### 4. Moving code and `sign_in_as`
+
+- `oath.add_moved_user` moved to `oath.sql.add_moved_user`; `oath.orgs.add_moved*` to `oath.orgs.sql.add_moved*`; `oath.keys.add_moved` to `oath.keys.sql.add_moved`; `oath.twofactor.add_moved_secret` to `oath.twofactor.sql.add_moved_secret`; `oath.passkeys.add_moved` to `oath.passkeys.sql.add_moved`. Their public result types stay in the rules packages (`oath.moving`, `oath.orgs.moving`, etc.).
+- `oath.migrate_package` moved to `oath.sql.migrate_package`; package `migrate()` functions are unchanged.
+- `oath.better_auth` is SQLite and PostgreSQL only in 0.3. Add the five `.sql` provider packages above plus `oath.sql` to its app dependencies; `check`, `run` and `problem` need `oath.Store` from the provider layer.
+- `oath.sign_in_as` takes a closure that spends its single use in the transaction:
+
+```blood
+oath.sign_in_as(user_id, .Passkey, |mut tx: oath.Tx| -> oath.UseUp { spend(mut tx, proof) }, browser, user_agent)?
+```
+
+### 5. Migrate and deploy
+
+Call `migrate()` of every package you use before you serve, as before. SQL migrations are unchanged. On MongoDB there is no schema-version table: each `migrate()` creates its indexes idempotently. Expiry is always checked in code; TTL indexes are optional cleanup only.
+
+## Upgrade from 0.1 to 0.2
+
+0.2 needs Blood 0.0.25. The changes to your database add columns; existing sessions, links in letters, second steps, API keys, organizations and invitations carry over. Your code needs a few small changes.
 
 ## Before you start
 

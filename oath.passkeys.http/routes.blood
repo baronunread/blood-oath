@@ -44,7 +44,7 @@ pub layer Routes: oath.http.Routes needs { oath.http.Routes, oath.Auth, oath.pas
         all
     }
 
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         if id < LIST || id > SECOND_STEP_AGAIN { return oath.http.Routes.answer(id, req)? }
         // What `oath.Error` has no name for. The rest goes on as it is.
         try { run(id, req)? } catch {
@@ -62,7 +62,7 @@ priv fn shown(move options: str) -> http.Response {
 }
 
 priv fn run(id: u32, req: http.Request) -> http.Response
-    needs { oath.Auth, oath.passkeys.Passkeys } fails { oath.Error, oath.passkeys.Error, sql.Error }
+    needs { oath.Auth, oath.passkeys.Passkeys } fails { oath.Error, oath.passkeys.Error, oath.StoreError }
 {
     match id {
         LIST => http.Response.json(200, oath.passkeys.Passkeys.list(oath.http.session_token(req))?)

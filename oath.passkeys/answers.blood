@@ -30,7 +30,7 @@ priv fn b64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
 priv fn unb64(text: str) -> Option<Vec<u8>> {
     let bytes = try std.enc.base64_decode_vec(text, .UrlNoPad)
     match move bytes {
-        .Ok(found) => .Some(found)
+        .Ok(found) => .Some(found),
         .Err(_) => .None
     }
 }
@@ -68,15 +68,22 @@ priv fn credential_of(row: KeyRow, move credential_id: Vec<u8>) -> Option<passke
     .Some(passkey.Credential { id: credential_id, key, user, sign_count: row.sign_count.to_u32(), backup: backup_of(row.backup) })
 }
 
-/// The statement that uses a right answer up, or `None` when the answer isn't right. It changes the
+/// What a right answer changes the passkey to, or `None` when the answer isn't right. It changes the
 /// passkey only while its counter and backup are what was checked.
-priv fn use_of(site: passkey.Site, row: KeyRow, assertion: passkey.Assertion, challenge: Vec<u8>, now: i64) -> Option<sql.Query> {
+priv fn use_of(site: passkey.Site, row: KeyRow, assertion: passkey.Assertion, challenge: Vec<u8>) -> Option<PasskeyUse> {
     let .Some(stored) = credential_of(row, assertion.credential_id()) else { return .None }
     let checked = try site.check_sign_in(stored, assertion, challenge.view_of())
     let .Ok(signed) = checked else { return .None }
     let count = signed.credential.sign_count.to_i64()
     let backup = backup_text(signed.credential.backup)
-    .Some(sql"UPDATE oath_passkeys SET sign_count = $count, backup = $backup, last_used_at = $now WHERE id = ${row.id} AND user_id = ${row.user_id} AND sign_count = ${row.sign_count} AND backup = ${row.backup}")
+    .Some(PasskeyUse {
+        id: row.id.clone()
+        user_id: row.user_id.clone()
+        old_sign_count: row.sign_count
+        old_backup: row.backup.clone()
+        new_sign_count: count
+        new_backup: backup
+    })
 }
 
 priv fn assertion_in(answer: str) -> Option<passkey.Assertion> {

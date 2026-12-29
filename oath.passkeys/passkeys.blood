@@ -36,36 +36,36 @@ pub struct Passkey {
 /// its bytes in base64url, as `PublicKeyCredential.toJSON()` writes them.
 pub service Passkeys {
     /// The user's passkeys, the oldest first.
-    fn list(token: str) -> Vec<Passkey> fails { oath.Error, sql.Error }
+    fn list(token: str) -> Vec<Passkey> fails { oath.Error, oath.StoreError }
     /// The options for `navigator.credentials.create`. Needs a sign-in from the last 15 minutes, a
     /// second step as recent from whoever has one, and the password from whoever has one: a passkey
     /// stays through a password reset, so a stolen cookie must not be enough to add one.
-    fn start_adding(token: str, password: Option<str>) -> str fails { oath.Error, Error, sql.Error }
+    fn start_adding(token: str, password: Option<str>) -> str fails { oath.Error, Error, oath.StoreError }
     /// Keeps the new passkey and tells the owner. The answer is to options that this session asked
     /// for in the last 5 minutes. `name` is what the person calls it. It fails with
     /// `SecondStepRequired` when the user has a second step by now and this session never passed one.
-    fn finish_adding(token: str, name: str, answer: str) -> Passkey fails { oath.Error, Error, sql.Error }
-    fn rename(token: str, id: str, name: str) -> Passkey fails { oath.Error, Error, sql.Error }
+    fn finish_adding(token: str, name: str, answer: str) -> Passkey fails { oath.Error, Error, oath.StoreError }
+    fn rename(token: str, id: str, name: str) -> Passkey fails { oath.Error, Error, oath.StoreError }
     /// Needs a sign-in from the last 15 minutes and a second step as recent from whoever has one. The
     /// owner gets a letter.
-    fn remove(token: str, id: str) -> () fails { oath.Error, Error, sql.Error }
+    fn remove(token: str, id: str) -> () fails { oath.Error, Error, oath.StoreError }
 
     /// The options for `navigator.credentials.get`, for anybody. It writes one small row.
-    fn start_sign_in() -> str fails { oath.Error, sql.Error }
+    fn start_sign_in() -> str fails { oath.Error, oath.StoreError }
     /// A session that has passed a second step. `browser` and `user_agent` are as for `oath.Auth`.
-    fn finish_sign_in(answer: str, browser: str, user_agent: Option<str>) -> oath.NewSession fails { oath.Error, Error, sql.Error }
+    fn finish_sign_in(answer: str, browser: str, user_agent: Option<str>) -> oath.NewSession fails { oath.Error, Error, oath.StoreError }
 
     /// The options to pass the second step of a sign-in that waits behind `handle`. Give the answer
     /// to `oath.Auth.finish_sign_in` as `.Passkey`. When a passkey is not one of the ways to pass it,
     /// no answer to these options is right.
-    fn start_second_step(handle: str) -> str fails { oath.Error, sql.Error }
+    fn start_second_step(handle: str) -> str fails { oath.Error, oath.StoreError }
     /// The same for a session that is open. Give the answer to `oath.Auth.pass_second_step`.
-    fn start_step_again(token: str) -> str fails { oath.Error, sql.Error }
+    fn start_step_again(token: str) -> str fails { oath.Error, oath.StoreError }
 
     /// Deletes some expired challenges and answers whether there may be more, as
     /// `oath.Auth.clean_up` does. Asking for options deletes some too, so the table stays small in an
     /// app that never calls it.
-    fn clean_up() -> bool fails { sql.Error }
+    fn clean_up() -> bool fails { oath.StoreError }
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -99,16 +99,16 @@ priv fn has_passkey_kind(kinds: Vec<oath.StepKind>) -> bool {
 /// Nothing here asks whether the user has a second step: that reads outside `tx`, where it can't be
 /// asked while `tx` is open. A challenge of this kind is only written for somebody who has one. So
 /// options given just before two-factor was turned off still pass, for at most 5 minutes.
-priv fn step_answer(mut tx: sql.Tx, site: passkey.Site, user_id: str, answer: str, now: i64) -> bool
-    needs { sql.Db } fails { sql.Error }
+priv fn step_answer(mut tx: oath.Tx, site: passkey.Site, user_id: str, answer: str, now: i64) -> bool
+    needs { Store } fails { oath.StoreError }
 {
     let .Some(challenge) = challenge_in(answer) else { return false }
     // Before the answer is looked at, so it can be tried once.
-    if tx.exec(take_step(challenge.hash, user_id, now))? != 1 { return false }
+    if !Store.take_step_challenge(tx, challenge.hash, user_id, now)? { return false }
     let .Some(assertion) = assertion_in(answer) else { return false }
-    let .Some(row) = key_of_credential(mut tx, b64(assertion.credential_id().view_of()), user_id)? else { return false }
-    let .Some(use_up) = use_of(site, row, assertion, challenge.bytes, now) else { return false }
-    tx.exec(use_up)? == 1
+    let .Some(row) = Store.key_of_credential(tx, b64(assertion.credential_id().view_of()), user_id)? else { return false }
+    let .Some(use_up) = use_of(site, row, assertion, challenge.bytes) else { return false }
+    Store.use_passkey(tx, use_up, now)?
 }
 
 /// The second step of sign-in. To the kinds of the `oath.SecondStep` under it, it adds `.Passkey`,
@@ -116,18 +116,18 @@ priv fn step_answer(mut tx: sql.Tx, site: passkey.Site, user_id: str, answer: st
 /// nobody is asked for one they have lost without having another way. Answers of other kinds are
 /// passed on.
 pub layer Step(settings: Settings, config: oath.Config): oath.SecondStep
-    needs { oath.SecondStep, sql.Db, std.sys.Clock }
+    needs { oath.SecondStep, Store, std.sys.Clock }
     fails { SettingsError }
 {
     let site: passkey.Site = checked_site(settings, config)?
 
-    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
         let all = oath.SecondStep.kinds(user_id)?
-        if !all.is_empty() && count_of(user_id)? > 0 { add_kind(mut all) }
+        if !all.is_empty() && !Store.credential_ids(user_id)?.is_empty() { add_kind(mut all) }
         all
     }
 
-    fn check(mut tx: sql.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } {
+    fn check(mut tx: oath.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } {
         if answer.kind != .Passkey { return oath.SecondStep.check(mut tx, user_id, answer)? }
         step_answer(mut tx, site, user_id, answer.text, now_ms())?
     }
@@ -171,29 +171,30 @@ priv fn request_options(site: passkey.Site, allowed: Vec<str>, random: [u8; 32],
 /// pass it. Without a passkey among them nothing is written down, so the answer is wrong: the row is
 /// what says that there was a second step when the options were given.
 priv fn step_options(site: passkey.Site, user_id: str, kinds: Vec<oath.StepKind>) -> str
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+    needs { Store, std.sys.Clock, std.sys.Random } fails { oath.Error, oath.StoreError }
 {
     let now = now_ms()
     let asked = new_challenge()?
     if has_passkey_kind(kinds) {
-        let _ = delete_expired(now)?
-        let _ = sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, user_id, expires_at) VALUES(${asked.hash}, 'step', $user_id, ${now + CHALLENGE_MS})".exec()?
+        let _ = Store.delete_expired_challenges(now)?
+        Store.insert_step_challenge(asked.hash, user_id, now + CHALLENGE_MS)?
     }
-    request_options(site, credential_ids(user_id)?, asked.random, now)
+    request_options(site, Store.credential_ids(user_id)?, asked.random, now)
 }
 
 /// Why a transaction changed nothing. It is returned rather than failed, so that the transaction
 /// doesn't roll back. See `oath.Auth`'s `refuse` and https://github.com/anomalyco/blood/issues/3785
 priv enum No { Core(oath.Error), Ours(Error) }
 
-priv fn settle(move result: Result<(), No>) -> () fails { oath.Error, Error } {
-    match move result {
-        .Ok(_) => ()
-        .Err(no) => turn_down(no)?
+/// Fails a refusal that was returned as a value so the transaction committed unchanged.
+priv fn settle_unit(outcome: Option<No>) -> () fails { oath.Error, Error } {
+    match outcome {
+        .Some(no) => turn_down(no)?
+        .None => ()
     }
 }
 
-// Apart from `settle`, as in `oath.twofactor`: Blood 0.0.22 refuses the two arms in one match.
+// Apart from `settle_unit`, as in `oath.twofactor`: Blood 0.0.22 refuses the two arms in one match.
 priv fn turn_down(no: No) -> () fails { oath.Error, Error } {
     match no {
         .Core(e) => fail e
@@ -203,8 +204,8 @@ priv fn turn_down(no: No) -> () fails { oath.Error, Error } {
 
 /// Tells the app, inside the transaction. The change is written by then, so a refusal has to roll
 /// back: it fails, and is never returned as [[No]].
-priv fn step_changed(mut tx: sql.Tx, user: oath.User, change: oath.StepChange) -> ()
-    needs { oath.Hooks, sql.Db } fails { oath.Error, sql.Error }
+priv fn step_changed(mut tx: oath.Tx, user: oath.User, change: oath.StepChange) -> ()
+    needs { oath.Hooks } fails { oath.Error, oath.StoreError }
 {
     try { oath.Hooks.second_step_changed(mut tx, user, change)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
 }
@@ -221,16 +222,135 @@ priv struct Made {
 }
 
 /// Under the lock, so that many at once can't pass the limit and an ended session adds nothing.
-priv fn keep(mut tx: sql.Tx, who: oath.Current, made: Made, now: i64, postgres: bool) -> Result<(), No>
-    needs { sql.Db } fails { sql.Error }
+priv fn keep(mut tx: oath.Tx, user_id: str, session_id: str, made: Made, now: i64) -> Option<No>
+    needs { oath.Store, Store } fails { oath.StoreError }
 {
-    if !hold(mut tx, who, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
-    let have = tx.scalar<i64>(sql"SELECT count(*) FROM oath_passkeys WHERE user_id = ${who.user.id}")?
-    if have >= MOST_PASSKEYS { return .Err(.Ours(Error.TooMany)) }
+    if !hold(mut tx, user_id.clone(), session_id)? { return Option.Some(No.Core(oath.Error.Unauthorized)) }
+    let have = Store.count_passkeys(tx, user_id.clone())?
+    if have >= MOST_PASSKEYS { return Option.Some(No.Ours(Error.TooMany)) }
     // A passkey has one owner, also when two people send the same one at once.
-    let added = tx.exec(sql"INSERT INTO oath_passkeys(id, user_id, credential_id, user_handle, public_key, sign_count, backup, name, created_at) VALUES(${made.id}, ${who.user.id}, ${made.credential_id}, ${made.user_handle}, ${made.public_key}, ${made.sign_count}, ${made.backup}, ${made.name}, $now) ON CONFLICT(credential_id) DO NOTHING")?
-    if added != 1 { return .Err(.Ours(Error.Refused)) }
-    .Ok(())
+    let added = Store.insert_passkey_if_new(tx, NewPasskey {
+        id: made.id.clone()
+        user_id: user_id.clone()
+        credential_id: made.credential_id.clone()
+        user_handle: made.user_handle.clone()
+        public_key: made.public_key.clone()
+        sign_count: made.sign_count
+        backup: made.backup.clone()
+        name: made.name.clone()
+        created_at: now
+    })?
+    if !added { return Option.Some(No.Ours(Error.Refused)) }
+    Option.None
+}
+
+/// Locks the user's row until the transaction ends, as the core does, and then looks whether the
+/// session is still there: a change or reset of the password may have ended it on the way here.
+priv fn hold(mut tx: oath.Tx, user_id: str, session_id: str) -> bool needs { oath.Store, Store } fails { oath.StoreError } {
+    let _ = oath.Store.lock_user(tx, user_id)?
+    Store.still_open(tx, session_id)?
+}
+
+/// Uses a right answer up in the transaction that opens the session. A store failure is `.Failed`,
+/// never a session without the passkey changed.
+priv fn use_in(mut tx: oath.Tx, use_up: PasskeyUse, now: i64) -> oath.UseUp needs { Store } {
+    let changed = try { Store.use_passkey(tx, use_up, now)? } catch { _ => return .Failed }
+    if changed { .Changed } else { .Unchanged }
+}
+
+/// Starts an adding challenge inside the user lock. A refusal is returned, so the transaction
+/// commits with nothing written.
+priv fn add_challenge_tx(user_id: str, session_id: str, asked_hash: str, now: i64) -> Option<No>
+    needs { oath.Store, Store } fails { oath.StoreError, oath.Error }
+{
+    let tries: u64 = 0
+    loop {
+        let outcome = try {
+            oath.with_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
+                if !hold(mut tx, user_id.clone(), session_id.clone())? { return Result.Ok(Option.Some(No.Core(oath.Error.Unauthorized))) }
+                Store.insert_add_challenge(tx, asked_hash.clone(), session_id.clone(), now + CHALLENGE_MS)?
+                Result.Ok(Option.None)
+            })?
+        } catch {
+            oath.StoreError.Retry => {
+                if tries < 32 { tries += 1; continue }
+                fail .Retry
+            },
+            _ => ?,
+        }
+        return outcome
+    }
+}
+
+/// Keeps the new passkey inside the user lock and tells the app inside the same transaction.
+priv fn keep_tx(user_id: str, session_id: str, actor: oath.User, made: Made, now: i64) -> Option<No>
+    needs { oath.Store, Store, oath.Hooks } fails { oath.StoreError, oath.Error }
+{
+    let tries: u64 = 0
+    loop {
+        let outcome = try {
+            oath.with_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
+                match keep(mut tx, user_id.clone(), session_id.clone(), made.clone(), now)? {
+                    .None => (),
+                    .Some(no) => return Result.Ok(Option.Some(no)),
+                }
+                try { step_changed(mut tx, actor.clone(), .PasskeyAdded)? } catch { oath.Error.NotAllowed => fail oath.Error.NotAllowed, _ => ? }
+                Result.Ok(Option.None)
+            })?
+        } catch {
+            oath.StoreError.Retry => {
+                if tries < 32 { tries += 1; continue }
+                fail .Retry
+            },
+            _ => ?,
+        }
+        return outcome
+    }
+}
+
+/// Removes one of the user's passkeys inside the user lock and tells the app in the transaction.
+priv fn remove_tx(user_id: str, session_id: str, actor: oath.User, id: str) -> Option<No>
+    needs { oath.Store, Store, oath.Hooks } fails { oath.StoreError, oath.Error }
+{
+    let tries: u64 = 0
+    loop {
+        let outcome = try {
+            oath.with_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
+                if !hold(mut tx, user_id.clone(), session_id.clone())? { return Result.Ok(Option.Some(No.Core(oath.Error.Unauthorized))) }
+                let gone = Store.delete_passkey(tx, id.clone(), user_id.clone())?
+                if !gone { return Result.Ok(Option.Some(No.Ours(Error.NotFound))) }
+                try { step_changed(mut tx, actor.clone(), .PasskeyRemoved)? } catch { oath.Error.NotAllowed => fail oath.Error.NotAllowed, _ => ? }
+                Result.Ok(Option.None)
+            })?
+        } catch {
+            oath.StoreError.Retry => {
+                if tries < 32 { tries += 1; continue }
+                fail .Retry
+            },
+            _ => ?,
+        }
+        return outcome
+    }
+}
+
+/// Opens the session for a right passkey answer, using it up in the session's transaction.
+priv fn passkey_sign_in(user_id: str, use_up: PasskeyUse, now: i64, browser: str, user_agent: Option<str>) -> oath.NewSession
+    needs { oath.Auth, oath.Store, Store, oath.Hooks, std.sys.Clock, std.sys.Random }
+    fails { oath.Error, oath.StoreError }
+{
+    let tries: u64 = 0
+    loop {
+        let session = try {
+            oath.sign_in_as(user_id.clone(), .Passkey, |mut tx: oath.Tx| -> oath.UseUp { use_in(mut tx, use_up.clone(), now) }, browser.clone(), user_agent.clone())?
+        } catch {
+            oath.StoreError.Retry => {
+                if tries < 32 { tries += 1; continue }
+                fail .Retry
+            },
+            _ => ?,
+        }
+        return session
+    }
 }
 
 priv fn shown(row: PasskeyRow) -> Passkey {
@@ -243,39 +363,37 @@ priv fn tell(email: str, move letter: oath.Letter) -> () needs { oath.Mailer } {
 }
 
 pub layer Passkeys.With(settings: Settings): Passkeys
-    needs { oath.Auth, oath.Hooks, oath.Mailer, oath.SecondStep, sql.Db, std.sys.Clock, std.sys.Random }
+    needs { oath.Auth, oath.Hooks, oath.Mailer, oath.SecondStep, oath.Store, Store, std.sys.Clock, std.sys.Random }
     fails { SettingsError }
 {
     let site: passkey.Site = site_of_auth(settings)?
 
-    fn list(token: str) -> Vec<Passkey> fails { oath.Error, sql.Error } {
+    fn list(token: str) -> Vec<Passkey> fails { oath.Error, oath.StoreError } {
         let me = oath.Auth.signed_in(token)?
         let out: Vec<Passkey> = []
-        for row in passkeys_of(me.user.id)? { out.push(shown(row)) }
+        for row in Store.list_passkeys(me.user.id)? { out.push(shown(row)) }
         out
     }
 
-    fn start_adding(token: str, password: Option<str>) -> str fails { oath.Error, Error, sql.Error } {
+    fn start_adding(token: str, password: Option<str>) -> str fails { oath.Error, Error, oath.StoreError } {
         let me = oath.Auth.signed_in_recently(token)?
         let _ = oath.Auth.signed_in_with_second_step(token)?
         let _ = oath.Auth.signed_in_with_password(token, password)?
-        let existing = credential_ids(me.user.id)?
+        let existing = Store.credential_ids(me.user.id)?
         if existing.len().to_i64() >= MOST_PASSKEYS { fail Error.TooMany }
         let now = now_ms()
         let asked = new_challenge()?
-        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            if !hold(mut tx, me, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
-            let _ = tx.exec(sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, session_id, expires_at) VALUES(${asked.hash}, 'add', ${me.session.id}, ${now + CHALLENGE_MS})")?
-            .Ok(())
-        })?)?
+        let user_id = me.user.id.clone()
+        let session_id = me.session.id.clone()
+        let asked_hash = asked.hash.clone()
+        settle_unit(add_challenge_tx(user_id, session_id, asked_hash, now)?)?
         // A user id is at most 64 bytes, also one that was moved from another system.
         let user = passkey.User { id: std.slice.to_vec(std.bytes.of_str(me.user.id)), name: me.user.email.clone(), display_name: me.user.name ?? me.user.email.clone() }
         let unused = passkey.Challenges.new(CHALLENGE_MS.to_u64(), 1)
         site.begin_registration(mut unused, std.bytes.of_str(me.session.id), user, bytes_of_all(existing), asked.random, now.to_u64())
     }
 
-    fn finish_adding(token: str, name: str, answer: str) -> Passkey fails { oath.Error, Error, sql.Error } {
+    fn finish_adding(token: str, name: str, answer: str) -> Passkey fails { oath.Error, Error, oath.StoreError } {
         let me = oath.Auth.signed_in(token)?
         // Two-factor may have been turned on since `start_adding`. Who only knows the password must not
         // get in beside it. A second step that was passed too long ago is enough here: it was recent
@@ -284,7 +402,7 @@ pub layer Passkeys.With(settings: Settings): Passkeys
         let now = now_ms()
         let .Some(challenge) = challenge_in(answer) else { fail Error.Refused }
         // Committed before the answer is looked at, so it can be tried once.
-        if take_adding(challenge.hash, me.session.id, now).exec()? != 1 { fail Error.Refused }
+        if !Store.take_add_challenge(challenge.hash, me.session.id, now)? { fail Error.Refused }
         let .Some(registered) = registered_in(site, me.user.id, answer, challenge.bytes) else { fail Error.Refused }
         let made = Made {
             id: new_id()?
@@ -295,80 +413,73 @@ pub layer Passkeys.With(settings: Settings): Passkeys
             backup: backup_text(registered.credential.backup)
             name: clean(name)
         }
-        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            match keep(mut tx, me, made, now, postgres)? {
-                .Ok(_) => (),
-                .Err(no) => return .Err(no),
-            }
-            step_changed(mut tx, me.user, .PasskeyAdded)?
-            .Ok(())
-        })?)?
+        let user_id = me.user.id.clone()
+        let session_id = me.session.id.clone()
+        let actor = me.user.clone()
+        let kept = made.clone()
+        settle_unit(keep_tx(user_id, session_id, actor, kept, now)?)?
         tell(me.user.email, .SignInAdded { provider: .Passkey })
         Passkey { id: made.id.clone(), name: made.name.clone(), created_at: now, last_used_at: .None, synced: made.backup == "backed_up" }
     }
 
-    fn rename(token: str, id: str, name: str) -> Passkey fails { oath.Error, Error, sql.Error } {
+    fn rename(token: str, id: str, name: str) -> Passkey fails { oath.Error, Error, oath.StoreError } {
         let me = oath.Auth.signed_in(token)?
         // PostgreSQL would call a zero a broken query.
         if id.contains("\u{0}") { fail Error.NotFound }
         let called = clean(name)
-        let row = sql"UPDATE oath_passkeys SET name = $called WHERE id = $id AND user_id = ${me.user.id} RETURNING id, name, created_at, last_used_at, backup".returning_opt<PasskeyRow>()?
+        let row = Store.rename_passkey(id, me.user.id, called)?
         let .Some(row) = row else { fail Error.NotFound }
         shown(row)
     }
 
-    fn remove(token: str, id: str) -> () fails { oath.Error, Error, sql.Error } {
+    fn remove(token: str, id: str) -> () fails { oath.Error, Error, oath.StoreError } {
         let me = oath.Auth.signed_in_recently(token)?
         let _ = oath.Auth.signed_in_with_second_step(token)?
         if id.contains("\u{0}") { fail Error.NotFound }
-        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-        settle(sql.tx_write(|mut tx: sql.Tx| -> Result<(), No> {
-            if !hold(mut tx, me, postgres)? { return .Err(.Core(oath.Error.Unauthorized)) }
-            let gone = tx.exec(sql"DELETE FROM oath_passkeys WHERE id = $id AND user_id = ${me.user.id}")?
-            if gone != 1 { return .Err(.Ours(Error.NotFound)) }
-            step_changed(mut tx, me.user, .PasskeyRemoved)?
-            .Ok(())
-        })?)?
+        let user_id = me.user.id.clone()
+        let session_id = me.session.id.clone()
+        let actor = me.user.clone()
+        let gone_id = id.clone()
+        settle_unit(remove_tx(user_id, session_id, actor, gone_id)?)?
         tell(me.user.email, .SignInRemoved { provider: .Passkey })
     }
 
-    fn start_sign_in() -> str fails { oath.Error, sql.Error } {
+    fn start_sign_in() -> str fails { oath.Error, oath.StoreError } {
         let now = now_ms()
         // A stranger can ask, and `oath.http.serve` cleans up only the core's tables.
-        let _ = delete_expired(now)?
+        let _ = Store.delete_expired_challenges(now)?
         let asked = new_challenge()?
-        let _ = sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, expires_at) VALUES(${asked.hash}, 'sign_in', ${now + CHALLENGE_MS})".exec()?
+        Store.insert_sign_in_challenge(asked.hash, now + CHALLENGE_MS)?
         // No list of passkeys: the browser offers those it has for the site.
         request_options(site, [], asked.random, now)
     }
 
-    fn finish_sign_in(answer: str, browser: str, user_agent: Option<str>) -> oath.NewSession fails { oath.Error, Error, sql.Error } {
+    fn finish_sign_in(answer: str, browser: str, user_agent: Option<str>) -> oath.NewSession fails { oath.Error, Error, oath.StoreError } {
         let now = now_ms()
         let .Some(challenge) = challenge_in(answer) else { fail Error.Refused }
-        if take_sign_in(challenge.hash, now).exec()? != 1 { fail Error.Refused }
+        if !Store.take_sign_in_challenge(challenge.hash, now)? { fail Error.Refused }
         let .Some(assertion) = assertion_in(answer) else { fail Error.Refused }
-        let .Some(row) = any_key_of_credential(b64(assertion.credential_id().view_of()))? else { fail Error.Refused }
-        let .Some(use_up) = use_of(site, row, assertion, challenge.bytes, now) else { fail Error.Refused }
+        let .Some(row) = Store.any_key_of_credential(b64(assertion.credential_id().view_of()))? else { fail Error.Refused }
+        let .Some(use_up) = use_of(site, row.clone(), assertion, challenge.bytes) else { fail Error.Refused }
         // `use_up` runs in the transaction that makes the session, under the user's lock.
-        try { oath.sign_in_as(row.user_id, .Passkey, use_up, browser, user_agent)? } catch {
+        try { passkey_sign_in(row.user_id, use_up, now, browser, user_agent)? } catch {
             oath.Error.InvalidCredentials => fail Error.Refused
             _ => ?
         }
     }
 
-    fn start_second_step(handle: str) -> str fails { oath.Error, sql.Error } {
+    fn start_second_step(handle: str) -> str fails { oath.Error, oath.StoreError } {
         let waiting = oath.Auth.open_step(handle)?
         step_options(site, waiting.user_id, waiting.kinds)?
     }
 
-    fn start_step_again(token: str) -> str fails { oath.Error, sql.Error } {
+    fn start_step_again(token: str) -> str fails { oath.Error, oath.StoreError } {
         let me = oath.Auth.signed_in(token)?
         // With `.Passkey` only when there is a second step and `Step` is there to check the answer.
         step_options(site, me.user.id, oath.SecondStep.kinds(me.user.id)?)?
     }
 
-    fn clean_up() -> bool fails { sql.Error } {
-        delete_expired(now_ms())?
+    fn clean_up() -> bool fails { oath.StoreError } {
+        Store.delete_expired_challenges(now_ms())?
     }
 }

@@ -1,0 +1,12 @@
+/// SQLite and PostgreSQL provider for the organization rules.
+Package {
+    name: "oath.orgs.sql"
+    version: "0.3.0"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "oath.orgs", caps: [.Clock, .Random] }
+        Dep { name: "oath.sql", caps: [.Clock, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,120 @@
+/// Adding what another system made, for moving an app over to us. `oath.better_auth` uses it.
+///
+/// Nothing here asks who is calling, and no [[oath.Hooks]] run: the app has its own rows about these
+/// people already. It is for a program that runs while the app's server is stopped, never for a
+/// request.
+namespace oath.sql
+
+priv const NAME_CHARS: u64 = 100
+priv const REASON_CHARS: u64 = 500
+priv const MOST_MOVED_IMAGE: u64 = 2_048
+/// `blocked_until` of a block without an end.
+priv const NO_END: i64 = i64.MAX
+
+priv fn new_id() -> str needs { std.sys.Clock, std.sys.Random } fails { oath.Error } {
+    let id = try { std.Uuid.v7()? } catch { _ => fail oath.Error.Internal }
+    id.text()
+}
+
+priv fn cut(text: Option<str>, most: u64) -> Option<str> {
+    let .Some(all) = text else { return .None }
+    let out = ""
+    let n: u64 = 0
+    for c in all.chars() {
+        if n == most { break }
+        let one = ""
+        one.push_char(c)
+        if one.byte(0) < 32 || one.byte(0) == 127 { continue }
+        out.push(one)
+        n += 1
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Verifying no password reads the whole hash and stops before any hashing.
+priv fn readable_hash(hash: str) -> bool {
+    (try oath.phc.verify("", hash)) is .Ok(_)
+}
+
+priv fn moved_image(image: Option<str>) -> Option<str> {
+    let .Some(url) = image else { return .None }
+    if !url.starts_with("https://") || url.len() > MOST_MOVED_IMAGE { return .None }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) == 127 { return .None }
+    }
+    .Some(url.clone())
+}
+
+priv fn refused_user(why: oath.UserProblem) -> oath.UserMoved {
+    oath.UserMoved { user: .Refused(why), password: .None, github: .None }
+}
+
+priv fn account_of(mut tx: sql.Tx, user_id: str, provider: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<str>(sql"SELECT subject FROM oath_accounts WHERE user_id = $user_id AND provider = $provider")?
+}
+
+/// Whether the password was, or would be, added. A user who is there already keeps what they have.
+priv fn moved_password(mut tx: sql.Tx, user_id: str, password: oath.MovedPassword, there: bool, write: bool) -> Option<oath.Move<oath.UserProblem>>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+{
+    if there && account_of(mut tx, user_id, "password")? is .Some(_) { return .Some(.There) }
+    if !readable_hash(password.hash) { return .Some(.Refused(.BadHash)) }
+    // They have changed how they sign in since they were moved.
+    if there { return .None }
+    if write {
+        let account = new_id()?
+        let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account, $user_id, 'password', $user_id, ${password.hash}, ${password.created_at}, ${password.updated_at})")?
+    }
+    .Some(.Added)
+}
+
+/// As [[moved_password]]. One GitHub account has one user, and one user has one GitHub account.
+priv fn moved_github(mut tx: sql.Tx, user_id: str, github: oath.MovedGithub, there: bool, write: bool) -> Option<oath.Move<oath.UserProblem>>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+{
+    if !oath.moved_github_ok(github.id) { return .Some(.Refused(.BadGithubId)) }
+    let owner = tx.scalar_opt<str>(sql"SELECT user_id FROM oath_accounts WHERE provider = 'github' AND subject = ${github.id}")?
+    if owner is .Some(other) {
+        return .Some(if other == user_id { .There } else { .Refused(.GithubTaken) })
+    }
+    if there { return .None }
+    if write {
+        let account = new_id()?
+        let _ = tx.exec(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES($account, $user_id, 'github', ${github.id}, ${github.created_at}, ${github.updated_at})")?
+    }
+    .Some(.Added)
+}
+
+/// Adds one user with their ways to sign in, inside the caller's transaction. It looks before it
+/// writes, so no unique rule fails. With `write` false it only says what it would do.
+///
+/// The id is checked, then the address as [[oath.email.normalize]] has it. A user whose id is there
+/// already is left as they are.
+pub fn add_moved_user(mut tx: sql.Tx, user: oath.MovedUser, write: bool = true) -> oath.UserMoved
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+{
+    if !oath.moved_id_ok(user.id) { return refused_user(.BadId) }
+    let there = tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE id = ${user.id}")?.is_some()
+    if !there {
+        let .Some(email) = oath.email.normalize(user.email) else { return refused_user(.BadAddress) }
+        if tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE email = $email")?.is_some() { return refused_user(.AddressTaken) }
+        if write {
+            let name = cut(user.name, NAME_CHARS)
+            let image = moved_image(user.image)
+            let (until, at, why): (i64, Option<i64>, Option<str>) = match user.blocked {
+                .Some(b) => (b.until ?? NO_END, .Some(b.at), cut(b.reason, REASON_CHARS)),
+                .None => (0, .None, .None),
+            }
+            let _ = tx.exec(sql"INSERT INTO oath_users(id, email, name, image, credential_version, created_at, updated_at, blocked_until, blocked_at, blocked_reason) VALUES(${user.id}, $email, $name, $image, 1, ${user.created_at}, ${user.updated_at}, $until, $at, $why)")?
+        }
+    }
+    let password: Option<oath.Move<oath.UserProblem>> = match user.password {
+        .Some(one) => moved_password(mut tx, user.id, one, there, write)?,
+        .None => .None,
+    }
+    let github: Option<oath.Move<oath.UserProblem>> = match user.github {
+        .Some(one) => moved_github(mut tx, user.id, one, there, write)?,
+        .None => .None,
+    }
+    oath.UserMoved { user: if there { .There } else { .Added }, password, github }
+}

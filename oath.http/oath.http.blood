@@ -95,7 +95,7 @@ pub layer Mount.At(path: str): http.Exchange needs { http.Exchange, oath.Auth, R
 }
 
 /// The signed-in user, for the app's own handlers.
-pub fn session(req: http.Request) -> Option<oath.Current> needs { oath.Auth } fails { sql.Error } {
+pub fn session(req: http.Request) -> Option<oath.Current> needs { oath.Auth } fails { oath.StoreError } {
     oath.Auth.current(session_token(req))?
 }
 
@@ -229,7 +229,11 @@ priv fn attempt(id: u32, req: http.Request, path: str) -> Result<http.Response, 
         oath.Error.GithubNotConfigured => .Err(Refusal { status: 503, tag: "GithubNotConfigured", message: "GitHub sign-in is not set up" })
         oath.Error.RateLimited { retry_after_seconds } => .Err(too_many(retry_after_seconds))
         oath.Error.Internal => .Err(broken("internal"))
-        e => .Err(broken("$e"))
+        oath.StoreError.Unavailable => .Err(broken("store unavailable"))
+        oath.StoreError.Conflict => .Err(broken("store conflict"))
+        oath.StoreError.Retry => .Err(broken("store retry"))
+        oath.StoreError.UnknownOutcome => .Err(broken("store unknown outcome"))
+        oath.StoreError.Internal => .Err(broken("store internal"))
     }
 }
 
@@ -265,7 +269,7 @@ pub fn address(req: http.Request) -> str needs { oath.Auth } {
     if config.listed(origin) { origin } else { config.origin.clone() }
 }
 
-priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath.Auth, Routes } fails { oath.Error, sql.Error, Refusal } {
+priv fn run(id: u32, req: http.Request, path: str) -> http.Response needs { oath.Auth, Routes } fails { oath.Error, oath.StoreError, Refusal } {
     let agent = user_agent(req)
     let callback = "${address(req)}$path/callback/github"
     match id {

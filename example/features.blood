@@ -54,7 +54,10 @@ fn device_settings() -> oath.device.Settings {
     oath.device.Settings { clients: [oath.device.Client { id: "example-cli", name: "Example command line" }] }
 }
 
-fn migrate_features() -> () needs { sql.Db } fails { sql.Error } {
+fn migrate_features() -> ()
+    needs { oath.twofactor.Store, oath.passkeys.Store, oath.orgs.Store, oath.keys.Store, oath.device.Store }
+    fails { oath.StoreError }
+{
     let _ = oath.twofactor.migrate()?
     let _ = oath.passkeys.migrate()?
     let _ = oath.orgs.migrate()?
@@ -65,36 +68,36 @@ fn migrate_features() -> () needs { sql.Db } fails { sql.Error } {
 /// An organization's keys go with it.
 layer OrganizationHooks: oath.orgs.Hooks needs { oath.keys.Keys } {
     fn may_create(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
-    fn created(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn created(mut _tx: oath.Tx, _organization: oath.orgs.Organization, _owner: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
     fn after_create(_organization: oath.orgs.Organization, _owner: oath.User) {}
-    fn joined(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
-    fn left(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _how: oath.orgs.Leaving) -> () fails { oath.HookError, sql.Error } {}
-    fn role_changed(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
+    fn joined(mut _tx: oath.Tx, _organization: oath.orgs.Organization, _user_id: str, _role: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn left(mut _tx: oath.Tx, _organization: oath.orgs.Organization, _user_id: str, _how: oath.orgs.Leaving) -> () fails { oath.HookError, oath.StoreError } {}
+    fn role_changed(mut _tx: oath.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, oath.StoreError } {}
     fn may_update(_actor: oath.User, _organization: oath.orgs.Organization, _name: str) -> () fails { oath.HookError } {}
     fn may_delete(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
-    fn deleted(mut tx: sql.Tx, organization: oath.orgs.Organization) -> () fails { oath.HookError, sql.Error } {
+    fn deleted(mut tx: oath.Tx, organization: oath.orgs.Organization) -> () fails { oath.HookError, oath.StoreError } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "organization", id: organization.id.clone() })?
     }
 }
 
 /// A person's keys and organizations go with their account.
-layer AccountHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks, oath.keys.Keys } {
+layer AccountHooks: oath.Hooks needs { oath.orgs.Hooks, oath.orgs.Store, oath.keys.Keys } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
         oath.orgs.user_deleted(mut tx, user, org_settings())?
     }
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) {}
 }
 
 /// People manage their own keys. Those of an organization are listed with `key:read` and changed with
 /// `key:change`, and a member puts into them only what their role may do.
 layer KeyManagers: oath.keys.http.Managers needs { oath.orgs.Orgs } {
-    fn may(current: oath.Current, owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { sql.Error } {
+    fn may(current: oath.Current, owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { oath.StoreError } {
         if owner.kind == "user" {
             if owner.id == current.user.id { return .Some([HELLO.clone()]) } else { return .None }
         }
@@ -106,8 +109,8 @@ layer KeyManagers: oath.keys.http.Managers needs { oath.orgs.Orgs } {
 }
 
 /// An approved device gets an API key of the person who approved it.
-layer DeviceKeys: oath.device.http.Grants needs { oath.keys.Keys, sql.Db, std.sys.Clock } {
-    fn grant(client_id: str, user: oath.User, _data: Option<str>) -> oath.device.http.Granted fails { oath.Error, sql.Error } {
+layer DeviceKeys: oath.device.http.Grants needs { oath.keys.Keys, oath.Store, std.sys.Clock } {
+    fn grant(client_id: str, user: oath.User, _data: Option<str>) -> oath.device.http.Granted fails { oath.Error, oath.StoreError } {
         let now = std.sys.Clock.wall().ns / 1_000_000
         try {
             // Ended keys count against how many a person may have.
@@ -124,7 +127,7 @@ layer DeviceKeys: oath.device.http.Grants needs { oath.keys.Keys, sql.Db, std.sy
                 created_by: user.id.clone()
             })?
             // They may have deleted their account just now. A key must not outlive its owner.
-            if sql"SELECT id FROM oath_users WHERE id = ${user.id}".scalar_opt<str>()? is .None {
+            if oath.Store.user_by_id(user.id.clone())? is .None {
                 oath.keys.Keys.delete(made.info.owner, made.info.id) ?? ()
                 fail oath.Error.NotAllowed
             }

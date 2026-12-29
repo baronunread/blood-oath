@@ -6,7 +6,7 @@ const KEYS_ORIGIN: str = "https://app.example.com"
 const KEYS_PREFIX: str = "notes"
 
 // #region migrate
-fn keys_migrate() needs { sql.Db } fails { sql.Error } {
+fn keys_migrate() needs { oath.Store, oath.keys.Store, oath.orgs.Store } fails { oath.StoreError } {
     let _ = oath.migrate()?
     let _ = oath.keys.migrate()?
     let _ = oath.orgs.migrate()?
@@ -46,7 +46,7 @@ fn keys_member(organization_id: str, user_id: str) -> oath.keys.Owner {
 
 /// Only the person themselves, while they are in the organization, with what their role may do.
 fn keys_member_may(current: oath.Current, owner: oath.keys.Owner) -> Option<Vec<str>>
-    needs { oath.orgs.Orgs } fails { sql.Error }
+    needs { oath.orgs.Orgs } fails { oath.StoreError }
 {
     let colon = owner.id.find(":") ?? return .None
     let organization = owner.id[..colon].clone()
@@ -61,7 +61,7 @@ fn keys_member_may(current: oath.Current, owner: oath.keys.Owner) -> Option<Vec<
 /// has `key:read` to list them, or `key:change` to create, update and delete them. They may give a
 /// key the permissions they have. A person's key for one team is theirs alone.
 layer KeysOrgManagers(own: Vec<str>): oath.keys.http.Managers needs { oath.orgs.Orgs } {
-    fn may(current: oath.Current, owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { sql.Error } {
+    fn may(current: oath.Current, owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { oath.StoreError } {
         if owner.kind == "user" {
             if owner.id == current.user.id { return .Some(own.clone()) } else { return .None }
         }
@@ -79,41 +79,46 @@ priv struct KeysMemberRow { user_id: str }
 
 layer KeysOrgHooks: oath.orgs.Hooks needs { sql.Db, oath.keys.Keys } {
     fn may_create(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
-    fn created(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _owner: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn created(mut _tx: oath.Tx, _organization: oath.orgs.Organization, _owner: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
     fn after_create(_organization: oath.orgs.Organization, _owner: oath.User) {}
-    fn joined(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _role: str) -> () fails { oath.HookError, sql.Error } {}
+    fn joined(mut _tx: oath.Tx, _organization: oath.orgs.Organization, _user_id: str, _role: str) -> () fails { oath.HookError, oath.StoreError } {}
     // #region member_left
-    fn left(mut tx: sql.Tx, organization: oath.orgs.Organization, user_id: str, _how: oath.orgs.Leaving) -> () fails { oath.HookError, sql.Error } {
+    fn left(mut tx: oath.Tx, organization: oath.orgs.Organization, user_id: str, _how: oath.orgs.Leaving) -> () fails { oath.HookError, oath.StoreError } {
         let _ = oath.keys.Keys.delete_all(mut tx, keys_member(organization.id, user_id))?
     }
     // #endregion
-    fn role_changed(mut _tx: sql.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, sql.Error } {}
+    fn role_changed(mut _tx: oath.Tx, _organization: oath.orgs.Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, oath.StoreError } {}
     fn may_update(_actor: oath.User, _organization: oath.orgs.Organization, _name: str) -> () fails { oath.HookError } {}
     fn may_delete(_actor: oath.User, _organization: oath.orgs.Organization) -> () fails { oath.HookError } {}
     // #region org_deleted
-    fn deleted(mut tx: sql.Tx, organization: oath.orgs.Organization) -> () fails { oath.HookError, sql.Error } {
+    fn deleted(mut tx: oath.Tx, organization: oath.orgs.Organization) -> () fails { oath.HookError, oath.StoreError } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "organization", id: organization.id.clone() })?
         // `left` isn't called for these members. Their rows are still there, so read who they are
-        // through `tx`.
-        for member in tx.query_as<KeysMemberRow>(sql"SELECT user_id FROM oath_orgs_members WHERE organization_id = ${organization.id}")? {
+        // in the same transaction through the SQL provider's handle.
+        let members = try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                sql"SELECT user_id FROM oath_orgs_members WHERE organization_id = ${organization.id}".query_as<KeysMemberRow>()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
+        for member in members {
             let _ = oath.keys.Keys.delete_all(mut tx, keys_member(organization.id, member.user_id))?
         }
     }
     // #endregion
 }
 
-layer KeysAppHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks, oath.keys.Keys } {
+layer KeysAppHooks: oath.Hooks needs { oath.orgs.Hooks, oath.orgs.Store, oath.keys.Keys } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
     // #region user_deleted
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
         oath.orgs.user_deleted(mut tx, user, keys_org_settings())?
     }
     // #endregion
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) {}
 }
 
@@ -122,12 +127,12 @@ layer KeysAppHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks, oath.keys.Keys }
 layer KeysPeopleHooks: oath.Hooks needs { oath.keys.Keys } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
     }
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) {}
 }
 // #endregion
@@ -135,14 +140,14 @@ layer KeysPeopleHooks: oath.Hooks needs { oath.keys.Keys } {
 // #region read_posts
 /// Whether this is a person's key for one team and the person is blocked. `check` looks only at owners
 /// of the kind `user`.
-fn keys_member_blocked(owner: oath.keys.Owner) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn keys_member_blocked(owner: oath.keys.Owner) -> bool needs { oath.Store, std.sys.Clock } fails { oath.StoreError } {
     if owner.kind != "member" { return false }
     let colon = owner.id.find(":") ?? return true
     oath.block_of(owner.id[colon + 1..].clone())? is .Some(_)
 }
 
 /// Your own handler that takes an API key, never a session cookie.
-fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Keys, sql.Db, std.sys.Clock } fails { sql.Error } {
+fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Keys, oath.Store, std.sys.Clock } fails { oath.StoreError } {
     let header = req.header("authorization") ?? ""
     let .Some(key) = oath.keys.from_authorization(header, KEYS_PREFIX) else { return http.Response.status(401) }
     let info = try { oath.keys.Keys.check(key.expose().to_owned())? } catch {
@@ -158,7 +163,7 @@ fn read_posts_with_key(req: http.Request) -> http.Response needs { oath.keys.Key
 // #endregion
 
 fn keys_serve_people(config: oath.Config) -> ()
-    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { sql.Db, oath.Store, oath.keys.Store, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.keys.SettingsError, oath.keys.Error, http.RouteConflict, http.WorkerLimitExceeded }
 {
     // #region layers
@@ -169,7 +174,7 @@ fn keys_serve_people(config: oath.Config) -> ()
 }
 
 fn keys_serve_orgs(config: oath.Config) -> ()
-    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { sql.Db, oath.Store, oath.orgs.Store, oath.keys.Store, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.keys.SettingsError, oath.keys.Error, oath.orgs.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     // #region org_layers

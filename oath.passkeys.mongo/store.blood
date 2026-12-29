@@ -1,0 +1,354 @@
+/// The MongoDB implementation of [[oath.passkeys.Store]] over the `oath.mongo` transaction context.
+namespace oath.passkeys.mongo
+
+priv const PASSKEYS: str = "oath_passkeys"
+priv const CHALLENGES: str = "oath_passkeys_challenges"
+priv const SESSIONS: str = "oath_sessions"
+priv const USERS: str = "oath_users"
+priv const STEP: i64 = 200
+priv const MOST_TRIES: u64 = 8
+
+// One attempt of a one-shot statement, run inside the transaction `tx`.
+priv fn take_once(tx: oath.Tx, filter: bson.Document) -> bool needs { oath.mongo.TxContext } fails { oath.StoreError } {
+    oath.mongo.delete_doc(tx, CHALLENGES, filter)? == 1
+}
+
+// Strict field decoding: a required field that is missing or has the wrong type is a store failure,
+// never "no passkey".
+
+priv fn field_str(d: bson.Document, key: str) -> str fails { oath.StoreError } {
+    match (try d.get<str>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+priv fn field_i64(d: bson.Document, key: str) -> i64 fails { oath.StoreError } {
+    match (try d.get<i64>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+priv fn field_opt_str(d: bson.Document, key: str) -> Option<str> fails { oath.StoreError } {
+    match (try d.get<Option<str>>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+priv fn field_opt_i64(d: bson.Document, key: str) -> Option<i64> fails { oath.StoreError } {
+    match (try d.get<Option<i64>>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+priv fn no_str() -> Option<str> { .None }
+priv fn no_i64() -> Option<i64> { .None }
+
+priv fn passkey_of(d: bson.Document) -> oath.passkeys.PasskeyRow fails { oath.StoreError } {
+    oath.passkeys.PasskeyRow {
+        id: field_str(d, "_id")?
+        name: field_str(d, "name")?
+        created_at: field_i64(d, "created_at")?
+        last_used_at: field_opt_i64(d, "last_used_at")?
+        backup: field_str(d, "backup")?
+    }
+}
+
+priv fn key_of(d: bson.Document) -> oath.passkeys.KeyRow fails { oath.StoreError } {
+    oath.passkeys.KeyRow {
+        id: field_str(d, "_id")?
+        user_id: field_str(d, "user_id")?
+        user_handle: field_opt_str(d, "user_handle")?
+        public_key: field_str(d, "public_key")?
+        sign_count: field_i64(d, "sign_count")?
+        backup: field_str(d, "backup")?
+    }
+}
+
+pub layer Mongo: oath.passkeys.Store needs { oath.Store, oath.mongo.TxContext } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
+        oath.mongo.ensure_index(PASSKEYS, bson.doc().with("credential_id", 1i32), "oath_passkeys_credential_unique", true)?
+        oath.mongo.ensure_index(PASSKEYS, bson.doc().with("user_id", 1i32), "oath_passkeys_user", false)?
+        oath.mongo.ensure_index(CHALLENGES, bson.doc().with("user_id", 1i32), "oath_passkeys_challenges_user", false)?
+        oath.mongo.ensure_index(CHALLENGES, bson.doc().with("session_id", 1i32), "oath_passkeys_challenges_session", false)?
+        oath.mongo.ensure_index(CHALLENGES, bson.doc().with("expires_at", 1i32), "oath_passkeys_challenges_expiry", false)?
+        5u64
+    }
+
+    fn list_passkeys(user_id: str) -> Vec<oath.passkeys.PasskeyRow> fails { oath.StoreError } {
+        let docs = oath.mongo.find_docs_unbound(PASSKEYS, bson.doc().with("user_id", user_id), bson.doc().with("created_at", 1i32).with("_id", 1i32))?
+        let out: Vec<oath.passkeys.PasskeyRow> = []
+        for d in docs { out.push(passkey_of(d)?) }
+        out
+    }
+
+    fn credential_ids(user_id: str) -> Vec<str> fails { oath.StoreError } {
+        let docs = oath.mongo.find_docs_unbound(PASSKEYS, bson.doc().with("user_id", user_id))?
+        let out: Vec<str> = []
+        for d in docs { out.push(field_str(d, "credential_id")?) }
+        out
+    }
+
+    fn any_key_of_credential(credential_id: str) -> Option<oath.passkeys.KeyRow> fails { oath.StoreError } {
+        let found = oath.mongo.find_doc_unbound(PASSKEYS, bson.doc().with("credential_id", credential_id))?
+        match found {
+            .Some(d) => .Some(key_of(d)?),
+            .None => .None,
+        }
+    }
+
+    fn take_add_challenge(hash: str, session_id: str, now: i64) -> bool fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", hash)
+            .with("kind", "add")
+            .with("session_id", session_id)
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let tries: u64 = 0
+        loop {
+            let tx = oath.Store.begin_write()?
+            let made = try { take_once(tx, filter.clone())? }
+            match made {
+                .Ok(value) => match (try { oath.Store.commit(tx)? }) {
+                    .Ok(_) => return value,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = try { oath.Store.rollback(tx)? }
+                    if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
+    }
+
+    fn take_sign_in_challenge(hash: str, now: i64) -> bool fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", hash)
+            .with("kind", "sign_in")
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let tries: u64 = 0
+        loop {
+            let tx = oath.Store.begin_write()?
+            let made = try { take_once(tx, filter.clone())? }
+            match made {
+                .Ok(value) => match (try { oath.Store.commit(tx)? }) {
+                    .Ok(_) => return value,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = try { oath.Store.rollback(tx)? }
+                    if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
+    }
+
+    fn insert_sign_in_challenge(hash: str, expires_at: i64) -> () fails { oath.StoreError } {
+        let doc = bson.doc()
+            .with("_id", hash)
+            .with("kind", "sign_in")
+            .with("expires_at", expires_at)
+        let tries: u64 = 0
+        loop {
+            let tx = oath.Store.begin_write()?
+            let made = try { oath.mongo.insert_doc(tx, CHALLENGES, doc.clone())? }
+            match made {
+                .Ok(_) => match (try { oath.Store.commit(tx)? }) {
+                    .Ok(_) => return,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = try { oath.Store.rollback(tx)? }
+                    if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
+    }
+
+    fn insert_step_challenge(hash: str, user_id: str, expires_at: i64) -> () fails { oath.StoreError } {
+        let doc = bson.doc()
+            .with("_id", hash)
+            .with("kind", "step")
+            .with("user_id", user_id)
+            .with("expires_at", expires_at)
+        let tries: u64 = 0
+        loop {
+            let tx = oath.Store.begin_write()?
+            let made = try { oath.mongo.insert_doc(tx, CHALLENGES, doc.clone())? }
+            match made {
+                .Ok(_) => match (try { oath.Store.commit(tx)? }) {
+                    .Ok(_) => return,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = try { oath.Store.rollback(tx)? }
+                    if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
+    }
+
+    fn delete_expired_challenges(now: i64) -> bool fails { oath.StoreError } {
+        let tries: u64 = 0
+        loop {
+            let tx = oath.Store.begin_write()?
+            let filter = bson.doc().with("expires_at", bson.doc().with(r"$lte", now))
+            let made = try {
+                let oldest = oath.mongo.find_docs(tx, CHALLENGES, filter.clone(), bson.doc().with("expires_at", 1i32), STEP.to_u64(), 1)?
+                let bound = if oldest.is_empty() { now } else { field_i64(oldest[0], "expires_at")? }
+                let _ = oath.mongo.delete_docs(tx, CHALLENGES, bson.doc().with("expires_at", bson.doc().with(r"$lte", bound)))?
+                !oldest.is_empty()
+            }
+            match made {
+                .Ok(value) => match (try { oath.Store.commit(tx)? }) {
+                    .Ok(_) => return value,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = try { oath.Store.rollback(tx)? }
+                    if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
+    }
+
+    fn rename_passkey(id: str, user_id: str, name: str) -> Option<oath.passkeys.PasskeyRow> fails { oath.StoreError } {
+        let filter = bson.doc().with("_id", id).with("user_id", user_id)
+        let update = bson.doc().with(r"$set", bson.doc().with("name", name))
+        let tries: u64 = 0
+        loop {
+            let tx = oath.Store.begin_write()?
+            let made = try {
+                let out = oath.mongo.update_doc(tx, PASSKEYS, filter.clone(), update.clone(), false)?
+                let row: Option<oath.passkeys.PasskeyRow> = if out.matched == 1 {
+                    let d = oath.mongo.find_doc(tx, PASSKEYS, filter.clone())?
+                    match d {
+                        .Some(found) => Option.Some(passkey_of(found)?),
+                        .None => Option.None,
+                    }
+                } else {
+                    Option.None
+                }
+                row
+            }
+            match made {
+                .Ok(value) => match (try { oath.Store.commit(tx)? }) {
+                    .Ok(_) => return value,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = try { oath.Store.rollback(tx)? }
+                    if e is .Retry && tries < MOST_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
+    }
+
+    // Transactional reads and writes.
+
+    fn count_passkeys(tx: oath.Tx, user_id: str) -> i64 fails { oath.StoreError } {
+        oath.mongo.count_docs(tx, PASSKEYS, bson.doc().with("user_id", user_id))?.to_i64()
+    }
+
+    fn still_open(tx: oath.Tx, session_id: str) -> bool fails { oath.StoreError } {
+        let session = oath.mongo.find_doc(tx, SESSIONS, bson.doc().with("_id", session_id))?
+        let .Some(s) = session else { return false }
+        let user = oath.mongo.find_doc(tx, USERS, bson.doc().with("_id", field_str(s, "user_id")?))?
+        let .Some(u) = user else { return false }
+        field_i64(u, "credential_version")? == field_i64(s, "credential_version")?
+    }
+
+    fn key_of_credential(tx: oath.Tx, credential_id: str, user_id: str) -> Option<oath.passkeys.KeyRow> fails { oath.StoreError } {
+        let found = oath.mongo.find_doc(tx, PASSKEYS, bson.doc().with("credential_id", credential_id).with("user_id", user_id))?
+        match found {
+            .Some(d) => .Some(key_of(d)?),
+            .None => .None,
+        }
+    }
+
+    fn take_step_challenge(tx: oath.Tx, hash: str, user_id: str, now: i64) -> bool fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", hash)
+            .with("kind", "step")
+            .with("user_id", user_id)
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        oath.mongo.delete_doc(tx, CHALLENGES, filter)? == 1
+    }
+
+    fn insert_add_challenge(tx: oath.Tx, hash: str, session_id: str, expires_at: i64) -> () fails { oath.StoreError } {
+        let doc = bson.doc()
+            .with("_id", hash)
+            .with("kind", "add")
+            .with("session_id", session_id)
+            .with("expires_at", expires_at)
+        let _ = oath.mongo.insert_doc(tx, CHALLENGES, doc)?
+    }
+
+    fn insert_passkey_if_new(tx: oath.Tx, passkey: oath.passkeys.NewPasskey) -> bool fails { oath.StoreError } {
+        // A duplicate key bolts the transaction shut, so look first and retry the whole transaction on
+        // a concurrent insert. Every adding holds the user's lock, and see proofs/passkey.blood.
+        let exists = oath.mongo.count_docs(tx, PASSKEYS, bson.doc().with("credential_id", passkey.credential_id.clone()))?
+        if exists > 0 { return false }
+        let doc = bson.doc()
+            .with("_id", passkey.id)
+            .with("user_id", passkey.user_id)
+            .with("credential_id", passkey.credential_id)
+            .with("user_handle", passkey.user_handle)
+            .with("public_key", passkey.public_key)
+            .with("sign_count", passkey.sign_count)
+            .with("backup", passkey.backup)
+            .with("name", passkey.name)
+            .with("created_at", passkey.created_at)
+            .with("last_used_at", no_i64())
+        match (try oath.mongo.insert_doc(tx, PASSKEYS, doc)) {
+            .Ok(_) => true,
+            .Err(.Conflict) => fail .Retry,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn delete_passkey(tx: oath.Tx, id: str, user_id: str) -> bool fails { oath.StoreError } {
+        oath.mongo.delete_doc(tx, PASSKEYS, bson.doc().with("_id", id).with("user_id", user_id))? == 1
+    }
+
+    fn use_passkey(tx: oath.Tx, use: oath.passkeys.PasskeyUse, now: i64) -> bool fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", use.id)
+            .with("user_id", use.user_id)
+            .with("sign_count", use.old_sign_count)
+            .with("backup", use.old_backup)
+        let update = bson.doc().with(r"$set", bson.doc()
+            .with("sign_count", use.new_sign_count)
+            .with("backup", use.new_backup)
+            .with("last_used_at", now))
+        let out = oath.mongo.update_doc(tx, PASSKEYS, filter, update, false)?
+        out.matched == 1
+    }
+}

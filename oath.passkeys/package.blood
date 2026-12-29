@@ -2,18 +2,26 @@
 /// numbers and, only because Blood's `tls` holds the elliptic curves and asks for it, files.
 Package {
     name: "oath.passkeys"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Fs, .Random]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
         Dep { name: "passkey", source: .Git { url: "https://github.com/ericfode/blood-passkey.git", rev: "eb1194db63c35273033510c5f1fd85fe0213f97f", path: "pkg/passkey" }, caps: [.Fs] }
-        Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     test_deps: [
         Dep { name: "checks", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
+        Dep { name: "oath.twofactor.sql", caps: [.Clock, .Random] }
+        Dep { name: "oath.twofactor.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "oath.sql", caps: [.Clock, .Random] }
+        Dep { name: "oath.passkeys.sql", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "oath.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "oath.passkeys.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "mongo", source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.2.2" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.3" } }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]

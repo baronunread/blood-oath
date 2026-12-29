@@ -2,14 +2,14 @@
 namespace oath.orgs
 
 /// The session's active organization and the role there, or `none`.
-fn chosen(token: str) -> str needs { Orgs } fails { oath.Error, sql.Error } {
+fn chosen(token: str) -> str needs { Orgs } fails { oath.Error, oath.StoreError, sql.Error  } {
     let .Some(found) = Orgs.active(token)? else { return "none" }
     "${found.role} in ${found.organization.id}"
 }
 
 fn flows() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -158,8 +158,8 @@ fn flows() -> ()
 
 /// Inviting and accepting say nothing about who has an account.
 fn accounts_stay_secret() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?

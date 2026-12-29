@@ -8,7 +8,7 @@ fn ask(move r: http.TestReq, cookie: str, origin: str = HOME) -> http.TestRes ne
 fn text(r: http.TestRes) -> str { try { r.body_text()? } catch { _ => "" } }
 
 test "one note for each user, and letters that wait in a table" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
         provide { Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: HOME }), std.Log.Null } {

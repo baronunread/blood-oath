@@ -2,7 +2,7 @@
 namespace oath.twofactor
 
 test "SQLite: every flow" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { flows()? }
     }
@@ -16,7 +16,7 @@ test "PostgreSQL: every flow" {
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_twofactor")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.twofactor.sql.Sql } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_twofactor".exec()?
             fresh()?
             assert migrate()? == 0

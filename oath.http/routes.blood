@@ -45,12 +45,12 @@ pub service Routes {
     /// Answers one of the routes in [[list]], on the threads that answer ours, so it can use the
     /// database. A POST has passed the cross-site check by now, or carries none of our cookies: see
     /// [[Route.post_for_tools]].
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, Refusal }
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, Refusal }
 }
 
 pub layer Routes.None: Routes {
     fn list() -> Vec<Route> { [] }
-    fn answer(_id: u32, _req: http.Request) -> http.Response fails { oath.Error, sql.Error, Refusal } { fail oath.Error.Internal }
+    fn answer(_id: u32, _req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, Refusal } { fail oath.Error.Internal }
 }
 
 /// Whether a POST may skip the cross-site check: a program sent it, to a route that is for them.

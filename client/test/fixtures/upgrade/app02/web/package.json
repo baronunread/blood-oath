@@ -1,0 +1,9 @@
+{
+  "name": "app02-web",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "blood-oath": "^0.2.0",
+    "effect": "4.2.2"
+  }
+}

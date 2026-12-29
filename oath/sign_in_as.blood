@@ -9,31 +9,33 @@ namespace oath
 /// `use_up` marks what the caller checked as used. It runs in the transaction that makes the session,
 /// after the user's row is locked, and has to change exactly one row. Write it so that it changes
 /// none when that has been used, changed or removed since the caller read it. Then there is no
-/// session without it, and never two from one answer.
+/// session without it, and never two from one answer. Return `.Changed` only for exactly one row,
+/// `.Unchanged` for none, and `.Failed` when the store failed or more than one changed.
 ///
 /// `browser` and `user_agent` are as for [[Auth]].
-pub fn sign_in_as(user_id: str, how: Provider, use_up: sql.Query, browser: str, user_agent: Option<str>) -> NewSession
-    needs { Auth, sql.Db, std.sys.Clock, std.sys.Random, Hooks } fails { Error, sql.Error }
+pub fn sign_in_as(user_id: str, how: Provider, use_up: (mut Tx) -> UseUp from { use_up }, browser: str, user_agent: Option<str>) -> NewSession
+    needs { Auth, Store, std.sys.Clock, std.sys.Random, Hooks } fails { Error, StoreError }
 {
     let now = now_ms()
     let .Some(user) = user_by_id(user_id)? else { fail Error.InvalidCredentials }
     not_blocked(user, now)?
     let made = new_session(Auth.config(), user, user_agent, .Some(now), now)?
     let token_hash = oath.token.hash_hex(made.token.expose())
-    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    refuse(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
-        lock_user(mut tx, user.id, postgres)?
+    let why = with_write<Option<Error>, Error>(|mut tx: Tx| -> Result<Option<Error>, StoreError> {
+        let _ = (try Store.lock_user(tx, user.id))?
         // A change or reset of the password makes everybody start over, also who was on the way here.
         // The user may be gone too.
-        let version = tx.scalar_opt<i64>(sql"SELECT credential_version FROM oath_users WHERE id = ${user.id}")?
-        if version != .Some(user.credential_version) { return .Some(Error.InvalidCredentials) }
-        let used = tx.exec(use_up)?
-        if used == 0 { return .Some(Error.InvalidCredentials) }
-        // More than one is a mistake of the caller. This one has to roll back.
-        if used != 1 { fail Error.Internal }
-        let _ = tx.exec(session_insert(made.current.session, token_hash, user.credential_version))?
-        .None
-    })?)?
+        let version = (try Store.user_credential_version(tx, user.id))?
+        if version != .Some(user.credential_version) { return Result.Ok(.Some(Error.InvalidCredentials)) }
+        match use_up(mut tx) {
+            .Changed => ()
+            .Unchanged => return Result.Ok(.Some(Error.InvalidCredentials)),
+            .Failed => fail Error.Internal,
+        }
+        let _ = (try Store.insert_session(tx, made.current.session, token_hash, user.credential_version))?
+        Result.Ok(.None)
+    })?
+    refuse(why)?
     trim_sessions(user.id, made.current.session.id)?
     let (_, ours, _) = step_limited_by(user.id, browser, now)?
     made.browser = .Some(remember_browser(user.id, user.credential_version, if ours { Option.Some(browser.clone()) } else { .None }, true, now)?)

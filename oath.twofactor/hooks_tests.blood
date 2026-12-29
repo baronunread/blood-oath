@@ -1,7 +1,7 @@
 /// The app's `second_step_changed`, as two-factor asks it.
 namespace oath.twofactor
 
-fn fresh_with_log() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh_with_log() -> () needs { sql.Db, oath.Store, Store } fails { sql.Error, oath.StoreError } {
     fresh()?
     checks.step_log_table()?
 }
@@ -27,7 +27,7 @@ fn line(who: Person, what: str) -> str { "${who.id} ${who.email} $what\n" }
 /// letter.
 fn turned_down(who: Person, act: Act) -> ()
     needs { oath.Auth, TwoFactor, checks.StepLog, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { sql.Error }
+    fails { sql.Error, oath.StoreError }
 {
     for answer in ["refuse", "break"] {
         checks.no_limits()?
@@ -45,7 +45,7 @@ fn turned_down(who: Person, act: Act) -> ()
 
 fn told_of_two_factor() -> ()
     needs { oath.Auth, TwoFactor, checks.StepLog, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     let ada = person("ada@example.com")?
     // Starting changes no second step yet, and neither does a wrong first code.
@@ -92,7 +92,7 @@ fn told_of_two_factor() -> ()
 }
 
 /// Like `alone`, with the hooks that note.
-fn noted_alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn noted_alone(act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
         provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             said(act.clone())
@@ -100,7 +100,7 @@ fn noted_alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } 
     } catch { _ => "setup" }
 }
 
-fn noted_crowd(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn noted_crowd(acts: Vec<Act>) -> Vec<str> needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answers: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -112,8 +112,8 @@ fn noted_crowd(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sy
 
 /// Twelve at once: the app is told of the changes that happened, and of no other.
 fn told_once() -> ()
-    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     for round in 0..ROUNDS {
         checks.no_limits()?
@@ -146,8 +146,8 @@ fn told_once() -> ()
 /// On PostgreSQL: the row goes while turning off waits for the lock. Nothing happened, so nothing is
 /// told.
 fn told_nothing_of_the_loser() -> ()
-    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     let gone: Vec<str> = ["SELECT id FROM oath_users WHERE id = 'USER' FOR UPDATE", "DELETE FROM oath_twofactor_secrets WHERE user_id = 'USER'"]
     for (email, codes) in [("late@example.com", false), ("later@example.com", true)] {
@@ -170,13 +170,13 @@ fn told_nothing_of_the_loser() -> ()
     }
 }
 
-fn noted_later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn noted_later(act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     std.tasks.sleep(std.time.millis(300)) ?? ()
     noted_alone(act)
 }
 
 test "SQLite: the app hears of two-factor" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh_with_log()?
         provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { told_of_two_factor()? }
     }
@@ -186,7 +186,7 @@ test "SQLite: the app hears once of two-factor changes, twelve at once" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-twofactor-hooks")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.twofactor.sql.Sql } {
             fresh_with_log()?
             provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { told_once()? }
         }
@@ -200,13 +200,13 @@ test "PostgreSQL: the app hears of two-factor, also twelve at once" {
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_twofactor_hooks")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.twofactor.sql.Sql } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_twofactor_hooks CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_twofactor_hooks".exec()?
             fresh_with_log()?
             provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { told_of_two_factor()? }
         }
-        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks, oath.sql.Sql, oath.twofactor.sql.Sql } {
             fresh_with_log()?
             provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
                 told_once()?

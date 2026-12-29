@@ -97,7 +97,7 @@ priv fn moved_user(user: OldUser, now: i64) -> oath.MovedUser {
     }
 }
 
-/// Why this user stays behind, given what [[oath.add_moved_user]] says about them.
+/// Why this user stays behind, given what [[oath.sql.add_moved_user]] says about them.
 priv fn why_left(run: Run, user: OldUser, looked: oath.Move<oath.UserProblem>) -> Option<Why> {
     let problem: Option<oath.UserProblem> = match looked {
         .Refused(problem) => .Some(problem),
@@ -113,7 +113,7 @@ priv fn why_left(run: Run, user: OldUser, looked: oath.Move<oath.UserProblem>) -
 }
 
 /// Remembers who has a user here after the move, and lists who doesn't.
-priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } fails { oath.Error, sql.Error, oath.StoreError } {
     let last: Option<str> = .None
     loop {
         let page = users_after(t, last)?
@@ -122,7 +122,7 @@ priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, 
         let now = run.now
         let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<oath.UserMoved> {
             let out: Vec<oath.UserMoved> = []
-            for user in page { out.push(oath.add_moved_user(mut tx, moved_user(user, now), false)?) }
+            for user in page { out.push(oath.sql.add_moved_user(mut tx, moved_user(user, now), false)?) }
             out
         })?
         for i in 0..page.len() {
@@ -246,7 +246,7 @@ priv fn add_step(mut tx: sql.Tx, settings: Option<oath.twofactor.Settings>, step
     let .Some(settings) = settings else { return .None }
     if user.user is .Refused(_) { return .None }
     for step in steps {
-        if step.user_id == user_id { return .Some(oath.twofactor.add_moved_secret(mut tx, settings, user_id, step.moved, write)?) }
+        if step.user_id == user_id { return .Some(oath.twofactor.sql.add_moved_secret(mut tx, settings, user_id, step.moved, write)?) }
     }
     .None
 }
@@ -285,7 +285,7 @@ priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Cloc
         let moved = sql.tx_with(mode, |mut tx: sql.Tx| -> Vec<BothMoved> {
             let out: Vec<BothMoved> = []
             for one in batch {
-                let user = oath.add_moved_user(mut tx, one, write)?
+                let user = oath.sql.add_moved_user(mut tx, one, write)?
                 out.push(BothMoved { user, step: add_step(mut tx, settings, steps, one.id, user, write)? })
             }
             out
@@ -297,7 +297,7 @@ priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Cloc
     }
 }
 
-priv fn move_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+priv fn move_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } fails { oath.Error, sql.Error, oath.StoreError } {
     addresses(mut run, from.user)?
     choose(mut run, from.user)?
     share_github(mut run, from.account)?

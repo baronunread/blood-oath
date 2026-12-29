@@ -37,7 +37,7 @@ pub layer Routes: oath.http.Routes needs { oath.http.Routes, oath.Auth, oath.two
         all
     }
 
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         if id < STATUS || id > RECOVERY_CODES { return oath.http.Routes.answer(id, req)? }
         // What `oath.Error` has no name for. The rest goes on as it is.
         try { run(id, req)? } catch {
@@ -50,7 +50,7 @@ pub layer Routes: oath.http.Routes needs { oath.http.Routes, oath.Auth, oath.two
 }
 
 priv fn run(id: u32, req: http.Request) -> http.Response
-    needs { oath.Auth, oath.twofactor.TwoFactor } fails { oath.Error, oath.twofactor.Error, sql.Error }
+    needs { oath.Auth, oath.twofactor.TwoFactor } fails { oath.Error, oath.twofactor.Error, oath.StoreError }
 {
     match id {
         STATUS => {

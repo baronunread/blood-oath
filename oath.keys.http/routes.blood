@@ -21,12 +21,12 @@ pub enum Deed {
 /// Who may do what with an owner's keys. The app writes it, or provides [[Managers.Own]].
 pub service Managers {
     /// Everything this person may put in a key of this owner, or `None` when they may not do this.
-    fn may(current: oath.Current, owner: oath.keys.Owner, deed: Deed) -> Option<Vec<str>> fails { sql.Error }
+    fn may(current: oath.Current, owner: oath.keys.Owner, deed: Deed) -> Option<Vec<str>> fails { oath.StoreError }
 }
 
 /// People manage their own keys, of the owner `user` and their id, with these permissions.
 pub layer Managers.Own(permissions: Vec<str>): Managers {
-    fn may(current: oath.Current, owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { sql.Error } {
+    fn may(current: oath.Current, owner: oath.keys.Owner, _deed: Deed) -> Option<Vec<str>> fails { oath.StoreError } {
         if owner.kind == "user" && owner.id == current.user.id { .Some(permissions.clone()) } else { .None }
     }
 }
@@ -122,7 +122,7 @@ priv fn take_back(owner: oath.keys.Owner, id: str) -> () needs { oath.keys.Keys 
 }
 
 priv fn list_keys(req: http.Request) -> Result<http.Response, Problem>
-    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, oath.StoreError }
 {
     let me = oath.Auth.signed_in(oath.http.session_token(req))?
     let kind = oath.http.query(req, "kind")
@@ -147,7 +147,7 @@ priv fn list_keys(req: http.Request) -> Result<http.Response, Problem>
 }
 
 priv fn create_key(req: http.Request) -> Result<http.Response, Problem>
-    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error, oath.http.Refusal }
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, oath.StoreError, oath.http.Refusal }
 {
     let token = oath.http.session_token(req)
     let _ = oath.Auth.signed_in_recently(token.clone())?
@@ -189,7 +189,7 @@ priv fn create_key(req: http.Request) -> Result<http.Response, Problem>
 }
 
 priv fn update_key(req: http.Request) -> Result<http.Response, Problem>
-    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, oath.StoreError }
 {
     let token = oath.http.session_token(req)
     let me = oath.Auth.signed_in(token.clone())?
@@ -233,7 +233,7 @@ priv fn update_key(req: http.Request) -> Result<http.Response, Problem>
 }
 
 priv fn delete_key(req: http.Request) -> Result<http.Response, Problem>
-    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.keys.Keys, Managers } fails { oath.Error, oath.StoreError }
 {
     let me = oath.Auth.signed_in(oath.http.session_token(req))?
     let peek = oath.http.body<OwnerPeek>(req)?
@@ -273,7 +273,7 @@ pub layer Routes: oath.http.Routes
         all
     }
 
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         match id {
             ID_LIST => answered(list_keys(req)?)?,
             ID_CREATE => answered(create_key(req)?)?,

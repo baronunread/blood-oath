@@ -25,7 +25,7 @@ fn letter_tells(secret: str, codes: Vec<str>) -> bool needs { checks.Outbox } {
 
 fn flows() -> ()
     needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?

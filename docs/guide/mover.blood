@@ -2,11 +2,11 @@
 /// Moves the app from Better Auth, on PostgreSQL.
 namespace mover
 
-pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, pg.Error, oath.Error, oath.better_auth.Error } {
+pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, pg.Error, oath.Error, oath.StoreError, oath.better_auth.Error } {
     provide { std.sys.Host } {
         let pool = sql.pg.Pool.open_url(std.sys.Env.var("PG_URL") ?? "")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } { guide.better_auth_program()? }
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { guide.better_auth_program()? }
     }
 }
 // #endregion

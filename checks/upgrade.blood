@@ -71,7 +71,7 @@ CREATE INDEX oath_limits_expiry ON oath_limits(expires_at);
 "#
 
 /// Makes the database an older server would have left behind.
-fn step_one() -> () needs { sql.Db } fails { sql.Error } {
+fn step_one() -> () needs { sql.Db, oath.Store } fails { sql.Error, oath.StoreError } {
     fresh_tables()?
     for table in ["oath_limits", "oath_challenges", "oath_sessions", "oath_browsers", "oath_accounts", "oath_users", "oath_migrations"] {
         let _ = sql"DROP TABLE ${sql.ident(table)}".exec()?
@@ -81,8 +81,8 @@ fn step_one() -> () needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn upgrade() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, oath.ConfigError, sql.Error, oath.phc.Error, std.os.Errno }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts, oath.Store }
+    fails { oath.Error, oath.ConfigError, sql.Error, oath.phc.Error, std.os.Errno, oath.StoreError }
 {
     step_one()?
     let now = std.sys.Clock.wall().ns / 1_000_000

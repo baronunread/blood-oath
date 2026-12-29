@@ -6,6 +6,8 @@ import { Code } from "@astrojs/starlight/components"
 import { blood } from "../../../code.ts"
 import manifest from "../../../snippets/package.blood.txt?raw"
 
+Every SQL database needs the provider package `oath.sql` in `deps`, and `oath.sql.Sql` where the database is provided. Add a feature's provider package (`oath.orgs.sql`, `oath.keys.sql`, `oath.twofactor.sql`, `oath.passkeys.sql`, `oath.device.sql`) with the feature, and its layer in the same `provide`. The rules packages do not depend on SQL.
+
 In `package.blood`, replace the two lines about `sql.sqlite` with these. The first goes in `deps`, the second in `grants`:
 
 ```blood
@@ -15,12 +17,50 @@ Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
 
 Then open a pool in `main`. This one has GitHub and a proxy too:
 
-<Code code={blood("main")} lang="blood" title="main.blood" mark={["sql.pg.Pool.open_url", "sql.pg.Pooled(pool)", "pool.close()", "pg.Error"]} />
+<Code code={blood("main")} lang="blood" title="main.blood" mark={["sql.pg.Pool.open_url", "sql.pg.Pooled(pool)", "oath.sql.Sql", "pool.close()", "pg.Error"]} />
 
 `PG_URL` looks like `postgres://user:password@host:5432/app`.
 
-- `oath.migrate()` is safe when several servers start at once. They take turns.
+- `oath.sql.Sql` and the feature SQL layers take the open `sql.Db` and provide the neutral `oath.Store` and feature stores. `oath.migrate()` is safe when several servers start at once. They take turns.
 - Several servers can share one database. Sessions and waiting times are in it, so they count for all of them. The limit for each client address is not: every server counts its own. So does the request limit of an API key, unless you [count it in the database](/guides/api-keys/#share-the-limit-between-servers).
+
+## MongoDB (0.3)
+
+MongoDB needs a **replica set**, because Blood Oath uses transactions for atomic changes. A one-node replica set (`--replSet rs0` and one `rs.initiate()`) is enough. Standalone MongoDB is refused.
+
+Add `oath.mongo` and the `.mongo` provider of each feature you use (`oath.orgs.mongo`, `oath.keys.mongo`, `oath.twofactor.mongo`, `oath.passkeys.mongo`, `oath.device.mongo`) to `deps`, plus the driver packages from `package.lock` (`bson` and `mongo`). Your workspace `grants` need the driver's TLS edges:
+
+```blood
+Grant { via: ["mongo", "tls"], caps: [.Fs] }
+Grant { via: ["mongo", "tls.io"], caps: [.Fs, .Net] }
+```
+
+Open the client and run the app inside `oath.mongo.with_client`. It owns the session actor that transactions run on, and passes it as `jobs`:
+
+```blood
+let out = oath.mongo.with_client<(), oath.StoreError>(client, "app", { jobs =>
+    try {
+        provide {
+            oath.mongo.Mongo(jobs), oath.orgs.mongo.Mongo, oath.keys.mongo.KeysMongo
+            oath.device.mongo.Mongo, oath.twofactor.mongo.Mongo, oath.passkeys.mongo.Mongo
+            oath.Auth.With(config), ...
+        } {
+            let _ = oath.migrate()?
+            // serve
+            Result.Ok(())
+        }
+    } catch {
+        _ => Result.Err(oath.StoreError.Internal),
+    }
+})
+```
+
+- `oath.mongo.Mongo(jobs)` provides `oath.Store` and the document helpers; feature `.mongo` layers implement the same feature stores as the SQL layers, over the same `oath.Tx`.
+- Index creation is idempotent in each provider's `migrate()`; there is no schema-version table on MongoDB.
+- Expiry is always checked in code. TTL indexes are cleanup only.
+- App hooks receive `oath.Tx` on every database. On MongoDB an app writes its own collections with the `oath.mongo` document helpers inside the same transaction; on SQL it uses `provide { sql.InTx(oath.sql.in_tx(tx)) }`.
+- `oath.better_auth` is SQLite and PostgreSQL only in 0.3. It cannot move an app into a MongoDB database.
+- The `oath.mongo.with_client` + `Mongo(jobs)` construction may still shift slightly before 0.3.0 is cut; check the release notes.
 
 ## The whole package file
 

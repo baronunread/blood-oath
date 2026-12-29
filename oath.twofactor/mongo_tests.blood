@@ -1,0 +1,1182 @@
+/// The MongoDB variants: the same flows, refusals and races over a replica set, plus hooks and
+/// fail-closed reads. Each test owns a database of its own and skips when `MONGO_URL` is empty.
+namespace oath.twofactor
+
+/// Runs a read-only transaction body over the actor and rolls it back.
+priv fn m_kept(user_id: str) -> Kept needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let found = oath.mongo.find_doc(tx, "oath_twofactor_secrets", bson.doc().with("_id", user_id))?
+    let out = match found {
+        .Some(d) => Kept {
+            key_id: d.get<str>("key_id") ?? ""
+            nonce: d.get<str>("nonce") ?? ""
+            sealed: d.get<str>("sealed") ?? ""
+            turned_on_at: d.get<Option<i64>>("turned_on_at") ?? .None
+            last_step: d.get<Option<i64>>("last_step") ?? .None
+        },
+        .None => Kept { key_id: "", nonce: "", sealed: "", turned_on_at: .None, last_step: .None },
+    }
+    oath.Store.rollback(tx)?
+    done = true
+    out
+}
+
+priv fn m_codes_left(user_id: str) -> i64 needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let n = oath.mongo.count_docs(tx, "oath_twofactor_codes", bson.doc().with("user_id", user_id))?.to_i64()
+    oath.Store.rollback(tx)?
+    done = true
+    n
+}
+
+priv fn m_hashes(user_id: str) -> Vec<str> needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let docs = oath.mongo.find_docs(tx, "oath_twofactor_codes", bson.doc().with("user_id", user_id), bson.doc().with("hash", 1i32))?
+    let out: Vec<str> = []
+    for d in docs { out.push(d.get<str>("hash") ?? "") }
+    oath.Store.rollback(tx)?
+    done = true
+    out
+}
+
+priv fn m_rows(table: str) -> i64 needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let n = oath.mongo.count_docs(tx, table, bson.Document.new())?.to_i64()
+    oath.Store.rollback(tx)?
+    done = true
+    n
+}
+
+priv fn m_no_limits() -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let _ = oath.mongo.delete_docs(tx, "oath_limits", bson.Document.new())?
+    oath.Store.commit(tx)?
+    done = true
+}
+
+/// Writes a secret row directly, for the damaged-row and key-moving tests.
+priv fn m_put_secret(user_id: str, key_id: str, nonce: str, sealed: str, turned_on_at: Option<i64>, last_step: Option<i64>, expires_at: i64) -> ()
+    needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError }
+{
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let _ = oath.mongo.delete_doc(tx, "oath_twofactor_secrets", bson.doc().with("_id", user_id))?
+    let doc = bson.doc()
+        .with("_id", user_id)
+        .with("user_id", user_id)
+        .with("key_id", key_id)
+        .with("nonce", nonce)
+        .with("sealed", sealed)
+        .with("turned_on_at", turned_on_at)
+        .with("last_step", last_step)
+        .with("expires_at", expires_at)
+    let _ = oath.mongo.insert_doc(tx, "oath_twofactor_secrets", doc)?
+    oath.Store.commit(tx)?
+    done = true
+}
+
+priv fn m_insert(coll: str, doc: bson.Document) -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let _ = oath.mongo.insert_doc(tx, coll, doc)?
+    oath.Store.commit(tx)?
+    done = true
+}
+
+priv fn m_clear(coll: str) -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let _ = oath.mongo.delete_docs(tx, coll, bson.Document.new())?
+    oath.Store.commit(tx)?
+    done = true
+}
+
+priv fn m_update(coll: str, filter: bson.Document, update: bson.Document) -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let _ = oath.mongo.update_doc(tx, coll, filter, update, false)?
+    oath.Store.commit(tx)?
+    done = true
+}
+
+priv fn m_again(who: Person) -> str needs { oath.Auth, oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    m_no_limits()?
+    let made = try { oath.Auth.sign_in(who.email.clone(), checks.PASSWORD, "", .None)? } catch { _ => fail .Internal }
+    let session = try { checks.opened(made)? } catch { _ => fail .Internal }
+    checks.key(session)
+}
+
+/// A person with an account and a session, on whichever database the test provided.
+fn m_person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.StoreError } {
+    let session = try { checks.account(email)? } catch { _ => fail .Internal }
+    Person { token: checks.key(session), id: session.current.user.id.clone(), email: email.clone() }
+}
+
+fn m_enrol(who: Person) -> Enrolled needs { TwoFactor, std.sys.Clock } fails { oath.StoreError } {
+    let started = try { TwoFactor.start(who.token, .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let secret = bytes_of(started.secret.expose())
+    let codes = try { shown(TwoFactor.turn_on(who.token, code_in(secret, 0))?) } catch { _ => fail .Internal }
+    Enrolled { secret, codes }
+}
+
+fn m_left_open(email: str) -> str needs { oath.Auth, oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    m_no_limits()?
+    let made = try { oath.Auth.sign_in(email, checks.PASSWORD, "", .None)? } catch { _ => fail .Internal }
+    match made {
+        .Session(_) => "",
+        .SecondStep(open) => open.handle.expose().to_owned(),
+    }
+}
+
+fn m_enrolled(email: str) -> (Person, Enrolled) needs { oath.Auth, TwoFactor, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock }
+    fails { oath.StoreError }
+{
+    m_no_limits()?
+    let who = m_person(email)?
+    let what = m_enrol(who)?
+    m_no_limits()?
+    (who, what)
+}
+
+fn m_unused_code(what: Enrolled) -> str needs { std.sys.Clock } { code_in(what.secret, 1) }
+
+fn mongo_flow() -> ()
+    needs { oath.Auth, TwoFactor, Store, oath.SecondStep, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    let _ = oath.migrate()?
+    assert migrate()? == 1 && migrate()? == 1
+    // The indexes exist and the migration is idempotent.
+    checks.forward(1_000)
+    let ada = m_person("ada@example.com")?
+    let off = try { TwoFactor.status(ada.token)? } catch { _ => fail .Internal }
+    assert off.on_since is .None && off.recovery_codes_left == 0
+    assert (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }).is_empty()
+
+    let started = try { TwoFactor.start(ada.token, .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let text = started.secret.expose().to_owned()
+    assert text.len() == 32 && bytes_of(text).len() == 20
+    assert started.address.expose() == "otpauth://totp/Notes:ada%40example.com?secret=$text&issuer=Notes"
+    assert (try { TwoFactor.status(ada.token)? } catch { _ => fail .Internal }).on_since is .None
+    assert (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }).is_empty()
+    assert m_left_open(ada.email)? == ""
+    assert said(.Risky { token: ada.token.clone() }) == "ok"
+
+    // Starting again replaces it, with another secret and another nonce.
+    let first = m_kept(ada.id)?
+    let again = try { TwoFactor.start(ada.token, .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let secret_text = again.secret.expose().to_owned()
+    let secret = bytes_of(secret_text)
+    assert secret_text != text
+    let second = m_kept(ada.id)?
+    assert second.nonce != first.nonce && second.sealed != first.sealed && second.turned_on_at is .None
+    assert said(.TurnOn { token: ada.token.clone(), code: code_in(bytes_of(text), 0) }) == "InvalidAnswer"
+
+    // Turning on: ten codes, a letter, and the secret nowhere in the clear.
+    m_no_limits()?
+    let before = checks.Outbox.count()
+    let turned_with = code_in(secret, 0)
+    let codes = try { shown(TwoFactor.turn_on(ada.token, turned_with.clone())?) } catch { _ => fail .Internal }
+    assert codes.len() == 10
+    for i in 0..10 {
+        assert normalize(codes[i]).is_some()
+        for j in i + 1..10 { assert codes[i] != codes[j] }
+    }
+    assert checks.Outbox.count() == before + 1 && checks.Outbox.last_to() == ada.email
+    assert checks.Outbox.last_subject() == "Two-factor sign-in was turned on"
+    assert !letter_tells(secret_text, codes)
+    let on = try { TwoFactor.status(ada.token)? } catch { _ => fail .Internal }
+    assert on.on_since.is_some() && on.recovery_codes_left == 10
+    let row = m_kept(ada.id)?
+    assert !row.sealed.contains(secret_text) && row.key_id == "k1"
+    for found in m_hashes(ada.id)? {
+        for code in codes { assert found != code && found != (normalize(code) ?? "") }
+    }
+    assert (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }) == [.Code, .Recovery]
+
+    assert said(.Risky { token: ada.token.clone() }) == "SecondStepRequired"
+    let handle = m_left_open(ada.email)?
+    assert handle != ""
+    let step = try { oath.Auth.open_step(handle.clone())? } catch { _ => fail .Internal }
+    assert step.kinds == [.Code, .Recovery]
+    assert said(.Finish { handle: handle.clone(), answer: app(turned_with.clone()) }) == "InvalidAnswer"
+    next_step()
+    let code = code_in(secret, 0)
+    let session = try { oath.Auth.finish_sign_in(handle, app(code.clone()), "", .None)? } catch { _ => fail .Internal }
+    assert session.current.session.second_step_at.is_some()
+    assert said(.Risky { token: checks.key(session) }) == "ok"
+
+    // A code works once, and no older one works after it.
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: app(code.clone()) }) == "InvalidAnswer"
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: app(code_in(secret, -1)) }) == "InvalidAnswer"
+    m_no_limits()?
+    assert said(.Again { token: checks.key(session), answer: app(code.clone()) }) == "InvalidAnswer"
+    assert said(.Again { token: checks.key(session), answer: app(code_in(secret, 1)) }) == "ok"
+
+    // A recovery code signs in too, once, as a person may type it.
+    let used = codes[0].clone()
+    let typed = lower(normalize(used.clone()) ?? "")
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: spare(typed) }) == "ok"
+    assert (try { TwoFactor.status(ada.token)? } catch { _ => fail .Internal }).recovery_codes_left == 9
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: spare(used.clone()) }) == "InvalidAnswer"
+    m_no_limits()?
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: app(codes[1].clone()) }) == "InvalidAnswer"
+    next_step()
+    m_no_limits()?
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: spare(code_in(secret, 1)) }) == "InvalidAnswer"
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: oath.Answer { kind: .Passkey, text: codes[1].clone() } }) == "InvalidAnswer"
+    assert m_codes_left(ada.id)? == 9
+
+    // New recovery codes, with a code from the app.
+    m_no_limits()?
+    let sent = checks.Outbox.count()
+    let fresh_codes = try { shown(TwoFactor.new_recovery_codes(ada.token, app(code_in(secret, 1)))?) } catch { _ => fail .Internal }
+    assert fresh_codes.len() == 10 && m_codes_left(ada.id)? == 10
+    assert checks.Outbox.count() == sent + 1 && checks.Outbox.last_subject() == "Your recovery codes were replaced"
+    assert !checks.Outbox.last().contains("recovery code was used") && !letter_tells(secret_text, fresh_codes)
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: spare(codes[2].clone()) }) == "InvalidAnswer"
+    m_no_limits()?
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: spare(fresh_codes[0].clone()) }) == "ok"
+    m_no_limits()?
+    let newest = try { shown(TwoFactor.new_recovery_codes(ada.token, spare(fresh_codes[1].clone()))?) } catch { _ => fail .Internal }
+    assert checks.Outbox.last().contains("A recovery code was used to do it.") && !letter_tells(secret_text, newest)
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: spare(fresh_codes[2].clone()) }) == "InvalidAnswer"
+
+    for code in newest {
+        m_no_limits()?
+        assert said(.Finish { handle: m_left_open(ada.email)?, answer: spare(code) }) == "ok"
+    }
+    assert m_codes_left(ada.id)? == 0 && (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }) == [.Code]
+
+    // A password reset leaves two-factor on.
+    m_no_limits()?
+    try { oath.Auth.forgot_password(ada.email.clone(), "", checks.HOME)? } catch { _ => fail .Internal }
+    try { let _ = oath.Auth.reset_password(checks.mailed_token(), checks.PASSWORD)? } catch { _ => fail .Internal }
+    next_step()
+    let after_reset = m_left_open(ada.email)?
+    assert after_reset != ""
+    let back = try { oath.Auth.finish_sign_in(after_reset, app(code_in(secret, 1)), "", .None)? } catch { _ => fail .Internal }
+
+    // Turning off takes everything with it.
+    next_step()
+    m_no_limits()?
+    let sent = checks.Outbox.count()
+    try { TwoFactor.turn_off(checks.key(back), app(code_in(secret, 1)))? } catch { _ => fail .Internal }
+    assert checks.Outbox.count() == sent + 1 && checks.Outbox.last_subject() == "Two-factor sign-in was turned off"
+    assert !checks.Outbox.last().contains("recovery code was used") && !letter_tells(secret_text, newest)
+    assert m_rows("oath_twofactor_secrets")? == 0 && m_rows("oath_twofactor_codes")? == 0
+    assert (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }).is_empty()
+    assert (try { TwoFactor.status(checks.key(back))? } catch { _ => fail .Internal }).on_since is .None
+    assert m_left_open(ada.email)? == ""
+
+    // On again, and off with a recovery code.
+    let bob = m_person("bob@example.com")?
+    let his = m_enrol(bob)?
+    m_no_limits()?
+    try { TwoFactor.turn_off(bob.token.clone(), spare(his.codes[3].clone()))? } catch { _ => fail .Internal }
+    assert checks.Outbox.last().contains("A recovery code was used to do it.") && checks.Outbox.last_to() == bob.email
+    assert m_rows("oath_twofactor_secrets")? == 0 && m_rows("oath_twofactor_codes")? == 0
+
+    // Everything goes with the user.
+    let cat = m_person("cat@example.com")?
+    let hers = m_enrol(cat)?
+    assert said(.Again { token: cat.token.clone(), answer: spare(hers.codes[0].clone()) }) == "ok"
+    try { oath.Auth.delete_account(cat.token.clone())? } catch { _ => fail .Internal }
+    assert m_rows("oath_twofactor_secrets")? == 0 && m_rows("oath_twofactor_codes")? == 0
+}
+
+
+/// Another kind of second step under two-factor on MongoDB: a passkey in `check_passkeys`, and a
+/// session that ends on the way while `check_leave` has a document.
+layer MongoOther: oath.SecondStep needs { oath.SecondStep, oath.Store, oath.mongo.TxContext } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let leave = oath.mongo.count_docs(tx, "check_leave", bson.Document.new())?
+        if leave > 0 { let _ = oath.mongo.delete_docs(tx, "oath_sessions", bson.Document.new())? }
+        let all = oath.SecondStep.kinds(user_id)?
+        let keys = oath.mongo.count_docs(tx, "check_passkeys", bson.doc().with("user_id", user_id))?
+        oath.Store.commit(tx)?
+        done = true
+        if keys > 0 { all.push(.Passkey) }
+        all
+    }
+    fn check(mut tx: oath.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } {
+        let n = oath.mongo.count_docs(tx, "check_passkeys", bson.doc().with("user_id", user_id))?
+        if answer.text == "theirs" && n > 0 { return true }
+        oath.SecondStep.check(mut tx, user_id, answer)?
+    }
+}
+
+fn mongo_stacked() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, oath.Store, Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    checks.forward(1_000)
+    let ada = m_person("stack-ada@example.com")?
+    m_insert("check_passkeys", bson.doc().with("_id", ada.id.clone()).with("user_id", ada.id.clone()))?
+    assert (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }) == [.Passkey]
+    assert said(.Start { token: ada.token.clone() }) == "SecondStepRequired"
+    assert said(.TurnOn { token: ada.token.clone(), code: "000000" }) == "SecondStepRequired"
+    assert m_kept(ada.id)?.key_id == "" && m_codes_left(ada.id)? == 0
+
+    assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: .Passkey, text: "theirs" } }) == "ok"
+    try { let _ = TwoFactor.start(ada.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    for answer in [app("theirs"), spare("theirs")] {
+        m_no_limits()?
+        assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "ok"
+    }
+    m_no_limits()?
+    let hers = m_enrol(ada)?
+    assert (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }) == [.Passkey, .Code, .Recovery]
+
+    m_no_limits()?
+    assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: .Passkey, text: "theirs" } }) == "ok"
+    assert said(.Again { token: ada.token.clone(), answer: app("theirs") }) == "InvalidAnswer"
+    assert said(.Again { token: ada.token.clone(), answer: spare("theirs") }) == "InvalidAnswer"
+    assert said(.TurnOff { token: ada.token.clone(), answer: oath.Answer { kind: .Passkey, text: "theirs" } }) == "InvalidAnswer"
+    m_no_limits()?
+    try { TwoFactor.turn_off(ada.token.clone(), spare(hers.codes[0].clone()))? } catch { _ => fail .Internal }
+    for answer in [app("theirs"), spare("theirs")] {
+        m_no_limits()?
+        assert said(.Again { token: ada.token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "ok"
+    }
+
+    let bob = m_person("stack-bob@example.com")?
+    let started = try { TwoFactor.start(bob.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let his = bytes_of(started.secret.expose())
+    let before = m_kept(bob.id)?
+    m_insert("check_leave", bson.doc().with("_id", "one").with("yes", 1i64))?
+    assert said(.TurnOn { token: bob.token.clone(), code: code_in(his, 0) }) == "Unauthorized"
+    assert m_kept(bob.id)?.turned_on_at is .None && m_codes_left(bob.id)? == 0
+    m_clear("check_leave")?
+    let token = m_again(bob)?
+    m_insert("check_leave", bson.doc().with("_id", "two").with("yes", 1i64))?
+    assert said(.Start { token: token.clone() }) == "Unauthorized"
+    assert m_kept(bob.id)?.sealed == before.sealed
+    m_clear("check_leave")?
+}
+
+fn mongo_damaged() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, oath.Store, Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    checks.forward(1_000)
+    let ada = m_person("damaged-ada@example.com")?
+    let hers = m_enrol(ada)?
+    next_step()
+    let good = m_kept(ada.id)?
+    let sessions = m_rows("oath_sessions")?
+    m_no_limits()?
+    // A field with the wrong type is a store failure, never "two-factor is off".
+    m_update("oath_twofactor_secrets", bson.doc().with("_id", ada.id.clone()), bson.doc().with(r"$set", bson.doc().with("turned_on_at", "bad")))?
+    assert said(.SignIn { email: ada.email.clone() }).starts_with("database")
+    assert m_rows("oath_sessions")? == sessions
+    m_put_secret(ada.id, good.key_id, good.nonce, good.sealed, good.turned_on_at, good.last_step, 0i64)?
+    // A missing field on the secret row fails a check that reads it, and opens no session.
+    m_update("oath_twofactor_secrets", bson.doc().with("_id", ada.id.clone()), bson.doc().with(r"$unset", bson.doc().with("key_id", "")))? 
+    m_no_limits()?
+    let handle = m_left_open(ada.email)?
+    assert handle != ""
+    assert said(.Finish { handle: handle.clone(), answer: app(code_in(hers.secret, 0)) }) == "database"
+    assert m_rows("oath_sessions")? == sessions
+    m_put_secret(ada.id, good.key_id, good.nonce, good.sealed, good.turned_on_at, good.last_step, 0i64)?
+    m_no_limits()?
+    assert said(.Finish { handle: m_left_open(ada.email)?, answer: app(code_in(hers.secret, 0)) }) == "ok"
+}
+
+fn mongo_refusals() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, oath.Store, Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    checks.forward(1_000)
+    let ada = m_person("ada@example.com")?
+    let nobody = ["Unauthorized", "Unauthorized", "Unauthorized", "Unauthorized", "Unauthorized"]
+    for token in ["", "made up", std.text.repeat("A", oath.token.CHARS)] { assert all_calls(token) == nobody }
+
+    assert said(.TurnOn { token: ada.token.clone(), code: "000000" }) == "NotStarted"
+    assert said(.TurnOff { token: ada.token.clone(), answer: app("000000") }) == "NotOn"
+    assert said(.NewCodes { token: ada.token.clone(), answer: spare("x") }) == "NotOn"
+    let started = try { TwoFactor.start(ada.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let secret = bytes_of(started.secret.expose())
+    m_no_limits()?
+    assert said(.TurnOff { token: ada.token.clone(), answer: app(code_in(secret, 0)) }) == "NotOn"
+    assert said(.NewCodes { token: ada.token.clone(), answer: app(code_in(secret, 0)) }) == "NotOn"
+
+    m_no_limits()?
+    let before = m_kept(ada.id)?
+    for wrong in [wrong_code(secret), "12345", "abcdef", ""] {
+        assert said(.TurnOn { token: ada.token.clone(), code: wrong.clone() }) == "InvalidAnswer"
+    }
+    assert m_kept(ada.id)?.turned_on_at is .None && m_kept(ada.id)?.sealed == before.sealed && m_codes_left(ada.id)? == 0
+
+    m_no_limits()?
+    checks.forward(10)
+    assert said(.TurnOn { token: ada.token.clone(), code: code_in(secret, 0) }) == "NotStarted"
+    let again = try { TwoFactor.start(ada.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let secret = bytes_of(again.secret.expose())
+    let token = m_again(ada)?
+    checks.forward(9)
+    std.sys.Clock.TestControl.advance(std.time.millis(59_999))
+    assert said(.TurnOn { token: token.clone(), code: code_in(secret, 0) }) == "ok"
+
+    let on = m_kept(ada.id)?
+    assert said(.Start { token: token.clone() }) == "SecondStepRequired"
+    assert said(.TurnOn { token: token.clone(), code: code_in(secret, 1) }) == "SecondStepRequired"
+    next_step()
+    assert said(.Again { token: token.clone(), answer: app(code_in(secret, 0)) }) == "ok"
+    m_no_limits()?
+    assert said(.Start { token: token.clone() }) == "AlreadyOn"
+    assert said(.TurnOn { token: token.clone(), code: code_in(secret, 1) }) == "AlreadyOn"
+    assert m_kept(ada.id)?.sealed == on.sealed && m_codes_left(ada.id)? == 10
+
+    m_no_limits()?
+    let used = code_in(secret, 0)
+    for answer in [app(wrong_code(secret)), app(used), spare("22222222"), spare("2222-2222-2222-2222"), app(""), oath.Answer { kind: .Passkey, text: code_in(secret, 1) }] {
+        m_no_limits()?
+        assert said(.TurnOff { token: token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "InvalidAnswer"
+        assert said(.NewCodes { token: token.clone(), answer: oath.Answer { kind: answer.kind, text: answer.text.clone() } }) == "InvalidAnswer"
+    }
+    assert m_kept(ada.id)?.turned_on_at == on.turned_on_at && m_codes_left(ada.id)? == 10
+
+    m_no_limits()?
+    checks.forward(15)
+    std.sys.Clock.TestControl.advance(std.time.millis(1))
+    assert all_calls(token) == ["ok", "FreshSignInRequired", "FreshSignInRequired", "FreshSignInRequired", "FreshSignInRequired"]
+    assert said(.TurnOff { token: token.clone(), answer: app(code_in(secret, 0)) }) == "FreshSignInRequired"
+    assert m_kept(ada.id)?.turned_on_at == on.turned_on_at
+
+    let bob = m_person("bob@example.com")?
+    let bob_started = try { TwoFactor.start(bob.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let his = bytes_of(bob_started.secret.expose())
+    for _ in 0..6 { assert said(.TurnOn { token: bob.token.clone(), code: wrong_code(his) }) == "InvalidAnswer" }
+    assert said(.TurnOn { token: bob.token.clone(), code: code_in(his, 0) }) == "RateLimited"
+    let other_session = try { let made = oath.Auth.sign_in(bob.email.clone(), checks.PASSWORD, "", .None)?; checks.key(checks.opened(made)?) } catch { _ => fail .Internal }
+    assert said(.TurnOn { token: other_session, code: code_in(his, 0) }) == "RateLimited"
+    std.sys.Clock.TestControl.advance(std.time.millis(1_000))
+    let codes = try { shown(TwoFactor.turn_on(bob.token.clone(), code_in(his, 0))?) } catch { _ => fail .Internal }
+
+    for i in 0..6 {
+        let act: Act = if i % 2 == 0 { .TurnOff { token: bob.token.clone(), answer: app(wrong_code(his)) } } else { .NewCodes { token: bob.token.clone(), answer: app(wrong_code(his)) } }
+        assert said(act) == "InvalidAnswer"
+    }
+    assert said(.TurnOff { token: bob.token.clone(), answer: spare(codes[0].clone()) }) == "RateLimited"
+    assert said(.NewCodes { token: bob.token.clone(), answer: spare(codes[0].clone()) }) == "RateLimited"
+    assert m_codes_left(bob.id)? == 10
+    std.sys.Clock.TestControl.advance(std.time.millis(1_000))
+    assert said(.TurnOff { token: bob.token.clone(), answer: spare(codes[0].clone()) }) == "ok"
+
+    mongo_stacked()?
+    mongo_damaged()?
+}
+
+@tag("mongo")
+test "MongoDB: every refusal, fail-closed and another second step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_twofactor_mongo_refusals"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.twofactor.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, MongoOther, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+                        try mongo_refusals()
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal),
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}
+
+
+// Races over MongoDB.
+
+fn m_alone(act: Act) -> str needs { Store, oath.Store, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn m_run_all(acts: Vec<Act>) -> Vec<str> needs { Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..acts.len() { tasks.push_linear(fork { m_alone(acts[i]) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+fn m_check_in_tx(user_id: str, answer: oath.Answer, hold_ms: i64) -> bool
+    needs { oath.SecondStep, oath.Store, std.sys.Clock, std.tasks.Tasks } fails { oath.StepError, oath.StoreError }
+{
+    oath.with_write<bool, oath.StepError>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+        let right = false
+        try {
+            right = oath.SecondStep.check(mut tx, user_id, answer.clone())?
+        } catch {
+            oath.StepError.Failed => fail oath.StepError.Failed,
+            oath.StoreError.Unavailable => return Result.Err(oath.StoreError.Unavailable),
+            oath.StoreError.Conflict => return Result.Err(oath.StoreError.Conflict),
+            oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
+            oath.StoreError.UnknownOutcome => return Result.Err(oath.StoreError.UnknownOutcome),
+            oath.StoreError.Internal => return Result.Err(oath.StoreError.Internal),
+        }
+        if hold_ms > 0 { std.tasks.sleep(std.time.millis(hold_ms)) ?? () }
+        Result.Ok(right)
+    })?
+}
+
+fn m_check_alone(user_id: str, kind: oath.StepKind, text: str, wait_ms: i64, hold_ms: i64) -> str
+    needs { Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    if wait_ms > 0 { std.tasks.sleep(std.time.millis(wait_ms)) ?? () }
+    try {
+        provide { oath.SecondStep.None, Step(plain()) } {
+            if m_check_in_tx(user_id, oath.Answer { kind, text: text.clone() }, hold_ms)? { "ok" } else { "no" }
+        }
+    } catch { _ => "broken" }
+}
+
+fn m_check_all(user_id: str, kind: oath.StepKind, text: str) -> Vec<str>
+    needs { Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..THREADS { tasks.push_linear(fork { m_check_alone(user_id, kind, text, 0, 0) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+fn m_turn_on_alone(token: str, code: str) -> str needs { Store, oath.Store, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            try { "ok ${std.text.join(shown(TwoFactor.turn_on(token.clone(), code.clone())?), " ")}" } catch {
+                Error.AlreadyOn => "AlreadyOn"
+                oath.Error.SecondStepRequired => "SecondStepRequired"
+                oath.Error.RateLimited { .. } => "RateLimited"
+                _ => "other"
+            }
+        }
+    } catch { _ => "setup" }
+}
+
+/// Rounds of the race tests on MongoDB: one of each is enough to prove every phase, and MongoDB
+/// write conflicts under twelve tasks make more rounds slow on a loaded CI machine.
+priv const MR_ROUNDS: u64 = 1
+
+fn m_once_races() -> ()
+    needs { oath.Auth, TwoFactor, Store, oath.Store, checks.Outbox, oath.mongo.TxContext, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    for round in 0..MR_ROUNDS {
+        let (ada, hers) = m_enrolled("ada$round@example.com")?
+        let answers = m_check_all(ada.id, .Code, m_unused_code(hers))
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        let answers = m_check_all(ada.id, .Recovery, hers.codes[0])
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1 && m_codes_left(ada.id)? == 9
+
+        let (bob, his) = m_enrolled("bob$round@example.com")?
+        let code = m_unused_code(his)
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Finish { handle: m_left_open(bob.email)?, answer: app(code.clone()) }) }
+        m_no_limits()?
+        let sessions = m_rows("oath_sessions")?
+        let answers = m_run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert m_rows("oath_sessions")? == sessions + 1
+
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Finish { handle: m_left_open(bob.email)?, answer: spare(his.codes[0].clone()) }) }
+        m_no_limits()?
+        let answers = m_run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert m_rows("oath_sessions")? == sessions + 2 && m_codes_left(bob.id)? == 9
+
+        let (cat, hers) = m_enrolled("cat$round@example.com")?
+        let code = m_unused_code(hers)
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.Again { token: cat.token.clone(), answer: app(code.clone()) }) }
+        let answers = m_run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+
+        let (dan, his) = m_enrolled("dan$round@example.com")?
+        let code = m_unused_code(his)
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.NewCodes { token: dan.token.clone(), answer: app(code.clone()) }) }
+        let answers = m_run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert m_codes_left(dan.id)? == 10
+
+        let (eve, hers) = m_enrolled("eve$round@example.com")?
+        let acts: Vec<Act> = []
+        for i in 0..THREADS {
+            let answer = if i % 2 == 0 { app(m_unused_code(hers)) } else { spare(hers.codes[0].clone()) }
+            acts.push(.TurnOff { token: eve.token.clone(), answer })
+        }
+        let answers = m_run_all(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert how_many(answers, "NotOn") + how_many(answers, "RateLimited") == THREADS - 1
+        assert m_kept(eve.id)?.key_id == "" && m_codes_left(eve.id)? == 0
+    }
+}
+
+fn m_turning_on_races() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, Store, oath.Store, checks.Outbox, oath.mongo.TxContext, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.StoreError, oath.StepError }
+{
+    for round in 0..MR_ROUNDS {
+        m_no_limits()?
+        let ada = m_person("turn-ada$round@example.com")?
+        let started = try { TwoFactor.start(ada.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+        let secret = bytes_of(started.secret.expose())
+        let code = code_in(secret, 0)
+        let answers: Vec<str> = []
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for _ in 0..THREADS { tasks.push_linear(fork { m_turn_on_alone(ada.token, code) }) }
+            for task in move tasks { answers.push(task.join_ok()) }
+        }
+        let winner = ""
+        let winners = 0u64
+        for i in 0..answers.len() {
+            if answers[i].starts_with("ok ") {
+                winner = answers[i][3..].clone()
+                winners += 1
+            } else {
+                assert answers[i] == "AlreadyOn" || answers[i] == "SecondStepRequired" || answers[i] == "RateLimited"
+            }
+        }
+        assert winners == 1 && m_codes_left(ada.id)? == 10
+        for code in std.text.split(winner, " ") {
+            assert m_check_in_tx(ada.id, spare(code), 0)?
+        }
+        assert m_codes_left(ada.id)? == 0
+
+        m_no_limits()?
+        let bob = m_person("turn-bob$round@example.com")?
+        let started = try { TwoFactor.start(bob.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+        let his = bytes_of(started.secret.expose())
+        let acts: Vec<Act> = []
+        for i in 0..THREADS {
+            acts.push(if i % 2 == 0 { .Start { token: bob.token.clone() } } else { .TurnOn { token: bob.token.clone(), code: code_in(his, 0) } })
+        }
+        let answers = m_run_all(acts)
+        assert trouble(answers) == ""
+        let on = try { TwoFactor.status(bob.token.clone())? } catch { _ => fail .Internal }
+        if on.on_since is .Some(_) {
+            assert m_check_in_tx(bob.id, app(code_in(his, 1)), 0)?
+        }
+
+        let (cat, hers) = m_enrolled("turn-cat$round@example.com")?
+        let acts: Vec<Act> = []
+        for i in 0..10 { acts.push(.Finish { handle: m_left_open(cat.email)?, answer: spare(hers.codes[i].clone()) }) }
+        acts.push(.SignIn { email: cat.email.clone() })
+        acts.push(.TurnOff { token: cat.token.clone(), answer: app(m_unused_code(hers)) })
+        m_no_limits()?
+        let answers = m_run_all(acts)
+        assert trouble(answers) == ""
+        assert answers[11] == "ok" && answers[10] != "broken"
+        for i in 0..10 { assert answers[i] == "ok" || answers[i] == "InvalidAnswer" || answers[i] == "RateLimited" }
+        assert m_kept(cat.id)?.key_id == "" && m_codes_left(cat.id)? == 0
+        m_no_limits()?
+        assert m_left_open(cat.email)? == ""
+    }
+}
+
+@tag("mongo")
+test "MongoDB: twelve answers at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_twofactor_mongo_races"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.twofactor.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+                        let _ = oath.migrate()?
+                        let _ = migrate()?
+                        m_once_races()?
+                        let done: Result<(), oath.StoreError> = Result.Ok(())
+                        done
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal),
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}
+
+@tag("mongo")
+test "MongoDB: turning on at twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_twofactor_mongo_turning_races"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.twofactor.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+                        let _ = oath.migrate()?
+                        let _ = migrate()?
+                        m_turning_on_races()?
+                        let done: Result<(), oath.StoreError> = Result.Ok(())
+                        done
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal),
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}
+
+
+// Hooks over MongoDB: the app's rows go through the same transaction.
+
+priv struct MStepAnswer { what: str, notes: i64 }
+
+layer MongoWatched: oath.Hooks, checks.StepLog needs { oath.mongo.TxContext } {
+    let answer: std.sync.Shared<std.sync.Mutex<MStepAnswer>> = std.sync.Shared.new_mutex<MStepAnswer>(MStepAnswer { what: "", notes: 0 })
+
+    fn answer_with(what: str) { std.sync.Shared.with_mutex(answer, { mut stored => stored.what = what.clone() }) }
+
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn second_step_changed(mut tx: oath.Tx, user: oath.User, change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {
+        let what = m_change_name(change)
+        let n = std.sync.Shared.with_mutex(answer, { mut stored =>
+            stored.notes += 1
+            stored.notes
+        })
+        let doc = bson.doc()
+            .with("n", n)
+            .with("user_id", user.id.clone())
+            .with("email", user.email.clone())
+            .with("what", what.clone())
+        let _ = oath.mongo.insert_doc(tx, "app_steps", doc)?
+        let now = std.sync.Shared.with_mutex(answer, { stored => stored.what.clone() })
+        if now == "refuse" { fail oath.HookError.Refused }
+        if now == "break" { fail oath.StoreError.Internal }
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
+}
+
+fn m_change_name(change: oath.StepChange) -> str {
+    match change {
+        .AuthenticatorAdded => "AuthenticatorAdded",
+        .AuthenticatorRemoved => "AuthenticatorRemoved",
+        .RecoveryCodesReplaced => "RecoveryCodesReplaced",
+        .PasskeyAdded => "PasskeyAdded",
+        .PasskeyRemoved => "PasskeyRemoved",
+    }
+}
+
+fn m_steps_heard() -> str needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let docs = oath.mongo.find_docs(tx, "app_steps", bson.Document.new(), bson.doc().with("n", 1i32))?
+    let out = ""
+    for d in docs {
+        out.push("${d.get<str>("user_id") ?? ""} ${d.get<str>("email") ?? ""} ${d.get<str>("what") ?? ""}\n")
+    }
+    let _ = oath.mongo.delete_docs(tx, "app_steps", bson.Document.new())?
+    oath.Store.commit(tx)?
+    done = true
+    out
+}
+
+fn m_stored(user_id: str) -> str needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let row = m_kept(user_id)?
+    let out = "${row.sealed} ${row.turned_on_at ?? 0} ${row.last_step ?? 0}"
+    for hash in m_hashes(user_id)? {
+        out.push(" ")
+        out.push(hash)
+    }
+    out
+}
+
+fn m_line(who: Person, what: str) -> str { "${who.id} ${who.email} $what\n" }
+
+fn m_turned_down(who: Person, act: Act) -> ()
+    needs { oath.Auth, TwoFactor, checks.StepLog, checks.Outbox, oath.Store, oath.mongo.TxContext, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    for answer in ["refuse", "break"] {
+        m_no_limits()?
+        checks.StepLog.answer_with(answer)
+        let before = m_stored(who.id)?
+        let letters = checks.Outbox.count()
+        let got = said(act.clone())
+        if answer == "refuse" { assert got == "NotAllowed" } else { assert got.starts_with("database") }
+        assert m_stored(who.id)? == before && checks.Outbox.count() == letters
+        assert m_steps_heard()? == ""
+    }
+    checks.StepLog.answer_with("")
+    m_no_limits()?
+}
+
+fn m_told_of_two_factor() -> ()
+    needs { oath.Auth, TwoFactor, checks.StepLog, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    let ada = m_person("ada@example.com")?
+    let started = try { TwoFactor.start(ada.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+    let secret = bytes_of(started.secret.expose())
+    assert said(.TurnOn { token: ada.token.clone(), code: wrong_code(secret) }) == "InvalidAnswer"
+    assert m_steps_heard()? == ""
+
+    m_turned_down(ada, .TurnOn { token: ada.token.clone(), code: code_in(secret, 0) })?
+    let codes = try { shown(TwoFactor.turn_on(ada.token.clone(), code_in(secret, 0))?) } catch { _ => fail .Internal }
+    assert m_steps_heard()? == m_line(ada, "AuthenticatorAdded")
+    assert said(.TurnOn { token: ada.token.clone(), code: code_in(secret, 1) }) != "ok"
+
+    let handle = m_left_open(ada.email)?
+    assert said(.Finish { handle, answer: spare(codes[0].clone()) }) == "ok"
+    assert m_steps_heard()? == ""
+
+    next_step()
+    m_turned_down(ada, .NewCodes { token: ada.token.clone(), answer: spare(codes[1].clone()) })?
+    assert said(.NewCodes { token: ada.token.clone(), answer: spare(codes[0].clone()) }) == "InvalidAnswer"
+    assert m_steps_heard()? == ""
+    let more = try { shown(TwoFactor.new_recovery_codes(ada.token.clone(), spare(codes[1].clone()))?) } catch { _ => fail .Internal }
+    assert m_steps_heard()? == m_line(ada, "RecoveryCodesReplaced")
+
+    m_turned_down(ada, .TurnOff { token: ada.token.clone(), answer: spare(more[0].clone()) })?
+    try { TwoFactor.turn_off(ada.token.clone(), spare(more[0].clone()))? } catch { _ => fail .Internal }
+    assert m_steps_heard()? == m_line(ada, "AuthenticatorRemoved")
+    m_no_limits()?
+    assert said(.TurnOff { token: ada.token.clone(), answer: spare(more[1].clone()) }) == "NotOn"
+    assert m_steps_heard()? == ""
+
+    let bob = m_person("bob@example.com")?
+    let his = m_enrol(bob)?
+    assert m_steps_heard()? == m_line(bob, "AuthenticatorAdded")
+    next_step()
+    m_no_limits()?
+    try { let _ = oath.Auth.pass_second_step(bob.token.clone(), app(code_in(his.secret, 0)))? } catch { _ => fail .Internal }
+    try { oath.Auth.delete_account(bob.token.clone())? } catch { _ => fail .Internal }
+    assert m_rows("oath_twofactor_secrets")? == 0
+    assert m_steps_heard()? == ""
+}
+
+fn m_noted_alone(act: Act) -> str needs { Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Random } {
+    try {
+        provide { checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            said(act.clone())
+        }
+    } catch { _ => "setup" }
+}
+
+fn m_noted_crowd(acts: Vec<Act>) -> Vec<str> needs { Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..acts.len() { tasks.push_linear(fork { m_noted_alone(acts[i]) }) }
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    answers
+}
+
+fn m_told_once() -> ()
+    needs { oath.Auth, TwoFactor, Store, oath.Store, checks.Outbox, oath.mongo.TxContext, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    for round in 0..ROUNDS {
+        m_no_limits()?
+        let ada = m_person("turning$round@example.com")?
+        let started = try { TwoFactor.start(ada.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+        let secret = bytes_of(started.secret.expose())
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.TurnOn { token: ada.token.clone(), code: code_in(secret, 0) }) }
+        let answers = m_noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert m_steps_heard()? == m_line(ada, "AuthenticatorAdded")
+
+        let (bob, his) = m_enrolled("codes$round@example.com")?
+        let _ = m_steps_heard()?
+        let acts: Vec<Act> = []
+        for _ in 0..THREADS { acts.push(.NewCodes { token: bob.token.clone(), answer: spare(his.codes[0].clone()) }) }
+        let answers = m_noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert m_steps_heard()? == m_line(bob, "RecoveryCodesReplaced")
+
+        let (cat, hers) = m_enrolled("off$round@example.com")?
+        let _ = m_steps_heard()?
+        let acts: Vec<Act> = []
+        for i in 0..5 { acts.push(.TurnOff { token: cat.token.clone(), answer: spare(hers.codes[i].clone()) }) }
+        let answers = m_noted_crowd(acts)
+        assert trouble(answers) == "" && how_many(answers, "ok") == 1
+        assert m_steps_heard()? == m_line(cat, "AuthenticatorRemoved")
+    }
+}
+
+@tag("mongo")
+test "MongoDB: the app hears of two-factor, and once at twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_twofactor_mongo_hooks"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.twofactor.mongo.Mongo, checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+                        let _ = oath.migrate()?
+                        let _ = migrate()?
+                        m_told_of_two_factor()?
+                        m_no_limits()?
+                        m_told_once()?
+                        Result.Ok(())
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal),
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}
+
+
+// Key rotation and damaged rows over MongoDB.
+
+struct MSaved { email: str, user_id: str, token: str, secret: str, code: str }
+
+fn m_find_saved(list: Vec<MSaved>, email: str) -> MSaved {
+    for s in list {
+        if s.email == email {
+            return MSaved { email: s.email.clone(), user_id: s.user_id.clone(), token: s.token.clone(), secret: s.secret.clone(), code: s.code.clone() }
+        }
+    }
+    MSaved { email: "", user_id: "", token: "", secret: "", code: "" }
+}
+
+fn m_keys_under_first() -> Vec<MSaved>
+    needs { oath.Auth, TwoFactor, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    let out: Vec<MSaved> = []
+    for email in ["ada@example.com", "bob@example.com", "cat@example.com", "dan@example.com"] {
+        let who = m_person(email)?
+        let started = try { TwoFactor.start(who.token.clone(), .Some(checks.PASSWORD))? } catch { _ => fail .Internal }
+        let secret = started.secret.expose().to_owned()
+        let code = ""
+        if email != "dan@example.com" {
+            let turned = try { shown(TwoFactor.turn_on(who.token.clone(), code_in(bytes_of(secret.clone()), 0))?) } catch { _ => fail .Internal }
+            code = turned[0].clone()
+        }
+        out.push(MSaved { email: email.clone(), user_id: who.id.clone(), token: who.token.clone(), secret: secret, code: code })
+        assert m_kept(who.id)?.key_id == "k1"
+    }
+    out
+}
+
+fn m_keys_moving(saved: Vec<MSaved>) -> Vec<MSaved>
+    needs { oath.Auth, TwoFactor, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    next_step()
+    let ada = m_find_saved(saved.clone(), "ada@example.com")
+    let was = m_kept(ada.user_id)?
+    assert said(.Finish { handle: m_left_open(ada.email.clone())?, answer: app(wrong_code(bytes_of(ada.secret.clone()))) }) == "InvalidAnswer"
+    assert m_kept(ada.user_id)?.sealed == was.sealed
+    assert said(.Finish { handle: m_left_open(ada.email.clone())?, answer: app(code_in(bytes_of(ada.secret.clone()), 0)) }) == "ok"
+    let now = m_kept(ada.user_id)?
+    assert now.key_id == "k2" && now.sealed != was.sealed && now.nonce != was.nonce && now.turned_on_at == was.turned_on_at
+    next_step()
+    assert said(.Finish { handle: m_left_open(ada.email.clone())?, answer: app(code_in(bytes_of(ada.secret.clone()), 0)) }) == "ok"
+
+    let bob = m_find_saved(saved.clone(), "bob@example.com")
+    assert said(.Finish { handle: m_left_open(bob.email.clone())?, answer: spare(bob.code.clone()) }) == "ok"
+    assert m_kept(bob.user_id)?.key_id == "k2"
+
+    let dan = m_find_saved(saved.clone(), "dan@example.com")
+    assert m_kept(dan.user_id)?.key_id == "k1"
+    let token = m_again(m_person_existing(dan))?
+    m_no_limits()?
+    try { let _ = TwoFactor.turn_on(token.clone(), code_in(bytes_of(dan.secret.clone()), 0))? } catch { _ => fail .Internal }
+    assert m_kept(dan.user_id)?.key_id == "k2"
+    saved.clone()
+}
+
+fn m_person_existing(saved: MSaved) -> Person {
+    Person { token: saved.token.clone(), id: saved.user_id.clone(), email: saved.email.clone() }
+}
+
+fn m_keys_after(saved: Vec<MSaved>) -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    next_step()
+    for name in ["ada@example.com", "bob@example.com", "dan@example.com"] {
+        let who = m_find_saved(saved.clone(), name)
+        next_step()
+        assert said(.Finish { handle: m_left_open(who.email.clone())?, answer: app(code_in(bytes_of(who.secret.clone()), 0)) }) == "ok"
+    }
+
+    let cat = m_find_saved(saved.clone(), "cat@example.com")
+    let code = code_in(bytes_of(cat.secret.clone()), 0)
+    assert (try { oath.SecondStep.kinds(cat.user_id.clone())? } catch { _ => fail .Internal }) == [.Code, .Recovery]
+    let handle = m_left_open(cat.email.clone())?
+    assert handle != ""
+    assert said(.Finish { handle: handle.clone(), answer: app(code.clone()) }) == "Internal"
+    let session = try { oath.Auth.finish_sign_in(handle, spare(cat.code.clone()), "", .None)? } catch { _ => fail .Internal }
+    assert m_kept(cat.user_id)?.key_id == "k1"
+    let token = checks.key(session)
+    assert (try { TwoFactor.status(token.clone())? } catch { _ => fail .Internal }).on_since.is_some()
+    m_no_limits()?
+    assert said(.Again { token: token.clone(), answer: app(code.clone()) }) == "Internal"
+    assert said(.TurnOff { token: token.clone(), answer: app(code.clone()) }) == "Internal"
+    assert said(.NewCodes { token: token.clone(), answer: app(code.clone()) }) == "Internal"
+    assert m_kept(cat.user_id)?.turned_on_at.is_some() && m_codes_left(cat.user_id)? == 9
+}
+
+fn m_keys_damaged() -> ()
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    checks.forward(1_000)
+    let ada = m_person("damaged-keys@example.com")?
+    let hers = m_enrol(ada)?
+    next_step()
+    let good = m_kept(ada.id)?
+    let code = code_in(hers.secret, 0)
+    let bad: Vec<MSaved> = [
+        MSaved { email: "bad-sealed".clone(), user_id: good.key_id.clone(), token: good.nonce.clone(), secret: "A${good.sealed[1..]}".clone(), code: "" },
+        MSaved { email: "bad-key".clone(), user_id: "k9".clone(), token: good.nonce.clone(), secret: good.sealed.clone(), code: "" },
+        MSaved { email: "bad-nonce".clone(), user_id: good.key_id.clone(), token: "AAAA".clone(), secret: good.sealed.clone(), code: "" },
+    ]
+    for one in bad {
+        m_put_secret(ada.id, one.user_id, one.token, one.secret, good.turned_on_at, good.last_step, 0i64)?
+        m_no_limits()?
+        assert said(.TurnOff { token: ada.token.clone(), answer: app(code.clone()) }) == "Internal"
+        assert said(.NewCodes { token: ada.token.clone(), answer: app(code.clone()) }) == "Internal"
+        assert (try { TwoFactor.status(ada.token.clone())? } catch { _ => fail .Internal }).on_since.is_some()
+        assert (try { oath.SecondStep.kinds(ada.id.clone())? } catch { _ => fail .Internal }) == [.Code, .Recovery]
+    }
+    m_put_secret(ada.id, good.key_id, good.nonce, good.sealed, good.turned_on_at, good.last_step, 0i64)?
+    m_no_limits()?
+    assert said(.Finish { handle: m_left_open(ada.email.clone())?, answer: app(code) }) == "ok"
+}
+
+fn m_phase_under_first() -> Vec<MSaved>
+    needs { Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            m_keys_under_first()?
+        }
+    } catch { _ => fail .Internal }
+}
+
+fn m_phase_moving(saved: Vec<MSaved>) -> Vec<MSaved>
+    needs { Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } {
+            m_keys_moving(saved)?
+        }
+    } catch { _ => fail .Internal }
+}
+
+fn m_phase_after(saved: Vec<MSaved>) -> ()
+    needs { Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    let only_the_new = Settings { issuer: "Notes", key: test_key("k2", 2) }
+    try {
+        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } {
+            m_keys_after(saved)?
+        }
+    } catch { _ => fail .Internal }
+}
+
+fn m_phase_damaged() -> ()
+    needs { Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            m_keys_damaged()?
+        }
+    } catch { _ => fail .Internal }
+}
+
+@tag("mongo")
+test "MongoDB: changing the key and damaged rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_twofactor_mongo_keys"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.twofactor.mongo.Mongo } {
+                        let _ = oath.migrate()?
+                        let _ = migrate()?
+                        let saved = m_phase_under_first()?
+                        let saved = m_phase_moving(saved)?
+                        m_phase_after(saved)?
+                        m_phase_damaged()?
+                        let done: Result<(), oath.StoreError> = Result.Ok(())
+                        done
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal),
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}

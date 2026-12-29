@@ -17,11 +17,16 @@ Add both to `deps` in `package.blood`, then run `blood pkg lock`:
 ```blood
 Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
 Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
 ```
+
+For MongoDB, use `oath.orgs.mongo` (with `oath.mongo`) instead of `oath.orgs.sql`.
+
+Provide `oath.orgs.sql.Sql` (or `oath.orgs.mongo.Mongo`) in `main`; the layers below need `oath.orgs.Store`.
 
 ## Migrate
 
-Call `oath.migrate()`, then `oath.orgs.migrate()`, then your own tables. `oath.orgs.migrate()` uses its own counter, so its numbers are apart from yours.
+Call `oath.migrate()`, then `oath.orgs.migrate()`, then your own tables. They need `oath.Store` and `oath.orgs.Store` from the provider layers. `oath.orgs.migrate()` uses its own counter, so its numbers are apart from yours.
 
 <Code code={part("migrate")} lang="blood" />
 
@@ -70,7 +75,7 @@ An app often has things that belong to a membership, such as [a person's API key
 | `left(tx, organization, user_id, how)` | A membership ends. `how` is `Left`, `Removed` or `AccountDeleted`. Not for the members of an organization that is deleted: `deleted` covers them |
 | `role_changed(tx, organization, user_id, old, new)` | A member gets another role. Not when it stays the same |
 
-Each runs inside the transaction that makes the change, after it, so your rows change with it or not at all. Refuse with `oath.HookError.Refused` and nothing has changed: the call fails with `oath.Error.NotAllowed`. Read and write through `tx` only. [Moving from Better Auth](/guides/better-auth/) runs no hooks.
+Each runs inside the transaction that makes the change, after it, so your rows change with it or not at all. `tx` is an `oath.Tx` and the hooks fail `{ oath.HookError, oath.StoreError }`. Refuse with `oath.HookError.Refused` and nothing has changed: the call fails with `oath.Error.NotAllowed`. Read and write through `tx` only: on SQL wrap your own queries in `provide { sql.InTx(oath.sql.in_tx(tx)) }`, on MongoDB use the `oath.mongo` document helpers. [Moving from Better Auth](/guides/better-auth/) runs no hooks.
 
 ## Check a permission in your own handler
 

@@ -25,7 +25,7 @@ pub struct Limit {
 /// `now` is Unix milliseconds. Call it before the work it guards and outside a transaction: it has
 /// one of its own. Start `what` with the name of your package. `who` is stored only as part of a hash.
 /// These counts are apart from the ones for passwords and letters.
-pub fn count(limit: Limit, what: str, who: str, now: i64) -> () needs { sql.Db } fails { oath.Error, sql.Error } {
+pub fn count(limit: Limit, what: str, who: str, now: i64) -> () needs { oath.Store } fails { oath.Error, oath.StoreError } {
     oath.count_attempt(limit, oath.limit_key("package $what", who), now)?
 }
 
@@ -33,9 +33,6 @@ namespace oath
 
 priv const PASSWORD_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 5, first_wait_ms: 1_000, longest_wait_ms: 300_000, forget_ms: 3_600_000 }
 priv const MAIL_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 3, first_wait_ms: 60_000, longest_wait_ms: 3_600_000, forget_ms: 86_400_000 }
-
-@derive(sql.Row)
-priv struct LimitRow { count: i64 }
 
 /// Who or what is limited, hashed so the table holds no addresses.
 priv fn limit_key(what: str, who: str) -> str { oath.token.hash_hex("$what:$who") }
@@ -52,18 +49,18 @@ priv fn wait_ms(l: oath.limits.Limit, count: i64) -> i64 {
 
 /// Counts an attempt before the work it guards, so attempts made at the same time can't slip past.
 /// A refused attempt is not counted. It also doesn't roll back: see [[refuse]].
-priv fn count_attempt(l: oath.limits.Limit, key: str, now: i64) -> () needs { sql.Db } fails { Error, sql.Error } {
-    let blocked_until = sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        let row = tx.returning_opt<LimitRow>(sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($key, 1, 0, ${now + l.forget_ms}) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN oath_limits.expires_at <= $now THEN 1 ELSE oath_limits.count + 1 END WHERE oath_limits.blocked_until <= $now RETURNING count")?
-        if row is .Some(r) {
-            let wait = wait_ms(l, r.count)
+priv fn count_attempt(l: oath.limits.Limit, key: str, now: i64) -> () needs { Store } fails { Error, StoreError } {
+    let blocked_until = with_write<i64, Error>(|mut tx: Tx| -> Result<i64, StoreError> {
+        let bumped = (try Store.bump_limit(tx, key, now, l.forget_ms))?
+        if bumped is .Some(count) {
+            let wait = wait_ms(l, count)
             // Free attempts leave no time behind. A request that read the clock a moment earlier and
             // got here later would be refused by it.
             let until = if wait == 0 { 0 } else { now + wait }
-            let _ = tx.exec(sql"UPDATE oath_limits SET blocked_until = $until, expires_at = ${now + wait + l.forget_ms} WHERE key = $key")?
-            0
+            let _ = (try Store.set_limit_block(tx, key, until, now + wait + l.forget_ms))?
+            Result.Ok(0)
         } else {
-            tx.scalar<i64>(sql"SELECT blocked_until FROM oath_limits WHERE key = $key")?
+            Result.Ok((try Store.limit_blocked_until(tx, key))?)
         }
     })?
     if blocked_until > now { fail Error.RateLimited { retry_after_seconds: ((blocked_until - now + 999) / 1000).to_u64() } }
@@ -75,25 +72,22 @@ priv const MOST_PER_USER: i64 = 100
 
 /// What counts against this request: its own browser if this user signed in with it before,
 /// otherwise the address, which everybody shares.
-priv fn limited_by(what: str, email: str, browser: str, now: i64) -> (str, bool) needs { sql.Db } fails { sql.Error } {
+priv fn limited_by(what: str, email: str, browser: str, now: i64) -> (str, bool) needs { Store } fails { StoreError } {
     if oath.token.parse(browser) is .None { return (limit_key(what, email), false) }
-    let known = sql"SELECT count(*) FROM oath_browsers b JOIN oath_users u ON u.id = b.user_id WHERE b.token_hash = ${oath.token.hash_hex(browser)} AND b.expires_at > $now AND u.email = $email".scalar<i64>()? == 1
+    let known = Store.known_browser(oath.token.hash_hex(browser), email, now)?
     if known { (limit_key("$what by browser", browser), true) } else { (limit_key(what, email), false) }
 }
-
-@derive(sql.Row)
-priv struct BrowserRow { second_step_at: Option<i64> }
 
 /// What counts against an answer to an open step, and whether this browser is the user's already.
 ///
 /// A browser gets a count of its own only after it has passed a second step. One from a reset link
 /// doesn't: whoever reads the mail could reset the password again and again, for a new count each time.
-priv fn step_limited_by(user_id: str, browser: str, now: i64) -> (str, bool, bool) needs { sql.Db } fails { sql.Error } {
+priv fn step_limited_by(user_id: str, browser: str, now: i64) -> (str, bool, bool) needs { Store } fails { StoreError } {
     let shared = limit_key("step", user_id)
     if oath.token.parse(browser) is .None { return (shared, false, false) }
-    let found = sql"SELECT second_step_at FROM oath_browsers WHERE token_hash = ${oath.token.hash_hex(browser)} AND user_id = $user_id AND expires_at > $now".query_opt<BrowserRow>()?
+    let found = Store.step_browser(oath.token.hash_hex(browser), user_id, now)?
     let .Some(found) = found else { return (shared, false, false) }
-    if found.second_step_at is .None { return (shared, true, false) }
+    if found is .None { return (shared, true, false) }
     (limit_key("step by browser", browser), true, true)
 }
 
@@ -104,25 +98,24 @@ priv fn step_limited_by(user_id: str, browser: str, now: i64) -> (str, bool, boo
 /// browser is not remembered: a change or reset makes everybody start over. It is looked at under the
 /// lock those take, or a sign-in on its way could write its row after they deleted them all.
 priv fn remember_browser(user_id: str, version: i64, known: Option<str>, stepped: bool, now: i64) -> std.Redacted<str>
-    needs { sql.Db, std.sys.Random } fails { Error, sql.Error }
+    needs { Store, std.sys.Random } fails { Error, StoreError }
 {
     let token = match known { .Some(t) => t.clone(), .None => new_token()? }
     let hashed = oath.token.hash_hex(token)
     let until = now + BROWSER_MS
     let second_step_at: Option<i64> = if stepped { .Some(now) } else { .None }
-    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        lock_user(mut tx, user_id, postgres)?
-        if tx.scalar_opt<i64>(sql"SELECT credential_version FROM oath_users WHERE id = $user_id")? != .Some(version) { return }
-        let _ = tx.exec(sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at, second_step_at) VALUES($hashed, $user_id, $until, $second_step_at) ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at, second_step_at = COALESCE(excluded.second_step_at, oath_browsers.second_step_at)")?
+    let _ = with_write<(), Error>(|mut tx: Tx| -> Result<(), StoreError> {
+        let _ = (try Store.lock_user(tx, user_id))?
+        if (try Store.user_credential_version(tx, user_id))? != .Some(version) { return Result.Ok(()) }
+        let _ = (try Store.upsert_browser(tx, hashed, user_id, until, second_step_at))?
+        Result.Ok(())
     })?
     if known is .None {
-        let old = sql"SELECT token_hash AS id FROM oath_browsers WHERE user_id = $user_id AND token_hash <> $hashed ORDER BY expires_at DESC, token_hash LIMIT 100 OFFSET ${MOST_PER_USER - 1}".query_as<IdRow>()?
-        for o in old { let _ = sql"DELETE FROM oath_browsers WHERE token_hash = ${o.id}".exec()? }
+        Store.trim_browsers(user_id, hashed)?
     }
     std.Redacted.new(token)
 }
 
-priv fn forget_attempts(key: str) -> () needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM oath_limits WHERE key = $key".exec()?
+priv fn forget_attempts(key: str) -> () needs { Store } fails { StoreError } {
+    Store.delete_limit(key)?
 }

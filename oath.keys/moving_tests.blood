@@ -63,7 +63,7 @@ fn looked_up(key: str) -> str needs { Keys } {
 }
 
 test "only a key with a known shape reaches the database" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         // There is no table, so reading it fails.
         provide { Keys.With(Settings { prefix: "app", moved: shape("sk_", 32) }) } {
             assert looked_up("sk_$SHORT") == "database"
@@ -84,14 +84,14 @@ fn moved(id: str, hash: str) -> MovedKey {
 }
 
 fn adding(key: MovedKey, settings: Settings, write: bool = true) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let did = sql.tx_write(|mut tx: sql.Tx| -> oath.Move<MoveProblem> { add_moved(mut tx, key, settings, write)? })?
+    let did = sql.tx_write(|mut tx: sql.Tx| -> oath.Move<MoveProblem> { oath.keys.sql.add_moved(mut tx, key, settings, write)? })?
     "$did".replace("Move.", "").replace("MoveProblem.", "")
 }
 
 priv fn hash_of(letter: str) -> str { oath.token.hash_hex(letter) }
 
 test "adding a moved key" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         std.sys.Clock.TestControl.advance(std.time.millis(2_000_000))
         let _ = oath.migrate()?
         let _ = migrate()?

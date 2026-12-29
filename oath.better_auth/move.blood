@@ -98,7 +98,7 @@ pub fn problem(from: Source) -> Option<str> needs { sql.Db } fails { sql.Error }
     }
 }
 
-priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
+priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } fails { Error, oath.Error, sql.Error, oath.StoreError } {
     look_over(from)?
     try_secrets(from)?
     let secret = try { std.crypto.SipKey.random()? } catch { _ => fail oath.Error.Internal }
@@ -123,7 +123,7 @@ priv fn go(from: Source, write: bool) -> Report needs { sql.Db, std.sys.Clock, s
 }
 
 /// What [[run]] would do. It changes nothing.
-pub fn check(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
+pub fn check(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } fails { Error, oath.Error, sql.Error, oath.StoreError } {
     go(from, false)?
 }
 
@@ -133,6 +133,6 @@ pub fn check(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Rand
 /// A row whose id is here already is left as it is and counted as there, so a move that was cut off
 /// goes on when run again. Sessions don't move: people sign in again. `oath.Error` is only
 /// `Internal`, when random numbers fail.
-pub fn run(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error, oath.Error, sql.Error } {
+pub fn run(from: Source) -> Report needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } fails { Error, oath.Error, sql.Error, oath.StoreError } {
     go(from, true)?
 }

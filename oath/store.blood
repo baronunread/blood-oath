@@ -1,0 +1,275 @@
+/// The neutral storage contract: opaque transactions, backend failures, and the domain operations
+/// the rules use. No SQL or document-database type appears in a public `oath*` interface.
+namespace oath
+
+/// Opaque handle of an open transaction, or of a backend operation. Carries a provider-assigned
+/// 64-bit id. Only providers construct it; app code passes it back to the same provider.
+pub struct Tx { priv raw: u64 }
+
+pub fn Tx.from_provider(raw: u64) -> Tx { Tx { raw: raw } }
+pub fn Tx.handle(tx: Tx) -> u64 { tx.raw }
+
+/// A storage failure, without naming a database driver.
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    /// Store unreachable, busy, or timed out before a durable commit. Whole unit may be retried.
+    Unavailable,
+    /// A unique or check constraint refused the write; no commit happened. Callers map this to
+    /// domain outcomes such as EmailTaken when they need a refusal.
+    Conflict,
+    /// The transaction was aborted by a write conflict, serialization failure or deadlock. The whole
+    /// transaction must be retried; no external side effect may live inside its callback or hook.
+    Retry,
+    /// Commit outcome unknown: the transaction may have committed. Never silently retry.
+    UnknownOutcome,
+    /// Programmer error, decode error, unexpected driver reply, or failed invariant.
+    Internal,
+}
+
+/// What the `use_up` callback of [[sign_in_as]] did with its one chance.
+@derive(Copy, Eq, Show)
+pub enum UseUp {
+    /// It changed exactly one row, so the session may be made.
+    Changed,
+    /// It changed nothing, because what it consumes was gone or changed.
+    Unchanged,
+    /// A store failure or an impossible count; nothing is opened and the failure propagates.
+    Failed,
+}
+
+/// A user as the store keeps them, including the block fields and the password hash when they have
+/// one.
+pub struct UserRow {
+    pub id: str
+    pub email: str
+    pub name: Option<str>
+    pub image: Option<str>
+    pub credential_version: i64
+    pub created_at: i64
+    pub updated_at: i64
+    /// 0, or when a block ends. See [[block_user]].
+    pub blocked_until: i64
+    pub password_hash: Option<str>
+}
+
+/// A session joined with its user, for [[Auth.current]] and the checks around a session.
+pub struct SessionUser {
+    pub id: str
+    pub user_id: str
+    pub user_agent: Option<str>
+    pub created_at: i64
+    pub signed_in_at: i64
+    pub last_seen_at: i64
+    pub idle_expires_at: i64
+    pub expires_at: i64
+    pub second_step_at: Option<i64>
+    pub email: str
+    pub name: Option<str>
+    pub image: Option<str>
+    pub user_created_at: i64
+    pub user_updated_at: i64
+    pub credential_version: i64
+}
+
+pub struct AccountRow { pub id: str, pub provider: str, pub created_at: i64, pub updated_at: i64 }
+
+pub struct SignUpRow { pub email: str, pub name: Option<str>, pub password_hash: str, pub attempts: i64 }
+
+pub struct ResetRow { pub user_id: str, pub credential_version: i64 }
+
+pub struct StepRow { pub user_id: str, pub provider: str, pub redirect_to: Option<str> }
+
+pub struct TryRow { pub attempts: i64, pub credential_version: i64 }
+
+pub struct FlowRow { pub user_id: Option<str>, pub verifier: str, pub redirect_to: str, pub callback: Option<str> }
+
+pub struct BlockRow { pub blocked_reason: Option<str>, pub blocked_at: i64, pub blocked_until: i64 }
+
+/// Everything a challenge row can hold. Unused columns stay `None`.
+pub struct ChallengeInsert {
+    pub token_hash: str
+    pub kind: str
+    pub user_id: Option<str> = .None
+    pub credential_version: Option<i64> = .None
+    pub email: Option<str> = .None
+    pub name: Option<str> = .None
+    pub password_hash: Option<str> = .None
+    pub state_hash: Option<str> = .None
+    pub verifier: Option<str> = .None
+    pub redirect_to: Option<str> = .None
+    pub callback: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub attempts: i64 = 0
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+/// The storage operations the core rules need. Each provider implements the same domain operations
+/// with its own atomic primitives and locks.
+pub service Store {
+    /// Starts a write transaction. Refusals that callers can cause again and again are returned as
+    /// values and commit without a rollback.
+    fn begin_write() -> Tx fails { StoreError }
+    fn commit(tx: Tx) -> () fails { StoreError }
+    fn rollback(tx: Tx) -> () fails { StoreError }
+
+    /// Creates or updates the core schema and answers how many steps that took.
+    fn migrate() -> u64 fails { StoreError }
+
+    // Users and accounts.
+    fn user_by_id(id: str) -> Option<UserRow> fails { StoreError }
+    fn user_with_password(email: str) -> Option<UserRow> fails { StoreError }
+    fn github_owner(subject: str) -> Option<UserRow> fails { StoreError }
+    fn has_moved_passwords() -> bool fails { StoreError }
+    fn lock_user(tx: Tx, user_id: str) -> bool fails { StoreError }
+    fn user_credential_version(tx: Tx, user_id: str) -> Option<i64> fails { StoreError }
+    fn insert_user(tx: Tx, user: User) -> bool fails { StoreError }
+    fn insert_account(tx: Tx, account_id: str, user_id: str, provider: str, subject: str, password_hash: Option<str>, created_at: i64, updated_at: i64) -> () fails { StoreError }
+    fn insert_account_if_free(tx: Tx, account_id: str, user_id: str, provider: str, subject: str, password_hash: Option<str>, created_at: i64, updated_at: i64) -> bool fails { StoreError }
+    fn upsert_password_account(tx: Tx, account_id: str, user_id: str, password_hash: str, now: i64) -> () fails { StoreError }
+    fn update_password_hash_if_old(user_id: str, old: str, new_hash: str) -> bool fails { StoreError }
+    fn set_password_hash(tx: Tx, user_id: str, hash: str, now: i64) -> i64 fails { StoreError }
+    fn delete_account_by_provider(tx: Tx, user_id: str, provider: str) -> i64 fails { StoreError }
+    fn count_accounts(tx: Tx, user_id: str) -> i64 fails { StoreError }
+    fn count_accounts_provider(tx: Tx, user_id: str, provider: str) -> i64 fails { StoreError }
+    fn list_accounts(user_id: str) -> Vec<AccountRow> fails { StoreError }
+    fn account_owner(subject: str, provider: str) -> Option<str> fails { StoreError }
+    fn count_users_by_email(tx: Tx, email: str) -> i64 fails { StoreError }
+    fn update_user_email_if_version(tx: Tx, user_id: str, expected_version: i64, email: str, now: i64) -> bool fails { StoreError }
+    /// Deletes the user and everything that belongs to them (cascade).
+    fn delete_user(tx: Tx, user_id: str) -> bool fails { StoreError }
+    fn read_block(user_id: str, now: i64) -> Option<BlockRow> fails { StoreError }
+    fn set_block(tx: Tx, user_id: str, until: i64, at: i64, reason: Option<str>) -> bool fails { StoreError }
+    fn clear_block(tx: Tx, user_id: str, now: i64) -> bool fails { StoreError }
+    fn bump_credential_version(tx: Tx, user_id: str) -> bool fails { StoreError }
+    /// Changes the version when it is still `expected_version`, and answers the email it had.
+    fn change_credential_version_if(tx: Tx, user_id: str, expected_version: i64, now: i64) -> Option<str> fails { StoreError }
+
+    // Sessions.
+    fn read_session_by_token(token_hash: str, now: i64) -> Option<SessionUser> fails { StoreError }
+    fn insert_session(tx: Tx, session: Session, token_hash: str, credential_version: i64) -> () fails { StoreError }
+    fn delete_session_by_token(token_hash: str) -> u64 fails { StoreError }
+    fn update_session_seen(session_id: str, now: i64, idle_expires_at: i64) -> () fails { StoreError }
+    fn session_is_open(tx: Tx, session_id: str, version: i64) -> bool fails { StoreError }
+    fn lock_session(tx: Tx, session_id: str) -> bool fails { StoreError }
+    fn list_sessions(user_id: str, credential_version: i64, now: i64) -> Vec<Session> fails { StoreError }
+    fn delete_session_for_user(session_id: str, user_id: str) -> u64 fails { StoreError }
+    fn delete_other_sessions(user_id: str, keep_id: str) -> u64 fails { StoreError }
+    fn delete_sessions_except(tx: Tx, user_id: str, keep_id: str) -> u64 fails { StoreError }
+    fn delete_sessions_of_user(tx: Tx, user_id: str) -> u64 fails { StoreError }
+    fn update_kept_session(tx: Tx, session_id: str, new_version: i64, new_token_hash: str) -> bool fails { StoreError }
+    fn update_session_second_step(tx: Tx, session_id: str, now: i64) -> bool fails { StoreError }
+    fn trim_sessions(user_id: str, keep_id: str) -> () fails { StoreError }
+
+    // Challenges.
+    fn insert_challenge(challenge: ChallengeInsert) -> () fails { StoreError }
+    fn consume_sign_up_challenge(token_hash: str, now: i64, max_attempts: i64) -> Option<SignUpRow> fails { StoreError }
+    fn take_challenge(tx: Tx, token_hash: str) -> bool fails { StoreError }
+    fn take_challenge_if_version(tx: Tx, token_hash: str, expected_version: i64) -> bool fails { StoreError }
+    fn take_github_flow(handle_hash: str, state_hash: str, now: i64) -> Option<FlowRow> fails { StoreError }
+    fn read_step(handle_hash: str, now: i64, max_attempts: i64) -> Option<StepRow> fails { StoreError }
+    fn read_reset_challenge(token_hash: str, now: i64) -> Option<ResetRow> fails { StoreError }
+    fn read_new_email_challenge(token_hash: str, user_id: str, now: i64) -> Option<str> fails { StoreError }
+    fn advance_step_challenge(tx: Tx, token_hash: str, now: i64, max_attempts: i64, user_id: str) -> Option<TryRow> fails { StoreError }
+    fn delete_step_challenge(tx: Tx, token_hash: str) -> () fails { StoreError }
+    fn delete_challenges_by_user(tx: Tx, user_id: str) -> u64 fails { StoreError }
+    fn delete_challenges_by_email(tx: Tx, email: str) -> u64 fails { StoreError }
+    /// Deletes one small step of expired rows from challenges, limits, sessions and browsers.
+    fn clean_up(now: i64, step: i64) -> bool fails { StoreError }
+
+    // Browsers and limits.
+    fn known_browser(token_hash: str, email: str, now: i64) -> bool fails { StoreError }
+    /// `None` when this browser is not the user's; `Some(None)` when it is but hasn't passed a
+    /// second step; `Some(Some(at))` when it has.
+    fn step_browser(token_hash: str, user_id: str, now: i64) -> Option<Option<i64>> fails { StoreError }
+    fn upsert_browser(tx: Tx, token_hash: str, user_id: str, until: i64, second_step_at: Option<i64>) -> () fails { StoreError }
+    fn trim_browsers(user_id: str, keep_hash: str) -> () fails { StoreError }
+    fn delete_browsers_by_user(tx: Tx, user_id: str) -> u64 fails { StoreError }
+    fn bump_limit(tx: Tx, key: str, now: i64, forget_ms: i64) -> Option<i64> fails { StoreError }
+    fn set_limit_block(tx: Tx, key: str, until: i64, expires_at: i64) -> () fails { StoreError }
+    fn limit_blocked_until(tx: Tx, key: str) -> i64 fails { StoreError }
+    fn limit_count(key: str) -> Option<i64> fails { StoreError }
+    fn delete_limit(key: str) -> () fails { StoreError }
+}
+
+/// Retries after the first attempt for a transaction that came back `StoreError.Retry`. With backoff,
+/// 64 retries is far above what twelve Mongo contenders need, and still puts a hard bound on work.
+priv const MOST_WRITE_TRIES: u64 = 64
+/// Backoff before each retry, counted in atomic increments of a local spin loop (about 4 ns each on
+/// the test VM). It grows from 40 thousand (about 0.2 ms) to one million (about 4 ms) and then waits,
+/// with a per-transaction jitter up to the same amount, so conflicting transactions spread out.
+priv const RETRY_BASE_SPINS: u64 = 40_000
+priv const RETRY_MAX_SPINS: u64 = 1_000_000
+
+/// Mixes a transaction handle and a retry number into a spread value without needing a random service.
+priv fn retry_mix(seed: u64, retry: u64) -> u64 {
+    let x = ((seed & 0xffff_ffffu64) ^ (retry * 0x9e37_79b1u64)) & 0xffff_ffffu64
+    x = ((x ^ (x >> 16u64)) * 0x45d9f3bu64) & 0xffff_ffffu64
+    x = ((x ^ (x >> 16u64)) * 0x45d9f3bu64) & 0xffff_ffffu64
+    x ^ (x >> 16u64)
+}
+
+/// Backs off for a bounded spin before retrying; needs no clock or task service, so every caller of
+/// [[with_write]] keeps its service row unchanged.
+priv fn retry_pause(seed: u64, retry: u64) {
+    let grown = RETRY_BASE_SPINS
+    let doublings = std.num.min(retry, 5u64)
+    let i: u64 = 0
+    while i < doublings {
+        grown *= 2u64
+        i += 1
+    }
+    let cap = std.num.min(grown, RETRY_MAX_SPINS)
+    let spins = cap + (retry_mix(seed, retry) % (cap + 1u64))
+    if spins == 0u64 { return }
+    let clock = std.sync.Atomic.new(0u64)
+    let n: u64 = 0
+    while n < spins {
+        clock.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        n += 1
+    }
+    let _ = clock.into_inner()
+}
+
+/// Runs `body` inside a write transaction. It retries the whole body on `StoreError.Retry`, after a
+/// rollback, up to a fixed number of tries with a small bounded backoff and jitter. A returned
+/// `Result.Err` rolls back; a returned `Result.Ok` commits. A generic domain failure rolls back and
+/// is forwarded. `StoreError.UnknownOutcome` is never retried.
+pub fn with_write<T, E>(body: |mut Tx| -> Result<T, StoreError> from { body } fails E) -> T needs { Store } fails { StoreError, E } {
+    let tries: u64 = 0
+    loop {
+        let tx = Store.begin_write()?
+        let seed = Tx.handle(tx)
+        let done = false
+        defer {
+            if !done { let _ = (try Store.rollback(tx)) }
+        }
+        let out = body(mut tx)?
+        match move out {
+            .Ok(value) => {
+                match (try Store.commit(tx)) {
+                    .Ok(_) => { done = true; return value }
+                    .Err(e) => {
+                        done = true
+                        if e is .Retry && tries < MOST_WRITE_TRIES {
+                            tries += 1
+                            retry_pause(seed, tries)
+                            continue
+                        }
+                        fail e
+                    }
+                }
+            }
+            .Err(e) => {
+                done = true
+                let _ = (try Store.rollback(tx))
+                if e is .Retry && tries < MOST_WRITE_TRIES {
+                    tries += 1
+                    retry_pause(seed, tries)
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+}

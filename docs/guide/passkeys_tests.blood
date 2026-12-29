@@ -36,7 +36,7 @@ fn passkey_sign_in(device: checks.Device, how: checks.Shape) -> http.TestRes nee
 fn here() -> checks.Shape { checks.Shape { site: "app.example.com", origin: HOME } }
 
 test "passkeys: added, the whole sign-in, and still there after a password reset" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, std.Log.Null } {
         migrate_with_passkeys()?
         std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
         let config = oath.Config { origin: HOME }
@@ -72,7 +72,7 @@ test "passkeys: added, the whole sign-in, and still there after a password reset
 }
 
 test "passkeys: with two-factor on, one is a second step, and alone needs none" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, std.Log.Null } {
         migrate_with_passkeys()?
         let _ = oath.twofactor.migrate()?
         std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
@@ -108,7 +108,7 @@ test "passkeys: with two-factor on, one is a second step, and alone needs none" 
 }
 
 test "passkeys: the addresses that are on the site, and no other" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, std.Log.Null } {
         migrate_with_passkeys()?
         std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
         let config = passkey_addresses()

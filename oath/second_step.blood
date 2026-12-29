@@ -32,19 +32,19 @@ pub enum StepError { Failed }
 /// A package such as two-factor writes it, or the app provides `oath.SecondStep.None`.
 pub service SecondStep {
     /// What this user has set up. Nothing means they have no second step.
-    fn kinds(user_id: str) -> Vec<StepKind> fails { sql.Error }
+    fn kinds(user_id: str) -> Vec<StepKind> fails { StoreError }
     /// Whether the answer is this user's and right. It runs inside the transaction that opens the
     /// session, so use the code up here: then it is used exactly when the session is made. Read and
     /// write through `tx` only.
     ///
     /// After `false` the transaction is still committed, so write nothing for a wrong answer that
     /// you don't want kept. A failure undoes it all.
-    fn check(mut tx: sql.Tx, user_id: str, answer: Answer) -> bool fails { StepError, sql.Error }
+    fn check(mut tx: Tx, user_id: str, answer: Answer) -> bool fails { StepError, StoreError }
 }
 
 pub layer SecondStep.None: SecondStep {
-    fn kinds(_user_id: str) -> Vec<StepKind> fails { sql.Error } { [] }
-    fn check(mut _tx: sql.Tx, _user_id: str, _answer: Answer) -> bool fails { StepError, sql.Error } { false }
+    fn kinds(_user_id: str) -> Vec<StepKind> fails { StoreError } { [] }
+    fn check(mut _tx: Tx, _user_id: str, _answer: Answer) -> bool fails { StepError, StoreError } { false }
 }
 
 /// A sign-in that has passed its first step, on its way to the browser.
@@ -69,16 +69,10 @@ pub struct PendingStep {
     pub redirect_to: Option<str>
 }
 
-@derive(sql.Row)
-priv struct StepRow { user_id: str, provider: str, redirect_to: Option<str> }
-
-@derive(sql.Row)
-priv struct TryRow { attempts: i64, credential_version: i64 }
-
 /// The step a handle belongs to, while it can still be answered.
-priv fn read_step(handle: str, now: i64) -> StepRow needs { sql.Db } fails { Error, sql.Error } {
+priv fn read_step(handle: str, now: i64) -> StepRow needs { Store } fails { Error, StoreError } {
     if oath.token.parse(handle) is .None { fail Error.InvalidState }
-    let step = sql"SELECT c.user_id, c.provider, c.redirect_to FROM oath_challenges c JOIN oath_users u ON u.id = c.user_id AND u.credential_version = c.credential_version WHERE c.token_hash = ${oath.token.hash_hex(handle)} AND c.kind = 'step' AND c.expires_at > $now AND c.attempts < $STEP_ATTEMPTS".query_opt<StepRow>()?
+    let step = Store.read_step(oath.token.hash_hex(handle), now, STEP_ATTEMPTS)?
     let .Some(step) = step else { fail Error.InvalidState }
     step
 }
@@ -86,19 +80,28 @@ priv fn read_step(handle: str, now: i64) -> StepRow needs { sql.Db } fails { Err
 /// Stamped with the version read together with the password hash, as a session is. A password
 /// change since then ends the step, also one that happened before this row was written.
 priv fn leave_open(user: UserRow, kinds: Vec<StepKind>, how: Provider, redirect_to: Option<str>, now: i64) -> OpenStep
-    needs { sql.Db, std.sys.Random } fails { Error, sql.Error }
+    needs { Store, std.sys.Random } fails { Error, StoreError }
 {
     let handle = new_token()?
-    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, provider, redirect_to, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(handle)}, 'step', ${user.id}, ${user.credential_version}, ${how.text()}, $redirect_to, 0, $now, ${now + STEP_MS})".exec()?
+    Store.insert_challenge(ChallengeInsert {
+        token_hash: oath.token.hash_hex(handle)
+        kind: "step"
+        user_id: .Some(user.id.clone())
+        credential_version: .Some(user.credential_version)
+        provider: .Some(how.text())
+        redirect_to: redirect_to.clone()
+        created_at: now
+        expires_at: now + STEP_MS
+    })?
     OpenStep { handle: std.Redacted.new(handle), kinds: kinds.clone() }
 }
 
-priv fn check_answer(mut tx: sql.Tx, user_id: str, answer: Answer) -> bool needs { SecondStep, sql.Db } fails { Error, sql.Error } {
+priv fn check_answer(mut tx: Tx, user_id: str, answer: Answer) -> bool needs { SecondStep } fails { Error, StoreError } {
     try { SecondStep.check(mut tx, user_id, answer)? } catch { StepError.Failed => fail Error.Internal, _ => ? }
 }
 
 priv fn answer_step(config: Config, handle: str, answer: Answer, browser: str, user_agent: Option<str>) -> NewSession
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, sql.Error }
+    needs { Store, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, StoreError }
 {
     let now = now_ms()
     let step = read_step(handle, now)?
@@ -111,18 +114,30 @@ priv fn answer_step(config: Config, handle: str, answer: Answer, browser: str, u
     let session = new_session(config, user, user_agent, .Some(now), now)?
     let hashed = oath.token.hash_hex(handle)
     let token_hash = oath.token.hash_hex(session.token.expose())
-    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    refuse_answer(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+    let why = with_write<Option<Error>, Error>(|mut tx: Tx| -> Result<Option<Error>, StoreError> {
         // The lock of a password change or reset. One of those since the first step ends it here.
-        lock_user(mut tx, user.id, postgres)?
-        let open = tx.returning_opt<TryRow>(sql"UPDATE oath_challenges SET attempts = attempts + 1 WHERE token_hash = $hashed AND kind = 'step' AND expires_at > $now AND attempts < $STEP_ATTEMPTS AND credential_version = (SELECT credential_version FROM oath_users WHERE id = ${user.id}) RETURNING attempts, credential_version")?
-        let .Some(open) = open else { return .Some(Error.InvalidState) }
+        let _ = (try Store.lock_user(tx, user.id))?
+        let open = (try Store.advance_step_challenge(tx, hashed, now, STEP_ATTEMPTS, user.id))?
+        let .Some(open) = open else { return Result.Ok(.Some(Error.InvalidState)) }
         // Not rolled back, so the wrong answer stays counted. See [[refuse]].
-        if !check_answer(mut tx, user.id, answer)? { return .Some(Error.InvalidAnswer) }
-        let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE token_hash = $hashed")?
-        let _ = tx.exec(session_insert(session.current.session, token_hash, open.credential_version))?
-        .None
-    })?, limit, user.email)?
+        let right = false
+        try {
+            right = check_answer(mut tx, user.id, answer)?
+        } catch {
+            StoreError.Unavailable => return Result.Err(StoreError.Unavailable),
+            StoreError.Conflict => return Result.Err(StoreError.Conflict),
+            StoreError.Retry => return Result.Err(StoreError.Retry),
+            StoreError.UnknownOutcome => return Result.Err(StoreError.UnknownOutcome),
+            StoreError.Internal => return Result.Err(StoreError.Internal),
+            Error.Internal => fail Error.Internal,
+            _ => ?,
+        }
+        if !right { return Result.Ok(.Some(Error.InvalidAnswer)) }
+        let _ = (try Store.delete_step_challenge(tx, hashed))?
+        let _ = (try Store.insert_session(tx, session.current.session, token_hash, open.credential_version))?
+        Result.Ok(.None)
+    })?
+    refuse_answer(why, limit, user.email)?
     if answer.kind == .Recovery { tell(user.email, .RecoveryCodeUsed) }
     // The shared count stays, as with passwords.
     if counted_apart { forget_attempts(limit)? }
@@ -134,9 +149,9 @@ priv fn answer_step(config: Config, handle: str, answer: Answer, browser: str, u
 
 /// Passes on what [[answer_step]] and [[answer_again]] refuse, and tells the owner at the tenth wrong
 /// answer in a row. Whoever gives those is past the first step, so the owner has something to change.
-priv fn refuse_answer(why: Option<Error>, limit: str, email: str) -> () needs { sql.Db, Mailer } fails { Error, sql.Error } {
+priv fn refuse_answer(why: Option<Error>, limit: str, email: str) -> () needs { Store, Mailer } fails { Error, StoreError } {
     if why == .Some(Error.InvalidAnswer) {
-        let count = sql"SELECT count FROM oath_limits WHERE key = $limit".scalar_opt<i64>()? ?? 0
+        let count = Store.limit_count(limit)? ?? 0
         if count == WRONG_ANSWERS { tell(email, .WrongCodes) }
     }
     refuse(why)?
@@ -144,23 +159,35 @@ priv fn refuse_answer(why: Option<Error>, limit: str, email: str) -> () needs { 
 
 /// The second step once more, for a session that is open already.
 priv fn answer_again(token: str, answer: Answer) -> SessionUser
-    needs { sql.Db, std.sys.Clock, Mailer, SecondStep } fails { Error, sql.Error }
+    needs { Store, std.sys.Clock, Mailer, SecondStep } fails { Error, StoreError }
 {
     let now = now_ms()
     let me = open_session(token, now)?
     // One count for all of the user's sessions. Only someone signed in can add to it.
     let limit = limit_key("step again", me.user_id)
     count_attempt(PASSWORD_LIMIT, limit, now)?
-    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    refuse_answer(sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
-        lock_user(mut tx, me.user_id, postgres)?
-        if !still_open(mut tx, me.id, me.credential_version)? { return .Some(Error.Unauthorized) }
-        if !check_answer(mut tx, me.user_id, answer)? { return .Some(Error.InvalidAnswer) }
-        let kept = tx.exec(sql"UPDATE oath_sessions SET second_step_at = $now WHERE id = ${me.id}")?
+    let why = with_write<Option<Error>, Error>(|mut tx: Tx| -> Result<Option<Error>, StoreError> {
+        let _ = (try Store.lock_user(tx, me.user_id))?
+        if !(try Store.session_is_open(tx, me.id, me.credential_version))? { return Result.Ok(.Some(Error.Unauthorized)) }
+        let right = false
+        try {
+            right = check_answer(mut tx, me.user_id, answer)?
+        } catch {
+            StoreError.Unavailable => return Result.Err(StoreError.Unavailable),
+            StoreError.Conflict => return Result.Err(StoreError.Conflict),
+            StoreError.Retry => return Result.Err(StoreError.Retry),
+            StoreError.UnknownOutcome => return Result.Err(StoreError.UnknownOutcome),
+            StoreError.Internal => return Result.Err(StoreError.Internal),
+            Error.Internal => fail Error.Internal,
+            _ => ?,
+        }
+        if !right { return Result.Ok(.Some(Error.InvalidAnswer)) }
+        let kept = (try Store.update_session_second_step(tx, me.id, now))?
         // On PostgreSQL it can end between the look and here. Then the code is not used up.
-        if kept == 0 { fail Error.Unauthorized }
-        .None
-    })?, limit, me.email)?
+        if !kept { fail Error.Unauthorized }
+        Result.Ok(.None)
+    })?
+    refuse_answer(why, limit, me.email)?
     if answer.kind == .Recovery { tell(me.email, .RecoveryCodeUsed) }
     // Only whoever holds the second step gets this far.
     forget_attempts(limit)?
@@ -169,13 +196,13 @@ priv fn answer_again(token: str, answer: Answer) -> SessionUser
 }
 
 /// For what is risky: somebody who has a second step must have passed it recently.
-priv fn stepped_recently(config: Config, me: SessionUser, now: i64) -> () needs { sql.Db, SecondStep } fails { Error, sql.Error } {
+priv fn stepped_recently(config: Config, me: SessionUser, now: i64) -> () needs { SecondStep } fails { Error, StoreError } {
     if me.second_step_at is .Some(at) && now - at <= config.recent_ms { return }
     if !SecondStep.kinds(me.user_id)?.is_empty() { fail Error.SecondStepRequired }
 }
 
 /// A recent sign-in, and a recent second step when the user has one.
-priv fn sensitive_session(config: Config, token: str, now: i64) -> SessionUser needs { sql.Db, SecondStep } fails { Error, sql.Error } {
+priv fn sensitive_session(config: Config, token: str, now: i64) -> SessionUser needs { Store, SecondStep } fails { Error, StoreError } {
     let me = fresh_session(config, token, now)?
     stepped_recently(config, me, now)?
     me

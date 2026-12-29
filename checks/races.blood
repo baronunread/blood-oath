@@ -8,16 +8,16 @@ const THREADS: u64 = 12
 struct Crowd { through: u64, broken: u64 }
 
 /// Each thread gets a service of its own, as separate servers on one database would have.
-fn alone(t: Try) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn alone(t: Try) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
     try { provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { attempt(t) } } catch { _ => "setup" }
 }
 
-fn once(t: Try) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn once(t: Try) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
     let said = alone(t)
     if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
 }
 
-fn crowd(t: Try) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn crowd(t: Try) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, oath.Store } {
     let total: u64 = 0
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
@@ -28,18 +28,18 @@ fn crowd(t: Try) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tas
 }
 
 /// Signs in and answers the token, or an empty string.
-fn enter(email: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn enter(email: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
     try { provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { key(opened(oath.Auth.sign_in(email, password, "", .None)?)?) } } catch { _ => "" }
 }
 
 /// Changes the password and answers the session's new token, or an empty string.
-fn change(token: str, old: str, new: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn change(token: str, old: str, new: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
     try { provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { key(oath.Auth.change_password(token, old, new)?) } } catch { _ => "" }
 }
 
 pub fn races() -> ()
-    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts, oath.Store }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     for round in 0..5 {
         let email = "race$round@example.com"

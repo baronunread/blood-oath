@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "oath.sql", caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     test_deps: [

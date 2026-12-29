@@ -47,7 +47,7 @@ fn field_u64(r: http.TestRes, name: str) -> u64 {
 
 fn cookie(token: str) -> str { "__Host-blood_oath_session=$token" }
 
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh() -> () needs { sql.Db, oath.Store, oath.orgs.Store } fails { sql.Error, oath.StoreError } {
     checks.fresh_tables()?
     let _ = oath.orgs.migrate()?
 }
@@ -58,8 +58,8 @@ fn narrow() -> oath.orgs.Settings {
 
 /// Every route once, with the answers and shapes the contract names.
 fn every_route() -> ()
-    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Store, oath.orgs.Store, http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -176,7 +176,7 @@ fn every_route() -> ()
 }
 
 test "HTTP: every route works on SQLite" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
@@ -192,8 +192,8 @@ fn refusal_is(r: http.TestRes, status: u16, tag: str, message: str) -> () needs 
 
 /// Every arm of the package's error mapping, and no answers to strangers.
 fn every_refusal() -> ()
-    needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Store, oath.orgs.Store, http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -309,7 +309,7 @@ fn every_refusal() -> ()
 }
 
 test "HTTP: every refusal works on SQLite" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_refusal()? } }
@@ -318,7 +318,7 @@ test "HTTP: every refusal works on SQLite" {
 }
 
 test "HTTP: nobody signed in" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
@@ -350,7 +350,7 @@ test "HTTP: nobody signed in" {
 }
 
 test "HTTP: a POST from another site" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
@@ -377,7 +377,7 @@ test "HTTP: a POST from another site" {
 }
 
 test "HTTP: deleting needs a fresh sign-in and a recent second step" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         checks.step_tables()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
@@ -414,7 +414,7 @@ test "HTTP: deleting needs a fresh sign-in and a recent second step" {
 }
 
 test "HTTP: too many invitations to one mailbox" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings { invitations: 10, members: 10 }) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
@@ -440,7 +440,7 @@ test "PostgreSQL: every route works" {
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_http_tests")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.orgs.sql.Sql, std.sys.Clock.Test } {
             sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_http_tests CASCADE; CREATE SCHEMA oath_orgs_http_tests")?
             fresh()?
             provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {

@@ -105,8 +105,8 @@ priv fn role_of(user: str) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 fn organizations_left() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, oath.Error, sql.Error }
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
     messy_organizations()?

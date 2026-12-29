@@ -6,18 +6,18 @@ const ADA: str = "ada@example.com"
 /// Lets nobody in.
 layer Closed: oath.Hooks {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } { fail .Refused }
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
 }
 
 /// A second step that everybody has.
 layer Always: oath.SecondStep {
-    fn kinds(_user_id: str) -> Vec<oath.StepKind> fails { sql.Error } { [.Code] }
-    fn check(mut _tx: sql.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } { false }
+    fn kinds(_user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } { [.Code] }
+    fn check(mut _tx: oath.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } { false }
 }
 
 /// `ok` or the name of the refusal.
@@ -31,8 +31,8 @@ fn refusal(email: str) -> str needs { oath.Auth, Inbox } {
 }
 
 fn whole() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.ConfigError, oath.Error, sql.Error }
+    needs { sql.Db, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.ConfigError, oath.Error, oath.StoreError }
 {
     let _ = oath.migrate()?
     provide { Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
@@ -90,8 +90,8 @@ fn whole() -> ()
 
 /// Over HTTPS the cookie has another name, and `page` sends what the app's pages send.
 fn over_https() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
-    fails { oath.ConfigError, oath.Error, sql.Error }
+    needs { sql.Db, oath.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.ConfigError, oath.Error, oath.StoreError }
 {
     let _ = oath.migrate()?
     provide { Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config("https://app.example")), std.Log.Null } {
@@ -114,7 +114,7 @@ layer Nothing: http.Exchange {
     }
 }
 
-fn refused() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.ConfigError, oath.Error, sql.Error } {
+fn refused() -> () needs { sql.Db, oath.Store, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.ConfigError, oath.Error, oath.StoreError } {
     let _ = oath.migrate()?
     provide { Letters, oath.Github.None } {
         provide { Closed, oath.SecondStep.None, oath.Auth.With(config()) } {
@@ -138,14 +138,14 @@ fn address(schema: str) -> str needs { std.sys.Env } {
 }
 
 test "SQLite: a signed-in user and the letters" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { whole()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } { whole()? }
 }
 
 test "PostgreSQL: a signed-in user and the letters" {
     provide { std.sys.Host } {
         let pool = sql.pg.Pool.open_url(address("oath_testing_whole"))?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_testing_whole CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_testing_whole".exec()?
             whole()?
@@ -154,14 +154,14 @@ test "PostgreSQL: a signed-in user and the letters" {
 }
 
 test "SQLite: a request from the app's pages, over HTTPS" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { over_https()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } { over_https()? }
 }
 
 test "PostgreSQL: a request from the app's pages, over HTTPS" {
     provide { std.sys.Host } {
         let pool = sql.pg.Pool.open_url(address("oath_testing_https"))?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_testing_https CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_testing_https".exec()?
             over_https()?
@@ -170,14 +170,14 @@ test "PostgreSQL: a request from the app's pages, over HTTPS" {
 }
 
 test "SQLite: sign-ups that are refused" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { refused()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } { refused()? }
 }
 
 test "PostgreSQL: sign-ups that are refused" {
     provide { std.sys.Host } {
         let pool = sql.pg.Pool.open_url(address("oath_testing_refused"))?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_testing_refused CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_testing_refused".exec()?
             refused()?

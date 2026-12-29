@@ -139,7 +139,7 @@ pub struct SignedIn {
 /// Needs [[Letters]] as the mailer. Fails with `InvalidCredentials` when the account has another
 /// password, and with `SecondStepRequired` when the user has a second step. Sign-up letters are
 /// limited by mailbox, so of `ada+1@`, `ada+2@` and so on only three can be new at once.
-pub fn signed_in(email: str) -> SignedIn needs { oath.Auth, Inbox } fails { oath.Error, sql.Error } {
+pub fn signed_in(email: str) -> SignedIn needs { oath.Auth, Inbox } fails { oath.Error, oath.StoreError } {
     // Signing in first: asking again for a sign-up letter would soon be refused as too often.
     let made = match existing(email)? {
         .Some(session) => session
@@ -152,7 +152,7 @@ pub fn signed_in(email: str) -> SignedIn needs { oath.Auth, Inbox } fails { oath
 }
 
 /// A session, or nothing when there is no account with [[PASSWORD]].
-priv fn existing(email: str) -> Option<oath.NewSession> needs { oath.Auth, Inbox } fails { oath.Error, sql.Error } {
+priv fn existing(email: str) -> Option<oath.NewSession> needs { oath.Auth, Inbox } fails { oath.Error, oath.StoreError } {
     try {
         match oath.Auth.sign_in(email, PASSWORD, Inbox.browser_of(email), .None)? {
             .Session(session) => .Some(session)
@@ -164,7 +164,7 @@ priv fn existing(email: str) -> Option<oath.NewSession> needs { oath.Auth, Inbox
     }
 }
 
-priv fn signed_up(email: str) -> oath.NewSession needs { oath.Auth, Inbox } fails { oath.Error, sql.Error } {
+priv fn signed_up(email: str) -> oath.NewSession needs { oath.Auth, Inbox } fails { oath.Error, oath.StoreError } {
     oath.Auth.sign_up(email, PASSWORD, .None, oath.Auth.config().origin)?
     let .Some(letter) = Inbox.newest_to(email) else { fail oath.Error.Internal }
     // The address has an account after all, with another password: that letter has no link.

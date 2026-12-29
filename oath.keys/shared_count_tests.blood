@@ -1,5 +1,5 @@
-/// [[Settings]]' `count_in_database`: the limit that servers on one database share. Runs on SQLite
-/// and on PostgreSQL.
+/// [[Settings]]' `count_in_database`: the limit that servers on one database share. Runs on SQLite,
+/// PostgreSQL and MongoDB; the upgrade from 0.1.1 is SQL-only.
 namespace oath.keys
 
 /// The table as 0.1.1 made it. Written out, so that a change to step 1 can't hide.
@@ -33,19 +33,6 @@ fn shared() -> Settings {
     s
 }
 
-/// As if the database's clock had gone on by `ms`, which PostgreSQL's can't be told to.
-fn passed(id: str, ms: i64) -> () needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE oath_keys SET window_started = window_started - $ms WHERE id = $id".exec()?
-}
-
-fn counted(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT window_count FROM oath_keys WHERE id = $id".scalar<i64>()?
-}
-
-fn started(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT window_started FROM oath_keys WHERE id = $id".scalar<i64>()?
-}
-
 /// Whether the key is told to wait about `seconds`. PostgreSQL's clock goes on while a test runs.
 fn waits(text: str, seconds: u64) -> bool needs { Keys } {
     try { let _ = Keys.check(text)?; false } catch {
@@ -58,8 +45,8 @@ fn limited(requests: i64, window_ms: i64) -> Changes { Changes { limit: .Some(Li
 
 /// Needs [[shared]].
 fn shared_flows() -> ()
-    needs { Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, Refusal, sql.Error, std.os.Errno }
+    needs { Keys, TestDb, Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, Refusal, SettingsError, oath.StoreError, std.os.Errno }
 {
     wait(1_000_000_000)
     let made = Keys.create(request("u1"))?
@@ -118,11 +105,14 @@ fn shared_flows() -> ()
     // has to wait.
     assert deleting(user("u1"), id) == "ok"
     assert said(text) == "unknown"
-    assert charge_row(id, 60_000)? is .None
+    assert Store.charge_key_window(id, 60_000, now())? is .None
 }
 
 /// Makes a key and uses three of its four requests.
-fn used_three() -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, SettingsError, sql.Error } {
+fn used_three() -> str
+    needs { Store, oath.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, SettingsError, oath.StoreError }
+{
     let text = ""
     provide { Keys.With(shared()) } {
         text = key(Keys.create(request("again"))?)
@@ -132,7 +122,10 @@ fn used_three() -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.A
 }
 
 /// Another server, or the same one started again, goes on counting.
-fn started_again(text: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { SettingsError, Error } {
+fn started_again(text: str) -> ()
+    needs { Store, oath.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { SettingsError, Error, oath.StoreError }
+{
     provide { Keys.With(shared()) } {
         assert said(text) == "ok"
         assert waits(text, 60)
@@ -140,7 +133,10 @@ fn started_again(text: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random,
 }
 
 /// Without the setting each server counts in memory, as before, and writes no count.
-fn in_memory() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, SettingsError, sql.Error } {
+fn in_memory() -> ()
+    needs { Store, oath.Store, TestDb, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, SettingsError, oath.StoreError }
+{
     let text = ""
     let id = ""
     provide { Keys.With(settings()) } {
@@ -156,13 +152,13 @@ fn in_memory() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Ass
 
 /// Needs [[shared]]. The database refuses to write the count, so nobody gets in.
 fn uncountable(forbid: str, allow: str) -> ()
-    needs { Keys, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { Error, sql.Error }
+    needs { Keys, TestDb, TestFault, std.sys.Clock, std.test.Asserts }
+    fails { Error, oath.StoreError }
 {
     let made = Keys.create(request("u3"))?
-    sql.exec_script(forbid)?
+    TestFault.set_count_fault(forbid.clone(), allow.clone(), true)?
     assert said(key(made)) == "database"
-    sql.exec_script(allow)?
+    TestFault.set_count_fault(forbid, allow, false)?
     assert counted(made.info.id)? == 0
     assert said(key(made)) == "ok"
 }
@@ -174,11 +170,14 @@ fn released_insert(id: str, text: str) -> () needs { sql.Db } fails { sql.Error 
 }
 
 /// Tables of 0.1.1 with keys in them.
-fn upgraded() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts } fails { Error, SettingsError, sql.Error, std.os.Errno } {
+fn upgraded() -> ()
+    needs { sql.Db, oath.Store, Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, SettingsError, sql.Error, oath.StoreError, std.os.Errno }
+{
     wait(1_000_000_000)
     sql.exec_script("DROP TABLE IF EXISTS oath_keys; DROP TABLE IF EXISTS oath_keys_migrations")?
     checks.fresh_tables()?
-    assert oath.migrate_package("keys", [RELEASED.clone()])? == 1
+    assert oath.sql.migrate_package("keys", [RELEASED.clone()])? == 1
     let text = "my_app_${oath.token.generate()?}"
     released_insert("old", text)?
 
@@ -200,7 +199,7 @@ fn upgraded() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, st
 }
 
 /// A server of its own that asks once, at the same moment as the others.
-fn ask_together(text: str, ready: std.sync.Latch) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn ask_together(text: str, ready: std.sync.Latch) -> str needs { Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
         provide { Keys.With(shared()) } {
             ready.count_down()
@@ -215,14 +214,14 @@ fn ask_together(text: str, ready: std.sync.Latch) -> str needs { sql.Db, std.sys
     }
 }
 
-fn keep_asking(text: str, times: u64) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn keep_asking(text: str, times: u64) -> Vec<str> needs { Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
         provide { Keys.With(shared()) } { check_often(text, times) }
     } catch { _ => ["layer"] }
 }
 
 /// A key with room for `requests`, of which `used` are gone.
-fn nearly_full(owner: str, requests: i64, used: i64) -> Made needs { Keys } fails { Error, sql.Error } {
+fn nearly_full(owner: str, requests: i64, used: i64) -> Made needs { Keys } fails { Error, oath.StoreError } {
     let new = request(owner)
     new.limit = .Some(Limit { requests, window_ms: MONTH })
     let made = Keys.create(new)?
@@ -241,7 +240,7 @@ fn tally(answers: Vec<str>) -> (u64, u64, u64) {
     (ok, waiting, odd)
 }
 
-fn ask_all(text: str) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn ask_all(text: str) -> Vec<str> needs { Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let ready = std.sync.Latch.new(THREADS)
     let answers: Vec<str> = []
     scope {
@@ -253,7 +252,9 @@ fn ask_all(text: str) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random,
 }
 
 /// Twelve servers ask ten times each. With `id`, the key of `owner` is deleted while they do.
-fn hammer(text: str, id: Option<str>, owner: str) -> Vec<str> needs { Keys, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } {
+fn hammer(text: str, id: Option<str>, owner: str) -> Vec<str>
+    needs { Keys, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+{
     let answers: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
@@ -271,8 +272,8 @@ fn hammer(text: str, id: Option<str>, owner: str) -> Vec<str> needs { Keys, sql.
 
 /// Twelve servers on one database, each on a connection of the pool.
 fn servers_race() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { Error, SettingsError, sql.Error }
+    needs { Store, oath.Store, TestDb, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { Error, SettingsError, oath.StoreError }
 {
     provide { Keys.With(shared()) } {
         // All ask for the last request a key has left, and then for the only one of a new window.
@@ -297,7 +298,7 @@ fn servers_race() -> ()
 }
 
 test "SQLite: a limit that servers share" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
         fresh()?
         provide { Keys.With(shared()) } { shared_flows()? }
         fresh()?
@@ -316,11 +317,11 @@ test "SQLite: a restart keeps the count" {
         defer { dir.close() ?? () }
         let path = "${dir.path()}/app.db"
         let text = ""
-        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             fresh()?
             text = used_three()?
         }
-        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { started_again(text)? }
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } { started_again(text)? }
     }
 }
 
@@ -328,7 +329,7 @@ test "SQLite: servers race for a shared limit" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-keys-shared")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             fresh()?
             servers_race()?
         }
@@ -342,7 +343,7 @@ test "SQLite: servers with a connection each race for the last request" {
         let dir = std.r#test.TempDir.with_prefix("oath-keys-connections")?
         defer { dir.close() ?? () }
         let path = "${dir.path()}/app.db"
-        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             fresh()?
             provide { Keys.With(shared()) } {
                 for round in 0..10 {
@@ -355,7 +356,7 @@ test "SQLite: servers with a connection each race for the last request" {
                         for _ in 0..THREADS {
                             tasks.push_linear(fork {
                                 try {
-                                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { ask_together(text, ready) }
+                                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.keys.sql.Sql } { ask_together(text, ready) }
                                 } catch {
                                     _ => {
                                         ready.count_down()
@@ -378,7 +379,7 @@ test "PostgreSQL: a limit that servers share" {
     provide { std.sys.Host } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_shared"))?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_shared".exec()?
             fresh()?
             provide { Keys.With(shared()) } { shared_flows()? }
@@ -411,7 +412,7 @@ test "PostgreSQL: servers race for a shared limit" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_shared_races"))?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_shared_races".exec()?
             fresh()?
             servers_race()?

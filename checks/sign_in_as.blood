@@ -2,19 +2,32 @@
 /// used up by deleting it.
 namespace checks
 
-fn proof_table() -> () needs { sql.Db } fails { sql.Error } {
+fn proof_table() -> () needs { sql.Db } fails { sql.Error, oath.StoreError } {
     sql.exec_script("DROP TABLE IF EXISTS check_proofs; CREATE TABLE check_proofs(user_id TEXT NOT NULL, code TEXT NOT NULL)")?
 }
 
-fn give_proof(user_id: str, code: str) -> () needs { sql.Db } fails { sql.Error } {
+fn give_proof(user_id: str, code: str) -> () needs { sql.Db } fails { sql.Error, oath.StoreError } {
     let _ = sql"INSERT INTO check_proofs(user_id, code) VALUES($user_id, $code)".exec()?
 }
 
-fn spend(code: str) -> sql.Query { sql"DELETE FROM check_proofs WHERE code = $code" }
+fn spend_in(mut tx: oath.Tx, code: str) -> oath.UseUp needs { sql.Db } {
+    try {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let used = sql"DELETE FROM check_proofs WHERE code = $code".exec()?
+            if used == 1 { .Changed } else if used == 0 { .Unchanged } else { .Failed }
+        }
+    } catch { _ => .Failed }
+}
+
+pub fn sign_in_with(user_id: str, code: str, browser: str, user_agent: Option<str>) -> oath.NewSession
+    needs { oath.Auth, oath.Store, oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, oath.StoreError }
+{
+    oath.sign_in_as(user_id, .Passkey, |mut tx: oath.Tx| -> oath.UseUp { spend_in(mut tx, code) }, browser, user_agent)?
+}
 
 /// `ok`, or the name of the refusal.
-fn let_in(user_id: str, code: str) -> str needs { oath.Auth, oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } {
-    try { let _ = oath.sign_in_as(user_id, .Passkey, spend(code), "", .None)?; "ok" } catch {
+fn let_in(user_id: str, code: str) -> str needs { oath.Auth, oath.Store, oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } {
+    try { let _ = sign_in_with(user_id, code, "", .None)?; "ok" } catch {
         oath.Error.InvalidCredentials => "InvalidCredentials"
         oath.Error.Internal => "Internal"
         _ => "other"
@@ -22,8 +35,8 @@ fn let_in(user_id: str, code: str) -> str needs { oath.Auth, oath.Hooks, sql.Db,
 }
 
 pub fn signing_in_as() -> ()
-    needs { oath.Auth, oath.Hooks, Rules, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.Store, oath.Hooks, Rules, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     proof_table()?
     forward(1_000)
@@ -34,7 +47,7 @@ pub fn signing_in_as() -> ()
 
     // A session like any other, which has also passed a second step.
     give_proof(id, "one")?
-    let made = oath.sign_in_as(id, .Passkey, spend("one"), "", .Some("Firefox"))?
+    let made = sign_in_with(id, "one", "", .Some("Firefox"))?
     assert opens(key(made))? && made.current.user.email == "ada@example.com"
     assert made.current.session.second_step_at == .Some(made.current.session.signed_in_at)
     assert made.current.session.user_agent == .Some("Firefox")
@@ -45,9 +58,9 @@ pub fn signing_in_as() -> ()
     let browser = browser_of(made)
     assert browser != ""
     give_proof(id, "two")?
-    assert browser_of(oath.sign_in_as(id, .Passkey, spend("two"), browser, .None)?) == browser
+    assert browser_of(sign_in_with(id, "two", browser, .None)?) == browser
     give_proof(id, "three")?
-    assert browser_of(oath.sign_in_as(id, .Passkey, spend("three"), browser_of(ben), .None)?) != browser_of(ben)
+    assert browser_of(sign_in_with(id, "three", browser_of(ben), .None)?) != browser_of(ben)
 
     // Nothing without the proof, or with one that is used.
     let sessions = rows("oath_sessions")?
@@ -70,15 +83,15 @@ pub fn signing_in_as() -> ()
     assert let_in(id, "after") == "ok"
 }
 
-fn known_once(user_id: str, code: str) -> u64 needs { oath.Auth, sql.Db, std.sys.Clock, std.sys.Random } {
+fn known_once(user_id: str, code: str) -> u64 needs { oath.Auth, oath.Store, sql.Db, std.sys.Clock, std.sys.Random } {
     let said = provide { oath.Hooks.None } { let_in(user_id, code) }
     if said == "ok" { 1 } else if said == "InvalidCredentials" { 0 } else { 1_000 }
 }
 
 /// Twelve requests with one proof make one session.
 pub fn sign_in_as_races() -> ()
-    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.Store, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     proof_table()?
     let ada = account("ada@example.com")?

@@ -4,15 +4,23 @@ namespace oath.twofactor
 /// Another kind of second step under ours: a passkey for whoever is in `check_passkeys`. It takes the
 /// answer "theirs" from them. While `check_leave` has a row, asking it ends every session, as another
 /// request could while ours is on its way.
-layer Other: oath.SecondStep needs { oath.SecondStep, sql.Db } {
-    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
-        let _ = sql"DELETE FROM oath_sessions WHERE (SELECT count(*) FROM check_leave) > 0".exec()?
+layer Other: oath.SecondStep needs { oath.SecondStep, sql.Db, oath.Store } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
+        try {
+            let _ = sql"DELETE FROM oath_sessions WHERE (SELECT count(*) FROM check_leave) > 0".exec()?
+        } catch { e => fail oath.sql.store_error(e) }
         let all = oath.SecondStep.kinds(user_id)?
-        if has_passkey(user_id)? { all.push(.Passkey) }
+        let has = try { has_passkey(user_id)? } catch { e => fail oath.sql.store_error(e) }
+        if has { all.push(.Passkey) }
         all
     }
-    fn check(mut tx: sql.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } {
-        if answer.text == "theirs" && tx.scalar<i64>(sql"SELECT count(*) FROM check_passkeys WHERE user_id = $user_id")? > 0 { return true }
+    fn check(mut tx: oath.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } {
+        let theirs = try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                sql"SELECT count(*) FROM check_passkeys WHERE user_id = $user_id".scalar<i64>()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
+        if answer.text == "theirs" && theirs > 0 { return true }
         oath.SecondStep.check(mut tx, user_id, answer)?
     }
 }
@@ -26,7 +34,7 @@ fn other_tables() -> () needs { sql.Db } fails { sql.Error } {
 }
 
 /// Signs in again, for somebody without a second step.
-fn again(who: Person) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn again(who: Person) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error, oath.StoreError } {
     checks.no_limits()?
     checks.key(checks.opened(oath.Auth.sign_in(who.email, checks.PASSWORD, "", .None)?)?)
 }
@@ -44,7 +52,7 @@ fn all_calls(token: str) -> Vec<str> needs { oath.Auth, TwoFactor } {
 
 fn refusals() -> ()
     needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -134,7 +142,7 @@ fn refusals() -> ()
 /// Another second step under ours, and a session that ends on the way.
 fn stacked() -> ()
     needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -191,7 +199,7 @@ fn stacked() -> ()
 /// the count of the attempt stands for the other request.
 fn ended_on_the_way() -> ()
     needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let goes = [
@@ -237,7 +245,7 @@ fn ended_on_the_way() -> ()
 /// A row that can't be read is an error, never "no two-factor".
 fn unreadable() -> ()
     needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -284,7 +292,7 @@ test "settings that are refused" {
 }
 
 test "settings that are refused stop both layers" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         let bad = Settings { issuer: "", key: test_key("k1", 1) }
         let step = try { provide { oath.SecondStep.None, Step(bad.clone()) } { "started" } } catch { _ => "refused" }
@@ -297,14 +305,14 @@ test "settings that are refused stop both layers" {
 }
 
 test "SQLite: every refusal" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { refusals()? }
     }
 }
 
 test "SQLite: another second step under ours" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         other_tables()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Other, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { stacked()? }
@@ -312,14 +320,14 @@ test "SQLite: another second step under ours" {
 }
 
 test "SQLite: a session that ends on the way changes nothing" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { ended_on_the_way()? }
     }
 }
 
 test "SQLite: what can't be read is never no two-factor" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { unreadable()? }
     }

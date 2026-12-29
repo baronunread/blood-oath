@@ -1,12 +1,16 @@
-/// The limit of requests for each key, counted in the database, for [[Settings]]' `count_in_database`.
-/// The rules are those of `count.blood`.
+/// The limit of requests for each key, counted in the database, for `oath.keys.Settings`'
+/// `count_in_database`. The rules are those of `oath.keys/count.blood`.
 ///
 /// The window of a key is in the key's own row, so it goes when the key does and nothing piles up.
 /// One UPDATE looks and counts, so of two servers that ask for the last request only one gets it.
 ///
 /// The database's clock counts, not the clock of the server that asks. PostgreSQL has one for all
 /// servers. SQLite runs inside the server, and servers that share a file share a machine.
-namespace oath.keys
+namespace oath.keys.sql
+
+/// A window can seem to start a little later than now: another request started it while this one
+/// waited its turn. One that starts more than this later means the clock was set back.
+priv const MOST_AHEAD_MS: i64 = 60_000
 
 /// The database's time in Unix milliseconds, the same wherever it stands in one statement.
 priv fn database_now() -> sql.Query needs { sql.Db } {
@@ -19,13 +23,19 @@ priv fn database_now() -> sql.Query needs { sql.Db } {
 
 /// Counts a request of the key `id` and answers 0, or refuses it and answers how many milliseconds
 /// to wait, at most `window_ms`. A refused request isn't counted. `None` when there is no such key.
-priv fn charge_row(id: str, window_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+priv fn charge_row(id: str, window_ms: i64) -> Option<i64> needs { sql.Db } fails { oath.StoreError } {
     let now = database_now()
     // The limit is read from the row too, so a changed one applies to the window that is running.
     let running = sql"(window_count > 0 AND window_started > $now - limit_window_ms AND window_started <= $now + $MOST_AHEAD_MS)"
-    let counted = sql"UPDATE oath_keys SET window_started = CASE WHEN $running THEN window_started ELSE $now END, window_count = CASE WHEN $running THEN window_count + 1 ELSE 1 END WHERE id = $id AND (NOT $running OR window_count < limit_requests)".exec()?
+    let counted = match (try sql"UPDATE oath_keys SET window_started = CASE WHEN $running THEN window_started ELSE $now END, window_count = CASE WHEN $running THEN window_count + 1 ELSE 1 END WHERE id = $id AND (NOT $running OR window_count < limit_requests)".exec()) {
+        .Ok(n) => n,
+        .Err(e) => fail oath.sql.store_error(e),
+    }
     if counted == 1 { return .Some(0) }
-    let left = sql"SELECT window_started + limit_window_ms - $now FROM oath_keys WHERE id = $id".scalar_opt<i64>()?
+    let left = match (try sql"SELECT window_started + limit_window_ms - $now FROM oath_keys WHERE id = $id".scalar_opt<i64>()) {
+        .Ok(v) => v,
+        .Err(e) => fail oath.sql.store_error(e),
+    }
     let .Some(left) = left else { return .None }
     // Refused all the same, also when the window has ended since.
     .Some(std.num.max(std.num.min(left, window_ms), 1))

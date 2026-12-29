@@ -1,0 +1,294 @@
+/// The MongoDB implementation of [[oath.device.Store]] over `oath.mongo` and its transaction context.
+///
+/// Collections match the SQL table: `oath_device_requests` with `_id` as the device code hash and a
+/// unique index on `user_code_hash`. Asks serialize on a lock document in `oath_locks`, and every
+/// read or write runs in a transaction through the session bound to the caller's `oath.Tx`.
+namespace oath.device.mongo
+
+priv const REQUESTS: str = "oath_device_requests"
+priv const LOCKS: str = "oath_locks"
+priv const ASK_LOCK: str = "device ask"
+priv const STEP: i64 = 200
+priv const SLOWER_MS: i64 = 5_000
+
+priv fn doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
+priv fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
+priv fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
+priv fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
+
+priv fn as_one(move d: oath.mongo.DocReply) -> Option<bson.Document> fails { oath.StoreError } {
+    match move d {
+        .One(row) => row,
+        _ => fail oath.StoreError.Internal,
+    }
+}
+
+priv fn as_count(move d: oath.mongo.DocReply) -> u64 fails { oath.StoreError } {
+    match move d {
+        .Count(n) => n,
+        _ => fail oath.StoreError.Internal,
+    }
+}
+
+priv fn as_many(move d: oath.mongo.DocReply) -> Vec<bson.Document> fails { oath.StoreError } {
+    match move d {
+        .Many(rows) => rows,
+        _ => fail oath.StoreError.Internal,
+    }
+}
+
+priv fn as_updated(move d: oath.mongo.DocReply) -> (u64, u64, bool) fails { oath.StoreError } {
+    match move d {
+        .Updated { matched, modified, upserted } => (matched, modified, upserted),
+        _ => fail oath.StoreError.Internal,
+    }
+}
+
+priv fn count_of(tx: oath.Tx, coll: str, filter: bson.Document) -> u64 needs { oath.mongo.TxContext } fails { oath.StoreError } {
+    let reply = (try oath.mongo.TxContext.run(tx, coll, oath.mongo.DocAction.Count { filter: filter.clone() }))?
+    as_count(reply)?
+}
+
+priv fn retry_bool(body: |mut oath.Tx| -> Result<bool, oath.StoreError> from { body }) -> bool needs { oath.Store } fails { oath.StoreError } {
+    let rounds: u64 = 0
+    loop {
+        let outcome: Result<bool, oath.StoreError> = try {
+            let value = oath.with_write<bool, oath.StoreError>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> { body(mut tx) })?
+            Result.Ok(value)
+        } catch {
+            oath.StoreError.Unavailable => Result.Err(oath.StoreError.Unavailable),
+            oath.StoreError.Conflict => Result.Err(oath.StoreError.Conflict),
+            oath.StoreError.Retry => Result.Err(oath.StoreError.Retry),
+            oath.StoreError.UnknownOutcome => Result.Err(oath.StoreError.UnknownOutcome),
+            oath.StoreError.Internal => Result.Err(oath.StoreError.Internal),
+        }
+        match move outcome {
+            .Ok(value) => return value.clone(),
+            .Err(.Retry) => {
+                rounds += 1
+                if rounds >= 32u64 { fail oath.StoreError.Retry }
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Retries `oath.with_write` if its own bounded retry budget is used up by a Mongo write-conflict
+/// spike with many contenders on one request. Each rollback has completed, so rerunning is safe.
+priv fn retry_wait(body: |mut oath.Tx| -> Result<oath.device.Wait, oath.StoreError> from { body }) -> oath.device.Wait needs { oath.Store } fails { oath.StoreError } {
+    let rounds: u64 = 0
+    loop {
+        let outcome: Result<oath.device.Wait, oath.StoreError> = try {
+            let value = oath.with_write<oath.device.Wait, oath.StoreError>(|mut tx: oath.Tx| -> Result<oath.device.Wait, oath.StoreError> { body(mut tx) })?
+            Result.Ok(value)
+        } catch {
+            oath.StoreError.Unavailable => Result.Err(oath.StoreError.Unavailable),
+            oath.StoreError.Conflict => Result.Err(oath.StoreError.Conflict),
+            oath.StoreError.Retry => Result.Err(oath.StoreError.Retry),
+            oath.StoreError.UnknownOutcome => Result.Err(oath.StoreError.UnknownOutcome),
+            oath.StoreError.Internal => Result.Err(oath.StoreError.Internal),
+        }
+        match move outcome {
+            .Ok(value) => return value.clone(),
+            .Err(.Retry) => {
+                rounds += 1
+                if rounds >= 32u64 { fail oath.StoreError.Retry }
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
+        oath.mongo.ensure_index(REQUESTS, bson.doc().with("user_code_hash", 1i32), "oath_device_requests_user_code_unique", true)?
+        oath.mongo.ensure_index(REQUESTS, bson.doc().with("user_id", 1i32), "oath_device_requests_user", false)?
+        oath.mongo.ensure_index(REQUESTS, bson.doc().with("expires_at", 1i32), "oath_device_requests_expiry", false)?
+        3u64
+    }
+
+    fn delete_expired(before: i64) -> bool fails { oath.StoreError } {
+        // Writes stay in transactions: an unbound write that meets a document locked by another open
+        // transaction would block the actor that has to finish that transaction.
+        retry_bool(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+            let reply = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.FindMany {
+                filter: bson.doc().with("expires_at", bson.doc().with(r"$lte", before))
+                sort: bson.doc().with("expires_at", 1i32)
+                skip: STEP.to_u64()
+                limit: 1
+            }))?
+            let docs = (try as_many(reply))?
+            let boundary = if docs.len() == 0 { before } else { doc_i64(docs[0], "expires_at") }
+            let _ = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.DeleteMany { filter: bson.doc().with("expires_at", bson.doc().with(r"$lte", boundary)) }))?
+            Result.Ok(docs.len() > 0)
+        })?
+    }
+
+    fn lock_asks(tx: oath.Tx) -> () fails { oath.StoreError } {
+        let update = bson.doc().with(r"$inc", bson.doc().with("seq", 1i64))
+        let action = oath.mongo.DocAction.UpdateOne {
+            filter: bson.doc().with("_id", ASK_LOCK)
+            update: update
+            upsert: true
+        }
+        match (try oath.mongo.TxContext.run(tx, LOCKS, action)) {
+            .Ok(_) => (),
+            .Err(e) => match e {
+                // Two first asks may race the upsert of the lock document.
+                oath.StoreError.Conflict => fail oath.StoreError.Retry,
+                _ => fail e,
+            },
+        }
+    }
+
+    fn count_open(tx: oath.Tx, now: i64) -> i64 fails { oath.StoreError } {
+        let n = count_of(tx, REQUESTS, bson.doc().with("expires_at", bson.doc().with(r"$gt", now)))?
+        n.to_i64()
+    }
+
+    fn insert_request(tx: oath.Tx, request: oath.device.RequestInsert) -> bool fails { oath.StoreError } {
+        // Asks hold the global lock, so no other ask can insert this code meanwhile. A duplicate key
+        // error inside a Mongo transaction aborts it, so check before inserting rather than relying
+        // on ON CONFLICT DO NOTHING.
+        let taken = count_of(tx, REQUESTS, bson.doc().with("user_code_hash", request.user_code_hash.clone()))?
+        if taken > 0 { return false }
+        let doc = bson.doc()
+            .with("_id", request.device_code_hash)
+            .with("user_code_hash", request.user_code_hash)
+            .with("client_id", request.client_id)
+            .with("device_name", request.device_name)
+            .with("status", "pending")
+            .with("interval_ms", request.interval_ms)
+            .with("created_at", request.created_at)
+            .with("expires_at", request.expires_at)
+        match (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.InsertOne { doc: doc.clone() })) {
+            .Ok(_) => true,
+            .Err(e) => match e {
+                oath.StoreError.Conflict => fail oath.StoreError.Retry,
+                _ => fail e,
+            },
+        }
+    }
+
+    fn decide_request(code_hash: str, status: str, user_id: str, version: Option<i64>, data: Option<str>, now: i64) -> bool fails { oath.StoreError } {
+        retry_bool(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+            let filter = bson.doc()
+                .with("user_code_hash", code_hash)
+                .with("status", "pending")
+                .with("expires_at", bson.doc().with(r"$gt", now))
+            let fields = bson.doc()
+                .with("status", status)
+                .with("user_id", user_id)
+                .with("credential_version", version)
+                .with("app_data", data)
+            let update = bson.doc().with(r"$set", fields)
+            let reply = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.UpdateOne { filter: filter, update: update, upsert: false }))?
+            let out = (try as_updated(reply))?
+            Result.Ok(out.0 > 0)
+        })?
+    }
+
+    fn session_version(token_hash: str) -> Option<i64> fails { oath.StoreError } {
+        let session = oath.mongo.find_doc_unbound("oath_sessions", bson.doc().with("token_hash", token_hash))?
+        let .Some(s) = session else { return .None }
+        let uid = doc_str(s, "user_id")
+        let user = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", uid))?
+        let .Some(u) = user else { return .None }
+        let version = doc_i64(s, "credential_version")
+        if doc_i64(u, "credential_version") != version { return .None }
+        .Some(version)
+    }
+
+    fn take_approved(tx: oath.Tx, device_hash: str, client_id: str, now: i64) -> Option<oath.device.ApprovedRow> fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", device_hash)
+            .with("client_id", client_id)
+            .with("status", "approved")
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let reply = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.FindOneAndDelete { filter: filter, sort: bson.Document.new() }))?
+        let row = as_one(reply)?
+        match row {
+            .Some(d) => .Some(oath.device.ApprovedRow {
+                user_id: doc_str(d, "user_id")
+                credential_version: doc_i64(d, "credential_version")
+                app_data: doc_opt_str(d, "app_data")
+            }),
+            .None => .None,
+        }
+    }
+
+    fn user_if_version_unblocked(tx: oath.Tx, user_id: str, version: i64, now: i64) -> Option<oath.User> fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", user_id)
+            .with("credential_version", version)
+            .with("blocked_until", bson.doc().with(r"$lte", now))
+        let reply = (try oath.mongo.TxContext.run(tx, "oath_users", oath.mongo.DocAction.FindOne { filter: filter }))?
+        let row = as_one(reply)?
+        match row {
+            .Some(u) => .Some(oath.User {
+                id: doc_str(u, "_id")
+                email: doc_str(u, "email")
+                name: doc_opt_str(u, "name")
+                image: doc_opt_str(u, "image")
+                created_at: doc_i64(u, "created_at")
+                updated_at: doc_i64(u, "updated_at")
+            }),
+            .None => .None,
+        }
+    }
+
+    fn look_request(code_hash: str, now: i64) -> Option<oath.device.AskingRow> fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("user_code_hash", code_hash)
+            .with("status", "pending")
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let row = oath.mongo.find_doc_unbound(REQUESTS, filter)?
+        match row {
+            .Some(d) => .Some(oath.device.AskingRow {
+                client_id: doc_str(d, "client_id")
+                device_name: doc_opt_str(d, "device_name")
+                created_at: doc_i64(d, "created_at")
+                expires_at: doc_i64(d, "expires_at")
+            }),
+            .None => .None,
+        }
+    }
+
+    fn request_status(device_hash: str, client_id: str) -> Option<oath.device.RequestRow> fails { oath.StoreError } {
+        let filter = bson.doc().with("_id", device_hash).with("client_id", client_id)
+        let row = oath.mongo.find_doc_unbound(REQUESTS, filter)?
+        match row {
+            .Some(d) => .Some(oath.device.RequestRow { status: doc_str(d, "status"), expires_at: doc_i64(d, "expires_at") }),
+            .None => .None,
+        }
+    }
+
+    fn poll_waiting(hashed: str, now: i64) -> oath.device.Wait fails { oath.StoreError } {
+        retry_wait(|mut tx: oath.Tx| -> Result<oath.device.Wait, oath.StoreError> {
+            let reply = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.FindOne { filter: bson.doc().with("_id", hashed).with("status", "pending") }))?
+            let row = (try as_one(reply))?
+            let .Some(d) = row else { return Result.Ok(.Decided) }
+            let polled = doc_opt_i64(d, "polled_at")
+            let interval = doc_i64(d, "interval_ms")
+            let on_time = match polled {
+                .None => true,
+                .Some(at) => at + interval <= now,
+            }
+            if on_time {
+                let update = bson.doc().with(r"$set", bson.doc().with("polled_at", now))
+                let ureply = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.UpdateOne { filter: bson.doc().with("_id", hashed).with("status", "pending"), update: update, upsert: false }))?
+                let out = (try as_updated(ureply))?
+                if out.0 == 0 { return Result.Ok(.Decided) }
+                Result.Ok(.OnTime { interval_ms: interval })
+            } else {
+                let slower = interval + SLOWER_MS
+                let update = bson.doc().with(r"$set", bson.doc().with("polled_at", now).with("interval_ms", slower))
+                let ureply = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.UpdateOne { filter: bson.doc().with("_id", hashed).with("status", "pending"), update: update, upsert: false }))?
+                let out = (try as_updated(ureply))?
+                if out.0 == 0 { return Result.Ok(.Decided) }
+                Result.Ok(.Slower { interval_ms: slower })
+            }
+        })?
+    }
+}

@@ -1,0 +1,16 @@
+/// Helper for SQL app hooks that write their own rows inside an `oath.Tx`.
+namespace oath.sql
+
+/// The transaction id for `sql.InTx` from a neutral `oath.Tx`. App hook code writes its own SQL
+/// inside the caller's transaction like this:
+///
+/// ```
+/// provide { sql.InTx(oath.sql.in_tx(tx)) } {
+///     let _ = sql"INSERT INTO app_profiles(user_id) VALUES(${user.id})".exec()?
+/// }
+/// ```
+pub fn in_tx(tx: oath.Tx) -> u64 { oath.Tx.handle(tx) }
+
+/// Maps a `sql.Error` raised by an app hook's own SQL to the neutral `oath.StoreError` its
+/// `oath.Hooks` method fails with.
+pub fn store_error(e: sql.Error) -> oath.StoreError { map_query_error(e) }

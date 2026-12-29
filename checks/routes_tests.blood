@@ -25,20 +25,23 @@ layer Notes: oath.http.Routes needs { oath.http.Routes, oath.Auth, sql.Db } {
         all
     }
 
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         match id {
             NOTES_LIST => {
                 let me = oath.Auth.signed_in(oath.http.session_token(req))?
-                http.Response.json(200, sql"SELECT text, agent FROM check_notes WHERE user_id = ${me.user.id} ORDER BY text".query_as<KeptNote>()?)
+                let notes = try { sql"SELECT text, agent FROM check_notes WHERE user_id = ${me.user.id} ORDER BY text".query_as<KeptNote>()? } catch { e => fail oath.sql.store_error(e) }
+                http.Response.json(200, notes)
             }
             NOTES_ADD => {
                 let new = oath.http.body<NewNote>(req)?
                 if new.text == "no" { fail oath.http.Refusal { status: 409, tag: "NoteRefused", message: "Not that one" } }
                 if new.text == "later" { fail oath.http.Refusal { status: 429, tag: "NotYet", message: "Wait", retry_after: .Some(7) } }
-                if new.text == "break" { let _ = sql"SELECT * FROM check_nothing".exec()? }
+                if new.text == "break" {
+                    try { let _ = sql"SELECT * FROM check_nothing".exec()? } catch { e => fail oath.sql.store_error(e) }
+                }
                 let me = oath.Auth.signed_in(oath.http.session_token(req))?
                 let agent = oath.http.user_agent(req) ?? ""
-                let _ = sql"INSERT INTO check_notes(user_id, text, agent) VALUES(${me.user.id}, ${new.text}, $agent)".exec()?
+                try { let _ = sql"INSERT INTO check_notes(user_id, text, agent) VALUES(${me.user.id}, ${new.text}, $agent)".exec()? } catch { e => fail oath.sql.store_error(e) }
                 http.Response.no_content()
             }
             _ => oath.http.Routes.answer(id, req)?
@@ -55,7 +58,7 @@ layer Tags: oath.http.Routes needs { oath.http.Routes } {
         all
     }
 
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         if id == TAGS_ASK { return http.Response.json(200, Echo { said: "asked" }) }
         if id != TAGS { return oath.http.Routes.answer(id, req)? }
         http.Response.json(200, Echo { said: oath.http.query(req, "say") ?? "nothing" })
@@ -70,7 +73,7 @@ layer Extra(path: str, id: u32): oath.http.Routes needs { oath.http.Routes } {
         all
     }
 
-    fn answer(asked: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(asked: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         oath.http.Routes.answer(asked, req)?
     }
 }
@@ -92,7 +95,7 @@ fn with_extra(path: str, id: u32) -> str needs { oath.Auth, sql.Db } {
 }
 
 test "HTTP: the routes of other packages" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         sql.exec_script(NOTES_TABLE)?
         provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
@@ -199,7 +202,7 @@ test "HTTP: routes of a package, on the threads and under the limit for each cli
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
         let dir = std.r#test.TempDir.with_prefix("oath-routes")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql } {
             fresh_tables()?
             sql.exec_script(NOTES_TABLE)?
             provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {

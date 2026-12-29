@@ -1,0 +1,379 @@
+/// What the key tests need from the database that is not part of the public store: fresh tables,
+/// raw row counts, fault injection and holding a key's row while it ends. Implemented for SQL and
+/// for MongoDB; the flow tests are shared through the service.
+namespace oath.keys
+
+pub service TestDb {
+    fn fresh() -> () fails { oath.StoreError }
+    fn migrate_again() -> u64 fails { oath.StoreError }
+    fn count_of(owner: str) -> i64 fails { oath.StoreError }
+    fn rows_of_kind(kind: str) -> i64 fails { oath.StoreError }
+    fn counted(id: str) -> i64 fails { oath.StoreError }
+    fn started(id: str) -> i64 fails { oath.StoreError }
+    fn passed(id: str, ms: i64) -> () fails { oath.StoreError }
+    fn seed_old(count: u64, first_end: i64) -> () fails { oath.StoreError }
+    fn owners_ready() -> () fails { oath.StoreError }
+    fn add_owner(id: str) -> () fails { oath.StoreError }
+    fn delete_owner_in_tx(tx: oath.Tx, id: str) -> () fails { oath.StoreError }
+    fn owner_exists(id: str) -> bool fails { oath.StoreError }
+}
+
+/// Fault injection for the "database refuses the write" checks. SQL runs the trigger text the test
+/// passes; MongoDB installs a collection validator.
+pub service TestFault {
+    fn set_count_fault(sql_forbid: str, sql_allow: str, on: bool) -> () fails { oath.StoreError }
+    fn set_touch_fault(sql_forbid: str, sql_allow: str, on: bool) -> () fails { oath.StoreError }
+}
+
+/// Holds a key's row across an update, then lets the key end (or deletes it) before letting go.
+pub service KeyHold {
+    fn hold_past_end(id: str, held: std.sync.Latch, gone: bool) -> bool
+}
+
+fn fresh() needs { TestDb } fails { oath.StoreError } { TestDb.fresh()? }
+fn count_of(owner: str) -> i64 needs { TestDb } fails { oath.StoreError } { TestDb.count_of(owner)? }
+fn rows_of_kind(kind: str) -> i64 needs { TestDb } fails { oath.StoreError } { TestDb.rows_of_kind(kind)? }
+fn passed(id: str, ms: i64) needs { TestDb } fails { oath.StoreError } { TestDb.passed(id, ms)? }
+fn counted(id: str) -> i64 needs { TestDb } fails { oath.StoreError } { TestDb.counted(id)? }
+fn started(id: str) -> i64 needs { TestDb } fails { oath.StoreError } { TestDb.started(id)? }
+
+priv fn td_exec(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn td_i64(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn td_script(sql_text: str) -> () needs { sql.Db } fails { oath.StoreError } {
+    match (try sql.exec_script(sql_text)) { .Ok(_) => (), .Err(e) => fail oath.sql.store_error(e) }
+}
+
+pub layer TestSql: TestDb needs { sql.Db, oath.Store, Store } {
+    fn fresh() -> () fails { oath.StoreError } {
+        td_script("DROP TABLE IF EXISTS oath_keys; DROP TABLE IF EXISTS oath_keys_migrations; DROP TABLE IF EXISTS oath_limits; DROP TABLE IF EXISTS oath_challenges; DROP TABLE IF EXISTS oath_sessions; DROP TABLE IF EXISTS oath_browsers; DROP TABLE IF EXISTS oath_accounts; DROP TABLE IF EXISTS oath_users; DROP TABLE IF EXISTS oath_migrations; DROP TABLE IF EXISTS owners")?
+        let _ = oath.migrate()?
+        let _ = Store.migrate()?
+    }
+
+    fn migrate_again() -> u64 fails { oath.StoreError } {
+        Store.migrate()?
+    }
+
+    fn count_of(owner: str) -> i64 fails { oath.StoreError } {
+        td_i64(sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'user' AND owner_id = $owner")?
+    }
+
+    fn rows_of_kind(kind: str) -> i64 fails { oath.StoreError } {
+        td_i64(sql"SELECT count(*) FROM oath_keys WHERE owner_kind = $kind")?
+    }
+
+    fn counted(id: str) -> i64 fails { oath.StoreError } {
+        td_i64(sql"SELECT window_count FROM oath_keys WHERE id = $id")?
+    }
+
+    fn started(id: str) -> i64 fails { oath.StoreError } {
+        td_i64(sql"SELECT window_started FROM oath_keys WHERE id = $id")?
+    }
+
+    fn passed(id: str, ms: i64) -> () fails { oath.StoreError } {
+        let _ = td_exec(sql"UPDATE oath_keys SET window_started = window_started - $ms WHERE id = $id")?
+    }
+
+    fn seed_old(count: u64, first_end: i64) -> () fails { oath.StoreError } {
+        for i in 0..count {
+            let id = "old$i"
+            let end = first_end + i.to_i64()
+            let _ = td_exec(sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at) VALUES($id, 'user', 'u2', 'old', $id, 'x', '', 1, 1000, $end, 'ada', 0, 0)")?
+        }
+    }
+
+    fn owners_ready() -> () fails { oath.StoreError } {
+        td_script("CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY)")?
+    }
+
+    fn add_owner(id: str) -> () fails { oath.StoreError } {
+        let _ = td_exec(sql"INSERT INTO owners(id) VALUES($id) ON CONFLICT(id) DO NOTHING")?
+    }
+
+    fn delete_owner_in_tx(tx: oath.Tx, id: str) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = td_exec(sql"DELETE FROM owners WHERE id = $id")?
+        }
+    }
+
+    fn owner_exists(id: str) -> bool fails { oath.StoreError } {
+        td_i64(sql"SELECT count(*) FROM owners WHERE id = $id")? > 0
+    }
+}
+
+pub layer TestFaultSql: TestFault needs { sql.Db } {
+    fn set_count_fault(sql_forbid: str, sql_allow: str, on: bool) -> () fails { oath.StoreError } {
+        if on { td_script(sql_forbid.clone())? } else { td_script(sql_allow.clone())? }
+    }
+
+    fn set_touch_fault(sql_forbid: str, sql_allow: str, on: bool) -> () fails { oath.StoreError } {
+        if on { td_script(sql_forbid.clone())? } else { td_script(sql_allow.clone())? }
+    }
+}
+
+pub layer HoldSql: KeyHold needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn hold_past_end(id: str, held: std.sync.Latch, gone: bool) -> bool {
+        try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                if gone {
+                    let _ = tx.exec(sql"DELETE FROM oath_keys WHERE id = $id")?
+                } else {
+                    let _ = tx.exec(sql"UPDATE oath_keys SET name = name WHERE id = $id")?
+                }
+                held.count_down()
+                // Real time: the test clock moves only when it is told to.
+                provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(500)) }
+                std.sys.Clock.TestControl.advance(std.time.millis(2_000))
+            })?
+            true
+        } catch {
+            _ => {
+                held.count_down()
+                false
+            }
+        }
+    }
+}
+
+/// Retries a whole transaction on a write conflict, as `oath.with_write` does but with enough
+/// tries for MongoDB's immediate write conflicts under twelve threads.
+fn retry_write<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T needs { oath.Store } fails { oath.StoreError } {
+    let tries: u64 = 0
+    loop {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer {
+            if !done { let _ = (try oath.Store.rollback(tx)) }
+        }
+        let out = body(mut tx)
+        match move out {
+            .Ok(value) => {
+                match (try oath.Store.commit(tx)) {
+                    .Ok(_) => { done = true; return value },
+                    .Err(e) => {
+                        done = true
+                        if e is .Retry && tries < 64 { tries += 1; continue }
+                        fail e
+                    },
+                }
+            },
+            .Err(e) => {
+                done = true
+                let _ = (try oath.Store.rollback(tx))
+                if e is .Retry && tries < 64 { tries += 1; continue }
+                fail e
+            },
+        }
+    }
+}
+
+priv const TD_WRITE_TRIES: u64 = 64
+
+priv fn td_doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
+priv fn td_doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
+
+priv fn td_mwrite<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tries: u64 = 0
+    loop {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer {
+            if !done { let _ = (try oath.Store.rollback(tx)) }
+        }
+        let out = body(mut tx)
+        match move out {
+            .Ok(value) => {
+                match (try oath.Store.commit(tx)) {
+                    .Ok(_) => { done = true; return value },
+                    .Err(e) => {
+                        done = true
+                        if e is .Retry && tries < TD_WRITE_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                }
+            },
+            .Err(e) => {
+                done = true
+                let _ = (try oath.Store.rollback(tx))
+                if e is .Retry && tries < TD_WRITE_TRIES { tries += 1; continue }
+                fail e
+            },
+        }
+    }
+}
+
+priv fn td_collmod(db: str, validator: bson.Document) -> () needs { mongo.Io, std.sys.Env } fails { oath.StoreError } {
+    let addr = std.sys.Env.var("MONGO_URL") ?? ""
+    let client = match (try mongo.Client.connect(addr)) {
+        .Ok(c) => c,
+        .Err(_) => fail oath.StoreError.Unavailable,
+    }
+    defer client.close()
+    let cmd = bson.doc().with("collMod", "oath_keys").with("validator", validator)
+    match (try client.database(db).run_command(cmd)) {
+        .Ok(_) => (),
+        .Err(_) => fail oath.StoreError.Internal,
+    }
+}
+
+pub layer TestMongo(db: str): TestDb needs { oath.Store, oath.mongo.TxContext, Store } {
+    fn fresh() -> () fails { oath.StoreError } {
+        let _ = td_mwrite(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+            let empty = bson.Document.new()
+            for coll in ["oath_keys", "oath_users", "oath_accounts", "oath_sessions", "oath_browsers", "oath_challenges", "oath_limits", "oath_locks", "app_owners"] {
+                let _ = (try oath.mongo.delete_docs(tx, coll, empty.clone()))?
+            }
+            Result.Ok(())
+        })?
+        let _ = oath.migrate()?
+        let _ = Store.migrate()?
+    }
+
+    fn migrate_again() -> u64 fails { oath.StoreError } {
+        Store.migrate()?
+    }
+
+    fn count_of(owner: str) -> i64 fails { oath.StoreError } {
+        td_mwrite(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
+            let filter = bson.doc().with("owner_kind", "user").with("owner_id", owner)
+            Result.Ok((try oath.mongo.count_docs(tx, "oath_keys", filter))?.to_i64())
+        })? 
+    }
+
+    fn rows_of_kind(kind: str) -> i64 fails { oath.StoreError } {
+        td_mwrite(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
+            Result.Ok((try oath.mongo.count_docs(tx, "oath_keys", bson.doc().with("owner_kind", kind)))?.to_i64())
+        })? 
+    }
+
+    fn counted(id: str) -> i64 fails { oath.StoreError } {
+        td_mwrite(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
+            let found = (try oath.mongo.find_doc(tx, "oath_keys", bson.doc().with("_id", id)))?
+            match found { .Some(d) => Result.Ok(td_doc_i64(d, "window_count")), .None => Result.Ok(0i64) }
+        })? 
+    }
+
+    fn started(id: str) -> i64 fails { oath.StoreError } {
+        td_mwrite(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
+            let found = (try oath.mongo.find_doc(tx, "oath_keys", bson.doc().with("_id", id)))?
+            match found { .Some(d) => Result.Ok(td_doc_i64(d, "window_started")), .None => Result.Ok(0i64) }
+        })? 
+    }
+
+    fn passed(id: str, ms: i64) -> () fails { oath.StoreError } {
+        let _ = td_mwrite(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+            let found = (try oath.mongo.find_doc(tx, "oath_keys", bson.doc().with("_id", id)))?
+            let .Some(d) = found else { return Result.Ok(()) }
+            let started = td_doc_i64(d, "window_started") - ms
+            let update = bson.doc().with(r"$set", bson.doc().with("window_started", started))
+            let _ = (try oath.mongo.update_doc(tx, "oath_keys", bson.doc().with("_id", id), update, false))?
+            Result.Ok(())
+        })?
+    }
+
+    fn seed_old(count: u64, first_end: i64) -> () fails { oath.StoreError } {
+        let _ = td_mwrite(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+            for i in 0..count {
+                let id = "old$i"
+                let end = first_end + i.to_i64()
+                let doc = bson.doc()
+                    .with("_id", id)
+                    .with("owner_kind", "user")
+                    .with("owner_id", "u2")
+                    .with("name", "old")
+                    .with("token_hash", id)
+                    .with("start", "x")
+                    .with("permissions", "")
+                    .with("data", Option<str>.None)
+                    .with("limit_requests", 1i64)
+                    .with("limit_window_ms", 1_000i64)
+                    .with("ends_at", end)
+                    .with("created_by", "ada")
+                    .with("created_at", 0i64)
+                    .with("updated_at", 0i64)
+                    .with("last_used_at", Option<i64>.None)
+                    .with("window_started", 0i64)
+                    .with("window_count", 0i64)
+                let _ = (try oath.mongo.insert_doc(tx, "oath_keys", doc))?
+            }
+            Result.Ok(())
+        })? 
+    }
+
+    fn owners_ready() -> () fails { oath.StoreError } {
+    }
+
+    fn add_owner(id: str) -> () fails { oath.StoreError } {
+        let _ = td_mwrite(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+            match (try oath.mongo.insert_doc(tx, "app_owners", bson.doc().with("_id", id))) {
+                .Ok(_) => (),
+                .Err(.Conflict) => (),
+                .Err(e) => return Result.Err(e),
+            }
+            Result.Ok(())
+        })? 
+    }
+
+    fn delete_owner_in_tx(tx: oath.Tx, id: str) -> () fails { oath.StoreError } {
+        let _ = oath.mongo.delete_doc(tx, "app_owners", bson.doc().with("_id", id))?
+    }
+
+    fn owner_exists(id: str) -> bool fails { oath.StoreError } {
+        td_mwrite(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+            let found = (try oath.mongo.find_doc(tx, "app_owners", bson.doc().with("_id", id)))?
+            Result.Ok(found is .Some(_))
+        })? 
+    }
+}
+
+pub layer TestFaultMongo(db: str): TestFault needs { mongo.Io, std.sys.Env } {
+    fn set_count_fault(_sql_forbid: str, _sql_allow: str, on: bool) -> () fails { oath.StoreError } {
+        let validator: bson.Document = if on { bson.doc().with("window_count", 0i32) } else { bson.Document.new() }
+        td_collmod(db.clone(), validator)?
+    }
+
+    fn set_touch_fault(_sql_forbid: str, _sql_allow: str, on: bool) -> () fails { oath.StoreError } {
+        let validator: bson.Document = if on { bson.doc().with("last_used_at", bson.doc().with(r"$type", "null")) } else { bson.Document.new() }
+        td_collmod(db.clone(), validator)?
+    }
+}
+
+/// How long the Mongo holder keeps its transaction open. Write conflicts abort at once rather than
+/// waiting on a lock, so the holder lets go quickly enough for the updater's retries to reach the
+/// committed row, while the test clock moves past the key's end.
+priv const MONGO_HOLD_MS: i64 = 5
+
+pub layer HoldMongo: KeyHold needs { oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn hold_past_end(id: str, held: std.sync.Latch, gone: bool) -> bool {
+        try {
+            let tx = oath.Store.begin_write()?
+            let committed = false
+            defer {
+                if !committed { let _ = (try oath.Store.rollback(tx)) }
+            }
+            if gone {
+                let _ = oath.mongo.delete_doc(tx, "oath_keys", bson.doc().with("_id", id))?
+            } else {
+                let update = bson.doc().with(r"$inc", bson.doc().with("_lock", 1i64))
+                let _ = oath.mongo.update_doc(tx, "oath_keys", bson.doc().with("_id", id), update, false)?
+            }
+            held.count_down()
+            provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(MONGO_HOLD_MS)) }
+            std.sys.Clock.TestControl.advance(std.time.millis(2_000))
+            oath.Store.commit(tx)?
+            committed = true
+            true
+        } catch {
+            _ => {
+                held.count_down()
+                false
+            }
+        }
+    }
+}

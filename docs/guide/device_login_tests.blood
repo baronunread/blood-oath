@@ -28,7 +28,7 @@ layer KeyPages: http.Exchange needs { oath.keys.Keys, sql.Db } {
 }
 
 test "a tool signs in and gets a key of the person who approved" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, std.Log.Null } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
         let _ = oath.device.migrate()?

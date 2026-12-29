@@ -49,7 +49,7 @@ fn steppers() -> () needs { sql.Db } fails { sql.Error } {
 }
 
 /// `in`, `no`, or the handle of the step that is left.
-fn first_step(id: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn first_step(id: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error, oath.StoreError } {
     checks.no_limits()?
     match oath.Auth.sign_in("$id@x.example", OLD_PASSWORD, "", .None)? {
         .Session(_) => "in"
@@ -58,7 +58,7 @@ fn first_step(id: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sq
 }
 
 /// The whole way in: whose session it is, or `no`.
-fn stepping_in(id: str, kind: oath.StepKind, text: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn stepping_in(id: str, kind: oath.StepKind, text: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error, oath.StoreError } {
     let handle = first_step(id)?
     try {
         oath.Auth.finish_sign_in(handle, oath.Answer { kind, text: text.clone() }, "", .None)?.current.user.id.clone()
@@ -73,8 +73,8 @@ priv fn left_steps() -> str {
 }
 
 fn second_steps_move() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, oath.Error, oath.ConfigError, oath.twofactor.SettingsError, sql.Error }
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.twofactor.Store, oath.orgs.Store, oath.keys.Store, oath.passkeys.Store}
+    fails { Error, oath.Error, oath.ConfigError, oath.twofactor.SettingsError, sql.Error, oath.StoreError }
 {
     fresh()?
     steppers()?
@@ -119,8 +119,8 @@ fn second_steps_move() -> ()
 }
 
 fn steps_refused() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, oath.Error, sql.Error }
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
     steppers()?

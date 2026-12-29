@@ -14,7 +14,7 @@ A command line tool, a TV or a small device has no good place to type a password
 
 <Steps>
 
-1. Add `oath.device`, `oath.device.http` and, for API keys, `oath.keys` and `oath.keys.http` to `deps` in `package.blood`, then run `blood pkg lock`.
+1. Add `oath.device`, `oath.device.http`, `oath.device.sql` and, for API keys, `oath.keys`, `oath.keys.http` and `oath.keys.sql` to `deps` in `package.blood`, then run `blood pkg lock`. For MongoDB use `oath.device.mongo` and `oath.keys.mongo` instead of the `.sql` packages.
 
 2. Say which tools may ask. A client id is public: anybody can send it.
 
@@ -24,7 +24,7 @@ A command line tool, a TV or a small device has no good place to type a password
 
    <Code code={part("grants")} lang="blood" />
 
-4. Add the routes. Call this from inside your `provide` with `oath.Auth`. It takes `oath.keys.http` too:
+4. Add the routes. Call this from inside your `provide` with `oath.Auth`, after `oath.device.sql.Sql` and `oath.keys.sql.Sql` are provided. It takes `oath.keys.http` too:
 
    <Code code={part("serve")} lang="blood" />
 
@@ -38,7 +38,7 @@ People list and delete the keys of their devices with the [API key routes](/guid
 
 - `data` is what the person's browser sent when they approved. They can send anything. Check it, for example that they belong to that team.
 - It is called once for each approval, which is used up by then. If it fails, the person has to start again.
-- Fail with `oath.Error.NotAllowed` to refuse. The tool is told `access_denied`.
+- Fail with `oath.Error.NotAllowed` to refuse. The tool is told `access_denied`. The layer's `grant` fails `{ oath.Error, oath.StoreError }`; check whether the user still exists with `oath.Store.user_by_id` rather than raw SQL.
 - Never log the token.
 - A person can have only so many keys (`keys_per_owner`, 100), and ended ones count. So `Grants` above deletes the person's ended keys before it makes a new one.
 - **A changed or reset password doesn't end API keys.** After a break-in, delete them too, with `oath.keys.Keys.delete_all` or from the list.

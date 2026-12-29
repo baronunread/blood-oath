@@ -4,6 +4,7 @@
 import { chromium, firefox, webkit, type Page } from "playwright-core"
 import { features } from "./features.e2e.ts"
 import { passkeys } from "./passkeys.e2e.ts"
+import { github } from "./github.e2e.ts"
 
 const home = "http://localhost:3000"
 const email = `ada${Date.now()}@example.com`
@@ -31,6 +32,10 @@ const fill = async (page: Page, form: string, fields: Record<string, string>) =>
   await page.click(`#${form} button`)
 }
 
+// With the test environment set, the example points at a local pretend GitHub and `github` below
+// runs the sign-in and linking checks. Without it the button must say GitHub is not set up.
+const pretendGithub = Boolean(process.env.GITHUB_CLIENT_ID)
+
 const browser = process.env.BROWSER === "firefox" ? await firefox.launch()
   : process.env.BROWSER === "webkit" ? await webkit.launch()
   : await chromium.launch({ executablePath: process.env.CHROME ?? "/usr/bin/google-chrome", args: ["--no-sandbox"] })
@@ -42,8 +47,10 @@ try {
   await page.goto(home)
   await said(page, "Not signed in.")
 
-  await page.click("#github")
-  await said(page, "GitHub sign-in is not set up here.")
+  if (!pretendGithub) {
+    await page.click("#github")
+    await said(page, "GitHub sign-in is not set up here.")
+  }
   await page.goto(`${home}/api/auth/callback/github?code=x&state=y`)
   await said(page, "That sign-in was used, expired or started in another browser.")
   check("the error is gone from the address bar", page.url() === `${home}/`)
@@ -178,6 +185,7 @@ try {
   check("no script errors", errors.length === 0)
   await features(browser)
   await passkeys(browser)
+  if (pretendGithub) await github(browser)
 } finally {
   await browser.close()
 }

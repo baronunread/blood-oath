@@ -8,7 +8,10 @@ fn hourly() -> Settings {
     s
 }
 
-fn everything() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts } fails { Error, Refusal, SettingsError, sql.Error, std.os.Errno } {
+fn everything() -> ()
+    needs { TestDb, Store, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, Refusal, SettingsError, oath.StoreError, std.os.Errno }
+{
     fresh()?
     provide { Keys.With(settings()) } { flows()? }
     fresh()?
@@ -18,7 +21,7 @@ fn everything() -> () needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, 
 }
 
 test "SQLite: keys" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
         everything()?
         fresh()?
         provide { Keys.With(settings()) } {
@@ -31,7 +34,7 @@ test "SQLite: keys under twelve threads" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-keys")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             fresh()?
             races()?
         }
@@ -49,7 +52,7 @@ test "PostgreSQL: keys" {
     provide { std.sys.Host } {
         let pool = sql.pg.Pool.open_url(address("oath_keys"))?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys".exec()?
             everything()?
             fresh()?
@@ -65,7 +68,7 @@ test "PostgreSQL: keys under twelve threads" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_races"))?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_keys_races".exec()?
             fresh()?
             races()?

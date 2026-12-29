@@ -10,7 +10,7 @@ layer Kept(sent: std.sync.Channel<str>): oath.mail.Sender {
 test "sign-up sends its letter through the queue, in the app's words" {
     let sent = std.sync.Channel.new<str>(4)
     defer sent.release()
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, std.Log.Null } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
         provide { Kept(sent), Welcome, oath.Github.None, oath.Hooks.None, oath.SecondStep.None } {

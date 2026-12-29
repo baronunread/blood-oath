@@ -215,7 +215,7 @@ test "a full queue answers the same for known and unknown addresses" {
     defer sent.release()
     let state = std.sync.Shared.new_mutex<Letters>(empty(Options { room: 1 }))
     defer state.release_mutex()
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, std.Log.Null } {
         let _ = oath.migrate()?
         provide { Queue(state), Fake(sent), Template.Plain, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: "https://app.example.com" }) } {
             oath.Auth.sign_up("ada@x.test", "correct horse", .None, "https://app.example.com")?

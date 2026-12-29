@@ -3,7 +3,4 @@ Package {
     name: "oath"
     version: "0.2.0"
     caps: [.Clock, .Random]
-    deps: [
-        Dep { name: "sql", source: .Blood, caps: [.Clock] }
-    ]
 }

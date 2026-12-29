@@ -30,14 +30,16 @@ New here? [Get started](/start/) goes from an empty folder to a signed-in user.
 - Give people and organizations [API keys](/guides/api-keys/), with permissions, an end and a request limit.
 - Sign in a [command line tool](/guides/device-login/) with a code the person approves in their browser.
 - Tell your app when an account is made, moved, used or deleted, and let it refuse.
-- Work with SQLite and PostgreSQL, next to your own tables.
+- Work with SQLite, PostgreSQL or MongoDB (a one-node replica set), next to your own tables.
 - [Move from Better Auth](/guides/better-auth/), with everyone's password.
 
 ## What it is made of
 
 | Package | What it is | What it can reach |
 |---|---|---|
-| `oath` | The rules and the tables. Knows nothing about HTTP | Clock, random numbers |
+| `oath` | The rules and storage contracts. Knows nothing about HTTP or SQL | Clock, random numbers |
+| `oath.sql` | SQLite and PostgreSQL provider for `oath` | Clock, random numbers |
+| `oath.mongo` | MongoDB provider for `oath` (replica set required) | Clock, files, network, random numbers |
 | `oath.http` | Routes, cookies and cross-site checks for Blood's HTTP server | What that server needs |
 | `oath.github` | The three requests to [GitHub](/guides/github/) | The network, and what else `oath.http` can |
 | `oath.mail` | [Sends letters](/guides/email/) from a queue in memory, and tries again | Clock, random numbers, threads |
@@ -47,10 +49,10 @@ New here? [Get started](/start/) goes from an empty folder to a signed-in user.
 | `oath.orgs` | [Organizations](/guides/organizations/) | Clock, random numbers |
 | `oath.keys` | [API keys](/guides/api-keys/). Stores only their hash | Clock, random numbers |
 | `oath.device` | [Device login](/guides/device-login/) | Clock, random numbers |
-| `oath.better_auth` | [Moves an app](/guides/better-auth/) from Better Auth. For one run | Clock, random numbers, and files because `oath.passkeys` asks for them |
+| `oath.better_auth` | [Moves an app](/guides/better-auth/) from Better Auth. SQLite and PostgreSQL only. For one run | Clock, random numbers, and files because `oath.passkeys` asks for them |
 | `oath.testing` | Helpers for the [tests of your app](/guides/testing/) | What `oath.http` can. Only in tests |
 
-- You need `oath` and `oath.http`. Leave out the rest until you want it.
+- You need `oath`, `oath.http`, a storage provider such as `oath.sql`, and a feature's provider (`oath.<feature>.sql` or `oath.<feature>.mongo`) for each feature you add. Leave out the rest until you want it.
 - The routes of two-factor, passkeys, organizations, API keys and device login are in packages of their own, such as `oath.orgs.http`. They reach what the server needs.
 - `blood-oath` on npm is the [client for your pages](/guides/pages/), written for [Effect](https://effect.website).
 

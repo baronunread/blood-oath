@@ -1,7 +1,7 @@
 namespace checks
 
 test "SQLite: hooks" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         app_tables()?
         provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { hooks()? }
@@ -9,7 +9,7 @@ test "SQLite: hooks" {
 }
 
 test "SQLite: deleting an account" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         app_tables()?
         provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { deletion()? }
@@ -17,7 +17,7 @@ test "SQLite: deleting an account" {
 }
 
 test "SQLite: for other packages" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { for_packages()? }
         other_limits()?
@@ -31,7 +31,7 @@ test "SQLite: deleting and starting under twelve threads" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-deletion")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql } {
             first_package_starts()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { deletion_races()? }
@@ -40,7 +40,7 @@ test "SQLite: deleting and starting under twelve threads" {
 }
 
 test "HTTP: delete an account, and what hooks refuse" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         app_tables()?
         provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } {

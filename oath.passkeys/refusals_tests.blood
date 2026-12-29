@@ -4,7 +4,7 @@ namespace oath.passkeys
 
 /// Answers fresh options wrong in one way, and then tries the same challenge with a right answer.
 fn adding_refused(token: str, seed: u8, how: checks.Shape) -> ()
-    needs { oath.Auth, Passkeys, sql.Db, std.test.Asserts } fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Passkeys, Probe, std.test.Asserts } fails { oath.Error, Error, oath.StoreError, sql.Error }
 {
     let device = checks.passkey_device(seed)
     let options = options_to_add(token)?
@@ -18,7 +18,7 @@ fn adding_refused(token: str, seed: u8, how: checks.Shape) -> ()
 }
 
 fn signing_refused(device: checks.Device, how: checks.Shape) -> ()
-    needs { oath.Auth, Passkeys, sql.Db, std.test.Asserts } fails { oath.Error, sql.Error }
+    needs { oath.Auth, Passkeys, Probe, std.test.Asserts } fails { oath.Error, oath.StoreError, sql.Error }
 {
     let options = Passkeys.start_sign_in()?
     let before = state()?
@@ -32,28 +32,28 @@ fn signing_refused(device: checks.Device, how: checks.Shape) -> ()
 fn padded(answer: str) -> str { "${answer[0..answer.len() - 1]}${std.text.repeat(" ", 65_536)}}" }
 
 fn every_refusal() -> ()
-    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, Store, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
     let bob = person("bob@example.com")?
     let hers = add(ada.token, 1)?
     let his = add(bob.token, 2)?
-    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    Probe.clear_challenges()?
     let letters = checks.Outbox.count()
 
     // The browser is told of her passkeys only, never of somebody else's.
     let options = options_to_add(ada.token)?
     assert options.contains(checks.passkey_id(hers)) && !options.contains(checks.passkey_id(his))
-    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    Probe.clear_challenges()?
 
     // Who may start.
     let before = state()?
     assert said(.StartAdding { token: "nobody", password: .Some(checks.PASSWORD) }) == "Unauthorized"
-    checks.no_limits()?
+    Probe.no_limits()?
     assert said(.StartAdding { token: ada.token.clone(), password: .None }) == "InvalidCredentials"
-    checks.no_limits()?
+    Probe.no_limits()?
     assert said(.StartAdding { token: ada.token.clone(), password: .Some("not the password") }) == "InvalidCredentials"
     assert challenges("add")? == 0 && state()? == before
 
@@ -73,7 +73,7 @@ fn every_refusal() -> ()
     adding_refused(ada.token, 1, checks.Shape {})?
     adding_refused(ada.token, 2, checks.Shape {})?
     adding_refused(bob.token, 1, checks.Shape {})?
-    assert checks.Outbox.count() == letters && checks.rows("oath_passkeys")? == 2
+    assert checks.Outbox.count() == letters && Probe.passkeys()? == 2
 
     // A challenge that was never given.
     let device = checks.passkey_device(4)
@@ -101,19 +101,19 @@ fn every_refusal() -> ()
     assert state()? == before
     Passkeys.remove(ada.token, listed_id(device)?)?
     assert said(.Add { token: ada.token.clone(), answer: right }) == "Refused"
-    assert checks.rows("oath_passkeys")? == 2
+    assert Probe.passkeys()? == 2
 
     // A challenge of another kind.
     let ask = Passkeys.start_sign_in()?
     let before = state()?
     assert said(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, ask, checks.Shape {}) }) == "Refused"
     assert state()? == before && challenges("sign_in")? == 1
-    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    Probe.clear_challenges()?
     let options = options_to_add(ada.token)?
     let before = state()?
     assert said(.SignIn { answer: checks.passkey_assertion(hers, options, checks.Shape {}) }) == "Refused"
     assert state()? == before && challenges("add")? == 1
-    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    Probe.clear_challenges()?
 
     // Too long to be read, so the challenge is not even looked for.
     let options = options_to_add(ada.token)?
@@ -121,7 +121,7 @@ fn every_refusal() -> ()
     let before = state()?
     assert said(.Add { token: ada.token.clone(), answer: long }) == "Refused"
     assert state()? == before && challenges("add")? == 1
-    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    Probe.clear_challenges()?
 
     // Expired, after five minutes and not before.
     let options = options_to_add(ada.token)?
@@ -133,7 +133,7 @@ fn every_refusal() -> ()
     checks.forward(4)
     assert said(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, options, checks.Shape {}) }) == "ok"
     Passkeys.remove(ada.token, listed_id(device)?)?
-    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    Probe.clear_challenges()?
 
     // Signing in.
     signing_refused(hers, checks.Shape { site: "evil.example" })?
@@ -197,8 +197,8 @@ fn every_refusal() -> ()
 
 /// 25 passkeys, and no more, also for an answer to options that were given at 24.
 fn twenty_five() -> ()
-    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -214,7 +214,7 @@ fn twenty_five() -> ()
     assert said(.Add { token: ada.token.clone(), answer: answer.clone() }) == "TooMany"
     assert state()? == before && checks.Outbox.count() == letters && challenges("add")? == 0
     assert said(.Add { token: ada.token.clone(), answer }) == "Refused"
-    checks.no_limits()?
+    Probe.no_limits()?
     assert said(.StartAdding { token: ada.token.clone(), password: .Some(checks.PASSWORD) }) == "TooMany"
     assert challenges("add")? == 0 && Passkeys.list(ada.token)?.len() == 25
     // Somebody else still can.
@@ -224,8 +224,8 @@ fn twenty_five() -> ()
 
 /// Another address of the app that is on the site works, and one that isn't is left out.
 fn several_addresses() -> ()
-    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?

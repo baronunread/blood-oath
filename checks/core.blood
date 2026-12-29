@@ -34,35 +34,47 @@ pub layer Strict: oath.Hooks, Rules needs { sql.Db } {
         if note(book, "may_sign_up", "${who.how.text()} ${who.email} ${who.name ?? "-"}") { fail .Refused }
     }
     // Both write before they refuse, so that a rollback has something of the app's to undo.
-    fn user_created(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
-        let _ = tx.exec(sql"INSERT INTO app_profiles(user_id) VALUES(${user.id})")?
+    fn user_created(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"INSERT INTO app_profiles(user_id) VALUES(${user.id})".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
         if note(book, "user_created", user.email) { fail oath.HookError.Refused }
     }
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
-        let _ = tx.exec(sql"DELETE FROM app_profiles WHERE user_id = ${user.id}")?
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"DELETE FROM app_profiles WHERE user_id = ${user.id}".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
         if note(book, "user_deleted", user.email) { fail oath.HookError.Refused }
     }
     fn may_change_email(user: oath.User, email: str) -> () fails { oath.HookError } {
         if note(book, "may_change_email", "${user.email} $email") { fail .Refused }
     }
-    fn email_changed(mut tx: sql.Tx, user: oath.User, old: str) -> () fails { oath.HookError, sql.Error } {
-        let _ = tx.exec(sql"UPDATE app_profiles SET user_id = user_id WHERE user_id = ${user.id}")?
+    fn email_changed(mut tx: oath.Tx, user: oath.User, old: str) -> () fails { oath.HookError, oath.StoreError } {
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"UPDATE app_profiles SET user_id = user_id WHERE user_id = ${user.id}".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
         if note(book, "email_changed", "$old ${user.email}") { fail oath.HookError.Refused }
     }
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(current: oath.Current, how: oath.Provider) -> () {
         let _ = note(book, "signed_in", "${how.text()} ${current.user.email}")
     }
 }
 
 /// No ON DELETE CASCADE, so deleting a user works only if `user_deleted` runs first.
-pub fn app_tables() -> () needs { sql.Db } fails { sql.Error } {
+pub fn app_tables() -> () needs { sql.Db } fails { sql.Error, oath.StoreError } {
     sql.exec_script("CREATE TABLE app_profiles(user_id TEXT PRIMARY KEY REFERENCES oath_users(id))")?
 }
 
 pub fn hooks() -> ()
     needs { oath.Auth, Rules, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     // Asked at sign-up and again when the account is made. `signed_in` comes last.
@@ -152,7 +164,7 @@ pub fn hooks() -> ()
 
 pub fn deletion() -> ()
     needs { oath.Auth, Rules, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     let ada = account("ada@example.com")?
@@ -228,7 +240,7 @@ fn who_is(token: str, recent: bool) -> str needs { oath.Auth } {
 /// What other packages use: who is signed in, and a letter of their own.
 pub fn for_packages() -> ()
     needs { oath.Auth, oath.Mailer, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     let ada = account("ada@example.com")?
@@ -252,8 +264,8 @@ pub fn for_packages() -> ()
 
 /// The app asks for twelve characters after people have chosen eight.
 pub fn shortest_password() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, oath.ConfigError, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts, oath.Store }
+    fails { oath.Error, oath.ConfigError, sql.Error, oath.StoreError }
 {
     let strict = config()
     for bad in [0u64, 7, 129] {
@@ -290,14 +302,14 @@ pub fn shortest_password() -> ()
 }
 
 /// How many seconds another package has to wait, or 0 when it may go on.
-fn wait_for(limit: oath.limits.Limit, what: str, who: str, now: i64) -> u64 needs { sql.Db } {
+fn wait_for(limit: oath.limits.Limit, what: str, who: str, now: i64) -> u64 needs { sql.Db, oath.Store } {
     try { oath.limits.count(limit, what, who, now)?; 0 } catch {
         oath.Error.RateLimited { retry_after_seconds } => retry_after_seconds
         _ => 999
     }
 }
 
-pub fn other_limits() -> () needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+pub fn other_limits() -> () needs { sql.Db, std.test.Asserts, oath.Store } fails { sql.Error, oath.StoreError } {
     let limit = oath.limits.Limit { free: 2, first_wait_ms: 1_000, longest_wait_ms: 4_000, forget_ms: 60_000 }
     let start: i64 = 1_000_000
     for _ in 0..3 { assert wait_for(limit, "check code", "ada", start) == 0 }
@@ -330,37 +342,37 @@ const THINGS: str = "CREATE TABLE check_things(user_id TEXT REFERENCES oath_user
 
 fn migrating(name: str) -> str needs { sql.Db } {
     let none: Vec<str> = []
-    try { let _ = oath.migrate_package(name, none)?; "ok" } catch {
-        sql.Error.Usage => "refused"
+    try { let _ = oath.sql.migrate_package(name, none)?; "ok" } catch {
+        oath.StoreError.Internal => "refused"
         _ => "database"
     }
 }
 
-pub fn package_tables() -> () needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+pub fn package_tables() -> () needs { sql.Db, std.test.Asserts, oath.Store } fails { sql.Error, oath.StoreError } {
     fresh_tables()?
     let steps: Vec<str> = [THINGS.clone()]
-    assert oath.migrate_package("check", steps)? == 1
-    assert oath.migrate_package("check", steps)? == 0
+    assert oath.sql.migrate_package("check", steps)? == 1
+    assert oath.sql.migrate_package("check", steps)? == 0
     steps.push("CREATE TABLE check_more(id BIGINT)")
-    assert oath.migrate_package("check", steps)? == 1
+    assert oath.sql.migrate_package("check", steps)? == 1
     assert rows("check_things")? == 0 && rows("check_more")? == 0
     assert sql"SELECT max(version) FROM oath_check_migrations".scalar<i64>()? == 2
     // Each counts for itself, and ours stays as it was.
     let others: Vec<str> = ["CREATE TABLE check_other(id BIGINT)"]
-    assert oath.migrate_package("other", others)? == 1
+    assert oath.sql.migrate_package("other", others)? == 1
     assert oath.migrate()? == 0 && rows("oath_migrations")? == 3
     for name in ["", "Check", "check_a", "check2", "a b", "a\"b"] { assert migrating(name) == "refused" }
 }
 
 /// What one server does at its start, and how many package steps it applied.
-fn start_up() -> u64 needs { sql.Db } {
+fn start_up() -> u64 needs { sql.Db, oath.Store } {
     let _ = oath.migrate() ?? return 1_000
     let steps: Vec<str> = [THINGS.clone()]
-    oath.migrate_package("check", steps) ?? 1_000
+    oath.sql.migrate_package("check", steps) ?? 1_000
 }
 
 /// Twelve servers with a package start on an empty database. One makes its table and none fails.
-pub fn first_package_starts() -> () needs { sql.Db, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+pub fn first_package_starts() -> () needs { sql.Db, std.tasks.Tasks, std.test.Asserts, oath.Store } fails { sql.Error, oath.StoreError } {
     for _ in 0..5 {
         drop_everything()?
         let steps: u64 = 0
@@ -377,24 +389,28 @@ pub fn first_package_starts() -> () needs { sql.Db, std.tasks.Tasks, std.test.As
 layer Audit: oath.Hooks needs { sql.Db } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
-        let _ = tx.exec(sql"INSERT INTO app_audit(user_id) VALUES(${user.id})")?
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"INSERT INTO app_audit(user_id) VALUES(${user.id})".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
     }
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
 }
 
 /// Like `once`, with [[Audit]].
-fn delete_once(token: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn delete_once(token: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
     let said = try { provide { Memory, FakeGithub, Audit, oath.SecondStep.None, oath.Auth.With(config()) } { attempt(.DeleteAccount { token: token.clone() }) } } catch { _ => "setup" }
     if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
 }
 
 pub fn deletion_races() -> ()
-    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts, oath.Store }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     sql.exec_script("CREATE TABLE app_audit(user_id TEXT NOT NULL)")?
     for round in 0..5 {

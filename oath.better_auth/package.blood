@@ -1,5 +1,8 @@
 /// Moves the people of an app that used Better Auth into Blood Oath. A rules package: it can reach
 /// only the clock, random numbers and, because `oath.passkeys` needs it, files.
+///
+/// It reads Better Auth's tables with SQL and adds rows through the SQL moving APIs of the feature
+/// providers, so it is SQLite and PostgreSQL only. It does not work on MongoDB.
 Package {
     name: "oath.better_auth"
     version: "0.2.0"
@@ -12,6 +15,11 @@ Package {
         Dep { name: "oath.keys", caps: [.Clock, .Random] }
         Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
         Dep { name: "oath.passkeys", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "oath.sql", caps: [.Clock, .Random] }
+        Dep { name: "oath.orgs.sql", caps: [.Clock, .Random] }
+        Dep { name: "oath.keys.sql", caps: [.Clock, .Random] }
+        Dep { name: "oath.twofactor.sql", caps: [.Clock, .Random] }
+        Dep { name: "oath.passkeys.sql", caps: [.Clock, .Fs, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
     test_deps: [

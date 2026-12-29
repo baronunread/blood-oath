@@ -59,7 +59,7 @@ These two files are a whole app. They use release 0.2.0. [What is in it](https:/
 
 - `Letters` gets every letter and prints it. [Send real letters](/guides/letters/).
 - `Pages` is your app. `oath.http.session(req)` says who is asking. [Protect a page](/guides/protect/).
-- `oath.migrate()` makes the tables. Call it at every start.
+- `oath.sql.Sql` connects `sql.sqlite` to the rules. `oath.migrate()` makes the tables through it. Call it at every start. PostgreSQL and MongoDB use different provider layers; see [PostgreSQL and MongoDB](/guides/postgres/).
 - `oath.http.serve` adds the routes under `/api/auth` and starts the server.
 
 Real pages use the [browser client](/guides/pages/) instead of `curl`. For a newer Blood Oath, change the tag in every line and run `blood pkg lock` again.

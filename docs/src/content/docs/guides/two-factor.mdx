@@ -19,7 +19,10 @@ export const part = (name) =>
    ```blood
    Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.twofactor" }, caps: [.Clock, .Random] }
    Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
    ```
+
+   For MongoDB, use `oath.twofactor.mongo` (with `oath.mongo`) instead of `oath.twofactor.sql`.
 
 2. Make a key. It encrypts each person's secret in your database.
 
@@ -33,7 +36,7 @@ export const part = (name) =>
 
    <Code code={part("key")} lang="blood" />
 
-4. Make the two tables, where `main` in [Protect a page](/guides/protect/) migrates:
+4. Provide `oath.twofactor.sql.Sql` next to `oath.sql.Sql` in `main`, then make the two tables where `main` in [Protect a page](/guides/protect/) migrates:
 
    <Code code={part("migrate")} lang="blood" />
 
@@ -41,7 +44,7 @@ export const part = (name) =>
 
    <Code code={part("serve")} lang="blood" />
 
-   In `main`, call `serve_with_two_factor(config, two_factor()?)?`, and add `oath.twofactor.SettingsError` to what it fails with. A key that is missing or is not 32 bytes stops the server at the start.
+   In `main`, call `serve_with_two_factor(config, two_factor()?)?`, add `oath.twofactor.Store` to what `main` provides through `oath.twofactor.sql.Sql`, and add `oath.twofactor.SettingsError` to what it fails with. A key that is missing or is not 32 bytes stops the server at the start.
 
 </Steps>
 

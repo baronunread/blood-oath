@@ -1,0 +1,429 @@
+/// The MongoDB implementation of [[oath.orgs.Store]].
+///
+/// Every operation runs inside a transaction opened by the core `oath.Store` (provided by
+/// `oath.mongo.Mongo(jobs)`); document work goes through `oath.mongo.TxContext` so hooks and store
+/// share the same session.
+namespace oath.orgs.mongo
+
+priv const MOST: u64 = 1_000
+priv const MOST_RECEIVED: u64 = 100
+
+priv fn doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
+priv fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
+priv fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
+
+priv fn org_of(d: bson.Document) -> oath.orgs.Organization {
+    oath.orgs.Organization {
+        id: doc_str(d, "_id")
+        slug: doc_str(d, "slug")
+        name: doc_str(d, "name")
+        created_at: doc_i64(d, "created_at")
+        updated_at: doc_i64(d, "updated_at")
+    }
+}
+
+priv fn member_key(organization: str, user: str) -> bson.Document {
+    bson.doc().with("organization_id", organization).with("user_id", user)
+}
+
+priv fn membership_of(org: oath.orgs.Organization, role: str) -> oath.orgs.Membership {
+    oath.orgs.Membership { organization: org.clone(), role: role.clone() }
+}
+
+priv fn find_one_and_update_doc(tx: oath.Tx, coll: str, filter: bson.Document, update: bson.Document, upsert: bool, return_new: bool) -> Option<bson.Document> needs { oath.mongo.TxContext } fails { oath.StoreError } {
+    let action = oath.mongo.DocAction.FindOneAndUpdate { filter: filter.clone(), update: update.clone(), upsert, return_new, sort: bson.Document.new() }
+    match (try oath.mongo.TxContext.run(tx, coll, action)) {
+        .Ok(.One(row)) => row,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn doc_is_plain(id: str) -> bool { !id.contains("\u{0}") }
+
+/// A transaction owned by the provider: retries the whole body on write conflicts. Writes stay in
+/// transactions because an unbound write blocked by another open transaction would stall the actor
+/// that has to finish that transaction.
+priv fn write<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tries: u64 = 0
+    loop {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer {
+            if !done { let _ = (try oath.Store.rollback(tx)) }
+        }
+        let out = body(mut tx)
+        match move out {
+            .Ok(value) => {
+                match (try oath.Store.commit(tx)) {
+                    .Ok(_) => { done = true; return value },
+                    .Err(e) => {
+                        done = true
+                        if e is .Retry && tries < 64 { tries += 1; continue }
+                        fail e
+                    },
+                }
+            },
+            .Err(e) => {
+                done = true
+                let _ = (try oath.Store.rollback(tx))
+                if e is .Retry && tries < 64 { tries += 1; continue }
+                fail e
+            },
+        }
+    }
+}
+
+pub layer Mongo: oath.orgs.Store needs { oath.Store, oath.mongo.TxContext } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
+        oath.mongo.ensure_index("oath_orgs", bson.doc().with("slug", 1i32), "oath_orgs_slug_unique", true)?
+        oath.mongo.ensure_index("oath_orgs_members", bson.doc().with("organization_id", 1i32).with("user_id", 1i32), "oath_orgs_members_org_user_unique", true)?
+        oath.mongo.ensure_index("oath_orgs_members", bson.doc().with("organization_id", 1i32).with("created_at", 1i32).with("user_id", 1i32), "oath_orgs_members_joined", false)?
+        oath.mongo.ensure_index("oath_orgs_members", bson.doc().with("user_id", 1i32).with("created_at", 1i32).with("organization_id", 1i32), "oath_orgs_members_user", false)?
+        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("organization_id", 1i32).with("email", 1i32), "oath_orgs_invitations_org_email_unique", true)?
+        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("organization_id", 1i32).with("created_at", 1i32).with("_id", 1i32), "oath_orgs_invitations_sent", false)?
+        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("email", 1i32).with("created_at", 1i32).with("_id", 1i32), "oath_orgs_invitations_received", false)?
+        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("inviter_id", 1i32), "oath_orgs_invitations_inviter", false)?
+        oath.mongo.ensure_index("oath_orgs_active", bson.doc().with("organization_id", 1i32), "oath_orgs_active_org", false)?
+        1u64
+    }
+
+    fn seat(user: str, organization: str) -> Option<oath.orgs.Membership> fails { oath.StoreError } {
+        if !doc_is_plain(user) || !doc_is_plain(organization) { return .None }
+        let org = oath.mongo.find_doc_unbound("oath_orgs", bson.doc().with("_id", organization))?
+        let .Some(o) = org else { return .None }
+        let mem = oath.mongo.find_doc_unbound("oath_orgs_members", bson.doc().with("_id", member_key(organization, user)))?
+        let .Some(m) = mem else { return .None }
+        .Some(membership_of(org_of(o), doc_str(m, "role")))
+    }
+
+    fn seats(user: str) -> Vec<oath.orgs.Membership> fails { oath.StoreError } {
+        if !doc_is_plain(user) { return [] }
+        let members = oath.mongo.find_docs_unbound("oath_orgs_members",
+            bson.doc().with("user_id", user),
+            bson.doc().with("created_at", 1i32).with("organization_id", 1i32), 0, MOST)?
+        let out: Vec<oath.orgs.Membership> = []
+        for m in move members {
+            let org = oath.mongo.find_doc_unbound("oath_orgs", bson.doc().with("_id", doc_str(m, "organization_id")))?
+            let .Some(o) = org else { continue }
+            out.push(membership_of(org_of(o), doc_str(m, "role")))
+        }
+        out
+    }
+
+    fn by_slug(user: str, slug: str) -> Option<oath.orgs.Organization> fails { oath.StoreError } {
+        if !doc_is_plain(user) || !doc_is_plain(slug) { return .None }
+        let org = oath.mongo.find_doc_unbound("oath_orgs", bson.doc().with("slug", slug))?
+        let .Some(o) = org else { return .None }
+        let id = doc_str(o, "_id")
+        let mem = oath.mongo.find_doc_unbound("oath_orgs_members", bson.doc().with("_id", member_key(id, user)))?
+        if mem is .None { return .None }
+        .Some(org_of(o))
+    }
+
+    fn members_of(organization: str) -> Vec<oath.orgs.Member> fails { oath.StoreError } {
+        let members = oath.mongo.find_docs_unbound("oath_orgs_members",
+            bson.doc().with("organization_id", organization),
+            bson.doc().with("created_at", 1i32).with("user_id", 1i32), 0, MOST)?
+        let out: Vec<oath.orgs.Member> = []
+        for m in move members {
+            let uid = doc_str(m, "user_id")
+            let user = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", uid))?
+            let .Some(u) = user else { continue }
+            out.push(oath.orgs.Member {
+                user_id: uid
+                email: doc_str(u, "email")
+                name: doc_opt_str(u, "name")
+                image: doc_opt_str(u, "image")
+                role: doc_str(m, "role")
+                joined_at: doc_i64(m, "created_at")
+            })
+        }
+        out
+    }
+
+    fn received_by(email: str, one: str, now: i64) -> Vec<oath.orgs.ReceivedRow> fails { oath.StoreError } {
+        let filter = if one == "" {
+            bson.doc().with("email", email).with("expires_at", bson.doc().with(r"$gt", now))
+        } else {
+            bson.doc().with("email", email).with("expires_at", bson.doc().with(r"$gt", now)).with("_id", one)
+        }
+        let invites = oath.mongo.find_docs_unbound("oath_orgs_invitations", filter,
+            bson.doc().with("created_at", -1i32).with("_id", 1i32), 0, MOST_RECEIVED)?
+        let out: Vec<oath.orgs.ReceivedRow> = []
+        for i in move invites {
+            let inviter_id = doc_str(i, "inviter_id")
+            let org = oath.mongo.find_doc_unbound("oath_orgs", bson.doc().with("_id", doc_str(i, "organization_id")))?
+            let .Some(o) = org else { continue }
+            let inviter = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", inviter_id))?
+            let .Some(u) = inviter else { continue }
+            if doc_i64(u, "blocked_until") > now { continue }
+            let org_id = doc_str(o, "_id")
+            let inviter_mem = oath.mongo.find_doc_unbound("oath_orgs_members", bson.doc().with("_id", member_key(org_id, inviter_id)))?
+            let inviter_role: Option<str> = match inviter_mem {
+                .Some(m) => .Some(doc_str(m, "role")),
+                .None => .None,
+            }
+            out.push(oath.orgs.ReceivedRow {
+                id: doc_str(i, "_id")
+                organization: org_of(o)
+                role: doc_str(i, "role")
+                inviter_email: doc_str(u, "email")
+                inviter_name: doc_opt_str(u, "name")
+                inviter_role: inviter_role
+                expires_at: doc_i64(i, "expires_at")
+            })
+        }
+        out
+    }
+
+    fn invitations_of(organization: str, now: i64) -> Vec<oath.orgs.Invitation> fails { oath.StoreError } {
+        let docs = oath.mongo.find_docs_unbound("oath_orgs_invitations",
+            bson.doc().with("organization_id", organization).with("expires_at", bson.doc().with(r"$gt", now)),
+            bson.doc().with("created_at", -1i32).with("_id", 1i32), 0, MOST)?
+        let out: Vec<oath.orgs.Invitation> = []
+        for d in move docs {
+            out.push(oath.orgs.Invitation {
+                id: doc_str(d, "_id")
+                organization_id: doc_str(d, "organization_id")
+                email: doc_str(d, "email")
+                role: doc_str(d, "role")
+                inviter_id: doc_str(d, "inviter_id")
+                created_at: doc_i64(d, "created_at")
+                expires_at: doc_i64(d, "expires_at")
+            })
+        }
+        out
+    }
+
+    fn active_of(session_id: str, user_id: str) -> Option<oath.orgs.Membership> fails { oath.StoreError } {
+        let active = oath.mongo.find_doc_unbound("oath_orgs_active", bson.doc().with("_id", session_id))?
+        let .Some(a) = active else { return .None }
+        let org_id = doc_str(a, "organization_id")
+        let org = oath.mongo.find_doc_unbound("oath_orgs", bson.doc().with("_id", org_id))?
+        let .Some(o) = org else { return .None }
+        let mem = oath.mongo.find_doc_unbound("oath_orgs_members", bson.doc().with("_id", member_key(org_id, user_id)))?
+        let .Some(m) = mem else { return .None }
+        .Some(membership_of(org_of(o), doc_str(m, "role")))
+    }
+
+    fn invitation_org_for_email(invitation: str, email: str) -> Option<str> fails { oath.StoreError } {
+        let found = oath.mongo.find_doc_unbound("oath_orgs_invitations", bson.doc().with("_id", invitation).with("email", email))?
+        match found { .Some(d) => .Some(doc_str(d, "organization_id")), .None => .None }
+    }
+
+    fn reject_invitation(invitation: str, email: str, now: i64) -> i64 fails { oath.StoreError } {
+        write(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
+            let gone = (try oath.mongo.delete_doc(tx, "oath_orgs_invitations",
+                bson.doc().with("_id", invitation).with("email", email).with("expires_at", bson.doc().with(r"$gt", now))))?
+            Result.Ok(gone.to_i64())
+        })?
+    }
+
+    fn clear_active(session_id: str) -> () fails { oath.StoreError } {
+        let _ = write(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
+            Result.Ok((try oath.mongo.delete_doc(tx, "oath_orgs_active", bson.doc().with("_id", session_id)))?.to_i64())
+        })?
+    }
+
+    fn still_open(tx: oath.Tx, session_id: str) -> bool fails { oath.StoreError } {
+        let session = oath.mongo.find_doc(tx, "oath_sessions", bson.doc().with("_id", session_id))?
+        let .Some(s) = session else { return false }
+        let user = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", doc_str(s, "user_id")))?
+        let .Some(u) = user else { return false }
+        doc_i64(s, "credential_version") == doc_i64(u, "credential_version")
+    }
+
+    fn lock_organization(tx: oath.Tx, id: str) -> Option<oath.orgs.Organization> fails { oath.StoreError } {
+        let update = bson.doc().with(r"$inc", bson.doc().with("_lock", 1i64))
+        let row = find_one_and_update_doc(tx, "oath_orgs", bson.doc().with("_id", id), update, false, true)?
+        match row { .Some(d) => .Some(org_of(d)), .None => .None }
+    }
+
+    fn lock_user_org_ids(tx: oath.Tx, user_id: str) -> Vec<str> fails { oath.StoreError } {
+        let members = oath.mongo.find_docs(tx, "oath_orgs_members",
+            bson.doc().with("user_id", user_id),
+            bson.doc().with("organization_id", 1i32), 0, MOST)?
+        let out: Vec<str> = []
+        for m in move members { out.push(doc_str(m, "organization_id")) }
+        out
+    }
+
+    fn role_in(tx: oath.Tx, organization: str, user: str) -> Option<str> fails { oath.StoreError } {
+        let found = oath.mongo.find_doc(tx, "oath_orgs_members", bson.doc().with("_id", member_key(organization, user)))?
+        match found { .Some(m) => .Some(doc_str(m, "role")), .None => .None }
+    }
+
+    fn members_in(tx: oath.Tx, organization: str) -> i64 fails { oath.StoreError } {
+        let n = oath.mongo.count_docs(tx, "oath_orgs_members", bson.doc().with("organization_id", organization))?
+        n.to_i64()
+    }
+
+    fn owners_in(tx: oath.Tx, organization: str, owner: str) -> i64 fails { oath.StoreError } {
+        let n = oath.mongo.count_docs(tx, "oath_orgs_members", bson.doc().with("organization_id", organization).with("role", owner))?
+        n.to_i64()
+    }
+
+    fn owned_by(tx: oath.Tx, user: str, owner: str) -> i64 fails { oath.StoreError } {
+        let n = oath.mongo.count_docs(tx, "oath_orgs_members", bson.doc().with("user_id", user).with("role", owner))?
+        n.to_i64()
+    }
+
+    fn joined_by(tx: oath.Tx, user: str) -> i64 fails { oath.StoreError } {
+        let n = oath.mongo.count_docs(tx, "oath_orgs_members", bson.doc().with("user_id", user))?
+        n.to_i64()
+    }
+
+    fn insert_organization(tx: oath.Tx, organization: oath.orgs.Organization) -> bool fails { oath.StoreError } {
+        // A duplicate key inside a multi-document transaction aborts it, so check the slug first
+        // and let a concurrent winner surface as Retry for the whole transaction.
+        let taken = oath.mongo.count_docs(tx, "oath_orgs", bson.doc().with("slug", organization.slug.clone()))?
+        if taken > 0 { return false }
+        let doc = bson.doc()
+            .with("_id", organization.id)
+            .with("slug", organization.slug)
+            .with("name", organization.name)
+            .with("created_at", organization.created_at)
+            .with("updated_at", organization.updated_at)
+            .with("_lock", 0i64)
+        match (try oath.mongo.insert_doc(tx, "oath_orgs", doc)) {
+            .Ok(_) => true,
+            .Err(.Conflict) => fail .Retry,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn rename_organization(tx: oath.Tx, organization: str, name: str, now: i64) -> () fails { oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("name", name).with("updated_at", now))
+        let _ = oath.mongo.update_doc(tx, "oath_orgs", bson.doc().with("_id", organization), update)?
+    }
+
+    fn delete_organization(tx: oath.Tx, organization: str) -> () fails { oath.StoreError } {
+        let filter = bson.doc().with("organization_id", organization)
+        let _ = oath.mongo.delete_docs(tx, "oath_orgs_members", filter.clone())?
+        let _ = oath.mongo.delete_docs(tx, "oath_orgs_invitations", filter.clone())?
+        let _ = oath.mongo.delete_docs(tx, "oath_orgs_active", filter.clone())?
+        let _ = oath.mongo.delete_doc(tx, "oath_orgs", bson.doc().with("_id", organization))?
+    }
+
+    fn add_member(tx: oath.Tx, organization: str, user: str, role: str, now: i64) -> () fails { oath.StoreError } {
+        let doc = bson.doc()
+            .with("_id", member_key(organization, user))
+            .with("organization_id", organization)
+            .with("user_id", user)
+            .with("role", role)
+            .with("created_at", now)
+            .with("updated_at", now)
+            .with("_lock", 0i64)
+        oath.mongo.insert_doc(tx, "oath_orgs_members", doc)?
+    }
+
+    fn rename_member(tx: oath.Tx, organization: str, user: str, role: str, now: i64) -> () fails { oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("role", role).with("updated_at", now))
+        let _ = oath.mongo.update_doc(tx, "oath_orgs_members", bson.doc().with("_id", member_key(organization, user)), update)?
+    }
+
+    fn drop_member(tx: oath.Tx, organization: str, user: str) -> () fails { oath.StoreError } {
+        let _ = oath.mongo.delete_doc(tx, "oath_orgs_members", bson.doc().with("_id", member_key(organization, user)))?
+    }
+
+    fn set_active(tx: oath.Tx, session_id: str, organization: str) -> () fails { oath.StoreError } {
+        let update = bson.doc()
+            .with(r"$set", bson.doc().with("organization_id", organization))
+            .with(r"$setOnInsert", bson.doc().with("session_id", session_id))
+        let _ = oath.mongo.update_doc(tx, "oath_orgs_active", bson.doc().with("_id", session_id), update, true)?
+    }
+
+    fn member_email_in_org(tx: oath.Tx, organization: str, email: str) -> i64 fails { oath.StoreError } {
+        let user = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("email", email))?
+        let .Some(u) = user else { return 0 }
+        let n = oath.mongo.count_docs(tx, "oath_orgs_members", bson.doc().with("_id", member_key(organization, doc_str(u, "_id"))))?
+        n.to_i64()
+    }
+
+    fn existing_live_invitation_role(tx: oath.Tx, organization: str, email: str, now: i64) -> Option<str> fails { oath.StoreError } {
+        let inv = oath.mongo.find_doc(tx, "oath_orgs_invitations",
+            bson.doc().with("organization_id", organization).with("email", email).with("expires_at", bson.doc().with(r"$gt", now)))?
+        let .Some(i) = inv else { return .None }
+        let inviter = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", doc_str(i, "inviter_id")))?
+        let .Some(u) = inviter else { return .None }
+        if doc_i64(u, "blocked_until") > now { return .None }
+        .Some(doc_str(i, "role"))
+    }
+
+    fn other_live_invitations_count(tx: oath.Tx, organization: str, email: str, now: i64) -> i64 fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("organization_id", organization)
+            .with("email", bson.doc().with(r"$ne", email))
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let invites = oath.mongo.find_docs(tx, "oath_orgs_invitations", filter, bson.Document.new(), 0, 0)?
+        let count: i64 = 0
+        for i in move invites {
+            let inviter = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", doc_str(i, "inviter_id")))?
+            let .Some(u) = inviter else { continue }
+            if doc_i64(u, "blocked_until") <= now { count += 1 }
+        }
+        count
+    }
+
+    fn delete_invitation_for_org_email_or_expired(tx: oath.Tx, organization: str, email: str, now: i64) -> i64 fails { oath.StoreError } {
+        let ors: Vec<bson.Document> = [
+            bson.doc().with("email", email),
+            bson.doc().with("expires_at", bson.doc().with(r"$lte", now)),
+        ]
+        let filter = bson.doc().with("organization_id", organization).with(r"$or", ors)
+        let n = oath.mongo.delete_docs(tx, "oath_orgs_invitations", filter)?
+        n.to_i64()
+    }
+
+    fn insert_invitation(tx: oath.Tx, invitation: oath.orgs.Invitation) -> () fails { oath.StoreError } {
+        let doc = bson.doc()
+            .with("_id", invitation.id)
+            .with("organization_id", invitation.organization_id)
+            .with("email", invitation.email)
+            .with("role", invitation.role)
+            .with("inviter_id", invitation.inviter_id)
+            .with("created_at", invitation.created_at)
+            .with("expires_at", invitation.expires_at)
+        oath.mongo.insert_doc(tx, "oath_orgs_invitations", doc)?
+    }
+
+    fn invitation_role_in_org(tx: oath.Tx, invitation: str, organization: str, now: i64) -> Option<str> fails { oath.StoreError } {
+        let found = oath.mongo.find_doc(tx, "oath_orgs_invitations",
+            bson.doc().with("_id", invitation).with("organization_id", organization).with("expires_at", bson.doc().with(r"$gt", now)))?
+        match found { .Some(d) => .Some(doc_str(d, "role")), .None => .None }
+    }
+
+    fn delete_invitation(tx: oath.Tx, invitation: str) -> i64 fails { oath.StoreError } {
+        let n = oath.mongo.delete_doc(tx, "oath_orgs_invitations", bson.doc().with("_id", invitation))?
+        n.to_i64()
+    }
+
+    fn sent_invitation(tx: oath.Tx, invitation: str, user_id: str, now: i64) -> Option<oath.orgs.SentRow> fails { oath.StoreError } {
+        let inv = oath.mongo.find_doc(tx, "oath_orgs_invitations",
+            bson.doc().with("_id", invitation).with("expires_at", bson.doc().with(r"$gt", now)))?
+        let .Some(i) = inv else { return .None }
+        let user = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", user_id))?
+        let .Some(u) = user else { return .None }
+        if doc_str(u, "email") != doc_str(i, "email") { return .None }
+        let inviter = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", doc_str(i, "inviter_id")))?
+        let .Some(inviter_doc) = inviter else { return .None }
+        if doc_i64(inviter_doc, "blocked_until") > now { return .None }
+        .Some(oath.orgs.SentRow { role: doc_str(i, "role"), inviter_id: doc_str(i, "inviter_id") })
+    }
+
+    fn delete_invitations_for_user(tx: oath.Tx, user_id: str, email: str) -> i64 fails { oath.StoreError } {
+        let ors: Vec<bson.Document> = [
+            bson.doc().with("inviter_id", user_id),
+            bson.doc().with("email", email),
+        ]
+        let n = oath.mongo.delete_docs(tx, "oath_orgs_invitations", bson.doc().with(r"$or", ors))?
+        n.to_i64()
+    }
+
+    fn cancel_invitations_of(tx: oath.Tx, user_id: str) -> i64 fails { oath.StoreError } {
+        let n = oath.mongo.delete_docs(tx, "oath_orgs_invitations", bson.doc().with("inviter_id", user_id))?
+        n.to_i64()
+    }
+}

@@ -1,0 +1,12 @@
+/// The SQLite and PostgreSQL provider for the `oath.keys` rules.
+Package {
+    name: "oath.keys.sql"
+    version: "0.3.0"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "oath.keys", caps: [.Clock, .Random] }
+        Dep { name: "oath.sql", caps: [.Clock, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,141 @@
+/// Core tables and migrations, the same on SQLite and PostgreSQL. Times are Unix milliseconds.
+namespace oath.sql
+
+/// Creates the core tables or brings them up to date, and answers how many steps that took.
+priv fn apply_core() -> u64 needs { sql.Db } fails { oath.StoreError } {
+    apply("oath_migrations", [TABLES.clone(), SECOND.clone(), BLOCKS.clone()])?
+}
+
+/// [[oath.migrate]] for the tables of one of our packages, counted in `oath_<name>_migrations`.
+/// `steps[0]` is step 1, and a step is SQL statements with a `;` between them and nowhere else.
+/// Call it after core migration. `name` is `a` to `z`.
+pub fn migrate_package(name: str, steps: [str]) -> u64 needs { sql.Db } fails { oath.StoreError } {
+    if name.is_empty() { fail oath.StoreError.Internal }
+    for i in 0..name.len() {
+        if name.byte(i) < 97 || name.byte(i) > 122 { fail oath.StoreError.Internal }
+    }
+    apply("oath_${name}_migrations", steps)?
+}
+
+priv fn apply(table: str, steps: [str]) -> u64 needs { sql.Db } fails { oath.StoreError } {
+    let raw = match (try sql.Db.begin(sql.TxMode.Immediate)) {
+        .Ok(id) => id,
+        .Err(e) => fail map_query_error(e),
+    }
+    let committed = false
+    defer {
+        if !committed { let _ = (try rollback_raw(raw)) }
+    }
+    let applied = provide { sql.InTx(raw) } {
+        // Servers that start together take turns. On SQLite a write transaction already sees to that.
+        if sql.Db.dialect() is .Postgres { let _ = exec_query(sql"SELECT pg_advisory_xact_lock(1329681480)")? }
+        let _ = exec_query(sql"CREATE TABLE IF NOT EXISTS ${sql.ident(table)}(version BIGINT PRIMARY KEY)")?
+        let done = scalar_i64(sql"SELECT coalesce(max(version), 0) FROM ${sql.ident(table)}")?.to_u64()
+        let applied = 0u64
+        for i in done..steps.len() {
+            for statement in std.text.split(steps[i], ";") {
+                if std.text.trim(statement) != "" { let _ = exec_query(sql.frag(statement))? }
+            }
+            let _ = exec_query(sql"INSERT INTO ${sql.ident(table)}(version) VALUES(${i.to_i64() + 1})")?
+            applied += 1
+        }
+        applied
+    }
+    commit_raw(raw)?
+    committed = true
+    applied
+}
+
+priv fn commit_raw(raw: u64) -> () needs { sql.Db } fails { oath.StoreError } {
+    match (try sql.Db.commit(raw)) {
+        .Ok(_) => (),
+        .Err(e) => match e {
+            .UniqueViolation | .ForeignKeyViolation | .Constraint => fail oath.StoreError.Conflict,
+            .Transaction => fail oath.StoreError.Retry,
+            _ => fail oath.StoreError.UnknownOutcome,
+        },
+    }
+}
+
+priv fn rollback_raw(raw: u64) -> () needs { sql.Db } fails { oath.StoreError } {
+    match (try sql.Db.rollback(raw)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_query_error(e),
+    }
+}
+
+/// Step 2: a trip to GitHub keeps the address it returns to, an open second step keeps how it began,
+/// and sessions and browsers know when they last passed one.
+priv const SECOND: str = "ALTER TABLE oath_challenges ADD COLUMN callback TEXT; ALTER TABLE oath_challenges ADD COLUMN provider TEXT; ALTER TABLE oath_sessions ADD COLUMN second_step_at BIGINT; ALTER TABLE oath_browsers ADD COLUMN second_step_at BIGINT"
+
+/// Step 3: blocking a user. `blocked_until` is 0 for somebody who isn't.
+priv const BLOCKS: str = "ALTER TABLE oath_users ADD COLUMN blocked_until BIGINT NOT NULL DEFAULT 0; ALTER TABLE oath_users ADD COLUMN blocked_at BIGINT; ALTER TABLE oath_users ADD COLUMN blocked_reason TEXT"
+
+/// Step 1. Never change a step that has been released: add another one.
+priv const TABLES: str = r#"
+CREATE TABLE oath_users(
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT,
+    image TEXT,
+    credential_version BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE oath_accounts(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    password_hash TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE(provider, subject),
+    UNIQUE(user_id, provider)
+);
+CREATE TABLE oath_sessions(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    credential_version BIGINT NOT NULL,
+    user_agent TEXT,
+    created_at BIGINT NOT NULL,
+    signed_in_at BIGINT NOT NULL,
+    last_seen_at BIGINT NOT NULL,
+    idle_expires_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_sessions_user ON oath_sessions(user_id);
+CREATE INDEX oath_sessions_expiry ON oath_sessions(idle_expires_at);
+CREATE TABLE oath_browsers(
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_browsers_user ON oath_browsers(user_id);
+CREATE INDEX oath_browsers_expiry ON oath_browsers(expires_at);
+CREATE TABLE oath_challenges(
+    token_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    user_id TEXT REFERENCES oath_users(id) ON DELETE CASCADE,
+    credential_version BIGINT,
+    email TEXT,
+    name TEXT,
+    password_hash TEXT,
+    state_hash TEXT,
+    verifier TEXT,
+    redirect_to TEXT,
+    attempts BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_challenges_user ON oath_challenges(user_id);
+CREATE INDEX oath_challenges_expiry ON oath_challenges(expires_at);
+CREATE TABLE oath_limits(
+    key TEXT PRIMARY KEY,
+    count BIGINT NOT NULL,
+    blocked_until BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_limits_expiry ON oath_limits(expires_at);
+"#

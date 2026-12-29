@@ -6,9 +6,25 @@ const PORT: u16 = 3000
 
 fn config() -> oath.Config { oath.Config { origin: "http://localhost:$PORT" } }
 
-/// Without these two, `/sign-in/github` answers that it is not set up.
+/// Without the id and secret, `/sign-in/github` answers that it is not set up. `GITHUB_WEB` and
+/// `GITHUB_API` are for tests only: they point at a pretend GitHub on loopback.
 fn github() -> oath.github.Config needs { std.sys.Env } {
-    oath.github.Config { client_id: std.sys.Env.var("GITHUB_CLIENT_ID") ?? "", client_secret: std.Redacted.new(std.sys.Env.var("GITHUB_CLIENT_SECRET") ?? "") }
+    oath.github.Config {
+        client_id: std.sys.Env.var("GITHUB_CLIENT_ID") ?? ""
+        client_secret: std.Redacted.new(std.sys.Env.var("GITHUB_CLIENT_SECRET") ?? "")
+        web: std.sys.Env.var("GITHUB_WEB") ?? "https://github.com"
+        api: std.sys.Env.var("GITHUB_API") ?? "https://api.github.com"
+    }
+}
+
+/// The fake GitHub of the browser tests speaks plain HTTP on loopback. Without `GITHUB_WEB` the
+/// client keeps its fail-closed policy: HTTPS only, public addresses only.
+fn fetch_config() -> http.ClientFetchConfig needs { std.sys.Env } {
+    if std.sys.Env.var("GITHUB_WEB") is .Some(_) {
+        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    } else {
+        http.ClientFetchConfig.default()
+    }
 }
 
 /// Prints letters instead of sending them. A real app puts them in a queue here.
@@ -70,10 +86,13 @@ fn tables() -> Vec<sql.Migration> {
 }
 
 pub fn main() fails {
-    std.sys.IoError, std.Malformed, std.os.Errno, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
+    std.sys.IoError, std.Malformed, std.os.Errno, sql.Error, oath.Error, oath.StoreError, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
     oath.twofactor.SettingsError, oath.passkeys.SettingsError, oath.orgs.SettingsError, oath.keys.SettingsError, oath.keys.Error, oath.device.ConfigError
 } {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("example.db", sql.sqlite.OpenOptions {}), http.DnsLookup } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("example.db", sql.sqlite.OpenOptions {}), http.DnsLookup
+        oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql
+    } {
         let html = std.sys.Fs.read_text("example/web/index.html")?
         let script = std.sys.Fs.read_text("example/web/dist/app.js")?
         let _ = oath.migrate()?
@@ -83,7 +102,7 @@ pub fn main() fails {
         // Behind a proxy, name the header it writes the client's address in.
         let client_header = std.sys.Env.var("CLIENT_HEADER")
         provide {
-            log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github())
+            log.Stderr(log.Stderr.Config {}), Terminal, http.ClientFetch(fetch_config()), oath.github.Live(github())
             // Each of these needs only those above it. The `Step`s go under `oath.Auth`, passkeys over
             // two-factor, and `TwoFactor` and `Passkeys` on top.
             oath.keys.Keys.With(key_settings()), OrganizationHooks, AccountHooks

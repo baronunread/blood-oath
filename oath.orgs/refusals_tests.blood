@@ -29,7 +29,7 @@ fn all_with(token: str, organization: str, user: str, invitation: str) -> Vec<Ac
 }
 
 /// What an outsider gets for an organization, whether it exists or not.
-fn outsiders(token: str, organization: str, user: str, invitation: str) -> str needs { Orgs, oath.Auth, sql.Db } fails { sql.Error } {
+fn outsiders(token: str, organization: str, user: str, invitation: str) -> str needs { oath.Store, Store, Orgs, oath.Auth, sql.Db } fails { oath.StoreError, sql.Error  } {
     let answers = ""
     for act in all_with(token, organization, user, invitation) {
         checks.no_limits()?
@@ -49,13 +49,13 @@ fn outsiders(token: str, organization: str, user: str, invitation: str) -> str n
     answers
 }
 
-fn renewed(who: Person) -> Person needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn renewed(who: Person) -> Person needs { oath.Store, Store, oath.Auth, sql.Db } fails { oath.Error, oath.StoreError, sql.Error  } {
     Person { token: again(who)?, id: who.id.clone(), email: who.email.clone() }
 }
 
 fn refusals() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -251,8 +251,8 @@ fn refusals() -> ()
 
 /// An invitation is for one address, once, for a while, and only as long as its inviter could send it.
 fn invitation_refusals() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -364,8 +364,8 @@ fn invitation_refusals() -> ()
 
 /// The limits of the settings: 3 owned, 4 joined, 5 members and 3 open invitations.
 fn limits() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?

@@ -1,27 +1,27 @@
 /// Blocking a user, unblocking and signing them out.
 namespace checks
 
-fn block(id: str, reason: Option<str>, until: Option<i64>) -> str needs { sql.Db, std.sys.Clock } {
+fn block(id: str, reason: Option<str>, until: Option<i64>) -> str needs { sql.Db, std.sys.Clock, oath.Store } {
     try {
-        if sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, id, reason, until)? })? { "ok" } else { "nobody" }
+        if sql.tx_write(|mut tx: sql.Tx| -> bool { let ntx = oath.Tx.from_provider(sql.Tx.id(tx)); oath.block_user(mut ntx, id, reason, until)? })? { "ok" } else { "nobody" }
     } catch { oath.Error.InvalidRequest => "InvalidRequest", _ => "other" }
 }
 
-fn unblock(id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, id)? })?
+fn unblock(id: str) -> bool needs { sql.Db, std.sys.Clock, oath.Store } fails { sql.Error, oath.StoreError } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool { let ntx = oath.Tx.from_provider(sql.Tx.id(tx)); oath.unblock_user(mut ntx, id)? })?
 }
 
-fn sign_out_all(id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> bool { oath.sign_out_user(mut tx, id)? })?
+fn sign_out_all(id: str) -> bool needs { sql.Db, oath.Store } fails { sql.Error, oath.StoreError } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool { let ntx = oath.Tx.from_provider(sql.Tx.id(tx)); oath.sign_out_user(mut ntx, id)? })?
 }
 
 /// `ada@example.com` with a password and GitHub `7`, in every way there is.
-fn ways_in(id: str) -> str needs { oath.Auth, oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+fn ways_in(id: str) -> str needs { oath.Auth, oath.Store, oath.Hooks, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, oath.StoreError } {
     no_limits()?
     give_proof(id, "way")?
     let password = attempt(.SignIn { email: "ada@example.com", password: PASSWORD })
     let github = attempt(.WithGithub { who: "7~ada@example.com" })
-    let passkey = try { let _ = oath.sign_in_as(id, .Passkey, spend("way"), "", .None)?; "ok" } catch {
+    let passkey = try { let _ = sign_in_with(id, "way", "", .None)?; "ok" } catch {
         oath.Error.Blocked => "Blocked"
         _ => "other"
     }
@@ -30,8 +30,8 @@ fn ways_in(id: str) -> str needs { oath.Auth, oath.Hooks, sql.Db, std.sys.Clock,
 }
 
 pub fn blocking() -> ()
-    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     proof_table()?
     forward(1_000)
@@ -95,7 +95,7 @@ pub fn blocking() -> ()
     let again = opened(oath.Auth.sign_in("ada@example.com", PASSWORD, "", .None)?)?
     let undone = try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
-            let _ = oath.block_user(mut tx, id)?
+            let ntx = oath.Tx.from_provider(sql.Tx.id(tx)); let _ = oath.block_user(mut ntx, id)?
             fail oath.Error.Internal
         })?
         "no"
@@ -115,19 +115,22 @@ pub fn blocking() -> ()
 
 /// Nobody has a second step. But when a row says so, looking blocks the user: that is after `sign_in`
 /// has found that they aren't blocked, and before it writes the session.
-layer BlockedMeanwhile: oath.SecondStep needs { sql.Db, std.sys.Clock } {
-    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
-        if sql"DELETE FROM check_armed".exec()? > 0 {
-            if block(user_id, .None, .None) == "ok" { let _ = sql"INSERT INTO check_done VALUES(1)".exec()? }
+layer BlockedMeanwhile: oath.SecondStep needs { oath.Store, sql.Db, std.sys.Clock } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
+        let armed = try { sql"DELETE FROM check_armed".exec()? } catch { e => fail oath.sql.store_error(e) }
+        if armed > 0 {
+            if block(user_id, .None, .None) == "ok" {
+                try { let _ = sql"INSERT INTO check_done VALUES(1)".exec()? } catch { e => fail oath.sql.store_error(e) }
+            }
         }
         []
     }
-    fn check(mut _tx: sql.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } { false }
+    fn check(mut _tx: oath.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } { false }
 }
 
 fn blocked_on_the_way() -> ()
-    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.Store, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     sql.exec_script("DROP TABLE IF EXISTS check_armed; DROP TABLE IF EXISTS check_done; CREATE TABLE check_armed(x BIGINT); CREATE TABLE check_done(x BIGINT)")?
     forward(1_000)

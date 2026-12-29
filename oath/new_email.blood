@@ -6,20 +6,17 @@
 /// to a stranger does nothing for them, and a stolen session can't finish without the mailbox.
 namespace oath
 
-@derive(sql.Row)
-priv struct NewEmailRow { email: str }
-
 priv fn ask_to_change_email(user: User, email: str) -> () needs { Hooks } fails { Error } {
     try { Hooks.may_change_email(user, email)? } catch { HookError.Refused => fail Error.NotAllowed }
 }
 
 /// As for `user_created`: a refusal has to undo what is written.
-priv fn email_changed(mut tx: sql.Tx, user: User, old: str) -> () needs { Hooks, sql.Db } fails { Error, sql.Error } {
+priv fn email_changed(mut tx: Tx, user: User, old: str) -> () needs { Hooks } fails { Error, StoreError } {
     try { Hooks.email_changed(mut tx, user, old)? } catch { HookError.Refused => fail Error.NotAllowed, _ => ? }
 }
 
 priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token: str, email: str, password: str, address: str) -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, sql.Error }
+    needs { Store, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, StoreError }
 {
     let now = now_ms()
     let me = sensitive_session(config, token, now)?
@@ -39,7 +36,15 @@ priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token:
     let link_token = new_token()?
     let known = user_with_password(email)?.is_some()
     let kind = if known { "nothing" } else { "new_email" }
-    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, email, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(link_token)}, $kind, ${me.user_id}, ${me.credential_version}, $email, 0, $now, ${now + config.link_ms})".exec()?
+    Store.insert_challenge(ChallengeInsert {
+        token_hash: oath.token.hash_hex(link_token)
+        kind: kind
+        user_id: .Some(me.user_id.clone())
+        credential_version: .Some(me.credential_version)
+        email: .Some(email.clone())
+        created_at: now
+        expires_at: now + config.link_ms
+    })?
     let link = std.Redacted.new("$address${config.new_email_path}#token=$link_token")
     // While the owner can still stop it. First, so that no link leaves without it when the queue is full.
     tell(me.email, .EmailChanging)
@@ -50,49 +55,59 @@ priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token:
 /// on its way to the old mailbox carries the old version, so it opens nothing, however late it was
 /// asked for.
 priv fn take_new_email(token: str, link: str) -> (SessionUser, str)
-    needs { sql.Db, std.sys.Clock, std.sys.Random, Hooks, Mailer } fails { Error, sql.Error }
+    needs { Store, std.sys.Clock, std.sys.Random, Hooks, Mailer } fails { Error, StoreError }
 {
     if oath.token.parse(link) is .None { fail Error.InvalidToken }
     let now = now_ms()
     let me = open_session(token, now)?
     let hashed = oath.token.hash_hex(link)
-    let waiting = sql"SELECT email FROM oath_challenges WHERE token_hash = $hashed AND kind = 'new_email' AND user_id = ${me.user_id} AND expires_at > $now".query_opt<NewEmailRow>()?
+    let waiting = Store.read_new_email_challenge(hashed, me.user_id, now)?
     let .Some(waiting) = waiting else { fail Error.InvalidToken }
     // The app may refuse below, which takes a rollback. See [[refuse]] for why those are rationed.
     count_attempt(PASSWORD_LIMIT, limit_key("take_email", me.user_id), now)?
     let old = me.email.clone()
     let user = User { id: me.user_id.clone(), email: old.clone(), name: me.name.clone(), image: me.image.clone(), created_at: me.user_created_at, updated_at: me.user_updated_at }
     // The app may have changed its mind since the letter was sent.
-    ask_to_change_email(user, waiting.email)?
-    user.email = waiting.email.clone()
+    ask_to_change_email(user, waiting)?
+    user.email = waiting.clone()
     user.updated_at = now
     let fresh = new_token()?
     let session_id = me.id.clone()
     let version = me.credential_version
-    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    refuse(try {
-        sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
-            lock_user(mut tx, user.id, postgres)?
-            if !still_open(mut tx, session_id, version)? { return .Some(Error.Unauthorized) }
+    let why = try {
+        with_write<Option<Error>, Error>(|mut tx: Tx| -> Result<Option<Error>, StoreError> {
+            let _ = (try Store.lock_user(tx, user.id))?
+            if !(try Store.session_is_open(tx, session_id, version))? { return Result.Ok(.Some(Error.Unauthorized)) }
             // Only the request whose delete removed the link goes on. See proofs/link.blood.
-            let taken = tx.exec(sql"DELETE FROM oath_challenges WHERE token_hash = $hashed AND credential_version = $version")?
-            if taken == 0 { return .Some(Error.InvalidToken) }
-            if tx.scalar<i64>(sql"SELECT count(*) FROM oath_users WHERE email = ${user.email}")? != 0 { return .Some(Error.EmailTaken) }
-            let changed = tx.exec(sql"UPDATE oath_users SET email = ${user.email}, credential_version = credential_version + 1, updated_at = $now WHERE id = ${user.id} AND credential_version = $version")?
-            if changed == 0 { return .Some(Error.InvalidToken) }
-            let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = ${user.id} AND id <> $session_id")?
-            let kept = tx.exec(sql"UPDATE oath_sessions SET credential_version = ${version + 1}, token_hash = ${oath.token.hash_hex(fresh)} WHERE id = $session_id")?
+            let taken = (try Store.take_challenge_if_version(tx, hashed, version))?
+            if !taken { return Result.Ok(.Some(Error.InvalidToken)) }
+            if (try Store.count_users_by_email(tx, user.email))? != 0 { return Result.Ok(.Some(Error.EmailTaken)) }
+            let changed = (try Store.update_user_email_if_version(tx, user.id, version, user.email, now))?
+            if !changed { return Result.Ok(.Some(Error.InvalidToken)) }
+            let _ = (try Store.delete_sessions_except(tx, user.id, session_id))?
+            let kept = (try Store.update_kept_session(tx, session_id, version + 1, oath.token.hash_hex(fresh)))?
             // On PostgreSQL it can still end between the look and here. This one has to roll back.
-            if kept == 0 { fail Error.Unauthorized }
-            let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = ${user.id}")?
-            email_changed(mut tx, user, old)?
-            .None
+            if !kept { fail Error.Unauthorized }
+            let _ = (try Store.delete_challenges_by_user(tx, user.id))?
+            try {
+                email_changed(mut tx, user, old)?
+            } catch {
+                StoreError.Unavailable => return Result.Err(StoreError.Unavailable),
+                StoreError.Conflict => return Result.Err(StoreError.Conflict),
+                StoreError.Retry => return Result.Err(StoreError.Retry),
+                StoreError.UnknownOutcome => return Result.Err(StoreError.UnknownOutcome),
+                StoreError.Internal => return Result.Err(StoreError.Internal),
+                Error.NotAllowed => fail Error.NotAllowed,
+                _ => ?,
+            }
+            Result.Ok(.None)
         })?
     } catch {
         // Somebody took the address between our look and our write.
-        sql.Error.UniqueViolation => .Some(Error.EmailTaken)
-        _ => ?
-    })?
+        StoreError.Conflict => .Some(Error.EmailTaken)
+        _ => ?,
+    }
+    refuse(why)?
     tell(old, .EmailChanged)
     me.email = user.email.clone()
     me.user_updated_at = now

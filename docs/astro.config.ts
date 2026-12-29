@@ -36,7 +36,7 @@ export default defineConfig({
           items: ["guides/protect", "guides/pages", "guides/account", "guides/blocking", "guides/letters", "guides/email", "guides/github", "guides/postgres", "guides/proxy", "guides/testing"],
         },
         { label: "Add a feature", items: ["guides/two-factor", "guides/passkeys", "guides/organizations", "guides/api-keys", "guides/device-login"] },
-        { label: "Switch", items: [{ slug: "guides/upgrading", label: "Upgrade from 0.1" }, "guides/better-auth"] },
+        { label: "Switch", items: [{ slug: "guides/upgrading", label: "Upgrade Blood Oath" }, "guides/better-auth"] },
         { label: "Look something up", items: ["reference/errors", "reference/routes", "reference/options"] },
         { label: "Behind it", items: ["checked", "speed"] },
       ],

@@ -1,0 +1,147 @@
+/// The SQLite/PostgreSQL implementation of `oath.keys.Store` over `sql.Db`.
+namespace oath.keys.sql
+
+/// Rows deleted at a time by `Keys.clean_up`.
+priv const STEP: i64 = 200
+
+@derive(sql.Row)
+priv struct KeyRowSql {
+    id: str
+    owner_kind: str
+    owner_id: str
+    name: str
+    token_hash: str
+    start: str
+    permissions: str
+    data: Option<str>
+    limit_requests: i64
+    limit_window_ms: i64
+    ends_at: Option<i64>
+    created_by: str
+    created_at: i64
+    updated_at: i64
+    last_used_at: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct EndRowSql { ends_at: Option<i64> }
+
+priv fn to_key_row(move r: KeyRowSql) -> oath.keys.KeyRow {
+    oath.keys.KeyRow {
+        id: r.id, owner_kind: r.owner_kind, owner_id: r.owner_id, name: r.name, token_hash: r.token_hash
+        start: r.start, permissions: r.permissions, data: r.data
+        limit_requests: r.limit_requests, limit_window_ms: r.limit_window_ms, ends_at: r.ends_at
+        created_by: r.created_by, created_at: r.created_at, updated_at: r.updated_at, last_used_at: r.last_used_at
+    }
+}
+
+priv fn exec_query(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_i64(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_opt_i64(q: sql.Query) -> Option<i64> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar_opt<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn row_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn rows_as<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_as<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+pub layer Sql: oath.keys.Store needs { sql.Db } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        oath.sql.migrate_package("keys", [TABLES.clone(), WINDOWS.clone()])?
+    }
+
+    fn lock_owner(tx: oath.Tx, owner: oath.keys.Owner) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            // Holds back others that make keys for this owner, or delete all, until the transaction
+            // ends. There is no row of the owner's to lock. SQLite's write transaction already holds
+            // its only write lock.
+            if sql.Db.dialect() is .Postgres {
+                let name = "oath_keys ${owner.kind.len()}:${owner.kind}${owner.id}"
+                let _ = exec_query(sql"SELECT pg_advisory_xact_lock(hashtextextended($name, 0))")?
+            }
+        }
+    }
+
+    fn count_owner_keys(tx: oath.Tx, owner: oath.keys.Owner) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id}")?
+        }
+    }
+
+    fn insert_key(tx: oath.Tx, key: oath.keys.KeyRow) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at) VALUES(${key.id}, ${key.owner_kind}, ${key.owner_id}, ${key.name}, ${key.token_hash}, ${key.start}, ${key.permissions}, ${key.data}, ${key.limit_requests}, ${key.limit_window_ms}, ${key.ends_at}, ${key.created_by}, ${key.created_at}, ${key.updated_at})")?
+        }
+    }
+
+    fn key_of_owner(owner: oath.keys.Owner, id: str) -> Option<oath.keys.KeyRow> fails { oath.StoreError } {
+        let found = row_opt<KeyRowSql>(sql"SELECT id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE id = $id AND owner_kind = ${owner.kind} AND owner_id = ${owner.id}")?
+        match found { .Some(r) => .Some(to_key_row(move r)), .None => .None }
+    }
+
+    fn key_by_token_with_owner_block(token_hash: str, now: i64) -> Option<oath.keys.KeyRow> fails { oath.StoreError } {
+        let found = row_opt<KeyRowSql>(sql"SELECT id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys k WHERE token_hash = $token_hash AND NOT (owner_kind = 'user' AND EXISTS (SELECT 1 FROM oath_users u WHERE u.id = k.owner_id AND u.blocked_until > $now))")?
+        match found { .Some(r) => .Some(to_key_row(move r)), .None => .None }
+    }
+
+    fn list_keys(owner: oath.keys.Owner) -> Vec<oath.keys.KeyRow> fails { oath.StoreError } {
+        let rows = rows_as<KeyRowSql>(sql"SELECT id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id} ORDER BY created_at DESC, id DESC")?
+        let out: Vec<oath.keys.KeyRow> = []
+        for r in rows { out.push(to_key_row(r.clone())) }
+        out
+    }
+
+    fn lock_key_ends_at(tx: oath.Tx, id: str) -> Option<oath.keys.HeldKey> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let query = if sql.Db.dialect() is .Postgres { sql"SELECT ends_at FROM oath_keys WHERE id = $id FOR UPDATE" } else { sql"SELECT ends_at FROM oath_keys WHERE id = $id" }
+            let held = row_opt<EndRowSql>(query)?
+            match held { .Some(r) => .Some(oath.keys.HeldKey { ends_at: r.ends_at }), .None => .None }
+        }
+    }
+
+    fn update_key(tx: oath.Tx, id: str, patch: oath.keys.KeyPatch, now: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"UPDATE oath_keys SET updated_at = $now WHERE id = $id")?
+            if patch.name is .Some(name) { let _ = exec_query(sql"UPDATE oath_keys SET name = $name WHERE id = $id")? }
+            if patch.permissions is .Some(joined) { let _ = exec_query(sql"UPDATE oath_keys SET permissions = $joined WHERE id = $id")? }
+            if patch.limit is .Some(limit) { let _ = exec_query(sql"UPDATE oath_keys SET limit_requests = ${limit.requests}, limit_window_ms = ${limit.window_ms} WHERE id = $id")? }
+            if patch.ends_at is .Some(end) { let _ = exec_query(sql"UPDATE oath_keys SET ends_at = $end WHERE id = $id")? }
+            if patch.data is .Some(data) { let _ = exec_query(sql"UPDATE oath_keys SET data = $data WHERE id = $id")? }
+        }
+    }
+
+    fn delete_key(owner: oath.keys.Owner, id: str) -> i64 fails { oath.StoreError } {
+        exec_query(sql"DELETE FROM oath_keys WHERE id = $id AND owner_kind = ${owner.kind} AND owner_id = ${owner.id}")?
+    }
+
+    fn delete_all_keys(tx: oath.Tx, owner: oath.keys.Owner) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            exec_query(sql"DELETE FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id}")?
+        }
+    }
+
+    fn touch_key(id: str, now: i64) -> bool fails { oath.StoreError } {
+        exec_query(sql"UPDATE oath_keys SET last_used_at = $now WHERE id = $id AND (last_used_at IS NULL OR last_used_at <= ${now - 60_000})")? == 1
+    }
+
+    fn charge_key_window(id: str, window_ms: i64, _now: i64) -> Option<i64> fails { oath.StoreError } {
+        charge_row(id, window_ms)?
+    }
+
+    fn clean_up_keys(older_than: i64) -> bool fails { oath.StoreError } {
+        // Up to the end of the last row in the step, as `clean_up` in `oath/auth.blood` does.
+        let step = scalar_opt_i64(sql"SELECT ends_at FROM oath_keys WHERE ends_at <= $older_than ORDER BY ends_at LIMIT 1 OFFSET $STEP")?
+        let _ = exec_query(sql"DELETE FROM oath_keys WHERE ends_at <= ${step ?? older_than}")?
+        step.is_some()
+    }
+}

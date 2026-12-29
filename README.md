@@ -20,11 +20,11 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 - **[Hooks](https://oath.bloodpkgs.org/reference/options/#oathhooks)**, so your app can refuse a sign-up or keep rows of its own.
 - **[A move from Better Auth](https://oath.bloodpkgs.org/guides/better-auth/)**, with everyone's password.
 
-The accounts are in your own database, SQLite or [PostgreSQL](https://oath.bloodpkgs.org/guides/postgres/). Your pages use a [client for the browser](client/README.md), `blood-oath` on npm.
+The accounts are in your own database: SQLite, [PostgreSQL](https://oath.bloodpkgs.org/guides/postgres/) or MongoDB (a one-node replica set). Your pages use a [client for the browser](client/README.md), `blood-oath` on npm.
 
 ## Install
 
-You need Blood 0.0.25. On Linux you also need Clang 16 or newer. These two files are a whole app, on release 0.2.0.
+You need Blood 0.0.25. On Linux you also need Clang 16 or newer. These two files are a whole app. `oath.sql.Sql` is the SQLite/PostgreSQL storage provider for the rules package `oath`; every feature package has its own SQL or MongoDB provider.
 
 `package.blood` says what the app uses and what each package may reach:
 
@@ -35,15 +35,16 @@ Package {
     deps: [
         Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath" }, caps: [.Clock, .Random] }
         Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.sql" }, caps: [.Clock, .Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["oath", "sql"], caps: [.Clock] }
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
     ]
 }
@@ -76,8 +77,8 @@ fn home(req: http.Request) -> http.Response needs { oath.Auth } {
     } catch { _ => http.Response.status(500) }
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded } {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}) } {
+pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.StoreError, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql } {
         let _ = oath.migrate()?
         let config = oath.Config { origin: "http://localhost:3000" }
         provide { log.Stderr(log.Stderr.Config {}), Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.http.Routes.None, Pages } {

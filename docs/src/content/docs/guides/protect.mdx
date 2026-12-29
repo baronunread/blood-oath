@@ -39,11 +39,11 @@ Call `oath.migrate()` first, then `sql.migrate(tables())`. Then your tables can 
 
 With `ON DELETE CASCADE`, as here, a user's note goes when their account is deleted. For rows that need more than that, or to make rows for each new user, write [`oath.Hooks`](/reference/options/#oathhooks).
 
-Your app now uses `sql` itself. In `package.blood`, add the first line to `deps` and take the second out of `grants`:
+Your app now uses `sql` itself, and `oath` reaches it through the provider package. In `package.blood`, add `oath.sql` and `sql` to `deps`, and provide `oath.sql.Sql` next to `sql.sqlite.Open` or `sql.pg.Pooled`:
 
 ```blood
+Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.sql" }, caps: [.Clock, .Random] }
 Dep { name: "sql", source: .Blood, caps: [.Clock] }
-Grant { via: ["oath", "sql"], caps: [.Clock] }
 ```
 
 ## The routes

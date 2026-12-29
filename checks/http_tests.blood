@@ -71,7 +71,7 @@ const POSTS: [(str, str); 17] = [
 ]
 
 test "HTTP: sign up, confirm, use the session, sign out" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
@@ -154,7 +154,7 @@ test "HTTP: sign up, confirm, use the session, sign out" {
 }
 
 test "HTTP: only the app's own pages may change anything" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
@@ -183,7 +183,7 @@ test "HTTP: only the app's own pages may change anything" {
 }
 
 test "HTTP: bad bodies, limits and a broken database" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
@@ -217,7 +217,7 @@ test "HTTP: bad bodies, limits and a broken database" {
 test "HTTP: localhost gets a cookie without Secure" {
     let local = config()
     local.origin = "http://localhost:3000"
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(local) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
@@ -237,7 +237,7 @@ fn way_back(left: http.TestRes, who: str) -> str {
 fn went_to(r: http.TestRes) -> str { "${r.status} ${r.header("Location") ?? ""}" }
 
 test "HTTP: GitHub, there and back" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {

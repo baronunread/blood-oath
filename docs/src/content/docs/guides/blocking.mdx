@@ -11,7 +11,7 @@ These are calls for your own code. There is no route and no screen for them, and
 
 <Code code={blocking("block")} lang="blood" />
 
-- `block_user` works inside your transaction. If that fails, nobody is blocked.
+- `block_user` works inside your transaction, here `oath.with_write` with a neutral `oath.Tx`. If that fails, nobody is blocked. On SQL, write your own tables in the same transaction with `provide { sql.InTx(oath.sql.in_tx(tx)) }`; on MongoDB use the `oath.mongo` document helpers. Both take an `oath.StoreError`, not a SQL error.
 - The reason is for your staff. The user is never told.
 - Leave out the last value for a block without an end. When there is one, the user can sign in again from then on. Nothing of yours runs at that moment.
 - Blocking again replaces the reason and the end.
@@ -45,4 +45,4 @@ They sign in as before, with the same password. Sessions from before the block s
 
 ## Sign somebody out
 
-`oath.sign_out_user(mut tx, user_id)` ends all their sessions and open links without blocking them. API keys go on, and so do invitations they sent to an organization: cancel those with `oath.orgs.cancel_invitations_of(mut tx, user_id)`, after `sign_out_user` in the same transaction. Somebody who knows the password can sign in again, so when it may be stolen, have it changed too.
+`oath.sign_out_user(mut tx, user_id)` takes an `oath.Tx` and ends all their sessions and open links without blocking them. API keys go on, and so do invitations they sent to an organization: cancel those with `oath.orgs.cancel_invitations_of(mut tx, user_id)`, after `sign_out_user` in the same transaction. Somebody who knows the password can sign in again, so when it may be stolen, have it changed too.

@@ -12,16 +12,20 @@ struct HookAnswer { hook: str, how: str, notes: i64 }
 
 /// Each note goes through `tx`, so it is kept exactly when the change is. It is written before the
 /// hook refuses, so that a rollback has something of the app's to undo.
-fn noted(mut tx: sql.Tx, answer: view std.sync.Shared<std.sync.Mutex<HookAnswer>>, hook: str, line: str) -> () needs { sql.Db } fails { oath.HookError, sql.Error } {
+fn noted(mut tx: oath.Tx, answer: view std.sync.Shared<std.sync.Mutex<HookAnswer>>, hook: str, line: str) -> () needs { sql.Db } fails { oath.HookError, oath.StoreError } {
     let text = "$hook $line"
     let n = std.sync.Shared.with_mutex(answer, { mut a =>
         a.notes += 1
         a.notes
     })
-    let _ = tx.exec(sql"INSERT INTO app_members(n, line) VALUES($n, $text)")?
     let how = std.sync.Shared.with_mutex(answer, { a => if a.hook == hook { a.how.clone() } else { "" } })
+    try {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = sql"INSERT INTO app_members(n, line) VALUES($n, $text)".exec()?
+            if how == "break" { let _ = sql"INSERT INTO app_missing(n) VALUES(1)".exec()? }
+        }
+    } catch { e => fail oath.sql.store_error(e) }
     if how == "refuse" { fail oath.HookError.Refused }
-    if how == "break" { let _ = tx.exec(sql"INSERT INTO app_missing(n) VALUES(1)")? }
 }
 
 fn leaving_name(how: Leaving) -> str {
@@ -43,27 +47,27 @@ layer Noting: Hooks, MemberLog needs { sql.Db } {
     }
 
     fn may_create(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
-    fn created(mut tx: sql.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, sql.Error } {
+    fn created(mut tx: oath.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, oath.StoreError } {
         noted(mut tx, answer, "created", "${organization.slug} ${owner.id}")?
     }
     fn after_create(_organization: Organization, _owner: oath.User) -> () {}
-    fn joined(mut tx: sql.Tx, organization: Organization, user_id: str, role: str) -> () fails { oath.HookError, sql.Error } {
+    fn joined(mut tx: oath.Tx, organization: Organization, user_id: str, role: str) -> () fails { oath.HookError, oath.StoreError } {
         noted(mut tx, answer, "joined", "${organization.slug} $user_id $role")?
     }
-    fn left(mut tx: sql.Tx, organization: Organization, user_id: str, how: Leaving) -> () fails { oath.HookError, sql.Error } {
+    fn left(mut tx: oath.Tx, organization: Organization, user_id: str, how: Leaving) -> () fails { oath.HookError, oath.StoreError } {
         noted(mut tx, answer, "left", "${organization.slug} $user_id ${leaving_name(how)}")?
     }
-    fn role_changed(mut tx: sql.Tx, organization: Organization, user_id: str, old: str, new: str) -> () fails { oath.HookError, sql.Error } {
+    fn role_changed(mut tx: oath.Tx, organization: Organization, user_id: str, old: str, new: str) -> () fails { oath.HookError, oath.StoreError } {
         noted(mut tx, answer, "role_changed", "${organization.slug} $user_id $old $new")?
     }
     fn may_update(_actor: oath.User, _organization: Organization, _name: str) -> () fails { oath.HookError } {}
     fn may_delete(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
-    fn deleted(mut tx: sql.Tx, organization: Organization) -> () fails { oath.HookError, sql.Error } {
+    fn deleted(mut tx: oath.Tx, organization: Organization) -> () fails { oath.HookError, oath.StoreError } {
         noted(mut tx, answer, "deleted", organization.slug)?
     }
 }
 
-fn fresh_with_members() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh_with_members() -> () needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     fresh()?
     sql.exec_script("DROP TABLE IF EXISTS app_members; CREATE TABLE app_members(n BIGINT NOT NULL, line TEXT NOT NULL)")?
 }
@@ -71,7 +75,7 @@ fn fresh_with_members() -> () needs { sql.Db } fails { sql.Error } {
 @derive(sql.Row)
 priv struct TextRow { line: str }
 
-fn lines_of(query: sql.Query) -> str needs { sql.Db } fails { sql.Error } {
+fn lines_of(query: sql.Query) -> str needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     let out = ""
     for row in query.query_as<TextRow>()? {
         out.push(row.line)
@@ -81,14 +85,14 @@ fn lines_of(query: sql.Query) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 /// What the app was told and kept since the last time, one line each, in order.
-fn heard() -> str needs { sql.Db } fails { sql.Error } {
+fn heard() -> str needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     let out = lines_of(sql"SELECT line FROM app_members ORDER BY n")?
     let _ = sql"DELETE FROM app_members".exec()?
     out
 }
 
 /// Everything about who is where, which a refused or failed change must leave as it was.
-fn stored() -> str needs { sql.Db } fails { sql.Error } {
+fn stored() -> str needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     let members = lines_of(sql"SELECT organization_id || ' ' || user_id || ' ' || role || ' ' || updated_at AS line FROM oath_orgs_members ORDER BY organization_id, user_id")?
     let invitations = lines_of(sql"SELECT id || ' ' || role AS line FROM oath_orgs_invitations ORDER BY id")?
     let organizations = lines_of(sql"SELECT id || ' ' || slug AS line FROM oath_orgs ORDER BY id")?
@@ -97,7 +101,7 @@ fn stored() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 /// The act with the hook refusing and failing: each leaves everything as it was.
-fn turned_down(hook: str, act: Act) -> () needs { Orgs, oath.Auth, MemberLog, sql.Db, std.test.Asserts } fails { sql.Error } {
+fn turned_down(hook: str, act: Act) -> () needs { oath.Store, Store, Orgs, oath.Auth, MemberLog, sql.Db, std.test.Asserts } fails { oath.StoreError, sql.Error  } {
     for how in ["refuse", "break"] {
         checks.no_limits()?
         MemberLog.answer_with(hook, how)
@@ -112,8 +116,8 @@ fn turned_down(hook: str, act: Act) -> () needs { Orgs, oath.Auth, MemberLog, sq
 }
 
 fn member_hooks() -> ()
-    needs { oath.Auth, Orgs, MemberLog, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, MemberLog, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -193,7 +197,7 @@ fn member_hooks() -> ()
 }
 
 /// Like `alone`, with [[Noting]].
-fn noted_alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn noted_alone(act: Act) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random } {
     try {
         provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
             said(act.clone())
@@ -201,7 +205,7 @@ fn noted_alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } 
     } catch { _ => "setup" }
 }
 
-fn noted_crowd(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn noted_crowd(acts: Vec<Act>) -> Vec<str> needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answers: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -226,8 +230,8 @@ fn one_after_another(lines: str, user: str, first: str, last: str) -> bool {
 }
 
 fn member_hook_races() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     for round in 0..ROUNDS {
         // Each owns fewer organizations than the limit.
@@ -279,7 +283,7 @@ fn member_hook_races() -> ()
 
 /// Holds the organization's lock with a change to it that isn't committed, and runs `act` meanwhile.
 /// PostgreSQL only.
-fn overtaken(statements: Vec<str>, organization: str, user: str, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn overtaken(statements: Vec<str>, organization: str, user: str, act: Act) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let got = ""
     scope {
         let holding = fork { hold_organization(statements, organization, user) }
@@ -290,7 +294,7 @@ fn overtaken(statements: Vec<str>, organization: str, user: str, act: Act) -> st
     got
 }
 
-fn hold_organization(statements: Vec<str>, organization: str, user: str) -> str needs { sql.Db, std.sys.Clock, std.tasks.Tasks } {
+fn hold_organization(statements: Vec<str>, organization: str, user: str) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.tasks.Tasks } {
     try {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             let _ = tx.exec(sql"SELECT id FROM oath_orgs WHERE id = $organization FOR UPDATE")?
@@ -301,15 +305,15 @@ fn hold_organization(statements: Vec<str>, organization: str, user: str) -> str 
     } catch { _ => "failed" }
 }
 
-fn noted_later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn noted_later(act: Act) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     std.tasks.sleep(std.time.millis(300)) ?? ()
     noted_alone(act)
 }
 
 /// What a change finds once it has the lock is what the app is told, not what was there before.
 fn member_hooks_overtaken() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     let ada = person("ada@example.com")?
     let bob = person("bob@example.com")?
@@ -343,7 +347,7 @@ fn member_hooks_overtaken() -> ()
 }
 
 test "SQLite: the app hears of members" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh_with_members()?
         provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { member_hooks()? }
     }
@@ -353,7 +357,7 @@ test "SQLite: the app hears once of member changes, twelve at once" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-orgs-member-hooks")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.orgs.sql.Sql } {
             fresh_with_members()?
             provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { member_hook_races()? }
         }
@@ -361,7 +365,7 @@ test "SQLite: the app hears once of member changes, twelve at once" {
 }
 
 /// Empty tables in a schema of our own, so this can run beside the other PostgreSQL tests.
-fn empty_member_schema() -> () needs { sql.Db } fails { sql.Error } {
+fn empty_member_schema() -> () needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_member_hooks CASCADE; CREATE SCHEMA oath_orgs_member_hooks")?
     fresh_with_members()?
 }
@@ -373,11 +377,11 @@ test "PostgreSQL: the app hears of members, also when changes meet" {
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_member_hooks")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.orgs.sql.Sql, std.sys.Clock.Test } {
             empty_member_schema()?
             provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { member_hooks()? }
         }
-        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.orgs.sql.Sql, std.tasks.PoolTasks } {
             empty_member_schema()?
             provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } { member_hook_races()? }
             empty_member_schema()?

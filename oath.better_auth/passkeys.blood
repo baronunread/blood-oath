@@ -118,7 +118,7 @@ priv fn move_passkeys(mut run: Run, table: PasskeyTable) -> () needs { sql.Db } 
         for row in page { passkeys.push(moved_passkey(row)) }
         let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<oath.Move<oath.passkeys.MoveProblem>> {
             let out: Vec<oath.Move<oath.passkeys.MoveProblem>> = []
-            for passkey in passkeys { out.push(oath.passkeys.add_moved(mut tx, passkey, false)?) }
+            for passkey in passkeys { out.push(oath.passkeys.sql.add_moved(mut tx, passkey, false)?) }
             out
         })?
         // What the page is going to write. The others are done with.
@@ -164,7 +164,7 @@ priv fn move_passkeys(mut run: Run, table: PasskeyTable) -> () needs { sql.Db } 
         }
         let moved = sql.tx_write(|mut tx: sql.Tx| -> Vec<oath.Move<oath.passkeys.MoveProblem>> {
             let out: Vec<oath.Move<oath.passkeys.MoveProblem>> = []
-            for passkey in adding { out.push(oath.passkeys.add_moved(mut tx, passkey)?) }
+            for passkey in adding { out.push(oath.passkeys.sql.add_moved(mut tx, passkey)?) }
             out
         })?
         for i in 0..adding.len() {

@@ -94,8 +94,8 @@ priv fn stored(id: str) -> Stored needs { sql.Db } fails { sql.Error } {
 }
 
 fn keys_left() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, oath.Error, sql.Error }
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
     messy_keys()?

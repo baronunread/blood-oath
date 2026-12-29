@@ -1,0 +1,109 @@
+/// The SQLite/PostgreSQL implementation of [[oath.twofactor.Store]] over `sql.Db`.
+namespace oath.twofactor.sql
+
+@derive(sql.Row)
+priv struct SecretRowSql {
+    key_id: str
+    nonce: str
+    sealed: str
+    turned_on_at: Option<i64>
+    last_step: Option<i64>
+    expires_at: i64
+}
+
+@derive(sql.Row)
+priv struct StatusRowSql {
+    turned_on_at: i64
+    codes: i64
+}
+
+priv fn map_error(e: sql.Error) -> oath.StoreError { oath.sql.store_error(e) }
+
+priv fn exec_query(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail map_error(e) }
+}
+
+priv fn row_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail map_error(e) }
+}
+
+pub layer Sql: oath.twofactor.Store needs { sql.Db } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        apply_tables()?
+    }
+
+    fn read_secret(tx: oath.Tx, user_id: str) -> Option<oath.twofactor.SecretRow> fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let row = row_opt<SecretRowSql>(sql"SELECT key_id, nonce, sealed, turned_on_at, last_step, expires_at FROM oath_twofactor_secrets WHERE user_id = $user_id")?
+            match row {
+                .Some(r) => .Some(oath.twofactor.SecretRow {
+                    key_id: r.key_id
+                    nonce: r.nonce
+                    sealed: r.sealed
+                    turned_on_at: r.turned_on_at
+                    last_step: r.last_step
+                    expires_at: r.expires_at
+                }),
+                .None => .None,
+            }
+        }
+    }
+
+    fn secret_status(user_id: str) -> Option<oath.twofactor.SecretStatus> fails { oath.StoreError } {
+        let row = row_opt<StatusRowSql>(sql"SELECT s.turned_on_at, (SELECT count(*) FROM oath_twofactor_codes c WHERE c.user_id = s.user_id) AS codes FROM oath_twofactor_secrets s WHERE s.user_id = $user_id AND s.turned_on_at IS NOT NULL")?
+        match row {
+            .Some(r) => .Some(oath.twofactor.SecretStatus { turned_on_at: r.turned_on_at, codes: r.codes }),
+            .None => .None,
+        }
+    }
+
+    fn start_secret(tx: oath.Tx, user_id: str, key_id: str, nonce: str, sealed: str, expires_at: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let written = exec_query(sql"INSERT INTO oath_twofactor_secrets(user_id, key_id, nonce, sealed, expires_at) VALUES($user_id, $key_id, $nonce, $sealed, $expires_at) ON CONFLICT(user_id) DO UPDATE SET key_id = excluded.key_id, nonce = excluded.nonce, sealed = excluded.sealed, expires_at = excluded.expires_at WHERE oath_twofactor_secrets.turned_on_at IS NULL")?
+            written == 1
+        }
+    }
+
+    fn turn_on_secret(tx: oath.Tx, user_id: str, now: i64, step: i64, key_id: str, nonce: str, sealed: str, old_sealed: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let turned = exec_query(sql"UPDATE oath_twofactor_secrets SET turned_on_at = $now, last_step = $step, key_id = $key_id, nonce = $nonce, sealed = $sealed WHERE user_id = $user_id AND turned_on_at IS NULL AND sealed = $old_sealed")?
+            turned == 1
+        }
+    }
+
+    fn delete_secret(tx: oath.Tx, user_id: str) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_query(sql"DELETE FROM oath_twofactor_secrets WHERE user_id = $user_id")?
+        }
+    }
+
+    fn use_totp_step(tx: oath.Tx, user_id: str, old_sealed: str, step: i64, key_id: str, nonce: str, sealed: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let used = exec_query(sql"UPDATE oath_twofactor_secrets SET last_step = $step, key_id = $key_id, nonce = $nonce, sealed = $sealed WHERE user_id = $user_id AND turned_on_at IS NOT NULL AND sealed = $old_sealed AND (last_step IS NULL OR last_step < $step)")?
+            used == 1
+        }
+    }
+
+    fn delete_recovery_code(tx: oath.Tx, user_id: str, hash: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let used = exec_query(sql"DELETE FROM oath_twofactor_codes WHERE user_id = $user_id AND hash = $hash")?
+            used == 1
+        }
+    }
+
+    fn rekey_secret(tx: oath.Tx, user_id: str, old_sealed: str, key_id: str, nonce: str, sealed: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let changed = exec_query(sql"UPDATE oath_twofactor_secrets SET key_id = $key_id, nonce = $nonce, sealed = $sealed WHERE user_id = $user_id AND sealed = $old_sealed")?
+            changed == 1
+        }
+    }
+
+    fn replace_recovery_codes(tx: oath.Tx, user_id: str, hashes: Vec<str>) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_query(sql"DELETE FROM oath_twofactor_codes WHERE user_id = $user_id")?
+            for hash in hashes {
+                let _ = exec_query(sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES($user_id, $hash)")?
+            }
+        }
+    }
+}

@@ -1,0 +1,425 @@
+/// The MongoDB variants: flows, refusals, races and hooks over a replica set. Each test owns a
+/// database of its own and skips when `MONGO_URL` is empty.
+namespace oath.passkeys
+
+priv const M_PASSKEYS: str = "oath_passkeys"
+priv const M_CHALLENGES: str = "oath_passkeys_challenges"
+
+/// Strict field decoding for the test probe.
+priv fn m_str(d: bson.Document, key: str) -> str fails { oath.StoreError } {
+    match (try d.get<str>(key)) { .Ok(v) => v, .Err(_) => fail .Internal }
+}
+
+priv fn m_i64(d: bson.Document, key: str) -> i64 fails { oath.StoreError } {
+    match (try d.get<i64>(key)) { .Ok(v) => v, .Err(_) => fail .Internal }
+}
+
+priv fn m_opt_i64(d: bson.Document, key: str) -> Option<i64> fails { oath.StoreError } {
+    match (try d.get<Option<i64>>(key)) { .Ok(v) => v, .Err(_) => fail .Internal }
+}
+
+/// The MongoDB probe, over the core actor's transaction context.
+pub layer MongoProbe: Probe needs { oath.Store, oath.mongo.TxContext } {
+    fn reset() -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        for coll in ["oath_users", "oath_accounts", "oath_sessions", "oath_browsers", "oath_challenges", "oath_limits", M_PASSKEYS, M_CHALLENGES, "oath_twofactor_codes", "oath_twofactor_secrets", "app_profiles", "app_steps", "app_audit", "oath_orgs_members", "oath_orgs_invitations"] {
+            let _ = oath.mongo.delete_docs(tx, coll, bson.Document.new())?
+        }
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn no_limits() -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let _ = oath.mongo.delete_docs(tx, "oath_limits", bson.Document.new())?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn passkeys() -> i64 fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let n = oath.mongo.count_docs(tx, M_PASSKEYS, bson.Document.new())?.to_i64()
+        oath.Store.rollback(tx)?
+        done = true
+        n
+    }
+
+    fn sessions() -> i64 fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let n = oath.mongo.count_docs(tx, "oath_sessions", bson.Document.new())?.to_i64()
+        oath.Store.rollback(tx)?
+        done = true
+        n
+    }
+
+    fn challenges(kind: str) -> i64 fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let n = oath.mongo.count_docs(tx, M_CHALLENGES, bson.doc().with("kind", kind))?.to_i64()
+        oath.Store.rollback(tx)?
+        done = true
+        n
+    }
+
+    fn challenge_has_hash(hash: str, kind: str) -> i64 fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let n = oath.mongo.count_docs(tx, M_CHALLENGES, bson.doc().with("_id", hash).with("kind", kind))?.to_i64()
+        oath.Store.rollback(tx)?
+        done = true
+        n
+    }
+
+    fn challenge_with_hash(hash: str) -> i64 fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let n = oath.mongo.count_docs(tx, M_CHALLENGES, bson.doc().with("_id", hash))?.to_i64()
+        oath.Store.rollback(tx)?
+        done = true
+        n
+    }
+
+    fn clear_challenges() -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let _ = oath.mongo.delete_docs(tx, M_CHALLENGES, bson.Document.new())?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn state() -> str fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let out = ""
+        let passkeys = oath.mongo.find_docs(tx, M_PASSKEYS, bson.Document.new(), bson.doc().with("_id", 1i32))?
+        for d in passkeys {
+            let last = m_opt_i64(d, "last_used_at")? ?? 0
+            out.push("${m_str(d, "_id")?} ${m_str(d, "user_id")?} ${m_str(d, "credential_id")?} ${m_str(d, "public_key")?} ${m_i64(d, "sign_count")?} ${m_str(d, "backup")?} ${m_str(d, "name")?} $last\n")
+        }
+        out.push("--\n")
+        let sessions = oath.mongo.find_docs(tx, "oath_sessions", bson.Document.new(), bson.doc().with("_id", 1i32))?
+        for d in sessions {
+            let second = m_opt_i64(d, "second_step_at")? ?? 0
+            out.push("${m_str(d, "_id")?} ${m_str(d, "user_id")?} ${m_str(d, "token_hash")?} $second\n")
+        }
+        oath.Store.rollback(tx)?
+        done = true
+        out
+    }
+
+    fn set_second_step_at(user_id: str, at: i64) -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let _ = oath.mongo.update_docs(tx, "oath_sessions", bson.doc().with("user_id", user_id), bson.doc().with(r"$set", bson.doc().with("second_step_at", at)))?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn set_sign_count(credential_id: str, count: i64) -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let _ = oath.mongo.update_docs(tx, M_PASSKEYS, bson.doc().with("credential_id", credential_id), bson.doc().with(r"$set", bson.doc().with("sign_count", count)))?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn set_public_key(credential_id: str, key: str) -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let _ = oath.mongo.update_docs(tx, M_PASSKEYS, bson.doc().with("credential_id", credential_id), bson.doc().with(r"$set", bson.doc().with("public_key", key)))?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn set_user_handle(credential_id: str, handle: str) -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let _ = oath.mongo.update_docs(tx, M_PASSKEYS, bson.doc().with("credential_id", credential_id), bson.doc().with(r"$set", bson.doc().with("user_handle", handle)))?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn add_github_account(id: str, user_id: str, subject: str) -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let doc = bson.doc()
+            .with("_id", id)
+            .with("user_id", user_id)
+            .with("provider", "github")
+            .with("subject", subject)
+            .with("created_at", 0i64)
+            .with("updated_at", 0i64)
+        let _ = oath.mongo.insert_doc(tx, "oath_accounts", doc)?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn step_log_table() -> () fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let _ = oath.mongo.delete_docs(tx, "app_steps", bson.Document.new())?
+        oath.Store.commit(tx)?
+        done = true
+    }
+
+    fn steps_heard() -> str fails { oath.StoreError, sql.Error } {
+        let tx = oath.Store.begin_write()?
+        let done = false
+        defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+        let docs = oath.mongo.find_docs(tx, "app_steps", bson.Document.new(), bson.doc().with("n", 1i32))?
+        let out = ""
+        for d in docs { out.push("${m_str(d, "user_id")?} ${m_str(d, "email")?} ${m_str(d, "what")?}\n") }
+        let _ = oath.mongo.delete_docs(tx, "app_steps", bson.Document.new())?
+        oath.Store.commit(tx)?
+        done = true
+        out
+    }
+}
+
+// App hooks over MongoDB, with their own collections, for the flow and hook tests.
+
+priv struct MBook { refusing: str, heard: str }
+
+priv fn m_note(book: view std.sync.Shared<std.sync.Mutex<MBook>>, hook: str, line: str) -> bool {
+    std.sync.Shared.with_mutex(book, { mut b =>
+        b.heard.push(hook)
+        b.heard.push(" ")
+        b.heard.push(line)
+        b.heard.push("\n")
+        b.refusing == hook
+    })
+}
+
+pub layer MongoStrict: oath.Hooks, checks.Rules needs { oath.mongo.TxContext } {
+    let book: std.sync.Shared<std.sync.Mutex<MBook>> = std.sync.Shared.new_mutex<MBook>(MBook { refusing: "", heard: "" })
+
+    fn refuse(what: str) { std.sync.Shared.with_mutex(book, { mut b => b.refusing = what.clone() }) }
+    fn heard() -> str { std.sync.Shared.with_mutex(book, { mut b => std.mem.replace(mut b.heard, "") }) }
+
+    fn may_sign_up(who: oath.Newcomer) -> () fails { oath.HookError } {
+        if m_note(book, "may_sign_up", "${who.how.text()} ${who.email} ${who.name ?? "-"}") { fail .Refused }
+    }
+    fn user_created(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        let _ = oath.mongo.insert_doc(tx, "app_profiles", bson.doc().with("_id", user.id.clone()).with("email", user.email.clone()))?
+        if m_note(book, "user_created", user.email) { fail oath.HookError.Refused }
+    }
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        let _ = oath.mongo.delete_doc(tx, "app_profiles", bson.doc().with("_id", user.id.clone()))?
+        if m_note(book, "user_deleted", user.email) { fail oath.HookError.Refused }
+    }
+    fn may_change_email(user: oath.User, email: str) -> () fails { oath.HookError } {
+        if m_note(book, "may_change_email", "${user.email} $email") { fail .Refused }
+    }
+    fn email_changed(mut tx: oath.Tx, user: oath.User, old: str) -> () fails { oath.HookError, oath.StoreError } {
+        let _ = oath.mongo.update_docs(tx, "app_profiles", bson.doc().with("_id", user.id.clone()), bson.doc().with(r"$set", bson.doc().with("email", user.email.clone())))?
+        if m_note(book, "email_changed", "$old ${user.email}") { fail oath.HookError.Refused }
+    }
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
+    fn signed_in(current: oath.Current, how: oath.Provider) -> () {
+        let _ = m_note(book, "signed_in", "${how.text()} ${current.user.email}")
+    }
+}
+
+priv struct MStepAnswer { what: str, notes: i64 }
+
+pub layer MongoWatched: oath.Hooks, checks.StepLog needs { oath.mongo.TxContext } {
+    let answer: std.sync.Shared<std.sync.Mutex<MStepAnswer>> = std.sync.Shared.new_mutex<MStepAnswer>(MStepAnswer { what: "", notes: 0 })
+
+    fn answer_with(what: str) { std.sync.Shared.with_mutex(answer, { mut stored => stored.what = what.clone() }) }
+
+    fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
+    fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn second_step_changed(mut tx: oath.Tx, user: oath.User, change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {
+        let what = m_change_name(change)
+        let n = std.sync.Shared.with_mutex(answer, { mut stored =>
+            stored.notes += 1
+            stored.notes
+        })
+        let doc = bson.doc()
+            .with("_id", n)
+            .with("n", n)
+            .with("user_id", user.id.clone())
+            .with("email", user.email.clone())
+            .with("what", what.clone())
+        let _ = oath.mongo.insert_doc(tx, "app_steps", doc)?
+        let now = std.sync.Shared.with_mutex(answer, { stored => stored.what.clone() })
+        if now == "refuse" { fail oath.HookError.Refused }
+        if now == "break" {
+            let again = bson.doc()
+                .with("_id", n)
+                .with("n", n)
+                .with("user_id", user.id.clone())
+                .with("email", user.email.clone())
+                .with("what", what.clone())
+            let _ = oath.mongo.insert_doc(tx, "app_steps", again)?
+        }
+    }
+    fn signed_in(_current: oath.Current, _how: oath.Provider) {}
+}
+
+priv fn m_change_name(change: oath.StepChange) -> str {
+    match change {
+        .AuthenticatorAdded => "AuthenticatorAdded"
+        .AuthenticatorRemoved => "AuthenticatorRemoved"
+        .RecoveryCodesReplaced => "RecoveryCodesReplaced"
+        .PasskeyAdded => "PasskeyAdded"
+        .PasskeyRemoved => "PasskeyRemoved"
+    }
+}
+
+priv fn m_flows_only() -> () needs { oath.Store, Store, oath.twofactor.Store, Probe, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts } fails { oath.StoreError } {
+    try { m_flows()? } catch { _ => fail .Internal }
+}
+
+priv fn m_races_only() -> () needs { oath.Auth, Passkeys, checks.Outbox, Probe, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { oath.StoreError } {
+    try { m_races()? } catch { _ => fail .Internal }
+}
+
+priv fn m_hooks_only() -> () needs { Probe, Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { oath.StoreError } {
+    try { m_hooks()? } catch { _ => fail .Internal }
+}
+
+/// Every part starts from empty collections, with services of its own.
+fn m_flows() -> ()
+    needs { oath.Store, Store, oath.twofactor.Store, Probe, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, SettingsError, oath.twofactor.SettingsError, Error, oath.twofactor.Error, oath.StoreError, sql.Error }
+{
+    let _ = oath.migrate()?
+    let _ = oath.twofactor.migrate()?
+    let _ = migrate()?
+    // A second migrate on existing collections must still succeed.
+    let _ = migrate()?
+    fresh()?
+    provide { checks.Memory, oath.Github.None, MongoStrict, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { whole_way()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { counters_and_names()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { endings()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { every_refusal()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { twenty_five()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), addresses()), oath.Auth.With(addresses()), Passkeys.With(plain()) } { several_addresses()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { hostile_input()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, MongoStrict, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { with_two_factor()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { every_step_refusal()? }
+    fresh()?
+    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { while_adding()? }
+}
+
+fn m_races() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, SettingsError, Error, oath.StoreError, sql.Error }
+{
+    let _ = oath.migrate()?
+    let _ = migrate()?
+    fresh()?
+    once_races()?
+}
+
+fn m_hooks() -> ()
+    needs { Probe, Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, oath.ConfigError, SettingsError, oath.StoreError, sql.Error }
+{
+    let _ = oath.migrate()?
+    let _ = migrate()?
+    fresh()?
+    Probe.step_log_table()?
+    provide { checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_of_passkeys()? }
+    fresh()?
+    Probe.step_log_table()?
+    provide { checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_once()? }
+}
+
+@tag("mongo")
+test "MongoDB: every flow and refusal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_passkeys_mongo_flows"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                provide { oath.mongo.Mongo(jobs), oath.passkeys.mongo.Mongo, oath.twofactor.mongo.Mongo, MongoProbe } {
+                    try m_flows_only()
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}
+
+@tag("mongo")
+test "MongoDB: passkeys, twelve at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_passkeys_mongo_races"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            try {
+                provide { oath.mongo.Mongo(jobs), oath.passkeys.mongo.Mongo, MongoProbe } {
+                    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+                        try m_races_only()
+                    }
+                }
+            } catch {
+                _ => Result.Err(oath.StoreError.Internal),
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: the app hears of passkeys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_passkeys_mongo_hooks"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                provide { oath.mongo.Mongo(jobs), oath.passkeys.mongo.Mongo, MongoProbe } {
+                    try m_hooks_only()
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}

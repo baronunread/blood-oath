@@ -1,0 +1,195 @@
+/// Device login over HTTP on MongoDB: flow, refusals and twelve polls racing for one approval.
+namespace oath.device.http
+
+pub struct Failed { pub why: str }
+
+priv fn failed(why: str) -> Failed { Failed { why: why.clone() } }
+
+layer QuietGithub: oath.Github {
+    fn address(_state: str, _code_challenge: str, _callback: str) -> Option<str> { .None }
+    fn user(_code: str, _verifier: std.Redacted<str>, _callback: str) -> oath.GithubUser fails { oath.GithubError } { fail .Failed }
+}
+
+layer PagesM: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404))
+    }
+}
+
+/// Grants that keep their tokens in the `check_tokens` collection of the same transaction store.
+layer TokensMongo: Grants needs { oath.Store, oath.mongo.TxContext, std.sys.Random } {
+    fn grant(client_id: str, user: oath.User, data: Option<str>) -> Granted fails { oath.Error, oath.StoreError } {
+        let token = try { oath.token.generate()? } catch { _ => fail oath.Error.Internal }
+        let what = data ?? "-"
+        let doc = bson.doc().with("_id", token.clone()).with("token", token.clone()).with("client_id", client_id).with("email", user.email.clone()).with("data", what.clone())
+        let _ = oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+            match (try oath.mongo.TxContext.run(tx, "check_tokens", oath.mongo.DocAction.InsertOne { doc: doc.clone() })) {
+                .Ok(_) => Result.Ok(()),
+                .Err(.Conflict) => Result.Err(.Retry),
+                .Err(e) => Result.Err(e),
+            }
+        })?
+        if what == "refuse" { fail oath.Error.NotAllowed }
+        if what == "bad" { fail oath.Error.Internal }
+        if what == "plain" { return Granted { access_token: std.Redacted.new(token) } }
+        Granted { access_token: std.Redacted.new(token), token_type: "Key", expires_in: .Some(3_600), scope: .Some("read write") }
+    }
+}
+
+priv fn token_rows(filter: bson.Document) -> i64 needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let n = oath.with_write<u64, oath.StoreError>(|mut tx: oath.Tx| -> Result<u64, oath.StoreError> {
+        let reply = (try oath.mongo.TxContext.run(tx, "check_tokens", oath.mongo.DocAction.Count { filter: filter.clone() }))?
+        match reply {
+            .Count(count) => Result.Ok(count),
+            _ => Result.Err(oath.StoreError.Internal),
+        }
+    })?
+    n.to_i64()
+}
+
+priv fn poll_once(body: str) -> str needs { http.Exchange } {
+    answered(tool("/device/token", body))
+}
+
+fn mongo_flow() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, oath.Store, oath.mongo.TxContext, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, sql.Error, oath.StoreError }
+{
+    let cookie = sign_in()?
+
+    // Flow: code, look, approve, one token, and the approval is used up.
+    let a = new_codes()
+    assert poll(a) == "400 {\"error\":\"authorization_pending\",\"interval\":5}"
+    let seen = http.call_exchange(look(a.user_code, cookie))
+    assert seen.status == 200 && text(seen).contains("\"clientName\":\"The command line\"")
+    assert approve(a, cookie) == "204"
+    let out = http.call_exchange(tool("/device/token", poll_body(a.device_code)))
+    assert out.status == 200 && text(out).contains("\"token_type\":\"Key\"")
+    assert token_rows(bson.Document.new())? == 1
+    assert token_rows(bson.doc().with("data", "team-7"))? == 1
+    assert poll(a) == "400 {\"error\":\"invalid_grant\"}"
+
+    // Refusals of programs and of the page.
+    assert answered(tool("/device/code", "client_id=web")) == "401 {\"error\":\"invalid_client\"}"
+    let b = new_codes()
+    assert refused(look(b.user_code, "")) == "401 Unauthorized"
+    assert refused(look("BBBB-BBBB", cookie)) == "404 UnknownCode"
+    assert refused(page_post("/device/approve", approve_body(b.user_code, "a\\u0000b"), cookie)) == "400 InvalidData"
+    assert approve(b, cookie) == "204"
+    assert poll(b).starts_with("200 ")
+    assert token_rows(bson.Document.new())? == 2
+    let c = new_codes()
+    assert approve(c, cookie, "refuse") == "204"
+    assert poll(c) == "400 {\"error\":\"access_denied\"}"
+    let d = new_codes()
+    assert approve(d, cookie, "bad") == "204"
+    assert poll(d).starts_with("500")
+    let e = new_codes()
+    assert approve(e, cookie, "plain") == "204"
+    let plain = poll(e)
+    assert plain.starts_with("200 {\"access_token\":\"") && plain.ends_with("\",\"token_type\":\"Bearer\"}")
+    assert answered(tool("/device/token", poll_body("never-made"))) == "400 {\"error\":\"invalid_grant\"}"
+
+    // Twelve polls of one approved request: exactly one gets the token.
+    let before = token_rows(bson.Document.new())?
+    let race = new_codes()
+    assert approve(race, cookie) == "204"
+    let body = poll_body(race.device_code)
+    let given: u64 = 0
+    let gone: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..12 { tasks.push_linear(fork { poll_once(body) }) }
+        for task in move tasks {
+            let said = task.join_ok()
+            if said.starts_with("200 ") { given += 1 }
+            if said == "400 {\"error\":\"invalid_grant\"}" { gone += 1 }
+        }
+    }
+    assert given == 1 && gone == 11
+    assert token_rows(bson.Document.new())? == before + 1
+}
+
+@tag("mongo")
+test "MongoDB: device login over HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_device_http_mongo"
+        let _ = client.database(db).drop()?
+        let out = oath.mongo.with_client<(), Failed>(client, db, { jobs =>
+            try {
+                provide { oath.mongo.Mongo(jobs), oath.device.mongo.Mongo } {
+                    let _ = oath.migrate()?
+                    let _ = oath.device.migrate()?
+                    provide { checks.Memory, QuietGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+                        provide { oath.device.Devices.With(settings()), TokensMongo } {
+                            provide { PagesM, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
+                                provide { oath.http.Mount.At(BASE) } { mongo_flow()? }
+                            }
+                        }
+                    }
+                    Result.Ok(())
+                }
+            } catch {
+        oath.Error.InvalidRequest => Result.Err(failed("oath.Error.InvalidRequest"))
+        oath.Error.WeakPassword => Result.Err(failed("oath.Error.WeakPassword"))
+        oath.Error.InvalidToken => Result.Err(failed("oath.Error.InvalidToken"))
+        oath.Error.InvalidCredentials => Result.Err(failed("oath.Error.InvalidCredentials"))
+        oath.Error.Unauthorized => Result.Err(failed("oath.Error.Unauthorized"))
+        oath.Error.FreshSignInRequired => Result.Err(failed("oath.Error.FreshSignInRequired"))
+        oath.Error.SecondStepRequired => Result.Err(failed("oath.Error.SecondStepRequired"))
+        oath.Error.InvalidAnswer => Result.Err(failed("oath.Error.InvalidAnswer"))
+        oath.Error.Blocked => Result.Err(failed("oath.Error.Blocked"))
+        oath.Error.NotAllowed => Result.Err(failed("oath.Error.NotAllowed"))
+        oath.Error.SessionNotFound => Result.Err(failed("oath.Error.SessionNotFound"))
+        oath.Error.AccountNotFound => Result.Err(failed("oath.Error.AccountNotFound"))
+        oath.Error.EmailTaken => Result.Err(failed("oath.Error.EmailTaken"))
+        oath.Error.LastSignInMethod => Result.Err(failed("oath.Error.LastSignInMethod"))
+        oath.Error.NoPassword => Result.Err(failed("oath.Error.NoPassword"))
+        oath.Error.InvalidState => Result.Err(failed("oath.Error.InvalidState"))
+        oath.Error.AccountTaken => Result.Err(failed("oath.Error.AccountTaken"))
+        oath.Error.GithubEmailUnverified => Result.Err(failed("oath.Error.GithubEmailUnverified"))
+        oath.Error.GithubEmailMismatch => Result.Err(failed("oath.Error.GithubEmailMismatch"))
+        oath.Error.GithubError => Result.Err(failed("oath.Error.GithubError"))
+        oath.Error.GithubNotConfigured => Result.Err(failed("oath.Error.GithubNotConfigured"))
+        oath.Error.RateLimited { .. } => Result.Err(failed("oath.Error.RateLimited"))
+        oath.Error.Internal => Result.Err(failed("oath.Error.Internal"))
+        oath.ConfigError.Origin => Result.Err(failed("oath.ConfigError.Origin"))
+        oath.ConfigError.Schemes => Result.Err(failed("oath.ConfigError.Schemes"))
+        oath.ConfigError.Path => Result.Err(failed("oath.ConfigError.Path"))
+        oath.ConfigError.Hash => Result.Err(failed("oath.ConfigError.Hash"))
+        oath.ConfigError.ShortestPassword => Result.Err(failed("oath.ConfigError.ShortestPassword"))
+        oath.ConfigError.Lasting => Result.Err(failed("oath.ConfigError.Lasting"))
+        oath.device.ConfigError.Clients => Result.Err(failed("oath.device.ConfigError.Clients"))
+        oath.device.ConfigError.Lifetime => Result.Err(failed("oath.device.ConfigError.Lifetime"))
+        oath.device.ConfigError.Interval => Result.Err(failed("oath.device.ConfigError.Interval"))
+        oath.device.ConfigError.PagePath => Result.Err(failed("oath.device.ConfigError.PagePath"))
+        oath.device.ConfigError.MostOpen => Result.Err(failed("oath.device.ConfigError.MostOpen"))
+        oath.StoreError.Unavailable => Result.Err(failed("oath.StoreError.Unavailable"))
+        oath.StoreError.Conflict => Result.Err(failed("oath.StoreError.Conflict"))
+        oath.StoreError.Retry => Result.Err(failed("oath.StoreError.Retry"))
+        oath.StoreError.UnknownOutcome => Result.Err(failed("oath.StoreError.UnknownOutcome"))
+        oath.StoreError.Internal => Result.Err(failed("oath.StoreError.Internal"))
+        sql.Error.Busy => Result.Err(failed("sql.Error.Busy"))
+        sql.Error.Timeout => Result.Err(failed("sql.Error.Timeout"))
+        sql.Error.Connection => Result.Err(failed("sql.Error.Connection"))
+        sql.Error.UniqueViolation => Result.Err(failed("sql.Error.UniqueViolation"))
+        sql.Error.ForeignKeyViolation => Result.Err(failed("sql.Error.ForeignKeyViolation"))
+        sql.Error.Constraint => Result.Err(failed("sql.Error.Constraint"))
+        sql.Error.Transaction => Result.Err(failed("sql.Error.Transaction"))
+        sql.Error.Syntax { .. } => Result.Err(failed("sql.Error.Syntax"))
+        sql.Error.NotFound => Result.Err(failed("sql.Error.NotFound"))
+        sql.Error.Decode => Result.Err(failed("sql.Error.Decode"))
+        sql.Error.MigrationMismatch { .. } => Result.Err(failed("sql.Error.MigrationMismatch"))
+        sql.Error.Usage => Result.Err(failed("sql.Error.Usage"))
+        sql.Error.Internal => Result.Err(failed("sql.Error.Internal"))
+            }
+        })
+        let _ = out?
+        let _ = client.database(db).drop()?
+    }
+}

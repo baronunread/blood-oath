@@ -13,7 +13,7 @@ priv const MOST_SECRET: u64 = 128
 priv const LEAST_MOVED_CODE: u64 = 10
 priv const MOST_MOVED_CODE: u64 = 64
 /// The most recovery codes one user can bring.
-priv const MOST_MOVED_CODES: u64 = 100
+pub const MOST_MOVED_CODES: u64 = 100
 
 /// What the person's authenticator app has, and their unused recovery codes. The app must show six
 /// digits that change every 30 seconds, with HMAC-SHA-1, as nearly all do.
@@ -39,6 +39,16 @@ pub struct SecretMoved {
     pub codes_refused: u64
 }
 
+/// An encrypted secret brought from another system, as the moving SQL API inserts it.
+pub struct MovedSealed {
+    pub key_id: str
+    pub nonce: str
+    pub sealed: str
+}
+
+/// Whether a moved secret has the bytes we accept.
+pub fn moved_secret_length_ok(bytes: u64) -> bool { secret_length_ok(bytes) }
+
 priv fn secret_length_ok(bytes: u64) -> bool { bytes >= LEAST_SECRET && bytes <= MOST_SECRET }
 
 /// A moved recovery code as it is compared, from what the other system made or a person typed.
@@ -59,39 +69,16 @@ priv fn moved_plain(text: str) -> Option<str> {
 /// Never the hash of a code of ours, which has no space in it.
 priv fn moved_hash(plain: str, user_id: str) -> str { hash_hex("moved $plain", user_id) }
 
-/// Turns two-factor on for a user who is there already, or does so in this transaction. `There` is
-/// somebody who has it on, and nothing about it is changed. With `write` false it only looks.
-///
-/// Check `settings` first: this doesn't.
-pub fn add_moved_secret(mut tx: sql.Tx, settings: Settings, user_id: str, moved: MovedSecret, write: bool = true) -> SecretMoved
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
-{
-    if !secret_length_ok(moved.secret.expose().len()) {
-        return SecretMoved { secret: .Refused(.BadSecret), codes_refused: 0 }
+/// The stored hash of a moved recovery code, or nothing when it is not one we take.
+pub fn moved_code_hash(given: str, user_id: str) -> Option<str> {
+    match moved_plain(given) {
+        .Some(plain) => .Some(moved_hash(plain, user_id)),
+        .None => .None,
     }
-    if read_row(mut tx, user_id)? is .Some(row) {
-        if row.turned_on_at is .Some(_) { return SecretMoved { secret: .There, codes_refused: 0 } }
-    }
-    let hashes: Vec<str> = []
-    let refused: u64 = 0
-    for code in moved.recovery_codes {
-        if moved_plain(code.expose()) is .Some(plain) {
-            if hashes.len() < MOST_MOVED_CODES {
-                hashes.push(moved_hash(plain, user_id))
-                continue
-            }
-        }
-        refused += 1
-    }
-    if write {
-        let what = try { seal(settings, user_id, moved.secret.expose().view_of())? } catch { oath.StepError.Failed => fail oath.Error.Internal }
-        let now = now_ms()
-        // One that was started here and never turned on gives way.
-        let _ = tx.exec(sql"DELETE FROM oath_twofactor_secrets WHERE user_id = $user_id")?
-        let _ = tx.exec(sql"INSERT INTO oath_twofactor_secrets(user_id, key_id, nonce, sealed, turned_on_at, expires_at) VALUES($user_id, ${what.key_id}, ${what.nonce}, ${what.sealed}, $now, $now)")?
-        for hash in hashes {
-            let _ = tx.exec(sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES($user_id, $hash) ON CONFLICT DO NOTHING")?
-        }
-    }
-    SecretMoved { secret: .Added, codes_refused: refused }
+}
+
+/// Encrypts a moved secret under the current key. The SQL moving API uses it.
+pub fn seal_moved(settings: Settings, user_id: str, secret: [u8]) -> MovedSealed needs { std.sys.Random } fails { oath.StepError } {
+    let what = seal(settings, user_id, secret)?
+    MovedSealed { key_id: what.key_id, nonce: what.nonce, sealed: what.sealed }
 }

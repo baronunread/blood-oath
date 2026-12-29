@@ -6,23 +6,41 @@ priv const WEEK_MS: i64 = 604_800_000
 // #region block
 /// Call it from your own staff page, after you have checked that `staff` may do this.
 fn block_for_a_week(staff: oath.User, user_id: str, reason: str) -> bool
-    needs { sql.Db, std.sys.Clock } fails { oath.Error, sql.Error }
+    needs { sql.Db, oath.Store, oath.orgs.Store, std.sys.Clock } fails { oath.Error, oath.StoreError }
 {
     let now = std.sys.Clock.wall().ns / 1_000_000
-    sql.tx_write(|mut tx: sql.Tx| -> bool {
-        if !oath.block_user(mut tx, user_id, .Some(reason.clone()), .Some(now + WEEK_MS))? { return false }
+    oath.with_write<bool, oath.Error>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+        let blocked = try {
+            oath.block_user(mut tx, user_id, .Some(reason.clone()), .Some(now + WEEK_MS))?
+        } catch {
+            oath.StoreError.Unavailable => return Result.Err(oath.StoreError.Unavailable),
+            oath.StoreError.Conflict => return Result.Err(oath.StoreError.Conflict),
+            oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
+            oath.StoreError.UnknownOutcome => return Result.Err(oath.StoreError.UnknownOutcome),
+            oath.StoreError.Internal => return Result.Err(oath.StoreError.Internal),
+            _ => ?,
+        }
+        if !blocked { return Result.Ok(false) }
         // If you use `oath.orgs`, and after the block: whoever had this account can't come back through
         // an invitation.
-        let _ = oath.orgs.cancel_invitations_of(mut tx, user_id)?
-        // Yours, in the same transaction: a note of who did it, and whatever else has to stop.
-        let _ = tx.exec(sql"INSERT INTO staff_log(staff_id, user_id, at) VALUES(${staff.id}, $user_id, $now)")?
-        true
+        let _ = (try oath.orgs.cancel_invitations_of(mut tx, user_id))?
+        // Yours, in the same transaction: a note of who did it, and whatever else has to stop. App
+        // tables are written through the SQL provider's transaction handle.
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"INSERT INTO staff_log(staff_id, user_id, at) VALUES(${staff.id}, $user_id, $now)".exec()?
+            }
+        } catch { e => return Result.Err(oath.sql.store_error(e)) }
+        Result.Ok(true)
     })?
 }
 // #endregion
 
 // #region unblock
-fn unblock(user_id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, user_id)? })?
+fn unblock(user_id: str) -> bool needs { oath.Store, std.sys.Clock } fails { oath.StoreError } {
+    oath.with_write<bool, oath.StoreError>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+        let opened = (try oath.unblock_user(mut tx, user_id))?
+        Result.Ok(opened)
+    })?
 }
 // #endregion

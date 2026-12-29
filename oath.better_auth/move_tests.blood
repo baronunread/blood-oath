@@ -35,7 +35,7 @@ fn signing_in(email: str, password: str) -> str needs { oath.Auth } {
 }
 
 /// The id of who GitHub's `who`, `<id>~<address>`, comes in as.
-fn entering(who: str) -> str needs { oath.Auth } fails { oath.Error, sql.Error } {
+fn entering(who: str) -> str needs { oath.Auth, oath.Store } fails { oath.Error, sql.Error, oath.StoreError } {
     let to = oath.Auth.github_sign_in(.None, "https://app.example/api/auth/callback/github")?
     let code = "${checks.field(to.url, "challenge")}~$who"
     let back = oath.Auth.github_return(to.handle.expose().to_owned(), checks.field(to.url, "state"), code, "", .None)?
@@ -62,8 +62,8 @@ priv fn password_hash(user: str) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn people_go_on() -> ()
-    needs { oath.Auth, oath.orgs.Orgs, oath.keys.Keys, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { oath.Error, oath.orgs.Error, oath.keys.Refusal, sql.Error }
+    needs {oath.Auth, oath.orgs.Orgs, oath.keys.Keys, checks.Outbox, sql.Db, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    fails { oath.Error, oath.orgs.Error, oath.keys.Refusal, sql.Error, oath.StoreError }
 {
     assert password_hash("bob")? == moved_hash()
     assert signing_in("bob@x.example", "wrong horse") == "no"
@@ -120,8 +120,8 @@ priv fn moved_hash() -> str {
 }
 
 fn whole_app() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, oath.Error, oath.ConfigError, oath.orgs.Error, oath.orgs.SettingsError, oath.keys.Error, oath.keys.Refusal, oath.keys.SettingsError, sql.Error }
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    fails { Error, oath.Error, oath.ConfigError, oath.orgs.Error, oath.orgs.SettingsError, oath.keys.Error, oath.keys.Refusal, oath.keys.SettingsError, sql.Error, oath.StoreError }
 {
     fresh()?
     small_app()?

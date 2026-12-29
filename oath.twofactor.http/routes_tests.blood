@@ -11,7 +11,7 @@ fn settings() -> oath.twofactor.Settings {
     oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "k1", secret: std.Redacted.new(secret) } }
 }
 
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh() -> () needs { sql.Db, oath.Store, oath.twofactor.Store } fails { sql.Error, oath.StoreError } {
     sql.exec_script("DROP TABLE IF EXISTS oath_twofactor_codes; DROP TABLE IF EXISTS oath_twofactor_secrets; DROP TABLE IF EXISTS oath_twofactor_migrations")?
     checks.fresh_tables()?
     let _ = oath.twofactor.migrate()?
@@ -103,7 +103,7 @@ fn answer(kind: str, text: str) -> str { "{\"kind\":\"$kind\",\"answer\":\"$text
 fn first_code(code: str) -> str { "{\"code\":\"$code\"}" }
 
 /// The cookie of a new account.
-fn account(email: str) -> str needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+fn account(email: str) -> str needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error, oath.StoreError } {
     "$SESSION=${checks.key(checks.account(email)?)}"
 }
 
@@ -115,7 +115,7 @@ fn enrol(cookie: str) -> (str, Vec<str>) needs { http.Exchange, std.sys.Clock } 
 }
 
 /// The cookie of the step a sign-in leaves open.
-fn step_of(email: str) -> str needs { http.Exchange, sql.Db } fails { sql.Error } {
+fn step_of(email: str) -> str needs { http.Exchange, sql.Db } fails { sql.Error, oath.StoreError } {
     checks.no_limits()?
     let right = "{\"email\":\"$email\",\"password\":\"${checks.PASSWORD}\"}"
     sent_back(http.call_exchange(post("/sign-in/email", right)), STEP)
@@ -123,7 +123,7 @@ fn step_of(email: str) -> str needs { http.Exchange, sql.Db } fails { sql.Error 
 
 fn every_route() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let cookie = account("ada@example.com")?
@@ -182,7 +182,7 @@ fn every_route() -> ()
 
 fn refusals() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let cookie = account("ada@example.com")?
@@ -241,7 +241,7 @@ fn refusals() -> ()
 
 fn strangers() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let ada = account("ada@example.com")?
@@ -282,7 +282,7 @@ fn strangers() -> ()
 /// With the key gone the answer is a 500 that says nothing, and the log says nothing secret.
 fn lost_key(secret: str, codes: Vec<str>) -> ()
     needs { http.Exchange, checks.Outbox, Logged, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { sql.Error }
+    fails { sql.Error, oath.StoreError }
 {
     let step = step_of("ada@example.com")?
     let code = code_of(secret)
@@ -298,14 +298,14 @@ fn lost_key(secret: str, codes: Vec<str>) -> ()
 /// What the lost-key test needs again under another key.
 struct Enrolled { secret: str, codes: Vec<str> }
 
-fn enrolled() -> Enrolled needs { http.Exchange, oath.Auth, checks.Outbox, std.sys.Clock, std.sys.Clock.TestControl } fails { oath.Error, sql.Error } {
+fn enrolled() -> Enrolled needs { http.Exchange, oath.Auth, checks.Outbox, std.sys.Clock, std.sys.Clock.TestControl } fails { oath.Error, sql.Error, oath.StoreError } {
     let (secret, codes) = enrol(account("ada@example.com")?)
     next_step()
     Enrolled { secret, codes }
 }
 
 test "HTTP: every route" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
@@ -314,7 +314,7 @@ test "HTTP: every route" {
 }
 
 test "HTTP: every refusal" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { refusals()? } }
@@ -323,7 +323,7 @@ test "HTTP: every refusal" {
 }
 
 test "HTTP: nobody signed in, another site and another user" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { strangers()? } }
@@ -332,7 +332,7 @@ test "HTTP: nobody signed in, another site and another user" {
 }
 
 test "HTTP: nothing secret in an error or a log" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         checks.forward(1_000)
         provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
@@ -356,12 +356,115 @@ test "PostgreSQL: every route" {
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_twofactor_http")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.twofactor.sql.Sql } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_twofactor_http".exec()?
             fresh()?
             provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
                 provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
             }
+        }
+    }
+}
+
+/// MongoDB: the same routes over the MongoDB stores.
+fn mongo_no_limits() -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let done = false
+    defer { if !done { let _ = (try oath.Store.rollback(tx)) } }
+    let _ = oath.mongo.delete_docs(tx, "oath_limits", bson.Document.new())?
+    oath.Store.commit(tx)?
+    done = true
+}
+
+fn mongo_account(email: str) -> str needs { oath.Auth, checks.Outbox } fails { oath.StoreError } {
+    let session = try { checks.account(email)? } catch { _ => fail .Internal }
+    "$SESSION=${checks.key(session)}"
+}
+
+fn mongo_step_of(email: str) -> str needs { http.Exchange, oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    mongo_no_limits()?
+    let right = "{\"email\":\"$email\",\"password\":\"${checks.PASSWORD}\"}"
+    sent_back(http.call_exchange(post("/sign-in/email", right)), STEP)
+}
+
+fn mongo_every_route() -> ()
+    needs { http.Exchange, oath.Auth, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    checks.forward(1_000)
+    let cookie = mongo_account("ada@example.com")?
+
+    let off = http.call_exchange(get("/two-factor", cookie))
+    assert off.status == 200 && text(off) == "{\"onSince\":null,\"recoveryCodesLeft\":0}"
+
+    assert said(http.call_exchange(post("/two-factor/start", "{}", cookie))) == "401 InvalidCredentials"
+    let started = http.call_exchange(post("/two-factor/start", BEGIN, cookie))
+    assert started.status == 200
+    let secret = field(started, "secret")
+    let turned = http.call_exchange(post("/two-factor/turn-on", first_code(code_of(secret)), cookie))
+    assert turned.status == 200
+    let codes = codes_in(turned)
+    assert codes.len() == 10
+    let on = http.call_exchange(get("/two-factor", cookie))
+    assert text(on) == "{\"onSince\":${std.sys.Clock.wall().ns / 1_000_000},\"recoveryCodesLeft\":10}"
+
+    next_step()
+    let first = http.call_exchange(post("/sign-in/email", "{\"email\":\"ada@example.com\",\"password\":\"${checks.PASSWORD}\"}"))
+    assert first.status == 202 && text(first) == "{\"secondStep\":{\"kinds\":[\"code\",\"recovery\"]}}"
+    assert sent_back(first, SESSION) == ""
+    let done = http.call_exchange(post("/second-step", answer("code", code_of(secret)), sent_back(first, STEP)))
+    assert done.status == 200
+    let session = sent_back(done, SESSION)
+    let done = http.call_exchange(post("/second-step", answer("recovery", codes[0]), mongo_step_of("ada@example.com")?))
+    assert done.status == 200
+
+    next_step()
+    mongo_no_limits()?
+    let replaced = http.call_exchange(post("/two-factor/recovery-codes", answer("code", code_of(secret)), session))
+    assert replaced.status == 200
+    let newer = codes_in(replaced)
+    assert newer.len() == 10 && newer[0] != codes[1]
+    let replaced = http.call_exchange(post("/two-factor/recovery-codes", answer("recovery", newer[0]), session))
+    let newest = codes_in(replaced)
+    assert newest.len() == 10
+
+    let turned_off = http.call_exchange(post("/two-factor/turn-off", answer("recovery", newest[0]), session))
+    assert turned_off.status == 204 && text(turned_off) == ""
+    assert text(http.call_exchange(get("/two-factor", session))) == "{\"onSince\":null,\"recoveryCodesLeft\":0}"
+
+    let (secret, _) = enrol(session)
+    next_step()
+    mongo_no_limits()?
+    assert http.call_exchange(post("/two-factor/turn-off", answer("code", code_of(secret)), session)).status == 204
+}
+
+@tag("mongo")
+test "MongoDB: every route" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_twofactor_http_mongo"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.twofactor.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+                        let _ = oath.migrate()?
+                        let _ = oath.twofactor.migrate()?
+                        provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
+                            mongo_every_route()?
+                            let done: Result<(), oath.StoreError> = Result.Ok(())
+                            done
+                        } }
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal),
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
         }
     }
 }

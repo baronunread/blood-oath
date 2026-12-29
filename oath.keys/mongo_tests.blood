@@ -1,0 +1,229 @@
+/// The keys tests on MongoDB. Skipped when `MONGO_URL` is empty, like the core Mongo tests.
+namespace oath.keys
+
+fn mongo_flows_all() -> ()
+    needs { TestDb, TestFault, Store, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        fresh()?
+        provide { Keys.With(settings()) } { flows()? }
+        fresh()?
+        provide { Keys.With(hourly()) } { longest_life()? }
+        fresh()?
+        provide { Keys.With(roomy()) } { cleaning()? }
+        fresh()?
+        provide { Keys.With(settings()) } {
+            unwritable("CREATE TRIGGER no_use BEFORE UPDATE ON oath_keys BEGIN SELECT RAISE(ABORT, 'no'); END", "DROP TRIGGER no_use")?
+        }
+        fresh()?
+        blocked_flow()?
+    } catch {
+        oath.StoreError.Unavailable => fail .Unavailable,
+        oath.StoreError.Conflict => fail .Conflict,
+        oath.StoreError.Retry => fail .Retry,
+        oath.StoreError.UnknownOutcome => fail .UnknownOutcome,
+        oath.StoreError.Internal => fail .Internal,
+        _ => fail .Internal,
+    }
+}
+
+fn mongo_shared_all() -> ()
+    needs { TestDb, TestFault, Store, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        fresh()?
+        provide { Keys.With(shared()) } { shared_flows()? }
+        fresh()?
+        in_memory()?
+        fresh()?
+        provide { Keys.With(shared()) } {
+            uncountable("CREATE TRIGGER no_count BEFORE UPDATE ON oath_keys BEGIN SELECT RAISE(ABORT, 'no'); END", "DROP TRIGGER no_count")?
+        }
+        fresh()?
+        servers_race()?
+    } catch {
+        oath.StoreError.Unavailable => fail .Unavailable,
+        oath.StoreError.Conflict => fail .Conflict,
+        oath.StoreError.Retry => fail .Retry,
+        oath.StoreError.UnknownOutcome => fail .UnknownOutcome,
+        oath.StoreError.Internal => fail .Internal,
+        _ => fail .Internal,
+    }
+}
+
+fn mongo_races_all() -> ()
+    needs { TestDb, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        fresh()?
+        races()?
+    } catch {
+        oath.StoreError.Unavailable => fail .Unavailable,
+        oath.StoreError.Conflict => fail .Conflict,
+        oath.StoreError.Retry => fail .Retry,
+        oath.StoreError.UnknownOutcome => fail .UnknownOutcome,
+        oath.StoreError.Internal => fail .Internal,
+        _ => fail .Internal,
+    }
+}
+
+fn mongo_expiry_all() -> ()
+    needs { TestDb, Store, oath.Store, KeyHold, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        fresh()?
+        never_revived()?
+    } catch {
+        oath.StoreError.Unavailable => fail .Unavailable,
+        oath.StoreError.Conflict => fail .Conflict,
+        oath.StoreError.Retry => fail .Retry,
+        oath.StoreError.UnknownOutcome => fail .UnknownOutcome,
+        oath.StoreError.Internal => fail .Internal,
+        _ => fail .Internal,
+    }
+}
+
+/// The unique token hash index refuses a second key with the same hash, and creation holds the
+/// owner lock for the whole transaction.
+fn mongo_unique_flow() -> ()
+    needs { TestDb, Store, oath.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.StoreError }
+{
+    try {
+        fresh()?
+        provide { Keys.With(settings()) } {
+            let made = Keys.create(request("u1"))?
+            let hash = oath.token.hash_hex(key(made.clone()))
+            let row = KeyRow {
+                id: "second".clone(), owner_kind: "user".clone(), owner_id: "u1".clone(), name: "again".clone()
+                token_hash: hash, start: "my_app_xxxx".clone(), permissions: "".clone(), data: .None
+                limit_requests: 1, limit_window_ms: 1_000, ends_at: .None
+                created_by: "ada".clone(), created_at: 0, updated_at: 0, last_used_at: .None
+            }
+            let dup = try {
+                oath.with_write<bool, Error>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+                    let _ = (try Store.insert_key(tx, row))?
+                    Result.Ok(true)
+                })? 
+                false
+            } catch {
+                oath.StoreError.Conflict => true,
+                _ => false,
+            }
+            assert dup
+            assert count_of("u1")? == 1
+        }
+    } catch {
+        oath.StoreError.Unavailable => fail .Unavailable,
+        oath.StoreError.Conflict => fail .Conflict,
+        oath.StoreError.Retry => fail .Retry,
+        oath.StoreError.UnknownOutcome => fail .UnknownOutcome,
+        oath.StoreError.Internal => fail .Internal,
+        _ => fail .Internal,
+    }
+}
+
+@tag("mongo")
+test "MongoDB: keys flows, refusals and cleaning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_keys_mongo_flow"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { std.sys.Clock.Test, std.sys.Random.Live } {
+                provide { oath.mongo.Mongo(jobs), oath.keys.mongo.KeysMongo, TestMongo(db), TestFaultMongo(db) } {
+                    try mongo_flows_all()
+                }
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: a limit that servers share" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_keys_mongo_shared"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { std.sys.Clock.Test, std.sys.Random.Live } {
+                provide { oath.mongo.Mongo(jobs), oath.keys.mongo.KeysMongo, TestMongo(db), TestFaultMongo(db) } {
+                    try mongo_shared_all()
+                }
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: keys under twelve threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_keys_mongo_races"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { oath.mongo.Mongo(jobs), oath.keys.mongo.KeysMongo, TestMongo(db), TestFaultMongo(db) } {
+                try mongo_races_all()
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: an update can't bring an expired key back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_keys_mongo_expiry"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { std.sys.Clock.Test, std.sys.Random.Live } {
+                provide { oath.mongo.Mongo(jobs), oath.keys.mongo.KeysMongo, TestMongo(db), TestFaultMongo(db), HoldMongo } {
+                    try mongo_expiry_all()
+                }
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: the unique token hash is an index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_keys_mongo_unique"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { oath.mongo.Mongo(jobs), oath.keys.mongo.KeysMongo, TestMongo(db), TestFaultMongo(db) } {
+                try mongo_unique_flow()
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}

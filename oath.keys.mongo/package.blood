@@ -1,0 +1,12 @@
+/// The MongoDB provider for the `oath.keys` rules. Requires a replica set (transactions).
+Package {
+    name: "oath.keys.mongo"
+    version: "0.3.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "oath.keys", caps: [.Clock, .Random] }
+        Dep { name: "oath.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.3" } }
+    ]
+}
