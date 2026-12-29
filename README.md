@@ -33,9 +33,9 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath" }, caps: [.Clock, .Random] }
-        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.sql" }, caps: [.Clock, .Random] }
+        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.sql" }, caps: [.Clock, .Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

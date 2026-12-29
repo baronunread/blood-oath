@@ -1,6 +1,6 @@
 /// Accounts and sign-in rules. Knows nothing about HTTP, and can reach only the clock and random numbers.
 Package {
     name: "oath"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Random]
 }

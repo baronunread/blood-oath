@@ -2,6 +2,32 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
+## 0.3.0 (unreleased)
+
+Needs **Blood 0.0.25**. This release separates the rules from the database and adds MongoDB. It is a breaking change for every app.
+
+Upgrading from 0.2:
+
+- Rules packages no longer depend on SQL or fail `sql.Error`. Their public functions fail `oath.StoreError` (`Unavailable`, `Conflict`, `Retry`, `UnknownOutcome`, `Internal`). Add the storage providers (`oath.sql` or `oath.mongo`, plus each feature's `.sql` or `.mongo` provider) and provide their layers next to the database driver.
+- Transactional hooks in `oath.Hooks` and `oath.orgs.Hooks` take `mut tx: oath.Tx` and fail `{ oath.HookError, oath.StoreError }`. On SQL, write app rows through `provide { sql.InTx(oath.sql.in_tx(tx)) } { ... }` and map `sql.Error` with `oath.sql.store_error(e)`. On MongoDB use the `oath.mongo` document helpers.
+- `oath.block_user`, `oath.unblock_user`, `oath.sign_out_user`, `oath.orgs.user_deleted`, `oath.orgs.cancel_invitations_of`, `oath.keys.delete_all` and `oath.SecondStep.check` take `oath.Tx`; use `oath.with_write` or pass the transaction from a hook. `oath.SecondStep.kinds` fails `StoreError`.
+- `oath.sign_in_as` takes a closure `|mut tx: oath.Tx| -> oath.UseUp` instead of `use_up: sql.Query`.
+- Moving APIs moved to the SQL providers: `oath.sql.add_moved_user`, `oath.orgs.sql.add_moved*`, `oath.keys.sql.add_moved`, `oath.twofactor.sql.add_moved_secret` and `oath.passkeys.sql.add_moved`. `oath.migrate_package` moved to `oath.sql.migrate_package`. `oath.better_auth` is SQLite and PostgreSQL only in 0.3.
+- Tests that call `oath.migrate()` need `oath.sql.Sql` (and the feature `.sql` layers) in their `provide`.
+- `blood-oath upgrade` on npm handles the mechanical parts: tags, client version, provider deps and single-line hook signatures. It leaves hook bodies, provider layers and migrations to you and prints the list. [Upgrading](https://oath.bloodpkgs.org/guides/upgrading/) has the full steps. `blood check` will point at the rest.
+
+What is new:
+
+- **MongoDB.** A third database, requiring a one-node replica set or larger. Rules stay backend-neutral; `oath.sql` and the feature `.sql` packages keep SQLite and PostgreSQL unchanged, while `oath.mongo` and the feature `.mongo` packages implement the same stores on MongoDB.
+- **Mongo app setup.** Use `oath.mongo.with_client(client, db, { jobs => ... })` and provide `oath.mongo.Mongo(jobs)` plus the feature `.mongo` layers inside it. Collections match the old tables; `migrate()` creates unique and lookup indexes idempotently; no schema-version table. Index creation is safe to call again.
+- **Transactions and hooks on MongoDB.** A session-owning actor task keeps every `mongo.Session` on its own stack, so `oath.Tx` stays neutral and hooks run in the same transaction. App hooks write collections with `oath.mongo.insert_doc`, `find_doc`, `update_doc`, `delete_doc`, `count_docs` and their variants. Write conflicts retry the whole transaction, so keep external side effects outside transactional hooks.
+- **Locks and deletes.** MongoDB has no row locks or foreign keys. The Mongo stores use document locks (`_lock` and `oath_locks`), explicit child deletes and checks for non-cascading references instead. Standalone and sharded deployments are refused; `oath.mongo.topology(client)` reports which one it found.
+- **Expiry.** All expiry checks stay in code. TTL indexes are optional cleanup only and are not created by the core store.
+- **Retries.** `oath.with_write` retries `StoreError.Retry` up to 64 times with bounded spin backoff and per-transaction jitter. `UnknownOutcome` is never retried.
+- **Mongo helpers.** `oath.mongo` adds unbound reads, `ensure_index`, `list_indexes` and `TxContext.run_unbound`. Unbound writes are not safe while another task may hold an open transaction on the same document.
+- **Upgrade command.** `blood-oath upgrade` is dry-run by default, with `--write`, `--to`, `--tag`, `--dir`, `--install`, `--no-lock` and `--no-check`. It covers the 0.1 to 0.2 and 0.2 to 0.3 recipes.
+- **Tests and CI.** The whole workspace now runs on SQLite, PostgreSQL and MongoDB: 359 tests. MongoDB 7 runs in CI on a `mongo:7` replica set. The example app has a local fake GitHub browser test. CI caches the Blood toolchain and package store, builds the README and guide apps in parallel, and no longer makes docs deployment wait for `install`.
+
 ## 0.2.0 (2026-12-28)
 
 Needs **Blood 0.0.25**.
