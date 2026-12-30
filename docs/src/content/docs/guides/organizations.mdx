@@ -77,6 +77,8 @@ An app often has things that belong to a membership, such as [a person's API key
 
 Each runs inside the transaction that makes the change, after it, so your rows change with it or not at all. `tx` is an `oath.Tx` and the hooks fail `{ oath.HookError, oath.StoreError }`. Refuse with `oath.HookError.Refused` and nothing has changed: the call fails with `oath.Error.NotAllowed`. Read and write through `tx` only: on SQL wrap your own queries in `provide { sql.InTx(oath.sql.in_tx(tx)) }`, on MongoDB use the `oath.mongo` document helpers. [Moving from Better Auth](/guides/better-auth/) runs no hooks.
 
+`created`, `joined`, `left`, `role_changed` and `deleted` may run more than once when their transaction retries: MongoDB retries write conflicts, and SQL retries serialization failures and deadlocks. Make them idempotent and keep external side effects out: no sending mail, pushing jobs, calling other services or counting in memory. Their writes through `tx` roll back with the transaction and are applied again on the retry. Do external effects in `after_create`, which runs after the commit, or after the call returns.
+
 ## Check a permission in your own handler
 
 `oath.orgs.Orgs` is a service your handlers can use. `may` answers whether the user's role in the organization includes a permission; it is false for someone who is not a member. `access_of` answers the role and its permissions instead.

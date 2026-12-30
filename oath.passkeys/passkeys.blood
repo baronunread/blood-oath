@@ -252,7 +252,8 @@ priv fn hold(mut tx: oath.Tx, user_id: str, session_id: str) -> bool needs { oat
 }
 
 /// Uses a right answer up in the transaction that opens the session. A store failure is `.Failed`,
-/// never a session without the passkey changed.
+/// never a session without the passkey changed. `UseUp` cannot carry the original `StoreError`
+/// variant, so the caller sees `oath.Error.Internal` and no session opens.
 priv fn use_in(mut tx: oath.Tx, use_up: PasskeyUse, now: i64) -> oath.UseUp needs { Store } {
     let changed = try { Store.use_passkey(tx, use_up, now)? } catch { _ => return .Failed }
     if changed { .Changed } else { .Unchanged }

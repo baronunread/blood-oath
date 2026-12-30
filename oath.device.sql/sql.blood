@@ -20,7 +20,11 @@ priv struct UserSql { id: str, email: str, name: Option<str>, image: Option<str>
 
 priv fn map_query_error(e: sql.Error) -> oath.StoreError {
     match e {
-        .Busy | .Timeout | .Connection => .Unavailable,
+        // PostgreSQL maps 40001 (serialization failure), 40P01 (deadlock), 55P03 and 53300 to
+        // `Busy`, and SQLite maps writer contention to it. Retrying the whole transaction is safe.
+        .Busy => .Retry,
+        // A pool acquire or statement timeout is not a conflict and must not spin.
+        .Timeout | .Connection => .Unavailable,
         .UniqueViolation | .ForeignKeyViolation | .Constraint => .Conflict,
         .Transaction => .Retry,
         .Syntax { .. } | .NotFound | .Decode | .MigrationMismatch { .. } | .Usage | .Internal => .Internal,

@@ -43,6 +43,7 @@ A service your app provides next to `oath.Auth.With`. `oath.Hooks.None` does not
 - At sign-up `may_sign_up` runs before the database is asked about the address, so a refusal says nothing about who has an account. So does `may_change_email` when somebody asks for a new one.
 - If your app lets only some addresses sign up, check them in `may_change_email` too. Otherwise somebody signs up with one address and then moves to another.
 - `tx` is an `oath.Tx`, and the transactional hooks fail `{ oath.HookError, oath.StoreError }`. Make your own rows about a user in `user_created` and remove them in `user_deleted`, through `tx` only. On SQL, write your own rows with `provide { sql.InTx(oath.sql.in_tx(tx)) }`; on MongoDB use the `oath.mongo` document helpers. If they hold the address, change it in `email_changed`. Don't wait for anything outside the database there.
+- Transactional hooks (`user_created`, `user_deleted`, `email_changed`, `second_step_changed`) may run more than once when their transaction retries: MongoDB retries write conflicts, and SQL retries serialization failures and deadlocks. Make them idempotent and keep external side effects out: no sending mail, pushing jobs, calling other services or counting in memory. Writes through `tx` roll back and are applied again with the transaction. Do external effects in `signed_in` or after the call returns.
 - Refuse in `may_sign_up` and `may_change_email` what you can tell there. A refusal in a transaction rolls back, which can be slow on a big SQLite file.
 
 ## `oath.SecondStep`

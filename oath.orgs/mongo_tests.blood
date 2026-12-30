@@ -471,3 +471,112 @@ test "MongoDB: twelve threads and the limits hold" {
         client.database(db).drop()?
     }
 }
+
+struct OrgConflictBook { calls: i64, entered: i64 }
+
+service OrgConflictRules {
+    fn calls() -> i64
+}
+
+/// Writes one shared application document in `created`, so two concurrent creations conflict there.
+layer OrgConflictHooks: Hooks, OrgConflictRules needs { oath.mongo.TxContext } {
+    let book: std.sync.Shared<std.sync.Mutex<OrgConflictBook>> = std.sync.Shared.new_mutex<OrgConflictBook>(OrgConflictBook { calls: 0, entered: 0 })
+
+    fn calls() -> i64 { std.sync.Shared.with_mutex(book, { b => b.calls }) }
+
+    fn may_create(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn created(mut tx: oath.Tx, organization: Organization, _owner: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        std.sync.Shared.with_mutex(book, { mut b => b.calls += 1; b.entered += 1 })
+        // Let both transactions get inside the hook before either writes the shared document.
+        let spins: u64 = 0
+        loop {
+            let ready = std.sync.Shared.with_mutex(book, { b => b.entered >= 2 })
+            if ready || spins > 20_000_000u64 { break }
+            spins += 1
+        }
+        let _ = organization
+        let _ = oath.mongo.update_doc(tx, "app_org_stats", bson.doc().with("_id", "shared"), bson.doc().with(r"$inc", bson.doc().with("count", 1i64)), false)?
+    }
+    fn after_create(_organization: Organization, _owner: oath.User) -> () {}
+    fn joined(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _role: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn left(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _how: Leaving) -> () fails { oath.HookError, oath.StoreError } {}
+    fn role_changed(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn may_update(_actor: oath.User, _organization: Organization, _name: str) -> () fails { oath.HookError } {}
+    fn may_delete(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn deleted(mut _tx: oath.Tx, _organization: Organization) -> () fails { oath.HookError, oath.StoreError } {}
+}
+
+fn org_conflict_create_one(token: str, name: str, slug: str) -> str needs { Orgs } {
+    try {
+        let _ = Orgs.create(token, name, slug)?
+        "ok"
+    } catch {
+        oath.Error.NotAllowed => "NotAllowed",
+        oath.Error.InvalidRequest => "InvalidRequest",
+        oath.Error.Unauthorized => "Unauthorized",
+        oath.Error.RateLimited { .. } => "RateLimited",
+        Error.TooManyOrganizations => "TooManyOrganizations",
+        Error.SlugTaken => "SlugTaken",
+        oath.StoreError.Retry => "StoreError.Retry",
+        oath.StoreError.Conflict => "StoreError.Conflict",
+        oath.StoreError.Unavailable => "StoreError.Unavailable",
+        oath.StoreError.Internal => "StoreError.Internal",
+        _ => "other"
+    }
+}
+
+fn mongo_org_hook_conflict() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, oath.Store, Store, oath.mongo.TxContext, OrgConflictRules, std.sys.Clock.TestControl, std.test.Asserts, std.tasks.Tasks }
+    fails { oath.Error, Error, oath.StoreError }
+{
+    let _ = oath.migrate()?
+    let _ = migrate()?
+    checks.forward(1_000)
+    let tx = oath.Store.begin_write()?
+    oath.mongo.insert_doc(tx, "app_org_stats", bson.doc().with("_id", "shared").with("count", 0i64))?
+    oath.Store.commit(tx)?
+    let ada = mongo_person("conflict-a@example.com")?
+    let bob = mongo_person("conflict-b@example.com")?
+    let answers: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        tasks.push_linear(fork { org_conflict_create_one(ada.token.clone(), "Alpha", "alpha") })
+        tasks.push_linear(fork { org_conflict_create_one(bob.token.clone(), "Beta", "beta") })
+        for task in move tasks { answers.push(task.join_ok()) }
+    }
+    let orgs = mongo_count("oath_orgs", bson.Document.new())?
+    let stats = oath.mongo.find_doc_unbound("app_org_stats", bson.doc().with("_id", "shared"))?
+    let shared_count: i64 = match stats {
+        .Some(d) => d.get<i64>("count") ?? -1i64,
+        .None => -1i64,
+    }
+    assert answers[0] == "ok" && answers[1] == "ok"
+    assert orgs == 2 && shared_count == 2
+    // The loser re-entered `created` after the write conflict, so the hook ran more than twice.
+    assert OrgConflictRules.calls() >= 3
+}
+
+@tag("mongo")
+test "MongoDB: org creation hook write conflicts are retried" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_orgs_mongo_conflict"
+        client.database(db).drop()?
+        provide { std.sys.Clock.Test } {
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.orgs.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, OrgConflictHooks, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+                        try { mongo_org_hook_conflict()?; Result.Ok(()) } catch { _ => Result.Err(oath.StoreError.Internal) }
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal)
+                }
+            })
+            let _ = out?
+        }
+        client.database(db).drop()?
+    }
+}

@@ -10,7 +10,9 @@ namespace oath
 /// after the user's row is locked, and has to change exactly one row. Write it so that it changes
 /// none when that has been used, changed or removed since the caller read it. Then there is no
 /// session without it, and never two from one answer. Return `.Changed` only for exactly one row,
-/// `.Unchanged` for none, and `.Failed` when the store failed or more than one changed.
+/// `.Unchanged` for none, and `.Failed` when the store failed or more than one changed. `.Failed`
+/// makes this function fail with `oath.Error.Internal`, without opening a session; the original
+/// `StoreError` variant is not carried through `UseUp` (handle or log it inside `use_up` if needed).
 ///
 /// `browser` and `user_agent` are as for [[Auth]].
 pub fn sign_in_as(user_id: str, how: Provider, use_up: (mut Tx) -> UseUp from { use_up }, browser: str, user_agent: Option<str>) -> NewSession

@@ -54,6 +54,7 @@ fn user_created(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, 
 
 - On SQL, app queries inside a hook run through the provider's transaction handle: `provide { sql.InTx(oath.sql.in_tx(tx)) } { ... }`. Map raw `sql.Error` with `oath.sql.store_error(e)`.
 - On MongoDB, write your own collections with the `oath.mongo` document helpers inside the same transaction.
+- **Transactional hooks may run more than once.** The write wrappers retry `StoreError.Retry`: MongoDB retries write conflicts, and SQL retries serialization failures and deadlocks, so the whole transaction, hooks included, runs again. Write transactional hooks (`user_created`, `user_deleted`, `email_changed`, `second_step_changed`, and the transactional `oath.orgs.Hooks` methods) to be idempotent and keep external effects out: no sending mail, pushing jobs, calling other services or counting in memory. Writes through `tx` roll back with the transaction and are applied again on the retry. Do external effects in `signed_in`, `after_create` or after the call returns.
 - `oath.SecondStep.kinds` and `check(tx, ...)` are neutral too: `StoreError` and `oath.Tx`.
 - `oath.orgs.user_deleted(mut tx, user, settings)` and `oath.orgs.cancel_invitations_of(mut tx, user_id)` take an `oath.Tx`; calling them needs `oath.orgs.Store` from the provider layer.
 
