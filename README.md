@@ -111,8 +111,8 @@ http://localhost:3000 now says "Nobody is signed in." [Sign someone up](https://
 - [proofs](proofs/README.md) has the models of the rules.
 
 ```sh
-PG_URL="postgres://user:password@127.0.0.1:5432/scratch?sslmode=disable" blood test
-MONGO_URL="mongodb://127.0.0.1:27017/?replicaSet=rs0" blood test
+PG_URL="postgres://user:password@127.0.0.1:5432/scratch?sslmode=disable" \
+  MONGO_URL="mongodb://127.0.0.1:27017/?replicaSet=rs0" blood test
 (cd client && bun test)
 ```
 
