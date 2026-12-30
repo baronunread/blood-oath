@@ -229,11 +229,17 @@ export const readCliVersion = (): string => {
 }
 
 export const parseFlags = (argv: string[], cwd = process.cwd()): Flags | { help: true } | { version: true } => {
+  let args = argv
+  if (args[0] === "upgrade") args = args.slice(1)
+  else if (args[0] === "help") {
+    if (args.length === 1 || (args.length === 2 && args[1] === "upgrade")) return { help: true }
+    throw new UsageError(`unexpected argument: ${args[1]}`)
+  }
   const flags: Flags = { write: false, check: true, lock: true, install: false, dir: resolve(cwd) }
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
     const value = (name: string): string => {
-      const next = argv[++i]
+      const next = args[++i]
       if (next === undefined || next === "") throw new UsageError(`missing value for ${name}`)
       return next
     }
@@ -487,24 +493,21 @@ export const bumpPackageJson = (path: string, target: string): JsonBump => {
     notes.push(`${path}: not valid JSON; left alone`)
     return { after: before, notes }
   }
-  const lines = before.split("\n").map((line) => {
-    const match = /^(\s*"blood-oath"\s*:\s*")([^"]+)(")/.exec(line)
-    if (!match) return line
-    const version = match[2]!
+  const after = before.replace(/("blood-oath"\s*:\s*")([^"]+)(")/g, (whole: string, prefix: string, version: string, suffix: string) => {
     if (/^(file:|link:|workspace:|git\+|https?:|github:)/.test(version)) {
       notes.push(`${path}: blood-oath uses "${version}"; left alone`)
-      return line
+      return whole
     }
     const matchVersion = /^([\^~]?)([0-9]+\.[0-9]+\.[0-9]+.*)$/.exec(version)
     if (!matchVersion) {
       notes.push(`${path}: blood-oath uses "${version}", not a bumpable version; left alone`)
-      return line
+      return whole
     }
     const bumped = `${matchVersion[1] ?? ""}${target}`
-    if (bumped === version) return line
-    return line.replace(match[0], `${match[1]}${bumped}${match[3]}`)
+    if (bumped === version) return whole
+    return `${prefix}${bumped}${suffix}`
   })
-  return { after: lines.join("\n"), notes }
+  return { after, notes }
 }
 
 // ---------------------------------------------------------------------------
@@ -664,7 +667,7 @@ export const rewriteHookAnnotations = (path: string, text: string): { text: stri
   return { text: lines.join("\n"), changed, manual }
 }
 
-export const addHookStubs = (path: string, text: string, stub: HookStub): { text: string; added: string[] } => {
+export const addHookStubs = (path: string, text: string, stub: HookStub, root = process.cwd()): { text: string; added: string[] } => {
   const added: string[] = []
   // Bottom-up so earlier line numbers stay valid after insertions.
   for (const body of layerBodies(text, stub.service).reverse()) {
@@ -675,7 +678,7 @@ export const addHookStubs = (path: string, text: string, stub: HookStub): { text
     const indent = (closing.match(/^\s*/)?.[0] ?? "") + "    "
     lines.splice(body.end, 0, indent + stub.signature)
     text = lines.join("\n")
-    added.push(`${relative(process.cwd(), path)}: ${stub.service}.${stub.name}`)
+    added.push(`${relative(root, path)}: ${stub.service}.${stub.name}`)
   }
   return { text, added }
 }
@@ -762,7 +765,7 @@ const runUpgrade = (argv: string[]): number => {
       manualHooks.push(...rewritten.manual)
     }
     for (const stub of recipe.hooks) {
-      const result = addHookStubs(path, text, stub)
+      const result = addHookStubs(path, text, stub, root)
       if (result.text !== text) {
         text = result.text
         added.push(...result.added)

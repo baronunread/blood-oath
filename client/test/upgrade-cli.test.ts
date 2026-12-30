@@ -6,6 +6,7 @@ import { join } from "node:path"
 import {
   REPO,
   UsageError,
+  addHookStubs,
   bumpPackageBlood,
   bumpPackageJson,
   parseFlags,
@@ -115,10 +116,20 @@ test("flags parse, default to dry run, and reject bad arguments", () => {
   expect(parseFlags(["--help"])).toEqual({ help: true })
   expect(parseFlags(["-h"])).toEqual({ help: true })
   expect(parseFlags(["--version"])).toEqual({ version: true })
+  expect(parseFlags(["help"])).toEqual({ help: true })
+  expect(parseFlags(["help", "upgrade"])).toEqual({ help: true })
+  expect(parseFlags(["upgrade", "--help"])).toEqual({ help: true })
+  expect(parseFlags(["upgrade", "--version"])).toEqual({ version: true })
+
+  const subcommand = parseFlags(["upgrade", "--write", "--dir", "app"], cwd)
+  if ("help" in subcommand || "version" in subcommand) throw new Error("unexpected")
+  expect(subcommand).toEqual({ write: true, check: true, lock: true, install: false, dir: join(cwd, "app") })
 
   expect(() => parseFlags(["--wat"])).toThrow(UsageError)
   expect(() => parseFlags(["--dir"])).toThrow(UsageError)
   expect(() => parseFlags(["extra"])).toThrow(UsageError)
+  expect(() => parseFlags(["help", "extra"])).toThrow(UsageError)
+  expect(() => parseFlags(["upgrade", "extra"])).toThrow(UsageError)
 })
 
 test("version routing defaults to the CLI package version", () => {
@@ -132,6 +143,18 @@ test("version routing defaults to the CLI package version", () => {
   expect(help.stdout).toContain("usage: blood-oath upgrade")
   expect(help.stdout).toContain("--install")
   expect(help.stdout).toContain("--to VERSION")
+
+  const subVersion = cliRun(["upgrade", "--version"])
+  expect(subVersion.code).toBe(0)
+  expect(subVersion.stdout.trim()).toBe(version)
+  const subHelp = cliRun(["upgrade", "--help"])
+  expect(subHelp.code).toBe(0)
+  expect(subHelp.stdout).toContain("usage: blood-oath upgrade")
+
+  const dir = copyFixture("oldapp")
+  const subDry = cliRun(["upgrade", "--to", "0.2.0"], dir)
+  expect(subDry.code).toBe(0)
+  expect(subDry.stdout).toContain("Blood Oath upgrade to 0.2.0 (dry run)")
 })
 
 test("0.2 recipe dry run bumps tags and client, adds the four hooks, and leaves files alone", () => {
@@ -457,11 +480,34 @@ test("package.json bump preserves prefixes, skips the client package and non-ver
     expect(result.notes.join(" ")).toContain(spec)
   }
 
+  const inline = join(dir, "inline.json")
+  writeFileSync(inline, "{\"name\":\"inline\",\"dependencies\":{\"blood-oath\":\"^0.2.0\",\"effect\":\"4.2.2\"}}\n")
+  const inlineBumped = bumpPackageJson(inline, "0.3.0")
+  expect(inlineBumped.notes).toEqual([])
+  expect(JSON.parse(inlineBumped.after).dependencies["blood-oath"]).toBe("^0.3.0")
+  expect(JSON.parse(inlineBumped.after).dependencies.effect).toBe("4.2.2")
+
   const broken = join(dir, "broken.json")
   writeFileSync(broken, "{ not json\n")
   const result = bumpPackageJson(broken, "0.3.0")
   expect(result.after).toBe("{ not json\n")
   expect(result.notes.join(" ")).toContain("not valid JSON")
+})
+
+test("hook stub insertion reports paths relative to the selected folder", () => {
+  const root = mkdtempSync(join(tmpdir(), "oath-upgrade-hooks-root-"))
+  const dir = join(root, "nested")
+  mkdirSync(dir)
+  const path = join(dir, "main.blood")
+  const text = "namespace app\n\nlayer Hooks: oath.Hooks {\n}\n"
+  const result = addHookStubs(path, text, {
+    service: "oath.Hooks",
+    name: "second_step_changed",
+    signature: "fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}",
+  }, root)
+  expect(result.added).toEqual(["nested/main.blood: oath.Hooks.second_step_changed"])
+  expect(result.text).toContain("fn second_step_changed")
+  expect(result.added[0]).not.toContain("..")
 })
 
 test("unified diff shows context and only changed lines", () => {
