@@ -135,10 +135,16 @@ priv fn start_session(config: Config, user: UserRow, user_agent: Option<str>, no
     // Stamped with the version read together with the password hash. If the password has changed
     // since, this session is dead on arrival. See proofs/password.blood.
     let token_hash = oath.token.hash_hex(made.token.expose())
-    let _ = with_write<(), Error>(|mut tx: Tx| -> Result<(), StoreError> {
+    let why = with_write<Option<Error>, Error>(|mut tx: Tx| -> Result<Option<Error>, StoreError> {
+        // Serialize with delete_user and a password change under the user lock. A missing user is
+        // refused; a session overtaken by a version change is still stored dead on arrival, as SQL
+        // always did.
+        let locked = (try Store.lock_user(tx, user.id))?
+        if !locked { return Result.Ok(.Some(Error.Unauthorized)) }
         let _ = (try Store.insert_session(tx, made.current.session, token_hash, user.credential_version))?
-        Result.Ok(())
+        Result.Ok(.None)
     })?
+    refuse(why)?
     trim_sessions(user.id, made.current.session.id)?
     made
 }
