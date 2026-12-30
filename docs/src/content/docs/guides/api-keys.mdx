@@ -140,7 +140,7 @@ Each server counts the requests of a key in its own memory. Behind several serve
 oath.keys.Keys.With(oath.keys.Settings { prefix: "notes", count_in_database: true })
 ```
 
-On SQL, `oath.keys.migrate()` adds the two columns it needs to `oath_keys` (on MongoDB it creates the indexes). Set it on all your servers: one without it counts for itself. The rules stay the same: a window starts with its first request, a refused request isn't counted, and a changed limit applies to the window that is running.
+On SQL, `oath.keys.migrate()` adds the two columns it needs to `oath_keys` (on MongoDB it creates its indexes idempotently and returns 0 on a repeat call, like SQL). Set it on all your servers: one without it counts for itself. The rules stay the same: a window starts with its first request, a refused request isn't counted, and a changed limit applies to the window that is running.
 
 **It costs a database write for every request with a key that is let through.** SQLite takes one write at a time, so these queue behind each other and behind the other writes of your app. A refused request writes nothing, but on SQLite it waits its turn too. On PostgreSQL, requests with the same key take turns, so a very busy key answers more slowly.
 

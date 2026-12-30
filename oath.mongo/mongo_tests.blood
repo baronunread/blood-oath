@@ -9,7 +9,7 @@ fn mongo_url() -> str needs { std.sys.Env } {
 fn session_flow() -> () needs { oath.Store } fails { oath.StoreError } {
     let steps = oath.migrate()?
     assert steps == 10
-    assert (oath.migrate()?) == 10
+    assert (oath.migrate()?) == 0
     let now = NOW
     let user = oath.User { id: "u1", email: "ada@example.com", name: .Some("Ada"), image: .None, created_at: now, updated_at: now }
     let tx = oath.Store.begin_write()?
@@ -811,6 +811,24 @@ priv fn cw_insert_challenge(token: str) -> (bool, i64) needs { oath.Store, std.s
     (ok, cw_ms() - t0)
 }
 
+priv fn cw_consume_signup(token: str, now: i64) -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        let row = oath.Store.consume_sign_up_challenge(token.clone(), now, 10i64)?
+        row is .Some(_)
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
+priv fn cw_take_github(handle: str, state: str, now: i64) -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        let row = oath.Store.take_github_flow(handle.clone(), state.clone(), now)?
+        row is .Some(_)
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
 fn contended_writes_flow() -> () needs { oath.Store, TxContext, std.tasks.Tasks, std.sys.Clock } fails { oath.StoreError } {
     let _ = oath.migrate()?
     let now = NOW
@@ -826,6 +844,25 @@ fn contended_writes_flow() -> () needs { oath.Store, TxContext, std.tasks.Tasks,
     oath.Store.insert_session(tx, session, "tok-cw", 1i64)?
     let first = oath.Store.bump_limit(tx, "lim-cw", now, 3_600_000i64)?
     assert first == .Some(1i64)
+    let _ = insert_doc(tx, "oath_challenges", bson.doc()
+        .with("_id", "c-signup-cw")
+        .with("kind", "sign_up")
+        .with("email", "signup-cw@example.com")
+        .with("name", "Signup")
+        .with("password_hash", "hash-signup")
+        .with("attempts", 0i64)
+        .with("created_at", now)
+        .with("expires_at", now + 1_000_000i64))?
+    let no_text: Option<str> = .None
+    let _ = insert_doc(tx, "oath_challenges", bson.doc()
+        .with("_id", "h-github-cw")
+        .with("kind", "github")
+        .with("state_hash", "state-cw")
+        .with("verifier", "verifier-cw")
+        .with("redirect_to", "/after")
+        .with("callback", no_text)
+        .with("created_at", now)
+        .with("expires_at", now + 1_000_000i64))?
     oath.Store.commit(tx)?
     let no_step: Option<i64> = .None
     for i in 0..101 {
@@ -952,6 +989,53 @@ fn contended_writes_flow() -> () needs { oath.Store, TxContext, std.tasks.Tasks,
     })?
     let ch = find_doc_unbound("oath_challenges", bson.doc().with("_id", "c-cw"))?
     assert ch is .Some(_)
+
+    // 6. consume_sign_up_challenge retries around a transaction holding the sign-up challenge.
+    let holder6 = oath.Store.begin_write()?
+    let _ = update_doc(holder6, "oath_challenges", bson.doc().with("_id", "c-signup-cw"), bson.doc().with(r"$inc", bson.doc().with("attempts", 1i64)), false)?
+    let ok6 = true
+    let ms6: i64 = 0
+    let okr6 = false
+    let msr6: i64 = 0
+    scope {
+        let writer = fork { cw_consume_signup("c-signup-cw", now) }
+        let reader = fork { cw_read() }
+        let (a, b) = writer.join_ok()
+        let (c, d) = reader.join_ok()
+        ok6 = a
+        ms6 = b
+        okr6 = c
+        msr6 = d
+    }
+    assert !ok6 && okr6 && ms6 < 5_000i64 && msr6 < 5_000i64
+    oath.Store.rollback(holder6)?
+    let consumed = oath.Store.consume_sign_up_challenge("c-signup-cw", now, 10i64)?
+    let .Some(signup) = consumed else { fail .Internal }
+    assert signup.attempts == 1i64 && signup.email == "signup-cw@example.com"
+
+    // 7. take_github_flow retries around a transaction holding the GitHub flow challenge.
+    let holder7 = oath.Store.begin_write()?
+    let _ = update_doc(holder7, "oath_challenges", bson.doc().with("_id", "h-github-cw"), bson.doc().with(r"$set", bson.doc().with("redirect_to", "/held")), false)?
+    let ok7 = true
+    let ms7: i64 = 0
+    let okr7 = false
+    let msr7: i64 = 0
+    scope {
+        let writer = fork { cw_take_github("h-github-cw", "state-cw", now) }
+        let reader = fork { cw_read() }
+        let (a, b) = writer.join_ok()
+        let (c, d) = reader.join_ok()
+        ok7 = a
+        ms7 = b
+        okr7 = c
+        msr7 = d
+    }
+    assert !ok7 && okr7 && ms7 < 5_000i64 && msr7 < 5_000i64
+    oath.Store.rollback(holder7)?
+    let flow = oath.Store.take_github_flow("h-github-cw", "state-cw", now)?
+    let .Some(flow_row) = flow else { fail .Internal }
+    assert flow_row.verifier == "verifier-cw" && flow_row.redirect_to == "/after"
+    assert (oath.Store.take_github_flow("h-github-cw", "state-cw", now)?) is .None
 }
 
 @tag("mongo")
@@ -965,6 +1049,164 @@ test "MongoDB: contended core writes do not stall the actor" {
         client.database(db).drop()?
         let out = with_client<(), oath.StoreError>(client, db, { jobs =>
             provide { Mongo(jobs) } { try contended_writes_flow() }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+priv fn damaged_session_refused(token: str, now: i64) -> bool needs { oath.Store } {
+    try {
+        let _ = oath.Store.read_session_by_token(token.clone(), now)?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+}
+
+priv fn damaged_block_refused(user_id: str, now: i64) -> bool needs { oath.Store } {
+    try {
+        let _ = oath.Store.read_block(user_id.clone(), now)?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+}
+
+priv fn damaged_user_reads_refused(user_id: str, email: str, subject: str) -> bool needs { oath.Store } {
+    let by_id = try {
+        let _ = oath.Store.user_by_id(user_id.clone())?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+    let by_email = try {
+        let _ = oath.Store.user_with_password(email.clone())?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+    let by_github = try {
+        let _ = oath.Store.github_owner(subject.clone())?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+    by_id && by_email && by_github
+}
+
+priv fn damaged_reset_refused(token_hash: str, now: i64) -> bool needs { oath.Store } {
+    try {
+        let _ = oath.Store.read_reset_challenge(token_hash.clone(), now)?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+}
+
+fn damaged_block_flow() -> () needs { oath.Store, TxContext } fails { oath.StoreError } {
+    let _ = oath.migrate()?
+    let now = NOW
+    let user = oath.User { id: "u-damaged", email: "damaged@example.com", name: .Some("Ada"), image: .None, created_at: now, updated_at: now }
+    let tx = oath.Store.begin_write()?
+    assert (oath.Store.insert_user(tx, user)?)
+    let _ = oath.Store.insert_account(tx, "a-damaged", "u-damaged", "github", "gh-damaged", .None, now, now)?
+    let session = oath.Session {
+        id: "s-damaged", user_id: "u-damaged", user_agent: .None
+        created_at: now, signed_in_at: now, last_seen_at: now
+        idle_expires_at: now + 100_000i64, expires_at: now + 100_000i64, second_step_at: .None
+    }
+    oath.Store.insert_session(tx, session, "tok-damaged", 1i64)?
+    let reset = bson.doc()
+        .with("_id", "ch-reset-damaged")
+        .with("kind", "reset")
+        .with("user_id", "u-damaged")
+        .with("credential_version", 1i64)
+        .with("created_at", now)
+        .with("expires_at", now + 100_000i64)
+    let _ = insert_doc(tx, "oath_challenges", reset)?
+    oath.Store.commit(tx)?
+
+    // Rows written by the store carry blocked_until and read normally.
+    assert (oath.Store.read_session_by_token("tok-damaged", now)?) is .Some(_)
+    assert (oath.Store.read_block("u-damaged", now)?) is .None
+
+    // An integer block holds on every authorization read.
+    let tb = oath.Store.begin_write()?
+    assert (oath.Store.set_block(tb, "u-damaged", now + 50_000i64, now, .Some("spam"))?)
+    oath.Store.commit(tb)?
+    assert (oath.Store.read_session_by_token("tok-damaged", now)?) is .None
+    let block = oath.Store.read_block("u-damaged", now)?
+    let .Some(b) = block else { fail .Internal }
+    assert b.blocked_until == now + 50_000i64 && b.blocked_reason == .Some("spam")
+
+    // A string blocked_until fails closed on sessions, blocks, user reads and reset challenges.
+    let t1 = oath.Store.begin_write()?
+    let _ = update_doc(t1, "oath_users", bson.doc().with("_id", "u-damaged"), bson.doc().with(r"$set", bson.doc().with("blocked_until", "9999999999999")), false)?
+    oath.Store.commit(t1)?
+    assert damaged_session_refused("tok-damaged", now)
+    assert damaged_block_refused("u-damaged", now)
+    assert damaged_user_reads_refused("u-damaged", "damaged@example.com", "gh-damaged")
+    assert damaged_reset_refused("ch-reset-damaged", now)
+
+    // Explicit null too.
+    let t2 = oath.Store.begin_write()?
+    let _ = update_doc(t2, "oath_users", bson.doc().with("_id", "u-damaged"), bson.doc().with(r"$set", bson.doc().with("blocked_until", bson.Value.Null)), false)?
+    oath.Store.commit(t2)?
+    assert damaged_session_refused("tok-damaged", now)
+    assert damaged_block_refused("u-damaged", now)
+    assert damaged_user_reads_refused("u-damaged", "damaged@example.com", "gh-damaged")
+    assert damaged_reset_refused("ch-reset-damaged", now)
+
+    // A missing field fails closed as well: every document this store writes has the field.
+    let t3 = oath.Store.begin_write()?
+    let _ = update_doc(t3, "oath_users", bson.doc().with("_id", "u-damaged"), bson.doc().with(r"$unset", bson.doc().with("blocked_until", "")), false)?
+    oath.Store.commit(t3)?
+    assert damaged_session_refused("tok-damaged", now)
+    assert damaged_block_refused("u-damaged", now)
+    assert damaged_user_reads_refused("u-damaged", "damaged@example.com", "gh-damaged")
+    assert damaged_reset_refused("ch-reset-damaged", now)
+}
+
+@tag("mongo")
+test "MongoDB: damaged blocked_until fails closed for users and sessions" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = mongo_url()
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_mongo_core_damaged_block"
+        client.database(db).drop()?
+        let out = with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { Mongo(jobs) } { try damaged_block_flow() }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+fn migrate_counts_flow() -> () needs { oath.Store } fails { oath.StoreError } {
+    assert (oath.migrate()?) == 10
+    assert (oath.migrate()?) == 0
+}
+
+@tag("mongo")
+test "MongoDB: migrate reports newly created indexes" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = mongo_url()
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_mongo_core_migrate_counts"
+        client.database(db).drop()?
+        let out = with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { Mongo(jobs) } { try migrate_counts_flow() }
         })
         let _ = out?
         client.database(db).drop()?

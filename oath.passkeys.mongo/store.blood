@@ -71,12 +71,18 @@ priv fn key_of(d: bson.Document) -> oath.passkeys.KeyRow fails { oath.StoreError
 pub layer Mongo: oath.passkeys.Store needs { oath.Store, oath.mongo.TxContext } {
     fn migrate() -> u64 fails { oath.StoreError } {
         // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
-        oath.mongo.ensure_index(PASSKEYS, bson.doc().with("credential_id", 1i32), "oath_passkeys_credential_unique", true)?
-        oath.mongo.ensure_index(PASSKEYS, bson.doc().with("user_id", 1i32), "oath_passkeys_user", false)?
-        oath.mongo.ensure_index(CHALLENGES, bson.doc().with("user_id", 1i32), "oath_passkeys_challenges_user", false)?
-        oath.mongo.ensure_index(CHALLENGES, bson.doc().with("session_id", 1i32), "oath_passkeys_challenges_session", false)?
-        oath.mongo.ensure_index(CHALLENGES, bson.doc().with("expires_at", 1i32), "oath_passkeys_challenges_expiry", false)?
-        5u64
+        let done: u64 = 0
+        let added = oath.mongo.ensure_index_new(PASSKEYS, bson.doc().with("credential_id", 1i32), "oath_passkeys_credential_unique", true)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new(PASSKEYS, bson.doc().with("user_id", 1i32), "oath_passkeys_user", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new(CHALLENGES, bson.doc().with("user_id", 1i32), "oath_passkeys_challenges_user", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new(CHALLENGES, bson.doc().with("session_id", 1i32), "oath_passkeys_challenges_session", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new(CHALLENGES, bson.doc().with("expires_at", 1i32), "oath_passkeys_challenges_expiry", false)?
+        if added { done += 1 }
+        done
     }
 
     fn list_passkeys(user_id: str) -> Vec<oath.passkeys.PasskeyRow> fails { oath.StoreError } {

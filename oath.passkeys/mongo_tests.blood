@@ -308,9 +308,9 @@ fn m_flows() -> ()
 {
     let _ = oath.migrate()?
     let _ = oath.twofactor.migrate()?
-    let _ = migrate()?
-    // A second migrate on existing collections must still succeed.
-    let _ = migrate()?
+    assert migrate()? == 5
+    // A second migrate on existing collections succeeds and newly creates nothing.
+    assert migrate()? == 0
     fresh()?
     provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoStrict, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { whole_way()? }
     fresh()?

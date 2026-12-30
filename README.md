@@ -112,9 +112,10 @@ http://localhost:3000 now says "Nobody is signed in." [Sign someone up](https://
 
 ```sh
 PG_URL="postgres://user:password@127.0.0.1:5432/scratch?sslmode=disable" blood test
+MONGO_URL="mongodb://127.0.0.1:27017/?replicaSet=rs0" blood test
 (cd client && bun test)
 ```
 
-`PG_URL` must point to a scratch database. **The tests drop its `oath_` tables.**
+`PG_URL` must point to a scratch database. **The tests drop its `oath_` tables.** `MONGO_URL` must point to a MongoDB replica set. **The MongoDB tests return early and count as passed when `MONGO_URL` is unset**, so set it to test MongoDB. CI runs them in the `mongo` job with `MONGO_URL`; the `blood` job has no MongoDB and relies on that skip.
 
 [Changelog](CHANGELOG.md) · [Plan](PLAN.md) · [Report a security problem](SECURITY.md) · [blood-oath.dev](https://blood-oath.dev) · MIT

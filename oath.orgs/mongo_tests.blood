@@ -32,9 +32,9 @@ fn mongo_flow() -> ()
     fails { oath.Error, Error, oath.StoreError }
 {
     let _ = oath.migrate()?
-    let _ = migrate()?
-    // A second migrate on existing collections must still succeed.
-    let _ = migrate()?
+    assert migrate()? == 9
+    // A second migrate on existing collections succeeds and newly creates nothing.
+    assert migrate()? == 0
     checks.forward(1_000)
     let ada = mongo_person("ada@example.com")?
     let bob = mongo_person("bob@example.com")?
@@ -639,6 +639,92 @@ test "MongoDB: org creation hook write conflicts are retried" {
                 try {
                     provide { oath.mongo.Mongo(jobs), oath.orgs.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, OrgConflictHooks, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
                         try { mongo_org_hook_conflict()?; Result.Ok(()) } catch { _ => Result.Err(oath.StoreError.Internal) }
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal)
+                }
+            })
+            let _ = out?
+        }
+        client.database(db).drop()?
+    }
+}
+
+priv fn orgs_received_refused(token: str) -> bool needs { Orgs } {
+    try {
+        let _ = Orgs.received(token.clone())?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+}
+
+fn mongo_received_damaged() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, oath.Store, Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError }
+{
+    let _ = oath.migrate()?
+    let _ = migrate()?
+    checks.forward(1_000)
+    let victim = mongo_person("damaged-victim@example.com")?
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let tx = oath.Store.begin_write()?
+    let inviter = bson.doc().with("_id", "damaged-inviter").with("email", "damaged-inviter@example.com").with("name", "Inviter").with("image", bson.Value.Null)
+        .with("credential_version", 1i64).with("created_at", now - 10_000i64).with("updated_at", now - 10_000i64).with("blocked_until", 0i64).with("_lock", 0i64)
+    let org = bson.doc().with("_id", "org-damaged").with("slug", "damaged").with("name", "Damaged Org")
+        .with("created_at", now - 5_000i64).with("updated_at", now - 5_000i64).with("_lock", 0i64)
+    let mem = bson.doc().with("_id", bson.doc().with("organization_id", "org-damaged").with("user_id", "damaged-inviter"))
+        .with("organization_id", "org-damaged").with("user_id", "damaged-inviter").with("role", "owner")
+        .with("created_at", now - 5_000i64).with("updated_at", now - 5_000i64).with("_lock", 0i64)
+    let inv = bson.doc().with("_id", "inv-damaged").with("organization_id", "org-damaged").with("email", victim.email.clone())
+        .with("role", "member").with("inviter_id", "damaged-inviter").with("created_at", now - 1_000i64).with("expires_at", now + 3_600_000i64)
+    oath.mongo.insert_doc(tx, "oath_users", inviter)?
+    oath.mongo.insert_doc(tx, "oath_orgs", org)?
+    oath.mongo.insert_doc(tx, "oath_orgs_members", mem)?
+    oath.mongo.insert_doc(tx, "oath_orgs_invitations", inv)?
+    oath.Store.commit(tx)?
+    assert Orgs.received(victim.token)?.len() == 1
+
+    // An integer block hides the invitation, as the rules say.
+    let tb = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(tb, "oath_users", bson.doc().with("_id", "damaged-inviter"), bson.doc().with(r"$set", bson.doc().with("blocked_until", now + 1_000_000i64)), false)?
+    oath.Store.commit(tb)?
+    assert Orgs.received(victim.token)?.is_empty()
+
+    // A string blocked_until fails closed instead of looking unblocked.
+    let t1 = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(t1, "oath_users", bson.doc().with("_id", "damaged-inviter"), bson.doc().with(r"$set", bson.doc().with("blocked_until", "9999999999999")), false)?
+    oath.Store.commit(t1)?
+    assert orgs_received_refused(victim.token)
+
+    // Explicit null too.
+    let t2 = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(t2, "oath_users", bson.doc().with("_id", "damaged-inviter"), bson.doc().with(r"$set", bson.doc().with("blocked_until", bson.Value.Null)), false)?
+    oath.Store.commit(t2)?
+    assert orgs_received_refused(victim.token)
+
+    // A missing field fails closed as well.
+    let t3 = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(t3, "oath_users", bson.doc().with("_id", "damaged-inviter"), bson.doc().with(r"$unset", bson.doc().with("blocked_until", "")), false)?
+    oath.Store.commit(t3)?
+    assert orgs_received_refused(victim.token)
+}
+
+@tag("mongo")
+test "MongoDB: damaged blocked_until fails closed for invitations" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_orgs_mongo_received_damaged"
+        client.database(db).drop()?
+        provide { std.sys.Clock.Test } {
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.orgs.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+                        try { mongo_received_damaged()?; Result.Ok(()) } catch { _ => Result.Err(oath.StoreError.Internal) }
                     }
                 } catch {
                     _ => Result.Err(oath.StoreError.Internal)

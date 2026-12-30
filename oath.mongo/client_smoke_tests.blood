@@ -9,7 +9,7 @@ fn smoke_mongo_url() -> str needs { std.sys.Env } {
 fn client_smoke() -> () needs { oath.Store, TxContext, std.test.Asserts } fails { oath.StoreError } {
     // Core migration creates the unique indexes idempotently through the same vendored client.
     assert (oath.migrate()?) == 10
-    assert (oath.migrate()?) == 10
+    assert (oath.migrate()?) == 0
     let indexes = list_indexes("oath_users")?
     let names: Vec<str> = []
     for d in indexes { names.push(d.get<str>("name") ?? "") }
