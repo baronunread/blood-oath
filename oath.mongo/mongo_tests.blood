@@ -647,6 +647,416 @@ test "MongoDB: Auth sign-up, confirm, sign-in, change password, block and delete
     }
 }
 
+service StepGate {
+    fn arm() -> ()
+    fn wait_entered() -> ()
+    fn release() -> ()
+}
+
+priv layer PausingSecondStep: oath.SecondStep, StepGate {
+    let armed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
+    let entered: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
+
+    fn kinds(_user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
+        let pause = std.sync.Shared.with_mutex(armed, { mut a =>
+            if a { a = false; true } else { false }
+        })
+        if pause {
+            entered.release(1)
+            gate.acquire(1)
+        }
+        []
+    }
+    fn check(mut _tx: oath.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } { false }
+    fn arm() { std.sync.Shared.with_mutex(armed, { mut a => a = true }) }
+    fn wait_entered() { entered.acquire(1) }
+    fn release() { gate.release(1) }
+}
+
+priv fn orphan_sign_in(password: str) -> str needs { oath.Auth } {
+    try {
+        match (oath.Auth.sign_in("race@example.com", password, "", .None)?) {
+            .Session(_) => "Session",
+            .SecondStep(_) => "SecondStep",
+        }
+    } catch {
+        oath.Error.Unauthorized => "Unauthorized",
+        _ => "Other",
+    }
+}
+
+fn orphan_session_race_flow() -> () needs { oath.Store, oath.Auth, TxContext, Tokens, StepGate, std.tasks.Tasks, std.sys.Clock } fails { oath.StoreError } {
+    let _ = oath.migrate()?
+    let config = oath.Auth.config()
+    let address = config.origin
+    let password = "correct horse battery staple"
+    try {
+        oath.Auth.sign_up("race@example.com", password, .Some("Race"), address)?
+    } catch {
+        _ => fail .Internal
+    }
+    let token = Tokens.take()
+    assert !token.is_empty()
+    let confirmed = try {
+        oath.Auth.confirm(token, password, .None)?
+    } catch {
+        _ => fail .Internal
+    }
+    let session_token = confirmed.token.expose().to_owned()
+    let user_id = confirmed.current.user.id.clone()
+    StepGate.arm()
+    let answer = ""
+    let deleted = false
+    scope {
+        let signing = fork { orphan_sign_in(password) }
+        StepGate.wait_entered()
+        deleted = try {
+            oath.Auth.delete_account(session_token)?
+            true
+        } catch { _ => false }
+        StepGate.release()
+        answer = signing.join_ok()
+    }
+    assert deleted
+    assert answer == "Unauthorized"
+    assert oath.Store.user_by_id(user_id)? is .None
+    let tx = oath.Store.begin_write()?
+    assert count_docs(tx, "oath_sessions", bson.Document.new())? == 0u64
+    assert count_docs(tx, "oath_accounts", bson.Document.new())? == 0u64
+    oath.Store.rollback(tx)?
+}
+
+@tag("mongo")
+test "MongoDB: sign-in racing account deletion leaves no orphan session" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = mongo_url()
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_mongo_auth_orphan_race"
+        client.database(db).drop()?
+        let out = with_client<(), oath.StoreError>(client, db, { jobs =>
+            try {
+                provide { Mongo(jobs), ProfileHooks, CapturingMailer, oath.Github.None, PausingSecondStep, oath.Auth.With(oath.Config { origin: "https://app.example.com" }) } {
+                    try orphan_session_race_flow()
+                }
+            } catch {
+                _ => Result.Err(oath.StoreError.Internal),
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+priv fn cw_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn cw_seen() -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        oath.Store.update_session_seen("s-cw", NOW + 60_000i64, NOW + 1_000_000i64)?
+        true
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
+priv fn cw_read() -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        let found = oath.Store.user_by_id("u-cw")?
+        found is .Some(_)
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
+priv fn cw_rehash(old: str, new_hash: str) -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        oath.Store.update_password_hash_if_old("u-cw", old, new_hash)?
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
+priv fn cw_delete_limit() -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        oath.Store.delete_limit("lim-cw")?
+        true
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
+priv fn cw_trim_browsers() -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        oath.Store.trim_browsers("u-cw", "b-keep")?
+        true
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
+priv fn cw_insert_challenge(token: str) -> (bool, i64) needs { oath.Store, std.sys.Clock } {
+    let t0 = cw_ms()
+    let ok = try {
+        oath.Store.insert_challenge(oath.ChallengeInsert {
+            token_hash: token.clone()
+            kind: "step"
+            user_id: .Some("u-cw")
+            created_at: NOW
+            expires_at: NOW + 1_000i64
+        })?
+        true
+    } catch { _ => false }
+    (ok, cw_ms() - t0)
+}
+
+fn contended_writes_flow() -> () needs { oath.Store, TxContext, std.tasks.Tasks, std.sys.Clock } fails { oath.StoreError } {
+    let _ = oath.migrate()?
+    let now = NOW
+    let user = oath.User { id: "u-cw", email: "cw@example.com", name: .None, image: .None, created_at: now, updated_at: now }
+    let tx = oath.Store.begin_write()?
+    assert (oath.Store.insert_user(tx, user)?)
+    let _ = oath.Store.insert_account(tx, "a-cw", "u-cw", "password", "u-cw", .Some("h1"), now, now)?
+    let session = oath.Session {
+        id: "s-cw", user_id: "u-cw", user_agent: .None
+        created_at: now, signed_in_at: now, last_seen_at: now
+        idle_expires_at: now + 1_000_000i64, expires_at: now + 2_000_000i64, second_step_at: .None
+    }
+    oath.Store.insert_session(tx, session, "tok-cw", 1i64)?
+    let first = oath.Store.bump_limit(tx, "lim-cw", now, 3_600_000i64)?
+    assert first == .Some(1i64)
+    oath.Store.commit(tx)?
+    let no_step: Option<i64> = .None
+    for i in 0..101 {
+        let id = "bx-${i}"
+        insert_doc_unbound("oath_browsers", bson.doc().with("_id", id).with("user_id", "u-cw").with("expires_at", now + 500_000i64 + i.to_i64()).with("second_step_at", no_step))?
+    }
+
+    // 1. update_session_seen yields quickly while a transaction holds the session, and the read runs.
+    let holder = oath.Store.begin_write()?
+    assert (oath.Store.lock_session(holder, "s-cw")?)
+    let ok1 = false
+    let ms1: i64 = 0
+    let okr = false
+    let msr: i64 = 0
+    scope {
+        let writer = fork { cw_seen() }
+        let reader = fork { cw_read() }
+        let (a, b) = writer.join_ok()
+        let (c, d) = reader.join_ok()
+        ok1 = a
+        ms1 = b
+        okr = c
+        msr = d
+    }
+    assert ok1 && okr && ms1 < 5_000i64 && msr < 5_000i64
+    oath.Store.rollback(holder)?
+    oath.Store.update_session_seen("s-cw", now + 100i64, now + 1_000_000i64)?
+    let seen = oath.Store.read_session_by_token("tok-cw", now + 110i64)?
+    let .Some(seen_row) = seen else { fail .Internal }
+    assert seen_row.last_seen_at == now + 100i64
+
+    // 2. update_password_hash_if_old returns Retry quickly while a transaction holds the account.
+    let holder2 = oath.Store.begin_write()?
+    assert (oath.Store.set_password_hash(holder2, "u-cw", "h2", now)?) == 1i64
+    let ok2 = true
+    let ms2: i64 = 0
+    let okr2 = false
+    let msr2: i64 = 0
+    scope {
+        let writer = fork { cw_rehash("h1", "h3") }
+        let reader = fork { cw_read() }
+        let (a, b) = writer.join_ok()
+        let (c, d) = reader.join_ok()
+        ok2 = a
+        ms2 = b
+        okr2 = c
+        msr2 = d
+    }
+    assert !ok2 && okr2 && ms2 < 5_000i64 && msr2 < 5_000i64
+    oath.Store.rollback(holder2)?
+    assert (oath.Store.update_password_hash_if_old("u-cw", "h1", "h3")?)
+
+    // 3. delete_limit returns Retry quickly while a transaction holds the limit document.
+    let holder3 = oath.Store.begin_write()?
+    let second = oath.Store.bump_limit(holder3, "lim-cw", now, 3_600_000i64)?
+    assert second == .Some(2i64)
+    let ok3 = true
+    let ms3: i64 = 0
+    let okr3 = false
+    let msr3: i64 = 0
+    scope {
+        let writer = fork { cw_delete_limit() }
+        let reader = fork { cw_read() }
+        let (a, b) = writer.join_ok()
+        let (c, d) = reader.join_ok()
+        ok3 = a
+        ms3 = b
+        okr3 = c
+        msr3 = d
+    }
+    assert !ok3 && okr3 && ms3 < 5_000i64 && msr3 < 5_000i64
+    oath.Store.rollback(holder3)?
+    oath.Store.delete_limit("lim-cw")?
+    assert oath.Store.limit_count("lim-cw")? is .None
+
+    // 4. trim_browsers returns Retry quickly while a transaction holds the oldest browser.
+    let holder4 = oath.Store.begin_write()?
+    let _ = oath.Store.upsert_browser(holder4, "bx-0", "u-cw", now + 600_000i64, .None)?
+    let ok4 = true
+    let ms4: i64 = 0
+    let okr4 = false
+    let msr4: i64 = 0
+    scope {
+        let writer = fork { cw_trim_browsers() }
+        let reader = fork { cw_read() }
+        let (a, b) = writer.join_ok()
+        let (c, d) = reader.join_ok()
+        ok4 = a
+        ms4 = b
+        okr4 = c
+        msr4 = d
+    }
+    assert !ok4 && okr4 && ms4 < 5_000i64 && msr4 < 5_000i64
+    oath.Store.rollback(holder4)?
+    oath.Store.trim_browsers("u-cw", "b-keep")?
+    let left = find_docs_unbound("oath_browsers", bson.doc().with("user_id", "u-cw"))?
+    assert left.len() == 99u64
+
+    // 5. insert_challenge retries around a transaction inserting the same challenge token.
+    let holder5 = oath.Store.begin_write()?
+    let _ = insert_doc(holder5, "oath_challenges", bson.doc().with("_id", "c-cw").with("kind", "step").with("user_id", "u-cw").with("attempts", 0i64).with("created_at", now).with("expires_at", now + 1_000i64))?
+    let ok5 = true
+    let ms5: i64 = 0
+    let okr5 = false
+    let msr5: i64 = 0
+    scope {
+        let writer = fork { cw_insert_challenge("c-cw") }
+        let reader = fork { cw_read() }
+        let (a, b) = writer.join_ok()
+        let (c, d) = reader.join_ok()
+        ok5 = a
+        ms5 = b
+        okr5 = c
+        msr5 = d
+    }
+    assert !ok5 && okr5 && ms5 < 5_000i64 && msr5 < 5_000i64
+    oath.Store.rollback(holder5)?
+    oath.Store.insert_challenge(oath.ChallengeInsert {
+        token_hash: "c-cw"
+        kind: "step"
+        user_id: .Some("u-cw")
+        created_at: now
+        expires_at: now + 1_000i64
+    })?
+    let ch = find_doc_unbound("oath_challenges", bson.doc().with("_id", "c-cw"))?
+    assert ch is .Some(_)
+}
+
+@tag("mongo")
+test "MongoDB: contended core writes do not stall the actor" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = mongo_url()
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_mongo_core_contended_writes"
+        client.database(db).drop()?
+        let out = with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { Mongo(jobs) } { try contended_writes_flow() }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: transaction error mapping is context aware" {
+    assert map_tx_err(mongo.Error.Network { address: "127.0.0.1:27017", reason: "dropped", sent: true }, false) is .Retry
+    assert map_tx_err(mongo.Error.Network { address: "127.0.0.1:27017", reason: "dropped", sent: true }, true) is .UnknownOutcome
+    assert map_tx_err(mongo.Error.Network { address: "127.0.0.1:27017", reason: "refused", sent: false }, false) is .Retry
+    assert map_tx_err(mongo.Error.Network { address: "127.0.0.1:27017", reason: "refused", sent: false }, true) is .Unavailable
+    assert map_tx_err(mongo.Error.Timeout { doing: "find", sent: true }, false) is .Retry
+    assert map_tx_err(mongo.Error.Timeout { doing: "find", sent: true }, true) is .UnknownOutcome
+    assert map_tx_err(mongo.Error.NoServer { reason: "none" }, false) is .Retry
+    assert map_tx_err(mongo.Error.NoServer { reason: "none" }, true) is .Unavailable
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 11000, name: "DuplicateKey", message: "dup" }), false) is .Conflict
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 11000, name: "DuplicateKey", message: "dup" }), true) is .Conflict
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 112, name: "WriteConflict", message: "conflict" }), false) is .Retry
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 112, name: "WriteConflict", message: "conflict" }), true) is .Retry
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 251, name: "NoSuchTransaction", message: "gone", labels: ["TransientTransactionError"] }), false) is .Retry
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 251, name: "NoSuchTransaction", message: "gone", labels: ["TransientTransactionError"] }), true) is .Retry
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 50, name: "MaxTimeMSExpired", message: "interrupted" }), false) is .Retry
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 50, name: "MaxTimeMSExpired", message: "interrupted" }), true) is .UnknownOutcome
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 20, name: "IllegalOperation", message: "unknown", labels: ["UnknownTransactionCommitResult"] }), false) is .Retry
+    assert map_tx_err(mongo.Error.Server(mongo.ServerError { code: 20, name: "IllegalOperation", message: "unknown", labels: ["UnknownTransactionCommitResult"] }), true) is .UnknownOutcome
+    assert map_tx_err(mongo.Error.Auth("no"), false) is .Internal
+    assert map_tx_err(mongo.Error.Auth("no"), true) is .Internal
+    assert map_tx_err(mongo.Error.Closed("closed"), false) is .Internal
+    assert map_tx_err(mongo.Error.Closed("closed"), true) is .Internal
+}
+
+priv fn stale_handle_flow_a() -> u64 needs { oath.Store } fails { oath.StoreError } {
+    let tx = oath.Store.begin_write()?
+    let h = oath.Tx.handle(tx)
+    oath.Store.commit(tx)?
+    h
+}
+
+priv fn live_handle_flow_b(stale_raw: u64) -> () needs { oath.Store, TxContext } fails { oath.StoreError } {
+    let live = oath.Store.begin_write()?
+    assert oath.Tx.handle(live) != stale_raw
+    let stale = oath.Tx.from_provider(stale_raw)
+    let write_refused = try {
+        let _ = TxContext.run(stale, "app_forged", DocAction.InsertOne { doc: bson.doc().with("_id", "x") })?
+        false
+    } catch { oath.StoreError.Internal => true, _ => false }
+    assert write_refused
+    let stale_rollback_refused = try {
+        oath.Store.rollback(stale)?
+        false
+    } catch { oath.StoreError.Internal => true, _ => false }
+    assert stale_rollback_refused
+    // The live transaction is untouched and commits on its own.
+    let _ = insert_doc(live, "app_live", bson.doc().with("_id", "kept"))?
+    oath.Store.commit(live)?
+    assert count_docs_unbound("app_forged", bson.Document.new())? == 0u64
+    assert count_docs_unbound("app_live", bson.Document.new())? == 1u64
+    let unknown = oath.Tx.from_provider(stale_raw + 999_999u64)
+    let unknown_refused = try {
+        oath.Store.rollback(unknown)?
+        false
+    } catch { oath.StoreError.Internal => true, _ => false }
+    assert unknown_refused
+}
+
+@tag("mongo")
+test "MongoDB: Tx handles are unique across clients and stale rollback fails" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = mongo_url()
+        if addr == "" { return }
+        let clientA = mongo.Client.connect(addr)?
+        defer clientA.close()
+        let clientB = mongo.Client.connect(addr)?
+        defer clientB.close()
+        let dbA = "oath_mongo_handle_a"
+        let dbB = "oath_mongo_handle_b"
+        clientA.database(dbA).drop()?
+        clientB.database(dbB).drop()?
+        let outA = with_client<u64, oath.StoreError>(clientA, dbA, { jobs =>
+            provide { Mongo(jobs) } { try stale_handle_flow_a() }
+        })
+        let stale_raw = outA?
+        let outB = with_client<(), oath.StoreError>(clientB, dbB, { jobs =>
+            provide { Mongo(jobs) } { try live_handle_flow_b(stale_raw) }
+        })
+        let _ = outB?
+        clientA.database(dbA).drop()?
+        clientB.database(dbB).drop()?
+    }
+}
+
 fn write_bump(key: str, user_id: str, now: i64) -> i64 needs { oath.Store } fails { oath.StoreError } {
     oath.with_write<i64, oath.StoreError>(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
         let locked = (try oath.Store.lock_user(tx, user_id))?

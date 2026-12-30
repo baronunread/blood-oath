@@ -149,31 +149,41 @@ pub layer Mongo: oath.orgs.Store needs { oath.Store, oath.mongo.TxContext } {
         } else {
             bson.doc().with("email", email).with("expires_at", bson.doc().with(r"$gt", now)).with("_id", one)
         }
-        let invites = oath.mongo.find_docs_unbound("oath_orgs_invitations", filter,
-            bson.doc().with("created_at", -1i32).with("_id", 1i32), 0, MOST_RECEIVED)?
+        // The SQL query filters missing or blocked inviters before LIMIT. Scan in batches so a
+        // hundred newer blocked invitations cannot hide an older valid one from the first page.
+        let sort = bson.doc().with("created_at", -1i32).with("_id", 1i32)
         let out: Vec<oath.orgs.ReceivedRow> = []
-        for i in move invites {
-            let inviter_id = doc_str(i, "inviter_id")
-            let org = oath.mongo.find_doc_unbound("oath_orgs", bson.doc().with("_id", doc_str(i, "organization_id")))?
-            let .Some(o) = org else { continue }
-            let inviter = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", inviter_id))?
-            let .Some(u) = inviter else { continue }
-            if doc_i64(u, "blocked_until") > now { continue }
-            let org_id = doc_str(o, "_id")
-            let inviter_mem = oath.mongo.find_doc_unbound("oath_orgs_members", bson.doc().with("_id", member_key(org_id, inviter_id)))?
-            let inviter_role: Option<str> = match inviter_mem {
-                .Some(m) => .Some(doc_str(m, "role")),
-                .None => .None,
+        let skip: u64 = 0
+        while out.len() < MOST_RECEIVED {
+            let invites = oath.mongo.find_docs_unbound("oath_orgs_invitations", filter.clone(), sort.clone(), skip, MOST_RECEIVED)?
+            let got = invites.len()
+            if got == 0 { break }
+            for i in move invites {
+                if out.len() >= MOST_RECEIVED { break }
+                let inviter_id = doc_str(i, "inviter_id")
+                let org = oath.mongo.find_doc_unbound("oath_orgs", bson.doc().with("_id", doc_str(i, "organization_id")))?
+                let .Some(o) = org else { continue }
+                let inviter = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", inviter_id))?
+                let .Some(u) = inviter else { continue }
+                if doc_i64(u, "blocked_until") > now { continue }
+                let org_id = doc_str(o, "_id")
+                let inviter_mem = oath.mongo.find_doc_unbound("oath_orgs_members", bson.doc().with("_id", member_key(org_id, inviter_id)))?
+                let inviter_role: Option<str> = match inviter_mem {
+                    .Some(m) => .Some(doc_str(m, "role")),
+                    .None => .None,
+                }
+                out.push(oath.orgs.ReceivedRow {
+                    id: doc_str(i, "_id")
+                    organization: org_of(o)
+                    role: doc_str(i, "role")
+                    inviter_email: doc_str(u, "email")
+                    inviter_name: doc_opt_str(u, "name")
+                    inviter_role: inviter_role
+                    expires_at: doc_i64(i, "expires_at")
+                })
             }
-            out.push(oath.orgs.ReceivedRow {
-                id: doc_str(i, "_id")
-                organization: org_of(o)
-                role: doc_str(i, "role")
-                inviter_email: doc_str(u, "email")
-                inviter_name: doc_opt_str(u, "name")
-                inviter_role: inviter_role
-                expires_at: doc_i64(i, "expires_at")
-            })
+            skip += got
+            if got < MOST_RECEIVED { break }
         }
         out
     }

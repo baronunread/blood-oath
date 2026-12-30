@@ -347,6 +347,75 @@ fn mongo_races() -> ()
     assert Orgs.members(owner.token, beta.id.clone())?.len() == 2
 }
 
+fn mongo_received_not_starved() -> ()
+    needs { oath.Auth, Orgs, checks.Outbox, oath.Store, Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError }
+{
+    let _ = oath.migrate()?
+    let _ = migrate()?
+    checks.forward(1_000)
+    let victim = mongo_person("victim@example.com")?
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let tx = oath.Store.begin_write()?
+    let blocked = bson.doc().with("_id", "blocked-inviter").with("email", "blocked@example.com").with("name", "Blocked").with("image", bson.Value.Null)
+        .with("credential_version", 1i64).with("created_at", now - 10_000i64).with("updated_at", now - 10_000i64).with("blocked_until", now + 1_000_000i64).with("_lock", 0i64)
+    let valid = bson.doc().with("_id", "valid-inviter").with("email", "valid@example.com").with("name", "Valid").with("image", bson.Value.Null)
+        .with("credential_version", 1i64).with("created_at", now - 10_000i64).with("updated_at", now - 10_000i64).with("blocked_until", 0i64).with("_lock", 0i64)
+    oath.mongo.insert_doc(tx, "oath_users", blocked)?
+    oath.mongo.insert_doc(tx, "oath_users", valid)?
+    for i in 0..101 {
+        let org_id = "org-blocked-$i"
+        let org = bson.doc().with("_id", org_id.clone()).with("slug", "blocked-$i".clone()).with("name", "Blocked $i".clone())
+            .with("created_at", now - 5_000i64).with("updated_at", now - 5_000i64).with("_lock", 0i64)
+        let mem = bson.doc().with("_id", bson.doc().with("organization_id", org_id.clone()).with("user_id", "blocked-inviter"))
+            .with("organization_id", org_id.clone()).with("user_id", "blocked-inviter").with("role", "owner")
+            .with("created_at", now - 5_000i64).with("updated_at", now - 5_000i64).with("_lock", 0i64)
+        let inv = bson.doc().with("_id", "inv-blocked-$i").with("organization_id", org_id.clone()).with("email", victim.email.clone())
+            .with("role", "member").with("inviter_id", "blocked-inviter").with("created_at", now - 1_000i64 + i.to_i64()).with("expires_at", now + 3_600_000i64)
+        oath.mongo.insert_doc(tx, "oath_orgs", org)?
+        oath.mongo.insert_doc(tx, "oath_orgs_members", mem)?
+        oath.mongo.insert_doc(tx, "oath_orgs_invitations", inv)?
+    }
+    let v_org = bson.doc().with("_id", "org-valid").with("slug", "valid").with("name", "Valid Org").with("created_at", now - 5_000i64).with("updated_at", now - 5_000i64).with("_lock", 0i64)
+    let v_mem = bson.doc().with("_id", bson.doc().with("organization_id", "org-valid").with("user_id", "valid-inviter"))
+        .with("organization_id", "org-valid").with("user_id", "valid-inviter").with("role", "owner")
+        .with("created_at", now - 5_000i64).with("updated_at", now - 5_000i64).with("_lock", 0i64)
+    let v_inv = bson.doc().with("_id", "inv-valid").with("organization_id", "org-valid").with("email", victim.email.clone())
+        .with("role", "member").with("inviter_id", "valid-inviter").with("created_at", now - 100_000i64).with("expires_at", now + 3_600_000i64)
+    oath.mongo.insert_doc(tx, "oath_orgs", v_org)?
+    oath.mongo.insert_doc(tx, "oath_orgs_members", v_mem)?
+    oath.mongo.insert_doc(tx, "oath_orgs_invitations", v_inv)?
+    oath.Store.commit(tx)?
+    let seen = Orgs.received(victim.token)?
+    assert seen.len() == 1
+    assert seen[0].id == "inv-valid"
+}
+
+@tag("mongo")
+test "MongoDB: older valid invitation is not hidden by blocked inviters" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_orgs_mongo_received"
+        client.database(db).drop()?
+        provide { std.sys.Clock.Test } {
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                try {
+                    provide { oath.mongo.Mongo(jobs), oath.orgs.mongo.Mongo, checks.Memory, oath.Github.None, oath.Hooks.None, Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+                        try { mongo_received_not_starved()?; Result.Ok(()) } catch { _ => Result.Err(oath.StoreError.Internal) }
+                    }
+                } catch {
+                    _ => Result.Err(oath.StoreError.Internal)
+                }
+            })
+            let _ = out?
+        }
+        client.database(db).drop()?
+    }
+}
+
 @tag("mongo")
 test "MongoDB: every flow" {
     provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {

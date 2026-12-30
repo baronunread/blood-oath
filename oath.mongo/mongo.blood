@@ -304,6 +304,31 @@ priv fn map_err(e: mongo.Error) -> oath.StoreError {
     }
 }
 
+/// Maps an error from inside a transaction. Only a commit can leave the outcome unknown: a Begin
+/// or body statement that failed cannot have committed, so a dropped connection or an interrupted
+/// server there aborts the transaction and the whole unit is retried.
+priv fn map_tx_err(e: mongo.Error, commit: bool) -> oath.StoreError {
+    if e.is_duplicate_key() { return .Conflict }
+    if e.has_label("TransientTransactionError") || e.code() == .Some(112) || e.code() == .Some(251) { return .Retry }
+    if e.has_label("UnknownTransactionCommitResult") || e.is_outcome_unknown() {
+        if commit { return .UnknownOutcome }
+        return .Retry
+    }
+    if e.code() == .Some(24) { return .Retry }
+    if !commit {
+        match e {
+            .Network { .. } | .Timeout { .. } | .NoServer { .. } => return .Retry,
+            .UnknownCommit(_) | .WriteDecode(_) => return .Retry,
+            _ => (),
+        }
+    }
+    match e {
+        .Network { .. } | .Timeout { .. } | .NoServer { .. } => .Unavailable,
+        .UnknownCommit(_) | .WriteDecode(_) => .UnknownOutcome,
+        .Tls { .. } | .Auth(_) | .Config(_) | .Unsupported(_) | .Argument(_) | .Protocol(_) | .Bson(_) | .Closed(_) | .Server(_) | .Write(_) => .Internal,
+    }
+}
+
 priv fn answer(move reply: std.sync.Sink<Reply>, move r: Reply) {
     let _ = reply.try_send(move r)
     reply.release()
@@ -452,7 +477,7 @@ priv fn commit_session(move slots: Vec<Slot>, id: u64) -> (Vec<Slot>, Reply) nee
             let outcome = commit_with_retry(slot.session)
             result = match outcome {
                 .Ok(_) => Reply.Done,
-                .Err(e) => Reply.Failed(map_err(e)),
+                .Err(e) => Reply.Failed(map_tx_err(e, true)),
             }
             slot.session.close()
         } else {
@@ -463,12 +488,14 @@ priv fn commit_session(move slots: Vec<Slot>, id: u64) -> (Vec<Slot>, Reply) nee
     (kept, result)
 }
 
-priv fn rollback_session(move slots: Vec<Slot>, id: u64) -> Vec<Slot> needs { mongo.Io } {
+priv fn rollback_session(move slots: Vec<Slot>, id: u64) -> (Vec<Slot>, bool) needs { mongo.Io } {
     let kept = Vec.new_linear<Slot>()
     let left = slots
+    let found = false
     while left.len() > 0 {
         let slot = try { left.pop_linear()? } catch { _ => break }
         if slot.id == id {
+            found = true
             slot.session.abort()
             slot.session.close()
         } else {
@@ -476,64 +503,64 @@ priv fn rollback_session(move slots: Vec<Slot>, id: u64) -> Vec<Slot> needs { mo
         }
     }
     std.Vec.drain_with(move left, { move s => s.session.close() })
-    kept
+    (kept, found)
 }
 
-priv fn run_action(c: mongo.Collection, move action: DocAction) -> Result<DocReply, oath.StoreError> needs { mongo.Io } {
+priv fn run_action(c: mongo.Collection, move action: DocAction) -> Result<DocReply, mongo.Error> needs { mongo.Io } {
     match move action {
         .InsertOne { doc } => match (try c.insert_one(doc)) {
             .Ok(_) => .Ok(DocReply.Created),
-            .Err(e) => .Err(map_err(e)),
+            .Err(e) => .Err(e),
         },
         .FindOne { filter } => match (try c.find_one<bson.Document>(filter)) {
             .Ok(row) => .Ok(DocReply.One(row)),
-            .Err(e) => .Err(map_err(e)),
+            .Err(e) => .Err(e),
         },
         .FindMany { filter, sort, skip, limit } => {
             match (try c.find(filter, mongo.FindOptions { sort: sort, skip: skip, limit: limit })) {
                 .Ok(cursor) => match (try cursor.all<bson.Document>()) {
                     .Ok(rows) => .Ok(DocReply.Many(rows)),
-                    .Err(e) => .Err(map_err(e)),
+                    .Err(e) => .Err(e),
                 },
-                .Err(e) => .Err(map_err(e)),
+                .Err(e) => .Err(e),
             }
         },
         .UpdateOne { filter, update, upsert } => match (try c.update_one(filter, update, mongo.UpdateOptions { upsert: upsert })) {
             .Ok(r) => .Ok(DocReply.Updated { matched: r.matched, modified: r.modified, upserted: r.upserted_id.is_some() }),
-            .Err(e) => .Err(map_err(e)),
+            .Err(e) => .Err(e),
         },
         .UpdateMany { filter, update } => match (try c.update_many(filter, update)) {
             .Ok(r) => .Ok(DocReply.Updated { matched: r.matched, modified: r.modified, upserted: r.upserted_id.is_some() }),
-            .Err(e) => .Err(map_err(e)),
+            .Err(e) => .Err(e),
         },
         .DeleteOne { filter } => match (try c.delete_one(filter)) {
             .Ok(n) => .Ok(DocReply.Deleted(n)),
-            .Err(e) => .Err(map_err(e)),
+            .Err(e) => .Err(e),
         },
         .DeleteMany { filter } => match (try c.delete_many(filter)) {
             .Ok(n) => .Ok(DocReply.Deleted(n)),
-            .Err(e) => .Err(map_err(e)),
+            .Err(e) => .Err(e),
         },
         .Count { filter } => match (try c.count_documents(filter)) {
             .Ok(n) => .Ok(DocReply.Count(n)),
-            .Err(e) => .Err(map_err(e)),
+            .Err(e) => .Err(e),
         },
         .FindOneAndUpdate { filter, update, upsert, return_new, sort } => {
             match (try c.find_one_and_update<bson.Document, bson.Document>(filter, update, mongo.FindAndModifyOptions { upsert: upsert, return_new: return_new, sort: sort })) {
                 .Ok(row) => .Ok(DocReply.One(row)),
-                .Err(e) => .Err(map_err(e)),
+                .Err(e) => .Err(e),
             }
         },
         .FindOneAndDelete { filter, sort } => {
             match (try c.find_one_and_delete<bson.Document>(filter, mongo.FindAndModifyOptions { sort: sort })) {
                 .Ok(row) => .Ok(DocReply.One(row)),
-                .Err(e) => .Err(map_err(e)),
+                .Err(e) => .Err(e),
             }
         },
         .EnsureIndex { keys, name, unique } => {
             match (try c.create_index(keys, mongo.IndexOptions { name: name, unique: unique })) {
                 .Ok(_) => .Ok(DocReply.Created),
-                .Err(e) => .Err(map_err(e)),
+                .Err(e) => .Err(e),
             }
         },
         .ListIndexes => match (try c.list_indexes()) {
@@ -542,7 +569,7 @@ priv fn run_action(c: mongo.Collection, move action: DocAction) -> Result<DocRep
             .Err(e) => if e.code() == .Some(26) {
                 .Ok(DocReply.Indexes(Vec.new<bson.Document>()))
             } else {
-                .Err(map_err(e))
+                .Err(e)
             },
         },
     }
@@ -551,7 +578,6 @@ priv fn run_action(c: mongo.Collection, move action: DocAction) -> Result<DocRep
 priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Channel<Envelope>) needs { mongo.Io } {
     let usable = topology_ok(client)
     let slots = Vec.new_linear<Slot>()
-    let next_id: u64 = 1
     loop {
         let request = try { inbox.recv()? } catch { _ => break }
         let Envelope { kind, reply } = request
@@ -563,18 +589,17 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                     match (try client.start_session()) {
                         .Ok(sess) => match (try sess.begin()) {
                             .Ok(_) => {
-                                let id = next_id
-                                next_id += 1
+                                let id = std.sync.next_unique_id()
                                 slots.push_linear(Slot { id: id, session: sess })
                                 answer(move reply, .Started(id))
                             },
                             .Err(e) => {
-                                let mapped = map_err(e)
+                                let mapped = map_tx_err(e, false)
                                 sess.close()
                                 answer(move reply, .Failed(mapped))
                             },
                         },
-                        .Err(e) => answer(move reply, .Failed(map_err(e))),
+                        .Err(e) => answer(move reply, .Failed(map_tx_err(e, false))),
                     }
                 },
                 .Commit { tx } => {
@@ -583,9 +608,13 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                     answer(move reply, move result)
                 },
                 .Rollback { tx } => {
-                    let kept = rollback_session(move slots, tx)
+                    let (kept, found) = rollback_session(move slots, tx)
                     slots = kept
-                    answer(move reply, .Done)
+                    if found {
+                        answer(move reply, .Done)
+                    } else {
+                        answer(move reply, .Failed(.Internal))
+                    }
                 },
                 .Doc { tx, coll, action } => {
                     match tx {
@@ -597,7 +626,7 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                                 let c = slots[i].session.collection(database, coll)
                                 match (run_action(c, move action)) {
                                     .Ok(d) => answer(move reply, .Doc(d)),
-                                    .Err(e) => answer(move reply, .Failed(e)),
+                                    .Err(e) => answer(move reply, .Failed(map_tx_err(e, false))),
                                 }
                             } else {
                                 answer(move reply, .Failed(.Internal))
@@ -607,7 +636,7 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                             let c = client.collection(database, coll)
                             match (run_action(c, move action)) {
                                 .Ok(d) => answer(move reply, .Doc(d)),
-                                .Err(e) => answer(move reply, .Failed(e)),
+                                .Err(e) => answer(move reply, .Failed(map_err(e))),
                             }
                         },
                     }
@@ -641,6 +670,8 @@ pub fn with_client<T, E>(client: view mongo.Client, database: str, body: |std.sy
 }
 
 // Internal helpers used by the Store implementation.
+
+priv const MOST_TX_TRIES: u64 = 8
 
 priv fn migrate_index(jobs: view std.sync.Sink<Envelope>, coll: str, keys: bson.Document, name: str, unique: bool) -> () fails { oath.StoreError } {
     let _ = send_doc(jobs, .None, coll, DocAction.EnsureIndex { keys: keys.clone(), name: name.clone(), unique })? 
@@ -720,6 +751,64 @@ priv fn clean_up_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, now: i64, step:
     ch.is_some() || lm.is_some() || ss.is_some() || br.is_some()
 }
 
+priv fn update_session_seen_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, session_id: str, now: i64, idle_expires_at: i64) -> () fails { oath.StoreError } {
+    let update = bson.doc().with(r"$set", bson.doc().with("last_seen_at", now).with("idle_expires_at", idle_expires_at))
+    let _ = send_doc(jobs, .Some(tx), "oath_sessions", DocAction.UpdateOne {
+        filter: bson.doc().with("_id", session_id)
+        update: update
+        upsert: false
+    })?
+}
+
+priv fn update_password_hash_if_old_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, user_id: str, old: str, new_hash: str) -> bool fails { oath.StoreError } {
+    let update = bson.doc().with(r"$set", bson.doc().with("password_hash", new_hash))
+    let out = as_updated(send_doc(jobs, .Some(tx), "oath_accounts", DocAction.UpdateOne {
+        filter: bson.doc().with("user_id", user_id).with("provider", "password").with("password_hash", old)
+        update: update
+        upsert: false
+    })?)?
+    out.0 > 0
+}
+
+priv fn trim_browsers_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, user_id: str, keep_hash: str) -> () fails { oath.StoreError } {
+    let filter = bson.doc().with("user_id", user_id).with("_id", bson.doc().with(r"$ne", keep_hash))
+    let docs = as_many(send_doc(jobs, .Some(tx), "oath_browsers", DocAction.FindMany {
+        filter: filter
+        sort: bson.doc().with("expires_at", -1i32).with("_id", 1i32)
+        skip: 99
+        limit: 100
+    })?)?
+    let ids: Vec<str> = []
+    for d in docs { ids.push(doc_str(d, "_id")) }
+    if !ids.is_empty() {
+        let _ = send_doc(jobs, .Some(tx), "oath_browsers", DocAction.DeleteMany { filter: bson.doc().with("_id", bson.doc().with(r"$in", ids)) })?
+    }
+}
+
+priv fn insert_challenge_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, c: oath.ChallengeInsert) -> () fails { oath.StoreError } {
+    let doc = bson.doc()
+        .with("_id", c.token_hash)
+        .with("kind", c.kind)
+        .with("user_id", c.user_id)
+        .with("credential_version", c.credential_version)
+        .with("email", c.email)
+        .with("name", c.name)
+        .with("password_hash", c.password_hash)
+        .with("state_hash", c.state_hash)
+        .with("verifier", c.verifier)
+        .with("redirect_to", c.redirect_to)
+        .with("callback", c.callback)
+        .with("provider", c.provider)
+        .with("attempts", c.attempts)
+        .with("created_at", c.created_at)
+        .with("expires_at", c.expires_at)
+    let _ = send_doc(jobs, .Some(tx), "oath_challenges", DocAction.InsertOne { doc: doc.clone() })?
+}
+
+priv fn delete_limit_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, key: str) -> () fails { oath.StoreError } {
+    let _ = send_doc(jobs, .Some(tx), "oath_limits", DocAction.DeleteOne { filter: bson.doc().with("_id", key) })?
+}
+
 pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     fn run(tx: oath.Tx, collection: str, action: DocAction) -> DocReply fails { oath.StoreError } {
         send_doc(jobs, .Some(oath.Tx.handle(tx)), collection, action.clone())?
@@ -744,7 +833,10 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn rollback(tx: oath.Tx) -> () fails { oath.StoreError } {
-        let _ = rollback_raw(jobs, oath.Tx.handle(tx))
+        match (rollback_raw(jobs, oath.Tx.handle(tx))) {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
     }
 
     fn migrate() -> u64 fails { oath.StoreError } {
@@ -890,13 +982,25 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn update_password_hash_if_old(user_id: str, old: str, new_hash: str) -> bool fails { oath.StoreError } {
-        let update = bson.doc().with(r"$set", bson.doc().with("password_hash", new_hash))
-        let out = as_updated(send_doc(jobs, .None, "oath_accounts", DocAction.UpdateOne {
-            filter: bson.doc().with("user_id", user_id).with("provider", "password").with("password_hash", old)
-            update: update
-            upsert: false
-        })?)?
-        out.0 > 0
+        let tries: u64 = 0
+        loop {
+            let tx = begin_raw(jobs)?
+            let made = try { update_password_hash_if_old_tx(jobs, tx, user_id, old, new_hash)? }
+            match made {
+                .Ok(value) => match (commit_raw(jobs, tx)) {
+                    .Ok(_) => return value,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = rollback_raw(jobs, tx)
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
     }
 
     fn set_password_hash(tx: oath.Tx, user_id: str, hash: str, now: i64) -> i64 fails { oath.StoreError } {
@@ -1081,6 +1185,16 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn insert_session(tx: oath.Tx, session: oath.Session, token_hash: str, credential_version: i64) -> () fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        // Match the SQL foreign key: the user must exist, and touching the user document serializes
+        // this insert with delete_user and the password locks so no orphan session survives.
+        let lock_update = bson.doc().with(r"$inc", bson.doc().with("_lock", 1i64))
+        let locked = as_updated(send_doc(jobs, .Some(raw), "oath_users", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", session.user_id)
+            update: lock_update
+            upsert: false
+        })?)?
+        if locked.0 == 0 { fail .Conflict }
         let doc = bson.doc()
             .with("_id", session.id)
             .with("user_id", session.user_id)
@@ -1120,12 +1234,32 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn update_session_seen(session_id: str, now: i64, idle_expires_at: i64) -> () fails { oath.StoreError } {
-        let update = bson.doc().with(r"$set", bson.doc().with("last_seen_at", now).with("idle_expires_at", idle_expires_at))
-        let _ = send_doc(jobs, .None, "oath_sessions", DocAction.UpdateOne {
-            filter: bson.doc().with("_id", session_id)
-            update: update
-            upsert: false
-        })? 
+        // Best effort: a busy session yields after the same bounded retries and is touched next time.
+        let tries: u64 = 0
+        loop {
+            let tx = begin_raw(jobs)?
+            let made = try { update_session_seen_tx(jobs, tx, session_id, now, idle_expires_at)? }
+            match made {
+                .Ok(_) => match (commit_raw(jobs, tx)) {
+                    .Ok(_) => return,
+                    .Err(e) => {
+                        if e is .Retry {
+                            if tries < MOST_TX_TRIES { tries += 1; continue }
+                            return
+                        }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = rollback_raw(jobs, tx)
+                    if e is .Retry {
+                        if tries < MOST_TX_TRIES { tries += 1; continue }
+                        return
+                    }
+                    fail e
+                },
+            }
+        }
     }
 
     fn session_is_open(tx: oath.Tx, session_id: str, version: i64) -> bool fails { oath.StoreError } {
@@ -1267,23 +1401,25 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     // Challenges.
 
     fn insert_challenge(c: oath.ChallengeInsert) -> () fails { oath.StoreError } {
-        let doc = bson.doc()
-            .with("_id", c.token_hash)
-            .with("kind", c.kind)
-            .with("user_id", c.user_id)
-            .with("credential_version", c.credential_version)
-            .with("email", c.email)
-            .with("name", c.name)
-            .with("password_hash", c.password_hash)
-            .with("state_hash", c.state_hash)
-            .with("verifier", c.verifier)
-            .with("redirect_to", c.redirect_to)
-            .with("callback", c.callback)
-            .with("provider", c.provider)
-            .with("attempts", c.attempts)
-            .with("created_at", c.created_at)
-            .with("expires_at", c.expires_at)
-        let _ = send_doc(jobs, .None, "oath_challenges", DocAction.InsertOne { doc: doc.clone() })? 
+        let tries: u64 = 0
+        loop {
+            let tx = begin_raw(jobs)?
+            let made = try { insert_challenge_tx(jobs, tx, c.clone())? }
+            match made {
+                .Ok(_) => match (commit_raw(jobs, tx)) {
+                    .Ok(_) => return,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = rollback_raw(jobs, tx)
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
     }
 
     fn consume_sign_up_challenge(token_hash: str, now: i64, max_attempts: i64) -> Option<oath.SignUpRow> fails { oath.StoreError } {
@@ -1490,17 +1626,24 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn trim_browsers(user_id: str, keep_hash: str) -> () fails { oath.StoreError } {
-        let filter = bson.doc().with("user_id", user_id).with("_id", bson.doc().with(r"$ne", keep_hash))
-        let docs = as_many(send_doc(jobs, .None, "oath_browsers", DocAction.FindMany {
-            filter: filter
-            sort: bson.doc().with("expires_at", -1i32).with("_id", 1i32)
-            skip: 99
-            limit: 100
-        })?)?
-        let ids: Vec<str> = []
-        for d in docs { ids.push(doc_str(d, "_id")) }
-        if !ids.is_empty() {
-            let _ = send_doc(jobs, .None, "oath_browsers", DocAction.DeleteMany { filter: bson.doc().with("_id", bson.doc().with(r"$in", ids)) })? 
+        let tries: u64 = 0
+        loop {
+            let tx = begin_raw(jobs)?
+            let made = try { trim_browsers_tx(jobs, tx, user_id, keep_hash)? }
+            match made {
+                .Ok(_) => match (commit_raw(jobs, tx)) {
+                    .Ok(_) => return,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = rollback_raw(jobs, tx)
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
         }
     }
 
@@ -1560,6 +1703,24 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn delete_limit(key: str) -> () fails { oath.StoreError } {
-        let _ = send_doc(jobs, .None, "oath_limits", DocAction.DeleteOne { filter: bson.doc().with("_id", key) })? 
+        let tries: u64 = 0
+        loop {
+            let tx = begin_raw(jobs)?
+            let made = try { delete_limit_tx(jobs, tx, key)? }
+            match made {
+                .Ok(_) => match (commit_raw(jobs, tx)) {
+                    .Ok(_) => return,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = rollback_raw(jobs, tx)
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
+        }
     }
 }
