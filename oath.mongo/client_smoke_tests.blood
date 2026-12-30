@@ -1,0 +1,84 @@
+/// The vendored MongoDB client and the store over it, through `tls.Disabled` on a non-TLS replica set.
+namespace oath.mongo
+
+fn smoke_mongo_url() -> str needs { std.sys.Env } {
+    std.sys.Env.var("MONGO_URL") ?? ""
+}
+
+/// A trivial collection and index operation, plus a transactional write, on the patched client.
+fn client_smoke() -> () needs { oath.Store, TxContext, std.test.Asserts } fails { oath.StoreError } {
+    // Core migration creates the unique indexes idempotently through the same vendored client.
+    assert (oath.migrate()?) == 10
+    assert (oath.migrate()?) == 10
+    let indexes = list_indexes("oath_users")?
+    let names: Vec<str> = []
+    for d in indexes { names.push(d.get<str>("name") ?? "") }
+    assert names.contains("oath_users_email_unique")
+
+    // A collection of its own: index, insert, unique refusal, read, then a transaction.
+    let coll = "app_client_smoke"
+    let _ = delete_docs_unbound(coll, bson.Document.new())?
+    ensure_index(coll, bson.doc().with("k", 1i32), "app_client_smoke_k_unique", true)?
+    ensure_index(coll, bson.doc().with("k", 1i32), "app_client_smoke_k_unique", true)?
+    insert_doc_unbound(coll, bson.doc().with("_id", "a").with("k", "one"))?
+    let dup = try insert_doc_unbound(coll, bson.doc().with("_id", "b").with("k", "one"))
+    match dup {
+        .Ok(_) => fail .Internal,
+        .Err(e) => assert e is .Conflict,
+    }
+    assert count_docs_unbound(coll, bson.Document.new())? == 1
+    let found = find_doc_unbound(coll, bson.doc().with("_id", "a"))?
+    let .Some(row) = found else { fail .Internal }
+    assert (row.get<str>("k") ?? "") == "one"
+
+    // A transaction commits its document, and a rolled back one leaves nothing behind.
+    let tx = oath.Store.begin_write()?
+    insert_doc(tx, coll, bson.doc().with("_id", "tx-commit").with("k", "two"))?
+    oath.Store.commit(tx)?
+    assert count_docs_unbound(coll, bson.Document.new())? == 2
+
+    let tx2 = oath.Store.begin_write()?
+    insert_doc(tx2, coll, bson.doc().with("_id", "tx-rollback").with("k", "three"))?
+    oath.Store.rollback(tx2)?
+    assert count_docs_unbound(coll, bson.Document.new())? == 2
+    let gone = find_doc_unbound(coll, bson.doc().with("_id", "tx-rollback"))?
+    assert gone is .None
+    let _ = delete_docs_unbound(coll, bson.Document.new())?
+}
+
+@tag("mongo")
+test "MongoDB: vendored client smoke over a non-TLS replica set" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = smoke_mongo_url()
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        assert topology(client) is .ReplicaSet
+        let db = "oath_mongo_client_smoke"
+        client.database(db).drop()?
+        let out = with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { Mongo(jobs) } { try client_smoke() }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: TLS on a non-TLS replica set fails without hanging" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = smoke_mongo_url()
+        if addr == "" { return }
+        let sep: str = if addr.contains("?") { "&" } else { "?" }
+        // Short limits so a stuck handshake or server selection shows up as a failure, not a hang.
+        let url = "${addr}${sep}tls=true&connectTimeoutMS=2000&serverSelectionTimeoutMS=2000&timeoutMS=2000"
+        let started = std.sys.Clock.wall().ns
+        let refused = match (try mongo.Client.connect(url)) {
+            .Ok(c) => { c.close(); false }
+            .Err(_) => true,
+        }
+        let took_ms = (std.sys.Clock.wall().ns - started) / 1_000_000
+        assert refused
+        assert took_ms < 15_000i64
+    }
+}

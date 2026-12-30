@@ -1,0 +1,188 @@
+/// A database left behind by 0.2, and migrations that run twice, on SQLite and PostgreSQL.
+namespace checks
+
+// The released 0.2 core schema, copied byte for byte from tag `v0.2.0` of `oath/schema.blood`.
+// Pinned here on purpose: it is what is already out there, not what the current code makes.
+const S020_TABLES: str = r#"
+CREATE TABLE oath_users(
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT,
+    image TEXT,
+    credential_version BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE oath_accounts(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    password_hash TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE(provider, subject),
+    UNIQUE(user_id, provider)
+);
+CREATE TABLE oath_sessions(
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    credential_version BIGINT NOT NULL,
+    user_agent TEXT,
+    created_at BIGINT NOT NULL,
+    signed_in_at BIGINT NOT NULL,
+    last_seen_at BIGINT NOT NULL,
+    idle_expires_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_sessions_user ON oath_sessions(user_id);
+CREATE INDEX oath_sessions_expiry ON oath_sessions(idle_expires_at);
+CREATE TABLE oath_browsers(
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES oath_users(id) ON DELETE CASCADE,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_browsers_user ON oath_browsers(user_id);
+CREATE INDEX oath_browsers_expiry ON oath_browsers(expires_at);
+CREATE TABLE oath_challenges(
+    token_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    user_id TEXT REFERENCES oath_users(id) ON DELETE CASCADE,
+    credential_version BIGINT,
+    email TEXT,
+    name TEXT,
+    password_hash TEXT,
+    state_hash TEXT,
+    verifier TEXT,
+    redirect_to TEXT,
+    attempts BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_challenges_user ON oath_challenges(user_id);
+CREATE INDEX oath_challenges_expiry ON oath_challenges(expires_at);
+CREATE TABLE oath_limits(
+    key TEXT PRIMARY KEY,
+    count BIGINT NOT NULL,
+    blocked_until BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX oath_limits_expiry ON oath_limits(expires_at);
+"#
+
+const S020_SECOND: str = "ALTER TABLE oath_challenges ADD COLUMN callback TEXT; ALTER TABLE oath_challenges ADD COLUMN provider TEXT; ALTER TABLE oath_sessions ADD COLUMN second_step_at BIGINT; ALTER TABLE oath_browsers ADD COLUMN second_step_at BIGINT"
+
+const S020_BLOCKS: str = "ALTER TABLE oath_users ADD COLUMN blocked_until BIGINT NOT NULL DEFAULT 0; ALTER TABLE oath_users ADD COLUMN blocked_at BIGINT; ALTER TABLE oath_users ADD COLUMN blocked_reason TEXT"
+
+// The known answer V4 from `oath/phc_tests.blood`: "password" with salt "somesalt",
+// Argon2id v19, m=1024, t=1, p=1, 16-byte hash. No hashing is needed to queue it.
+const V4: str = "$$argon2id$$v=19$$m=1024,t=1,p=1$$c29tZXNhbHQ$$/f4Eo59YEd72evyxby+XBA"
+const PASSWORD_020: str = "password"
+
+/// Makes the database an empty 0.2 database: the released schema and its three migration rows.
+fn schema_020() -> () needs { sql.Db, oath.Store } fails { sql.Error, oath.StoreError } {
+    drop_everything()?
+    sql.exec_script(S020_TABLES)?
+    sql.exec_script(S020_SECOND)?
+    sql.exec_script(S020_BLOCKS)?
+    sql.exec_script("CREATE TABLE oath_migrations(version BIGINT PRIMARY KEY); INSERT INTO oath_migrations(version) VALUES(1); INSERT INTO oath_migrations(version) VALUES(2); INSERT INTO oath_migrations(version) VALUES(3)")?
+}
+
+/// Representative core rows that work under both the 0.2 and the 0.3 schema.
+/// Returns the session and browser tokens in the clear.
+fn seed_rows() -> (str, str) needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let later = now + 3_600_000i64
+    let session = oath.token.generate()?
+    let browser = oath.token.generate()?
+    let resetting = oath.token.generate()?
+
+    // Ada has a password, a session, a remembered browser, a reset link on the way and one used
+    // guess. Octo has GitHub only.
+    for (id, email, name) in [("u1", "ada@example.com", "Ada"), ("u2", "octo@example.com", "Octo")] {
+        let _ = sql"INSERT INTO oath_users(id, email, name, credential_version, created_at, updated_at) VALUES($id, $email, $name, 1, $now, $now)".exec()?
+    }
+    let hash = V4.clone()
+    let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES('a1', 'u1', 'password', 'u1', $hash, $now, $now)".exec()?
+    let _ = sql"INSERT INTO oath_accounts(id, user_id, provider, subject, created_at, updated_at) VALUES('a2', 'u2', 'github', '7', $now, $now)".exec()?
+    let _ = sql"INSERT INTO oath_sessions(id, user_id, token_hash, credential_version, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at) VALUES('s1', 'u1', ${oath.token.hash_hex(session)}, 1, 'check browser', $now, $now, $now, $later, $later)".exec()?
+    let _ = sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at) VALUES(${oath.token.hash_hex(browser)}, 'u1', $later)".exec()?
+    let _ = sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, attempts, created_at, expires_at) VALUES(${oath.token.hash_hex(resetting)}, 'reset', 'u1', 1, 0, $now, $later)".exec()?
+    let guessed = oath.token.hash_hex("password:ada@example.com")
+    let _ = sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($guessed, 1, 0, $later)".exec()?
+    (session, browser)
+}
+
+fn assert_rows_survived() -> () needs { sql.Db, std.test.Asserts } fails { sql.Error, oath.StoreError } {
+    assert rows("oath_users")? == 2
+    assert rows("oath_accounts")? == 2
+    assert rows("oath_sessions")? == 1
+    assert rows("oath_browsers")? == 1
+    assert rows("oath_challenges")? == 1
+    assert rows("oath_limits")? == 1
+}
+
+/// The 0.2 database gets no new migration steps and its password, session and browser still work.
+fn upgrade_020() -> ()
+    needs { sql.Db, oath.Store, std.sys.Clock, std.sys.Random, crypto.Crypto, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, std.os.Errno, sql.Error, oath.StoreError }
+{
+    schema_020()?
+    let (session, browser) = seed_rows()?
+    assert rows("oath_migrations")? == 3
+
+    // The 0.3 core schema is still steps 1 to 3, so an up-to-date 0.2 database needs no step.
+    assert (oath.migrate()?) == 0
+    assert rows("oath_migrations")? == 3
+    assert sql"SELECT coalesce(max(version), 0) FROM oath_migrations".scalar<i64>()? == 3i64
+    assert_rows_survived()?
+
+    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        let old = oath.Auth.signed_in(session)?
+        assert old.user.email == "ada@example.com" && old.user.name == .Some("Ada")
+        assert old.session.id == "s1" && old.session.second_step_at is .None
+        // The queued password still verifies, and the remembered browser still skips the counter.
+        let again = opened(oath.Auth.sign_in("ada@example.com", PASSWORD_020, browser.clone(), .None)?)?
+        assert again.current.user.email == "ada@example.com"
+        assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
+    }
+}
+
+test "SQLite: a 0.2 database upgrades to 0.3 without a new step" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, crypto.Unaudited, sql.sqlite.Memory, oath.sql.Sql } {
+        forward(1_000)
+        upgrade_020()?
+    }
+}
+
+test "PostgreSQL: a 0.2 database upgrades to 0.3 without a new step" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        // Its own schema, so this test can run beside the other PostgreSQL checks.
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_upgrade_020")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, std.sys.Clock.Test, std.sys.Random.Live } {
+            let _ = sql"DROP SCHEMA IF EXISTS oath_upgrade_020 CASCADE".exec()?
+            let _ = sql"CREATE SCHEMA oath_upgrade_020".exec()?
+            forward(1_000)
+            upgrade_020()?
+        }
+    }
+}
+
+/// 0.3 stops on an empty SQLite database, and starting again adds no step and keeps every row.
+test "SQLite: 0.3 migrations are idempotent and leave rows alone" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, crypto.Unaudited, sql.sqlite.Memory, oath.sql.Sql } {
+        forward(1_000)
+        drop_everything()?
+        assert (oath.migrate()?) == 3
+        let _ = seed_rows()?
+        assert (oath.migrate()?) == 0
+        assert rows("oath_migrations")? == 3
+        assert sql"SELECT coalesce(max(version), 0) FROM oath_migrations".scalar<i64>()? == 3i64
+        assert_rows_survived()?
+    }
+}
