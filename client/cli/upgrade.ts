@@ -63,6 +63,17 @@ const MONGO_SNIPPET: Snippet = {
 })`,
 }
 
+const BLOOD_028_SNIPPET: Snippet = {
+  title: "Blood 0.0.28 crypto and TLS providers (AWS-LC)",
+  code: `provide {
+    crypto.awslc.Sys, crypto.awslc.Live,
+    tls.awslc.Sys, tls.awslc.Live,
+    /* your sql.Db, oath.sql.Sql and service layers */
+} {
+    // ...
+}`,
+}
+
 // Recipes are data per release line. The recipe is selected by the target version: by default the
 // version of this CLI package (so `bunx blood-oath@0.3.0 upgrade` always matches the tag being
 // installed), or `--to VERSION`. A pre-release like 0.3.0-rc.1 uses the 0.3.0 recipe while the
@@ -134,12 +145,13 @@ export const RECIPES: Record<string, Recipe> = {
     newConfigErrors: [],
     rewriteHooks: true,
     addSqlProviders: true,
-    snippets: [SQL_PROVIDERS_SNIPPET, HOOK_SQL_SNIPPET, MONGO_SNIPPET],
+    snippets: [BLOOD_028_SNIPPET, SQL_PROVIDERS_SNIPPET, HOOK_SQL_SNIPPET, MONGO_SNIPPET],
     manual: [
       "Back up your database (SQLite file, PostgreSQL dump, or MongoDB backup) first.",
+      "Blood 0.0.28: update Blood first. Add tls, crypto and the AWS-LC providers crypto.awslc and tls.awslc to package.blood (this command adds them), then provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } at the root next to your storage layers. Provide crypto.Unaudited and tls.Unaudited instead only to keep the pure-Blood backends. If you call oath.better_auth or moving helpers directly, add needs { crypto.Crypto } to the calling functions. Add .Random to sql.sqlite/bsqlite caps and remove old http -> tls/tls.io grants; this command updates simple one-line deps and grants. If your Package.caps lists capabilities, include .Fs and .Random there too (plus .Net for HTTP or PostgreSQL).",
       "Add provider layers before migrate() and your service layers: oath.sql.Sql, plus oath.<feature>.sql.Sql for every oath feature package you use (orgs, keys, device, twofactor, passkeys). This command can add the matching package.blood deps; it does not edit your provide block.",
       "Replace sql.Error with oath.StoreError in your own signatures and exhaustive matches (Unavailable, Conflict, Retry, UnknownOutcome, Internal). Do not retry UnknownOutcome silently, and keep refusals that people can cause again and again returning values rather than rolling back.",
-      "Hooks: transactional methods take mut tx: oath.Tx and fail oath.StoreError. A hook body that writes its own rows with sql must wrap that SQL in provide { sql.InTx(oath.sql.in_tx(tx)) } { ... } and map sql.Error with oath.sql.store_error(e). oath.sql.in_tx(tx) is oath.Tx.handle(tx). Read and write through tx only and do not wait on anything outside the database.",
+      "Hooks: transactional methods take mut tx: oath.Tx and fail oath.StoreError. A hook body that writes its own rows with sql must wrap that SQL in provide { sql.InTx(oath.sql.in_tx(tx)) } { ... } and map sql.Error with oath.sql.store_error(e). oath.sql.in_tx(tx) is oath.Tx.handle(tx). Read and write through tx only, keep external side effects out of hooks, and make each hook idempotent: a retried transaction can run it more than once.",
       "oath.sign_in_as no longer takes a raw sql.Query: pass a closure |mut tx: oath.Tx| -> oath.UseUp returning Changed, Unchanged or Failed. Custom oath.SecondStep layers take oath.Tx and fail oath.StoreError.",
       "oath.migrate_package and the add_moved* helpers moved to the SQL provider packages (oath.sql, oath.orgs.sql, oath.keys.sql, oath.twofactor.sql, oath.passkeys.sql). oath.better_auth stays SQLite/PostgreSQL only in 0.3.0 and needs SQL providers.",
       "MongoDB only: one-node replica set is the minimum and standalone MongoDB is refused. Add oath.mongo and the matching oath.<feature>.mongo packages, construct with oath.mongo.with_client and provide { oath.mongo.Mongo(jobs) } plus feature .mongo layers and the driver grants. Call migrate() before serving; expiry is checked in code and TTL indexes are only cleanup.",
@@ -169,6 +181,39 @@ const SQL_PROVIDERS: SqlProviderSpec[] = [
   { pkg: "oath.passkeys.sql", caps: ".Clock, .Fs, .Random", rules: ["oath.passkeys"] },
 ]
 const BETTER_AUTH_RULES = ["oath.orgs", "oath.keys", "oath.twofactor", "oath.passkeys"]
+type BloodDepSpec = { pkg: string; line: string }
+const BLOOD_PROVIDERS: BloodDepSpec[] = [
+  { pkg: "tls", line: 'Dep { name: "tls", source: .Blood, caps: [.Fs] }' },
+  { pkg: "crypto", line: 'Dep { name: "crypto", source: .Blood }' },
+  { pkg: "crypto.awslc", line: 'Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }' },
+  { pkg: "tls.awslc", line: 'Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }' },
+]
+const CAP_ORDER = [".Clock", ".Env", ".Fs", ".Net", ".Process", ".Random", ".Scheduler", ".Stdio"]
+
+/** Adds .Random to a one-line dep/grant caps list when missing, preserving a canonical order. */
+const addRandomCap = (line: string): string => {
+  if (line.includes(".Random")) return line
+  return line.replace(/caps: \[([^\]]*)\]/, (_whole: string, caps: string) => {
+    const parts = caps.split(",").map((part) => part.trim()).filter((part) => part !== "")
+    if (!parts.includes(".Random")) parts.push(".Random")
+    const ranked = parts.map((cap) => ({ cap, at: CAP_ORDER.indexOf(cap) }))
+    ranked.sort((a, b) => (a.at < 0 ? CAP_ORDER.length : a.at) - (b.at < 0 ? CAP_ORDER.length : b.at))
+    return `caps: [${ranked.map((entry) => entry.cap).join(", ")}]`
+  })
+}
+
+/** Removes single-line grants that 0.3 replaced with direct deps: http -> tls/tls.io and oath* -> sql. */
+const obsoleteGrant = (line: string): boolean => {
+  const text = line.trim()
+  return /^Grant \{ via: \["http", "tls(?:\.io)?"\]/.test(text) || /^Grant \{ via: \["oath(?:\.[a-z0-9_]+)?", "sql"\]/.test(text)
+}
+
+/** Blood 0.0.27+ requires a source on every root Grant. All old standard grants are `.Blood`. */
+const ensureGrantSource = (line: string): string => {
+  const text = line.trim()
+  if (!text.startsWith("Grant {") || /\bsource\s*:/.test(line)) return line
+  return line.replace(/^(.*?Grant \{ via: \[[^\]]*\],)\s*/, "$1 source: .Blood, ")
+}
 
 export class UsageError extends Error {}
 
@@ -444,7 +489,7 @@ export const bumpPackageBlood = (path: string, target: string, tag: string, addS
 
   const hasBetterAuth = depNames.has("oath.better_auth")
   const hasOathDep = [...depNames].some((name) => name === "oath" || name.startsWith("oath."))
-  const needed: SqlProviderSpec[] = []
+  const needed: Array<{ pkg: string; line: string }> = []
   for (const spec of SQL_PROVIDERS) {
     if (depNames.has(spec.pkg)) continue
     const core = spec.rules.includes("oath")
@@ -455,29 +500,46 @@ export const bumpPackageBlood = (path: string, target: string, tag: string, addS
             [...depNames].some((name) => name === rule || name.startsWith(`${rule}.`)) ||
             (hasBetterAuth && BETTER_AUTH_RULES.includes(rule)),
         )
-    if (uses) needed.push(spec)
+    if (uses) {
+      needed.push({
+        pkg: spec.pkg,
+        line: `Dep { name: "${spec.pkg}", source: .Git { url: "${REPO}", tag: "${tag}", path: "${spec.pkg}" }, caps: [${spec.caps}] }`,
+      })
+    }
   }
-  if (needed.length === 0) return { after: next.join("\n"), notes, added }
+  for (const spec of BLOOD_PROVIDERS) {
+    if (!depNames.has(spec.pkg)) needed.push({ pkg: spec.pkg, line: spec.line })
+  }
 
-  const last = repoBlocks[repoBlocks.length - 1]!
-  const firstRow = lines[last.start]!.trim()
-  const lastRow = lines[last.end]!.trim()
-  const singleLine = /^Dep\s*\{/.test(firstRow) && /^}[,]?$/.test(lastRow) || (last.start === last.end && /^Dep\s*\{.*\}[,]?$/.test(firstRow))
-  const multilineOk = last.start !== last.end && /^Dep\s*\{/.test(firstRow) && /^}[,]?$/.test(lastRow)
-  if (!singleLine && !multilineOk) {
-    notes.push(`${path}: oath dependency lines are not one per line; add these provider deps by hand: ${needed.map((spec) => spec.pkg).join(", ")}`)
-    return { after: next.join("\n"), notes, added }
+  if (needed.length > 0) {
+    const last = repoBlocks[repoBlocks.length - 1]!
+    const firstRow = lines[last.start]!.trim()
+    const lastRow = lines[last.end]!.trim()
+    const singleLine = /^Dep\s*\{/.test(firstRow) && /^}[,]?$/.test(lastRow) || (last.start === last.end && /^Dep\s*\{.*\}[,]?$/.test(firstRow))
+    const multilineOk = last.start !== last.end && /^Dep\s*\{/.test(firstRow) && /^}[,]?$/.test(lastRow)
+    if (!singleLine && !multilineOk) {
+      notes.push(`${path}: oath dependency lines are not one per line; add these provider deps by hand: ${needed.map((spec) => spec.pkg).join(", ")}`)
+    } else {
+      const indent = (lines[last.start]!.match(/^\s*/)?.[0] ?? "        ") || "        "
+      const insert = needed.map((spec) => `${indent}${spec.line}`)
+      const out: string[] = []
+      for (let i = 0; i < next.length; i++) {
+        out.push(next[i]!)
+        if (i === last.end) out.push(...insert)
+      }
+      next.splice(0, next.length, ...out)
+      for (const spec of needed) added.push(spec.pkg)
+    }
   }
-  const indent = (lines[last.start]!.match(/^\s*/)?.[0] ?? "        ") || "        "
-  const insert: string[] = []
-  for (const spec of needed) {
-    insert.push(`${indent}Dep { name: "${spec.pkg}", source: .Git { url: "${REPO}", tag: "${tag}", path: "${spec.pkg}" }, caps: [${spec.caps}] }`)
-    added.push(spec.pkg)
-  }
+
   const out: string[] = []
-  for (let i = 0; i < next.length; i++) {
-    out.push(next[i]!)
-    if (i === last.end) out.push(...insert)
+  for (const line of next) {
+    if (obsoleteGrant(line)) continue
+    let row = ensureGrantSource(line)
+    if (/(Dep \{.*name: "(?:sql\.sqlite|bsqlite|sql\.pg)")|(Grant \{ via: \["sql\.sqlite", "bsqlite"\])/.test(row)) {
+      row = addRandomCap(row)
+    }
+    out.push(row)
   }
   return { after: out.join("\n"), notes, added }
 }
