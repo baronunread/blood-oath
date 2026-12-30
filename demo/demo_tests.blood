@@ -144,7 +144,7 @@ test "demo: only made-up people, whose letters are their own" {
         migrate()?
         let everybody = nobody()?
         defer everybody.release_mutex()
-        provide {
+        provide { crypto.Unaudited,
             Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
             oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings())
         } {
@@ -159,7 +159,7 @@ test "demo: a wipe leaves nothing of the visitor and everything of the others" {
         migrate()?
         let everybody = nobody()?
         defer everybody.release_mutex()
-        provide {
+        provide { crypto.Unaudited,
             Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
             oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings())
         } { wiped()? }
@@ -181,7 +181,7 @@ test "demo: its own routes" {
         defer everybody.release_mutex()
         let found = Vec.new<File>()
         for (name, kind) in names() { found.push(File { path: name.clone(), kind: kind.clone(), bytes: [1] }) }
-        provide {
+        provide { crypto.Unaudited,
             Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
             oath.SecondStep.None, oath.Auth.With(checks.config()), Pages(found, .None)
         } { over_http()? }

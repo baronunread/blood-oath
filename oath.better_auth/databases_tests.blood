@@ -9,7 +9,7 @@ fn address(schema: str) -> str needs { std.sys.Env } {
 }
 
 test "SQLite: a whole app moves" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { whole_app()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { whole_app()? }
 }
 
 test "PostgreSQL: a whole app moves" {
@@ -24,7 +24,7 @@ test "PostgreSQL: a whole app moves" {
 }
 
 test "SQLite: users left behind" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { users_left()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { users_left()? }
 }
 
 test "PostgreSQL: users left behind" {
@@ -39,7 +39,7 @@ test "PostgreSQL: users left behind" {
 }
 
 test "SQLite: organizations left behind" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { organizations_left()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { organizations_left()? }
 }
 
 test "PostgreSQL: organizations left behind" {
@@ -54,7 +54,7 @@ test "PostgreSQL: organizations left behind" {
 }
 
 test "SQLite: keys left behind" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { keys_left()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { keys_left()? }
 }
 
 test "PostgreSQL: keys left behind" {
@@ -69,7 +69,7 @@ test "PostgreSQL: keys left behind" {
 }
 
 test "SQLite: renamed tables and columns" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { renamed_moves()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { renamed_moves()? }
 }
 
 test "PostgreSQL: renamed tables and columns" {
@@ -84,7 +84,7 @@ test "PostgreSQL: renamed tables and columns" {
 }
 
 test "SQLite: a cut off move goes on" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { cut_off()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { cut_off()? }
 }
 
 test "PostgreSQL: a cut off move goes on" {
@@ -99,7 +99,7 @@ test "PostgreSQL: a cut off move goes on" {
 }
 
 test "SQLite: more than a page" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { many()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { many()? }
 }
 
 test "PostgreSQL: more than a page" {
@@ -114,7 +114,7 @@ test "PostgreSQL: more than a page" {
 }
 
 test "SQLite: the packages check for themselves" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { packages_refuse()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { packages_refuse()? }
 }
 
 test "PostgreSQL: the packages check for themselves" {
@@ -129,7 +129,7 @@ test "PostgreSQL: the packages check for themselves" {
 }
 
 test "SQLite: second steps move" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { second_steps_move()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { second_steps_move()? }
 }
 
 test "PostgreSQL: second steps move" {
@@ -144,7 +144,7 @@ test "PostgreSQL: second steps move" {
 }
 
 test "SQLite: no second step without the right names and secrets" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { steps_refused()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { steps_refused()? }
 }
 
 test "PostgreSQL: no second step without the right names and secrets" {
@@ -159,7 +159,7 @@ test "PostgreSQL: no second step without the right names and secrets" {
 }
 
 test "SQLite: passkeys move" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { passkeys_move()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { passkeys_move()? }
 }
 
 test "PostgreSQL: passkeys move" {
@@ -174,7 +174,7 @@ test "PostgreSQL: passkeys move" {
 }
 
 test "SQLite: passkeys left behind" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { passkeys_left()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { passkeys_left()? }
 }
 
 test "PostgreSQL: passkeys left behind" {
@@ -189,7 +189,7 @@ test "PostgreSQL: passkeys left behind" {
 }
 
 test "SQLite: passkeys of a move that goes on" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { passkeys_go_on()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { passkeys_go_on()? }
 }
 
 test "PostgreSQL: passkeys of a move that goes on" {
@@ -204,7 +204,7 @@ test "PostgreSQL: passkeys of a move that goes on" {
 }
 
 test "SQLite: more passkeys than a page" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { many_passkeys()? }
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { many_passkeys()? }
 }
 
 test "PostgreSQL: more passkeys than a page" {

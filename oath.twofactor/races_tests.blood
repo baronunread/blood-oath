@@ -7,7 +7,7 @@ const ROUNDS: u64 = 3
 /// Each thread gets services of its own, as separate servers on one database would have.
 fn alone(act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -56,7 +56,7 @@ fn check_all(user_id: str, kind: oath.StepKind, text: str) -> Vec<str> needs { s
 /// Turns on, and answers the recovery codes it was shown, or the refusal.
 fn turn_on_alone(token: str, code: str) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             try { "ok ${std.text.join(shown(TwoFactor.turn_on(token, code)?), " ")}" } catch {
                 Error.AlreadyOn => "AlreadyOn"
                 oath.Error.SecondStepRequired => "SecondStepRequired"

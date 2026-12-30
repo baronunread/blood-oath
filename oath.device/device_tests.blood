@@ -521,23 +521,23 @@ fn every_check() -> ()
     fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error, oath.StoreError }
 {
     fresh()?
-    provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { flows()? }
     }
     fresh()?
-    provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { lifetime()? }
     }
     fresh()?
-    provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { refusals()? }
     }
     fresh()?
-    provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { guessing()? }
     }
     fresh()?
-    provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { bounded()? }
     }
 }
@@ -548,7 +548,7 @@ fn second_step_check() -> ()
     fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error, oath.StoreError }
 {
     fresh()?
-    provide { checks.Memory, NoGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { second_step()? }
     }
 }
@@ -578,7 +578,7 @@ fn alone(job: Job) -> str needs { oath.Store, Store, std.sys.Clock, std.sys.Rand
     let settings = settings()
     if job is .Ask { most_open } { settings.most_open = most_open }
     try {
-        provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { Devices.With(settings) } { done(job)? }
         }
     } catch { _ => "setup" }
@@ -667,7 +667,7 @@ fn with_races() -> ()
     fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error, oath.StoreError }
 {
     fresh()?
-    provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { races()? }
     }
 }

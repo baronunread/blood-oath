@@ -307,7 +307,7 @@ fn enrolled() -> Enrolled needs { http.Exchange, oath.Auth, checks.Outbox, std.s
 test "HTTP: every route" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
         }
     }
@@ -316,7 +316,7 @@ test "HTTP: every route" {
 test "HTTP: every refusal" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { refusals()? } }
         }
     }
@@ -325,7 +325,7 @@ test "HTTP: every refusal" {
 test "HTTP: nobody signed in, another site and another user" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { strangers()? } }
         }
     }
@@ -335,7 +335,7 @@ test "HTTP: nothing secret in an error or a log" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         checks.forward(1_000)
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(settings()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(settings()) } {
             provide { Pages, Captured, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
                 let kept = enrolled()?
                 let another = settings()

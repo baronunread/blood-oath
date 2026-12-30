@@ -298,7 +298,7 @@ test "settings that are refused stop both layers" {
         let step = try { provide { oath.SecondStep.None, Step(bad.clone()) } { "started" } } catch { _ => "refused" }
         assert step == "refused"
         let service = try {
-            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), TwoFactor.With(bad) } { "started" }
+            provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), TwoFactor.With(bad) } { "started" }
         } catch { _ => "refused" }
         assert service == "refused"
     }
@@ -307,7 +307,7 @@ test "settings that are refused stop both layers" {
 test "SQLite: every refusal" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { refusals()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { refusals()? }
     }
 }
 
@@ -315,20 +315,20 @@ test "SQLite: another second step under ours" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         other_tables()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Other, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { stacked()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Other, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { stacked()? }
     }
 }
 
 test "SQLite: a session that ends on the way changes nothing" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { ended_on_the_way()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { ended_on_the_way()? }
     }
 }
 
 test "SQLite: what can't be read is never no two-factor" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { unreadable()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { unreadable()? }
     }
 }

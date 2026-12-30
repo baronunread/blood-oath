@@ -114,7 +114,7 @@ Two users whose addresses become one once written our way (capitals, for example
 
    <Code code={part("program")} lang="blood" />
 
-   `better_auth_run` needs `oath.Store` and the feature stores from the SQL provider layers; the `main` below provides all of them. `two_factor()` is what your new server has too, from [two-factor sign-in](/guides/two-factor/):
+   `better_auth_run` needs `oath.Store`, the feature stores from the SQL provider layers and `crypto.Crypto`; the `main` below provides all of them, with the real `crypto.awslc` providers for the last. `two_factor()` is what your new server has too, from [two-factor sign-in](/guides/two-factor/):
 
    <Code code={part("key", twoFactor)} lang="blood" />
 

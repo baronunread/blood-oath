@@ -4,12 +4,12 @@ test "SQLite: several addresses" {
     address_config()
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, EchoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } { addresses()? }
+        provide { crypto.Unaudited, Memory, EchoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } { addresses()? }
     }
 }
 
 test "SQLite: a database from step 1 is brought up to date" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         forward(1_000)
         upgrade()?
     }
@@ -26,7 +26,7 @@ fn session_of(r: http.TestRes) -> str {
 test "HTTP: several addresses" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, EchoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } {
+        provide { crypto.Unaudited, Memory, EchoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let sign_up = "{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"

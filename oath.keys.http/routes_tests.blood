@@ -207,7 +207,7 @@ fn main_flows() -> ()
 test "SQLite: list, create, update and delete" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } { main_flows()? }
         }
     }
@@ -236,7 +236,7 @@ test "PostgreSQL: list, create, update and delete" {
 test "SQLite: the limit and mostAllowed never come from the request" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -269,7 +269,7 @@ test "SQLite: the limit and mostAllowed never come from the request" {
 test "SQLite: people without rights learn nothing" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -314,7 +314,7 @@ test "SQLite: people without rights learn nothing" {
 test "SQLite: check order, guards and a key is not a session" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 // Nobody signed in comes first, even before a bad body or query.
@@ -358,7 +358,7 @@ test "SQLite: check order, guards and a key is not a session" {
 test "SQLite: create needs a fresh sign-in, the others only a session" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -380,7 +380,7 @@ test "SQLite: create needs the second step, the others do not" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
         checks.step_tables()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -415,7 +415,7 @@ test "SQLite: create needs the second step, the others do not" {
 test "SQLite: a key is deleted when the manager says no after it is made" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Twice, std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Twice, std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -431,7 +431,7 @@ test "SQLite: a key is deleted when the manager says no after it is made" {
 test "SQLite: a key is deleted when the manager allows fewer permissions after it is made" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Narrowed, std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Narrowed, std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -448,7 +448,7 @@ test "SQLite: a key is deleted when the session ends or the manager fails after 
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
         let body = "{\"name\":\"ci\",\"permissions\":[\"posts:read\"]}"
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), std.Log.Null } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), std.Log.Null } {
             checks.forward(1_000)
             let jar = session_cookie(checks.key(checks.account("ada@example.com")?))
             provide { Broken, oath.http.Routes.None, Routes, Pages, oath.http.Mount.At("/api/auth") } {
@@ -466,7 +466,7 @@ test "SQLite: a key is deleted when the session ends or the manager fails after 
 test "SQLite: list for another owner, with both kind and owner or neither" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Anything, std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Anything, std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -493,7 +493,7 @@ test "SQLite: list for another owner, with both kind and owner or neither" {
 test "SQLite: a database failure is a 500 without details" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -511,7 +511,7 @@ test "SQLite: a database failure is a 500 without details" {
 test "SQLite: refusals from the rules and from the body" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(one_at_a_time()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(one_at_a_time()), Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, Routes } {
             provide { Pages, oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?

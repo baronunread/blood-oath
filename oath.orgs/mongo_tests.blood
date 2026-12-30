@@ -267,7 +267,7 @@ fn mongo_delete_children() -> ()
 
 fn mongo_alone(settings: Settings, act: Act) -> str needs { oath.Store, Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, oath.Github.None, Hooks.None, AppHooks(settings.clone()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(settings.clone()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, Hooks.None, AppHooks(settings.clone()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(settings.clone()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }

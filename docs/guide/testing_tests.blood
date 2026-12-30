@@ -5,7 +5,7 @@ test "a signed-in user writes a note and reads it" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages } {
+        provide { crypto.Unaudited, oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages } {
             let ada = oath.testing.signed_in("ada@example.com")?
 
             let write = http.TestReq.post("/note").body_text("{\"text\":\"mine\"}")
@@ -24,7 +24,7 @@ test "nobody gets to a note without the cookie" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages } {
+        provide { crypto.Unaudited, oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()), Pages } {
             assert http.call_exchange(http.TestReq.get("/note")).status == 401
 
             // Everything a page of yours would send, but no cookie.
@@ -51,7 +51,7 @@ test "nobody gets to a note without the cookie" {
 test "a forgotten password, by letter" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         let _ = oath.migrate()?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
+        provide { crypto.Unaudited, oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
             oath.Auth.forgot_password("ada@example.com", "", "http://localhost:3000")?
 
@@ -75,7 +75,7 @@ test "throwing a note away asks for a recent sign-in" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
+        provide { crypto.Unaudited, oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
             let ada = oath.testing.signed_in("ada@example.com")?
             throw_away_note(ada.token)?
 

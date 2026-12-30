@@ -24,7 +24,7 @@ priv fn new_token() -> str needs { std.sys.Random } fails { Error } {
 
 /// Hashes a new password. The turn is limited because each hash takes a lot of memory.
 priv fn hash_password(turns: view std.sync.Semaphore, params: oath.phc.Params, password: str) -> str
-    needs { std.sys.Random } fails { Error }
+    needs { std.sys.Random, crypto.Crypto } fails { Error }
 {
     let salt = try { std.sys.Random.bytes(16)? } catch { _ => fail .Internal }
     if !turns.acquire_timeout(1, std.time.millis(HASH_WAIT_MS)) { fail .RateLimited { retry_after_seconds: 1 } }
@@ -37,12 +37,12 @@ priv fn hashing_turns(config: Config) -> std.sync.Semaphore fails { ConfigError 
     std.sync.Semaphore.new(config.hashes_at_once)
 }
 
-priv fn decoy_hash(turns: view std.sync.Semaphore, config: Config) -> str needs { std.sys.Random } fails { Error } {
+priv fn decoy_hash(turns: view std.sync.Semaphore, config: Config) -> str needs { std.sys.Random, crypto.Crypto } fails { Error } {
     let nobody = new_token()?
     hash_password(turns, config.hash, nobody)?
 }
 
-priv fn password_matches(turns: view std.sync.Semaphore, password: str, stored: str) -> bool fails { Error } {
+priv fn password_matches(turns: view std.sync.Semaphore, password: str, stored: str) -> bool needs { crypto.Crypto } fails { Error } {
     if !turns.acquire_timeout(1, std.time.millis(HASH_WAIT_MS)) { fail .RateLimited { retry_after_seconds: 1 } }
     defer turns.release(1)
     try { oath.phc.verify(password, stored)? } catch { _ => fail .Internal }
@@ -62,7 +62,7 @@ priv fn moved_passwords() -> bool needs { Store } fails { Error } {
 /// Asks for the password again from whoever has one. It counts with [[Auth.change_password]]: it is
 /// the same password, and there must not be two sets of guesses.
 priv fn password_again(turns: view std.sync.Semaphore, user_id: str, password: Option<str>, now: i64) -> ()
-    needs { Store } fails { Error, StoreError }
+    needs { Store, crypto.Crypto } fails { Error, StoreError }
 {
     let .Some(user) = user_by_id(user_id)? else { fail Error.Unauthorized }
     let .Some(stored) = user.password_hash.clone() else { return }
@@ -204,7 +204,7 @@ priv fn refuse(why: Option<Error>) -> () fails { Error } {
 }
 
 pub layer Auth.With(config: Config): Auth
-    needs { Store, std.sys.Clock, std.sys.Random, Mailer, Github, Hooks, SecondStep }
+    needs { Store, std.sys.Clock, std.sys.Random, crypto.Crypto, Mailer, Github, Hooks, SecondStep }
     fails { ConfigError, Error }
 {
     let turns: std.sync.Semaphore = hashing_turns(config)?

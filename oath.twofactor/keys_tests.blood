@@ -156,10 +156,10 @@ test "SQLite: changing the key" {
         fresh()?
         kept_table()?
         checks.forward(1_000)
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } { moving()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } { moving()? }
         let only_the_new = Settings { issuer: "Notes", key: test_key("k2", 2) }
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } { after_the_first_key()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } { after_the_first_key()? }
     }
 }
 
@@ -168,9 +168,9 @@ test "SQLite: the same key id with another key is an error" {
         fresh()?
         kept_table()?
         checks.forward(1_000)
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
         let wrong = Settings { issuer: "Notes", key: test_key("k1", 9) }
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(wrong.clone()), oath.Auth.With(checks.config()), TwoFactor.With(wrong) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(wrong.clone()), oath.Auth.With(checks.config()), TwoFactor.With(wrong) } {
             next_step()
             let ada = saved("ada")?
             assert said(.Finish { handle: left_open(ada.email)?, answer: app(code_in(bytes_of(ada.secret), 0)) }) == "Internal"
@@ -181,6 +181,6 @@ test "SQLite: the same key id with another key is an error" {
 test "SQLite: a damaged row" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { damaged()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { damaged()? }
     }
 }

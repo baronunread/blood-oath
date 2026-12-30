@@ -279,13 +279,13 @@ pub fn shortest_password() -> ()
 
     let short = "8 chars!"
     let waiting = ""
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+    provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
         oath.Auth.sign_up("old@example.com", short, .None, HOME)?
         let _ = oath.Auth.confirm(mailed_token(), short, .None)?
         oath.Auth.sign_up("between@example.com", short, .None, HOME)?
         waiting = mailed_token()
     }
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(strict) } {
+    provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(strict) } {
         let owner = opened(oath.Auth.sign_in("old@example.com", short, "", .None)?)?
         // Confirming repeats a password, it doesn't choose one.
         assert attempt(.Confirm { token: waiting.clone(), password: short.clone() }) == "ok"
@@ -404,7 +404,7 @@ layer Audit: oath.Hooks needs { sql.Db } {
 
 /// Like `once`, with [[Audit]].
 fn delete_once(token: str) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
-    let said = try { provide { Memory, FakeGithub, Audit, oath.SecondStep.None, oath.Auth.With(config()) } { attempt(.DeleteAccount { token: token.clone() }) } } catch { _ => "setup" }
+    let said = try { provide { crypto.Unaudited, Memory, FakeGithub, Audit, oath.SecondStep.None, oath.Auth.With(config()) } { attempt(.DeleteAccount { token: token.clone() }) } } catch { _ => "setup" }
     if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
 }
 

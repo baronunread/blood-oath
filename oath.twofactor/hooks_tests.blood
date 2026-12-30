@@ -94,7 +94,7 @@ fn told_of_two_factor() -> ()
 /// Like `alone`, with the hooks that note.
 fn noted_alone(act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -178,7 +178,7 @@ fn noted_later(act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock
 test "SQLite: the app hears of two-factor" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh_with_log()?
-        provide { checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { told_of_two_factor()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, checks.Watched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { told_of_two_factor()? }
     }
 }
 

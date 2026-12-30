@@ -4,7 +4,7 @@ test "SQLite: signing in as somebody another package recognized" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         app_tables()?
-        provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { signing_in_as()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { signing_in_as()? }
     }
 }
 

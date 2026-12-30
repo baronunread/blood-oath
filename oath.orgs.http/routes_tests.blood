@@ -178,7 +178,7 @@ fn every_route() -> ()
 test "HTTP: every route works on SQLite" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_route()? } }
         }
     }
@@ -311,7 +311,7 @@ fn every_refusal() -> ()
 test "HTTP: every refusal works on SQLite" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { every_refusal()? } }
         }
     }
@@ -320,7 +320,7 @@ test "HTTP: every refusal works on SQLite" {
 test "HTTP: nobody signed in" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(narrow()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
                 let gets = ["/org/list", "/org?id=$MISSING", "/org?slug=acme", "/org/access?organization=$MISSING", "/org/active", "/org/members?organization=$MISSING", "/org/invitations?organization=$MISSING", "/org/invitations/received", "/org/invitation?id=$MISSING"]
                 for path in gets { assert said(http.call_exchange(get(path))) == "401 Unauthorized" }
@@ -352,7 +352,7 @@ test "HTTP: nobody signed in" {
 test "HTTP: a POST from another site" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
                 let me = cookie(checks.key(checks.account("ada@example.com")?))
                 let body = "{\"name\":\"Acme\",\"slug\":\"acme\"}"
@@ -380,7 +380,7 @@ test "HTTP: deleting needs a fresh sign-in and a recent second step" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         checks.step_tables()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings {}) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let ada = checks.account("ada@example.com")?
@@ -416,7 +416,7 @@ test "HTTP: deleting needs a fresh sign-in and a recent second step" {
 test "HTTP: too many invitations to one mailbox" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings { invitations: 10, members: 10 }) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(oath.orgs.Settings { invitations: 10, members: 10 }) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } {
                 checks.forward(1_000)
                 let me = cookie(checks.key(checks.account("ada@example.com")?))

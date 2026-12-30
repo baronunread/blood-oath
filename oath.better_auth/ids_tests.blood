@@ -15,7 +15,7 @@ fn id_tables(kind: str) -> () needs { sql.Db } fails { sql.Error } {
 /// 600 users, so that there is a second page. The first owns an organization and a key. `id` is SQL
 /// that makes an id from the number `n`.
 fn other_ids(kind: str, id: str) -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     drop_all()?
@@ -70,7 +70,7 @@ test "PostgreSQL: ids that are UUIDs" {
 
 /// Better Auth's own columns for bans and second steps can't be passed over in silence.
 test "plugin columns have to be named" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         fresh()?
         let from = everything_of()
         from.user.banned = .None

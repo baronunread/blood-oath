@@ -5,7 +5,7 @@ test "blocking for a week, with a note of who did it" {
         let _ = oath.migrate()?
         let _ = oath.orgs.migrate()?
         let _ = sql"CREATE TABLE staff_log(staff_id TEXT NOT NULL, user_id TEXT NOT NULL, at BIGINT NOT NULL)".exec()?
-        provide { oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
+        provide { crypto.Unaudited, oath.testing.Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.testing.config()) } {
             let staff = oath.testing.signed_in("staff@example.com")?
             let ada = oath.testing.signed_in("ada@example.com")?
             let .Some(boss) = oath.Auth.current(staff.token)? else { fail oath.Error.Internal }

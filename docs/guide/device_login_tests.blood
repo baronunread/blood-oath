@@ -33,7 +33,7 @@ test "a tool signs in and gets a key of the person who approved" {
         let _ = sql.migrate(tables())?
         let _ = oath.device.migrate()?
         let _ = oath.keys.migrate()?
-        provide { Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: HOME }) } {
+        provide { crypto.Unaudited, Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: HOME }) } {
             provide { oath.device.Devices.With(device_settings()), oath.keys.Keys.With(key_settings()), ApiKeys } {
                 let cookie = ""
                 provide { Pages, oath.http.Routes.None, oath.device.http.Routes.With(oath.device.http.Options {}), oath.keys.http.Managers.Own(["notes:read", "notes:write"]), oath.keys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {

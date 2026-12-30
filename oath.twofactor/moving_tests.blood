@@ -29,7 +29,7 @@ test "which recovery codes can be moved" {
 test "a moved authenticator" {
     provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql, checks.Memory, checks.FakeGithub, oath.Hooks.None } {
         fresh()?
-        provide { oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             let ada = person("ada@x.example")?
             for bytes in [0u64, 9, 129] {
                 assert adding(ada.id, moved_of(bytes, []))? == SecretMoved { secret: .Refused(.BadSecret), codes_refused: 0 }

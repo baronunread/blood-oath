@@ -106,7 +106,7 @@ priv fn kept_as(id: str) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 fn passkeys_move() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.twofactor.Store, oath.passkeys.Store, oath.orgs.Store, oath.keys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.twofactor.Store, oath.passkeys.Store, oath.orgs.Store, oath.keys.Store}
     fails { Error, oath.Error, oath.ConfigError, oath.passkeys.SettingsError, oath.twofactor.SettingsError, sql.Error, oath.StoreError }
 {
     fresh()?
@@ -126,7 +126,7 @@ fn passkeys_move() -> ()
 
     let settings = oath.passkeys.Settings { name: "App" }
     provide { checks.Memory, checks.FakeGithub, oath.Hooks.None } {
-        provide {
+        provide { crypto.Unaudited,
             oath.SecondStep.None, oath.twofactor.Step(step_settings()), oath.passkeys.Step(settings, checks.config())
             oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings)
         } {
@@ -191,7 +191,7 @@ priv fn passkeys_refused() -> str {
 }
 
 fn passkeys_left() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
@@ -211,7 +211,7 @@ fn passkeys_left() -> ()
 
 /// A move that goes on: what an earlier run left there counts towards the 25.
 fn passkeys_go_on() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
@@ -233,7 +233,7 @@ fn passkeys_go_on() -> ()
 /// More than a page. One copy is a page after what it copies. The other has an id from the first
 /// page and was made last, so age has to decide across pages.
 fn many_passkeys() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?

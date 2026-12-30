@@ -515,7 +515,7 @@ test "MongoDB: every refusal, fail-closed and another second step" {
 
 fn m_alone(act: Act) -> str needs { Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -576,7 +576,7 @@ fn m_check_all(user_id: str, kind: oath.StepKind, text: str) -> Vec<str>
 
 fn m_turn_on_alone(token: str, code: str) -> str needs { Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             try { "ok ${std.text.join(shown(TwoFactor.turn_on(token.clone(), code.clone())?), " ")}" } catch {
                 Error.AlreadyOn => "AlreadyOn"
                 oath.Error.SecondStepRequired => "SecondStepRequired"
@@ -903,7 +903,7 @@ fn m_told_of_two_factor() -> ()
 
 fn m_noted_alone(act: Act) -> str needs { Store, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -1109,7 +1109,7 @@ fn m_phase_under_first() -> Vec<MSaved>
     fails { oath.StoreError }
 {
     try {
-        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             m_keys_under_first()?
         }
     } catch { _ => fail .Internal }
@@ -1120,7 +1120,7 @@ fn m_phase_moving(saved: Vec<MSaved>) -> Vec<MSaved>
     fails { oath.StoreError }
 {
     try {
-        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } {
             m_keys_moving(saved)?
         }
     } catch { _ => fail .Internal }
@@ -1132,7 +1132,7 @@ fn m_phase_after(saved: Vec<MSaved>) -> ()
 {
     let only_the_new = Settings { issuer: "Notes", key: test_key("k2", 2) }
     try {
-        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } {
             m_keys_after(saved)?
         }
     } catch { _ => fail .Internal }
@@ -1143,7 +1143,7 @@ fn m_phase_damaged() -> ()
     fails { oath.StoreError }
 {
     try {
-        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             m_keys_damaged()?
         }
     } catch { _ => fail .Internal }

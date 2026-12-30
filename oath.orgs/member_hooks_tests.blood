@@ -199,7 +199,7 @@ fn member_hooks() -> ()
 /// Like `alone`, with [[Noting]].
 fn noted_alone(act: Act) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Noting, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -349,7 +349,7 @@ fn member_hooks_overtaken() -> ()
 test "SQLite: the app hears of members" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh_with_members()?
-        provide { checks.Memory, checks.FakeGithub, Noting, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { member_hooks()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Noting, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { member_hooks()? }
     }
 }
 

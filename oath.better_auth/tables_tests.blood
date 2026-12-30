@@ -216,7 +216,7 @@ fn counts(r: Report) -> str {
 
 /// [[check]] first, which must change nothing, then [[run]], which must say the same.
 fn check_then_move(from: Source) -> Report
-    needs {sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} fails { Error, oath.Error, sql.Error, oath.StoreError }
+    needs {sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     let before = snapshot()?
     let looked = check(from.clone())?

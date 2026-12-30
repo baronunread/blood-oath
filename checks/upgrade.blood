@@ -81,7 +81,7 @@ fn step_one() -> () needs { sql.Db, oath.Store } fails { sql.Error, oath.StoreEr
 }
 
 pub fn upgrade() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts, oath.Store }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store }
     fails { oath.Error, oath.ConfigError, sql.Error, oath.phc.Error, std.os.Errno, oath.StoreError }
 {
     step_one()?

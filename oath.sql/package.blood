@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Random]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]
 }

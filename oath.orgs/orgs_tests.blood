@@ -4,35 +4,35 @@ namespace oath.orgs
 test "SQLite: every flow" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { flows()? }
     }
 }
 
 test "SQLite: inviting says nothing about accounts" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { accounts_stay_secret()? }
     }
 }
 
 test "SQLite: every refusal" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { refusals()? }
     }
 }
 
 test "SQLite: who an invitation is for, and for how long" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { invitation_refusals()? }
     }
 }
 
 test "SQLite: limits" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { limits()? }
     }
 }
 
@@ -40,7 +40,7 @@ test "SQLite: the app's hooks" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         app_tables()?
-        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { hooks()? }
     }
 }
 
@@ -48,7 +48,7 @@ test "SQLite: deleting an account" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         app_tables()?
-        provide { checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Strict, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { deletion()? }
     }
 }
 
@@ -63,7 +63,7 @@ fn forgotten_hook() -> () needs { oath.Store, Store, oath.Auth, Orgs, checks.Out
 test "SQLite: a forgotten hook loses nobody's only owner" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Hooks.None, Orgs.With(small()) } { forgotten_hook()? }
     }
 }
 
@@ -77,15 +77,15 @@ test "SQLite: an invitation whose letter can't be sent stays, and can be sent ag
         fresh()?
         let token = ""
         let acme = ""
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             token = person("ada@example.com")?.token.clone()
             acme = Orgs.create(token, "Acme", "acme")?.id.clone()
         }
-        provide { Refusing, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { crypto.Unaudited, Refusing, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             assert said(.Invite { token: token.clone(), organization: acme.clone(), email: "bob@example.com", role: "member" }) == "Internal"
             assert Orgs.invitations(token, acme)?.len() == 1
         }
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             let sent = Orgs.invite(token, acme, "bob@example.com", "member")?
             assert checks.Outbox.count() == 1 && mailed_id() == sent.id
             assert Orgs.invitations(token, acme)?.len() == 1

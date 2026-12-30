@@ -43,7 +43,7 @@ test "passkeys: added, the whole sign-in, and still there after a password reset
         passkey_settings().check(config)?
         let settings = passkey_settings()
         provide { Queue, oath.Github.None, oath.Hooks.None } {
-            provide { oath.SecondStep.None, oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config), oath.passkeys.Passkeys.With(settings) } {
+            provide { crypto.Unaudited, oath.SecondStep.None, oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config), oath.passkeys.Passkeys.With(settings) } {
                 provide { Pages, oath.http.Routes.None, oath.passkeys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
                     let session = passkey_account()?
                     let device = checks.passkey_device(1)
@@ -80,7 +80,7 @@ test "passkeys: with two-factor on, one is a second step, and alone needs none" 
         let settings = passkey_settings()
         let totp = oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "test", secret: std.Redacted.new(std.sys.Random.bytes(32)?) } }
         provide { Queue, oath.Github.None, oath.Hooks.None } {
-            provide {
+            provide { crypto.Unaudited,
                 oath.SecondStep.None, oath.twofactor.Step(totp.clone()), oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config)
                 oath.twofactor.TwoFactor.With(totp), oath.passkeys.Passkeys.With(settings)
             } {
@@ -115,7 +115,7 @@ test "passkeys: the addresses that are on the site, and no other" {
         passkey_site().check(config)?
         let settings = passkey_site()
         provide { Queue, oath.Github.None, oath.Hooks.None } {
-            provide { oath.SecondStep.None, oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config), oath.passkeys.Passkeys.With(settings) } {
+            provide { crypto.Unaudited, oath.SecondStep.None, oath.passkeys.Step(settings.clone(), config.clone()), oath.Auth.With(config), oath.passkeys.Passkeys.With(settings) } {
                 provide { Pages, oath.http.Routes.None, oath.passkeys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
                     let session = passkey_account()?
                     let device = checks.passkey_device(1)

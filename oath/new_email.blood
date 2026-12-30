@@ -16,7 +16,7 @@ priv fn email_changed(mut tx: Tx, user: User, old: str) -> () needs { Hooks } fa
 }
 
 priv fn ask_for_new_email(config: Config, turns: view std.sync.Semaphore, token: str, email: str, password: str, address: str) -> ()
-    needs { Store, std.sys.Clock, std.sys.Random, Hooks, Mailer, SecondStep } fails { Error, StoreError }
+    needs { Store, std.sys.Clock, std.sys.Random, crypto.Crypto, Hooks, Mailer, SecondStep } fails { Error, StoreError }
 {
     let now = now_ms()
     let me = sensitive_session(config, token, now)?

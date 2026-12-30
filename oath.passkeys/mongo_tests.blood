@@ -312,25 +312,25 @@ fn m_flows() -> ()
     // A second migrate on existing collections must still succeed.
     let _ = migrate()?
     fresh()?
-    provide { checks.Memory, oath.Github.None, MongoStrict, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { whole_way()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoStrict, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { whole_way()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { counters_and_names()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { counters_and_names()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { endings()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { endings()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { every_refusal()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { every_refusal()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { twenty_five()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { twenty_five()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), addresses()), oath.Auth.With(addresses()), Passkeys.With(plain()) } { several_addresses()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), addresses()), oath.Auth.With(addresses()), Passkeys.With(plain()) } { several_addresses()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { hostile_input()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { hostile_input()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, MongoStrict, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { with_two_factor()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoStrict, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { with_two_factor()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { every_step_refusal()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { every_step_refusal()? }
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { while_adding()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), Step(plain(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), Passkeys.With(plain()) } { while_adding()? }
 }
 
 fn m_races() -> ()
@@ -351,10 +351,10 @@ fn m_hooks() -> ()
     let _ = migrate()?
     fresh()?
     Probe.step_log_table()?
-    provide { checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_of_passkeys()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_of_passkeys()? }
     fresh()?
     Probe.step_log_table()?
-    provide { checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_once()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_once()? }
 }
 
 @tag("mongo")

@@ -35,7 +35,7 @@ fn whole() -> ()
     fails { oath.ConfigError, oath.Error, oath.StoreError }
 {
     let _ = oath.migrate()?
-    provide { Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+    provide { crypto.Unaudited, Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
         assert Inbox.count() == 0
         assert Inbox.newest_to(ADA) is .None
         assert token_for(ADA) is .None
@@ -94,7 +94,7 @@ fn over_https() -> ()
     fails { oath.ConfigError, oath.Error, oath.StoreError }
 {
     let _ = oath.migrate()?
-    provide { Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config("https://app.example")), std.Log.Null } {
+    provide { crypto.Unaudited, Letters, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config("https://app.example")), std.Log.Null } {
         let who = signed_in(ADA)?
         assert who.cookie == "__Host-blood_oath_session=${who.token}"
         provide { oath.http.Routes.None, Nothing } { provide { oath.http.Mount.At("/api/auth") } {
@@ -117,15 +117,15 @@ layer Nothing: http.Exchange {
 fn refused() -> () needs { sql.Db, oath.Store, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.ConfigError, oath.Error, oath.StoreError } {
     let _ = oath.migrate()?
     provide { Letters, oath.Github.None } {
-        provide { Closed, oath.SecondStep.None, oath.Auth.With(config()) } {
+        provide { crypto.Unaudited, Closed, oath.SecondStep.None, oath.Auth.With(config()) } {
             assert refusal(ADA) == "NotAllowed"
             assert Inbox.count() == 0
         }
         provide { oath.Hooks.None } {
-            provide { oath.SecondStep.None, oath.Auth.With(config()) } { assert refusal(ADA) == "ok" }
+            provide { crypto.Unaudited, oath.SecondStep.None, oath.Auth.With(config()) } { assert refusal(ADA) == "ok" }
             // An account that is there already needs no `may_sign_up`.
-            provide { Closed, oath.SecondStep.None, oath.Auth.With(config()) } { assert refusal(ADA) == "ok" }
-            provide { Always, oath.Auth.With(config()) } { assert refusal(ADA) == "SecondStepRequired" }
+            provide { crypto.Unaudited, Closed, oath.SecondStep.None, oath.Auth.With(config()) } { assert refusal(ADA) == "ok" }
+            provide { crypto.Unaudited, Always, oath.Auth.With(config()) } { assert refusal(ADA) == "SecondStepRequired" }
         }
     }
 }

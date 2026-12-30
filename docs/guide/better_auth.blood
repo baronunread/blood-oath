@@ -50,7 +50,7 @@ fn better_auth_source(two_factor: oath.twofactor.Settings, secret: str) -> oath.
 // #region move
 /// Says what the move would do, or does it with `write`.
 fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
-    needs { sql.Db, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { sql.Db, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store, std.sys.Clock, std.sys.Random, crypto.Crypto, std.sys.Stdio }
     fails { sql.Error, oath.Error, oath.StoreError, oath.better_auth.Error }
 {
     // Our tables, next to Better Auth's. Theirs stay as they are.
@@ -77,7 +77,7 @@ fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
 // #region program
 /// It moves only when `MOVE` is `yes`.
 fn better_auth_program() -> ()
-    needs { sql.Db, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    needs { sql.Db, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store, std.sys.Clock, std.sys.Env, std.sys.Random, crypto.Crypto, std.sys.Stdio }
     fails { sql.Error, std.Malformed, oath.Error, oath.StoreError, oath.better_auth.Error }
 {
     let from = better_auth_source(two_factor()?, std.sys.Env.var("BETTER_AUTH_SECRET") ?? "")

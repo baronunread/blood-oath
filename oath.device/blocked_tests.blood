@@ -18,7 +18,7 @@ fn approved_on_old()
 test "SQLite: a device approved on 0.1 by a blocked user" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.device.sql.Sql, SqlBench } {
         fresh()?
-        provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { Devices.With(settings()) } { approved_on_old()? }
         }
     }
@@ -30,7 +30,7 @@ priv fn mongo_blocked_check() -> Result<(), Failed>
     try {
         let _ = oath.migrate()?
         fresh()?
-        provide { checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { Devices.With(settings()) } { approved_on_old()? }
         }
         Result.Ok(())

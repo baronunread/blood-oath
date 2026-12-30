@@ -114,7 +114,7 @@ priv fn moving_check() -> ()
     fails { oath.Error, oath.ConfigError, SettingsError, Error, oath.StoreError, sql.Error }
 {
     fresh()?
-    provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { moving()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { moving()? }
 }
 
 test "SQLite: moved passkeys" {

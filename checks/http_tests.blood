@@ -73,7 +73,7 @@ const POSTS: [(str, str); 17] = [
 test "HTTP: sign up, confirm, use the session, sign out" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let up = http.call_exchange(post("/sign-up/email", "{\"email\":\"ada@example.com\",\"password\":\"correct horse\",\"name\":\"Ada\",\"extra\":1}"))
@@ -156,7 +156,7 @@ test "HTTP: sign up, confirm, use the session, sign out" {
 test "HTTP: only the app's own pages may change anything" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"
@@ -185,7 +185,7 @@ test "HTTP: only the app's own pages may change anything" {
 test "HTTP: bad bodies, limits and a broken database" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let long = std.text.repeat("a", 17_000)
@@ -219,7 +219,7 @@ test "HTTP: localhost gets a cookie without Secure" {
     local.origin = "http://localhost:3000"
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(local) } {
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(local) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 let out = http.call_exchange(post("/sign-out", "{}", "", "http://localhost:3000"))
                 assert set_cookie(out) == "blood_oath_session=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly"
@@ -239,7 +239,7 @@ fn went_to(r: http.TestRes) -> str { "${r.status} ${r.header("Location") ?? ""}"
 test "HTTP: GitHub, there and back" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let left = http.call_exchange(post("/sign-in/github", "{\"redirectTo\":\"/settings?tab=1\"}"))
@@ -280,7 +280,7 @@ test "HTTP: GitHub, there and back" {
                 assert text(http.call_exchange(get("/api/auth/accounts", ada))).contains("\"provider\":\"github\"")
             } }
         }
-        provide { Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
+        provide { crypto.Unaudited, Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 assert said(http.call_exchange(post("/sign-in/github", "{}"))) == "503 GithubNotConfigured"
             } }

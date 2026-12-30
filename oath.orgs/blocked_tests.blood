@@ -49,7 +49,7 @@ layer Logged: Hooks needs { sql.Db } {
 
 fn logged_alone(act: Act) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, Logged, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Logged, AppHooks(wide()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(wide()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -83,7 +83,7 @@ fn removed_while_leaving() -> ()
 test "SQLite: an invitation doesn't count while its sender is blocked" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { blocked_inviter()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { blocked_inviter()? }
     }
 }
 
@@ -130,7 +130,7 @@ fn unblock_now(id: str) -> bool needs { oath.Store, Store, sql.Db, std.sys.Clock
 
 fn blocked_on_the_way(act: Act) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, BlockedOnTheWay, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, BlockedOnTheWay, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -228,14 +228,14 @@ fn cancelled_for_good() -> ()
 test "SQLite: a block between the look at the session and the change" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { block_in_between()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { block_in_between()? }
     }
 }
 
 test "SQLite: the invitations of a blocked user take no room, and can be cancelled for good" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { cancelled_for_good()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { cancelled_for_good()? }
     }
 }
 

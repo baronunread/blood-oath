@@ -594,7 +594,7 @@ fn broken_database() -> ()
 test "SQLite: every route, the cookies of signing in, and the list" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { main_path()? } }
         }
     }
@@ -603,7 +603,7 @@ test "SQLite: every route, the cookies of signing in, and the list" {
 test "SQLite: passkeys as a second step and a sign-in in one" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { second_step_flow()? } }
         }
     }
@@ -612,7 +612,7 @@ test "SQLite: passkeys as a second step and a sign-in in one" {
 test "SQLite: adding for a user without a password" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { passwordless()? } }
         }
     }
@@ -621,7 +621,7 @@ test "SQLite: adding for a user without a password" {
 test "SQLite: every refusal" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { refusals()? } }
         }
     }
@@ -630,7 +630,7 @@ test "SQLite: every refusal" {
 test "SQLite: nobody signed in and another site" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { strangers()? } }
         }
     }
@@ -639,7 +639,7 @@ test "SQLite: nobody signed in and another site" {
 test "SQLite: an address in Config.also" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), also_config()), oath.Auth.With(also_config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), also_config()), oath.Auth.With(also_config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { also_addresses()? } }
         }
     }
@@ -648,7 +648,7 @@ test "SQLite: an address in Config.also" {
 test "SQLite: a database failure is a 500 without details" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { broken_database()? } }
         }
     }

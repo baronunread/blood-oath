@@ -41,13 +41,13 @@ test "SQLite: an open second step from 0.1 doesn't count for a blocked user" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         step_tables()?
-        provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step_from_old()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step_from_old()? }
     }
 }
 
 test "SQLite: a reset link from 0.1 doesn't count for a blocked user" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { reset_from_old()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { reset_from_old()? }
     }
 }

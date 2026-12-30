@@ -47,7 +47,7 @@ test "SQLite: a key is opened further, or for longer, only like a key is made" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
         checks.step_tables()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone(), "posts:write".clone()]) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { widening()? } }
         }
     }
@@ -79,7 +79,7 @@ fn apps_own() -> ()
 test "SQLite: the browser can't write what the app keeps on a key" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone()]) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), oath.keys.Keys.With(key_settings()), Managers.Own(["posts:read".clone()]) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { apps_own()? } }
         }
     }

@@ -11,6 +11,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
         Dep { name: "oath.keys", caps: [.Clock, .Random] }
         Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
@@ -26,7 +27,6 @@ Package {
         Dep { name: "checks", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

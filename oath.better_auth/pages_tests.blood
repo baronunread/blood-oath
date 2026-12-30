@@ -30,12 +30,12 @@ priv fn crowd(count: u64) -> () needs { sql.Db } fails { sql.Error } {
     insert(ACCOUNTS, accounts)?
 }
 
-priv fn cut(from: Source) -> bool needs {sql.Db, std.sys.Clock, std.sys.Random, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} {
+priv fn cut(from: Source) -> bool needs {sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} {
     try { let _ = run(from)?; false } catch { _ => true }
 }
 
 fn cut_off() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
@@ -90,7 +90,7 @@ priv fn numbered_tables() -> () needs { sql.Db } fails { sql.Error } {
 /// 2000 who move and 1100 who never confirmed, in an organization of 600, with 600 keys. Every
 /// fourth has a second step.
 fn many() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?

@@ -29,7 +29,7 @@ test "two-factor: on, a sign-in with a code, and off by support" {
             std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
             let settings = two_factor()?
             provide { Queue, oath.Github.None, oath.Hooks.None } {
-                provide { oath.SecondStep.None, oath.twofactor.Step(settings.clone()), oath.Auth.With(oath.Config { origin: HOME }), oath.twofactor.TwoFactor.With(settings) } {
+                provide { crypto.Unaudited, oath.SecondStep.None, oath.twofactor.Step(settings.clone()), oath.Auth.With(oath.Config { origin: HOME }), oath.twofactor.TwoFactor.With(settings) } {
                     provide { Pages, oath.http.Routes.None, oath.twofactor.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
                         assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
                         let letter = sql"SELECT body FROM letters".scalar<str>()?

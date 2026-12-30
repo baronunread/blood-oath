@@ -72,7 +72,7 @@ fn told_of_passkeys() -> ()
 /// Like `alone`, with the hooks that note.
 fn noted_alone(act: Act) -> str needs { oath.Store, Store, oath.Hooks, checks.StepLog, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, oath.Github.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
@@ -117,7 +117,7 @@ fn told_once() -> ()
 test "SQLite: the app hears of passkeys" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
         fresh_with_log()?
-        provide { checks.Memory, oath.Github.None, checks.Watched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_of_passkeys()? }
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, checks.Watched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_of_passkeys()? }
     }
 }
 

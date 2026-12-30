@@ -35,7 +35,7 @@ fn org_register(email: str) -> str needs { oath.Auth, sql.Db } fails { oath.Erro
 test "organizations: migrate, invite, accept, active, permission and account deletion" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         org_migrate()?
-        provide { Queue, oath.Github.None, OrgHooks, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: ORG_HOME }), oath.orgs.Orgs.With(org_settings()), std.Log.Null } {
+        provide { crypto.Unaudited, Queue, oath.Github.None, OrgHooks, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: ORG_HOME }), oath.orgs.Orgs.With(org_settings()), std.Log.Null } {
             provide { OrgTestPages, oath.http.Routes.None, oath.orgs.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
                 let ada = "__Host-blood_oath_session=${org_register("ada@example.com")?}"
                 let bob = "__Host-blood_oath_session=${org_register("bob@example.com")?}"

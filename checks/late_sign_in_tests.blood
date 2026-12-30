@@ -11,7 +11,7 @@ layer Meanwhile: oath.SecondStep needs { Outbox, oath.Mailer, oath.Store, sql.Db
             let token = mailed_token()
             provide { oath.Github.None, oath.Hooks.None, oath.SecondStep.None } {
                 let done = try {
-                    provide { oath.Auth.With(config()) } { attempt(.Reset { token, password: "the owner's new one" }) }
+                    provide { crypto.Unaudited, oath.Auth.With(config()) } { attempt(.Reset { token, password: "the owner's new one" }) }
                 } catch { _ => "no" }
                 if done == "ok" {
                     try { let _ = sql"INSERT INTO check_done VALUES(1)".exec()? } catch { e => fail oath.sql.store_error(e) }
@@ -50,7 +50,7 @@ fn browser_after_reset() -> ()
 test "SQLite: a sign-in that a reset overtakes" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, Meanwhile, oath.Auth.With(config()) } { browser_after_reset()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, Meanwhile, oath.Auth.With(config()) } { browser_after_reset()? }
     }
 }
 

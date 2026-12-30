@@ -45,7 +45,7 @@ fn renamed() -> Source {
     }
 }
 
-fn trying(from: Source) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
+fn trying(from: Source) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, oath.Store } {
     try { let _ = run(from)?; "ok" } catch {
         Error.NoTable { table } => "table $table"
         Error.NoColumn { table, column } => "column $table $column"
@@ -60,7 +60,7 @@ fn trying(from: Source) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, oa
 }
 
 /// Every name in [[renamed]] that is wrong in turn is found, and nothing is written.
-priv fn names_are_checked() -> () needs {sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} {
+priv fn names_are_checked() -> () needs {sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} {
     let from = renamed()
     from.user.email = "nope"
     assert trying(from) == "column people nope"
@@ -110,7 +110,7 @@ priv fn names_are_checked() -> () needs {sql.Db, std.sys.Clock, std.sys.Random, 
     assert trying(from) == "table people; DROP TABLE logins"
 }
 
-priv fn settings_are_checked() -> () needs {sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} {
+priv fn settings_are_checked() -> () needs {sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store} {
     let from = renamed()
     from.member = .None
     assert trying(from) == "incomplete"
@@ -139,7 +139,7 @@ priv fn settings_are_checked() -> () needs {sql.Db, std.sys.Clock, std.sys.Rando
 }
 
 fn renamed_moves() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?

@@ -113,7 +113,7 @@ priv fn why_left(run: Run, user: OldUser, looked: oath.Move<oath.UserProblem>) -
 }
 
 /// Remembers who has a user here after the move, and lists who doesn't.
-priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } fails { oath.Error, sql.Error, oath.StoreError } {
+priv fn choose(mut run: Run, t: UserTable) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, oath.Store } fails { oath.Error, sql.Error, oath.StoreError } {
     let last: Option<str> = .None
     loop {
         let page = users_after(t, last)?
@@ -252,7 +252,7 @@ priv fn add_step(mut tx: sql.Tx, settings: Option<oath.twofactor.Settings>, step
 }
 
 /// Moves those [[choose]] picked, a page in each transaction.
-priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { oath.Error, sql.Error } {
     let last: Option<str> = .None
     loop {
         let page = users_after(from.user, last)?
@@ -297,7 +297,7 @@ priv fn add_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Cloc
     }
 }
 
-priv fn move_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } fails { oath.Error, sql.Error, oath.StoreError } {
+priv fn move_users(mut run: Run, from: Source) -> () needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto, oath.Store } fails { oath.Error, sql.Error, oath.StoreError } {
     addresses(mut run, from.user)?
     choose(mut run, from.user)?
     share_github(mut run, from.account)?

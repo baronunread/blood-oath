@@ -3,4 +3,7 @@ Package {
     name: "oath"
     version: "0.3.0"
     caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "crypto", source: .Blood }
+    ]
 }

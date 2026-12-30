@@ -176,7 +176,7 @@ test "features: keys, organizations, /api/hello and devices" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         let _ = oath.migrate()?
         migrate_features()?
-        provide {
+        provide { crypto.Unaudited,
             checks.Memory, checks.FakeGithub, oath.keys.Keys.With(key_settings()), OrganizationHooks, AccountHooks
             oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings()), KeyManagers, DeviceKeys
         } {
@@ -192,7 +192,7 @@ test "features: a person with all the keys they may have gets none for a device"
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         let _ = oath.migrate()?
         migrate_features()?
-        provide {
+        provide { crypto.Unaudited,
             checks.Memory, checks.FakeGithub, oath.keys.Keys.With(oath.keys.Settings { prefix: KEY_PREFIX, keys_per_owner: 1 })
             oath.orgs.Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), DeviceKeys
         } {

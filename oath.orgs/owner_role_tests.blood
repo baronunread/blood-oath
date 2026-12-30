@@ -83,7 +83,7 @@ test "SQLite: the owner's role takes a fresh sign-in and second step" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         checks.step_tables()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } { owners_role()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } { owners_role()? }
     }
 }
 

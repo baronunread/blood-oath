@@ -7,12 +7,12 @@ priv fn moved_person(id: str, email: str) -> oath.MovedUser {
     oath.MovedUser { id: id.clone(), email: email.clone(), name: .None, image: .None, created_at: 5, updated_at: 6, password: .None, github: .None }
 }
 
-priv fn adding_user(user: oath.MovedUser) -> oath.UserMoved needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+priv fn adding_user(user: oath.MovedUser) -> oath.UserMoved needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { oath.Error, sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> oath.UserMoved { oath.sql.add_moved_user(mut tx, user)? })?
 }
 
 fn packages_refuse() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?

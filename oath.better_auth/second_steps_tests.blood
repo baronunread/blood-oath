@@ -73,7 +73,7 @@ priv fn left_steps() -> str {
 }
 
 fn second_steps_move() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.twofactor.Store, oath.orgs.Store, oath.keys.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.twofactor.Store, oath.orgs.Store, oath.keys.Store, oath.passkeys.Store}
     fails { Error, oath.Error, oath.ConfigError, oath.twofactor.SettingsError, sql.Error, oath.StoreError }
 {
     fresh()?
@@ -92,7 +92,7 @@ fn second_steps_move() -> ()
     assert snapshot()? == before
 
     provide { checks.Memory, checks.FakeGithub, oath.Hooks.None } {
-        provide { oath.SecondStep.None, oath.twofactor.Step(step_settings()), oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, oath.SecondStep.None, oath.twofactor.Step(step_settings()), oath.Auth.With(checks.config()) } {
             // Their authenticator shows the same code to both servers, and it works once.
             assert stepping_in("ada", .Code, "000000")? == "no"
             assert stepping_in("ada", .Code, OLD_TOTP_CODE)? == "ada"
@@ -119,7 +119,7 @@ fn second_steps_move() -> ()
 }
 
 fn steps_refused() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?

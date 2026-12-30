@@ -7,7 +7,7 @@ const ROUNDS: u64 = 3
 /// Each thread gets services of its own, as separate servers on one database would have.
 fn alone(act: Act) -> str needs { oath.Store, Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }

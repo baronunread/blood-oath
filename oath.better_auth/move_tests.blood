@@ -120,7 +120,7 @@ priv fn moved_hash() -> str {
 }
 
 fn whole_app() -> ()
-    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
     fails { Error, oath.Error, oath.ConfigError, oath.orgs.Error, oath.orgs.SettingsError, oath.keys.Error, oath.keys.Refusal, oath.keys.SettingsError, sql.Error, oath.StoreError }
 {
     fresh()?
@@ -137,7 +137,7 @@ fn whole_app() -> ()
     assert left(again) == of(["User dan Unconfirmed"])
     assert snapshot()? == before
 
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { oath.orgs.Hooks.None, oath.orgs.Orgs.With(oath.orgs.Settings {}), oath.keys.Keys.With(key_settings()) } {
             people_go_on()?
         }

@@ -173,7 +173,7 @@ test "settings that are refused stop both layers" {
         let step = try { provide { oath.SecondStep.None, Step(bad.clone(), checks.config()) } { "started" } } catch { _ => "refused" }
         assert step == "refused"
         let service = try {
-            provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Passkeys.With(bad) } { "started" }
+            provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Passkeys.With(bad) } { "started" }
         } catch { _ => "refused" }
         assert service == "refused"
     }
