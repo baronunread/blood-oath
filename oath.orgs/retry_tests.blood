@@ -1,0 +1,97 @@
+/// A creation whose transactional hook reports a retry: both `created` and `joined` must go back
+/// through `with_org_write` instead of escaping as a failure.
+namespace oath.orgs
+
+struct FlakyBook { created: i64, joined: i64, after: i64, fail_created: bool, fail_joined: bool }
+
+service FlakyRules {
+    fn set(fail_created: bool, fail_joined: bool)
+    fn heard() -> str
+}
+
+layer FlakyHooks: Hooks, FlakyRules {
+    let book: std.sync.Shared<std.sync.Mutex<FlakyBook>> = std.sync.Shared.new_mutex<FlakyBook>(FlakyBook { created: 0, joined: 0, after: 0, fail_created: false, fail_joined: false })
+
+    fn set(fail_created: bool, fail_joined: bool) {
+        std.sync.Shared.with_mutex(book, { mut b => b.fail_created = fail_created; b.fail_joined = fail_joined })
+    }
+    fn heard() -> str {
+        std.sync.Shared.with_mutex(book, { b => "created ${b.created} joined ${b.joined} after ${b.after}" })
+    }
+
+    fn may_create(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn created(mut _tx: oath.Tx, _organization: Organization, _owner: oath.User) -> () fails { oath.HookError, oath.StoreError } {
+        std.sync.Shared.with_mutex(book, { mut b => b.created += 1 })
+        let again = std.sync.Shared.with_mutex(book, { mut b =>
+            if b.fail_created {
+                b.fail_created = false
+                true
+            } else {
+                false
+            }
+        })
+        if again { fail oath.StoreError.Retry }
+    }
+    fn after_create(_organization: Organization, _owner: oath.User) -> () {
+        std.sync.Shared.with_mutex(book, { mut b => b.after += 1 })
+    }
+    fn joined(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _role: str) -> () fails { oath.HookError, oath.StoreError } {
+        std.sync.Shared.with_mutex(book, { mut b => b.joined += 1 })
+        let again = std.sync.Shared.with_mutex(book, { mut b =>
+            if b.fail_joined {
+                b.fail_joined = false
+                true
+            } else {
+                false
+            }
+        })
+        if again { fail oath.StoreError.Retry }
+    }
+    fn left(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _how: Leaving) -> () fails { oath.HookError, oath.StoreError } {}
+    fn role_changed(mut _tx: oath.Tx, _organization: Organization, _user_id: str, _old: str, _new: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn may_update(_actor: oath.User, _organization: Organization, _name: str) -> () fails { oath.HookError } {}
+    fn may_delete(_actor: oath.User, _organization: Organization) -> () fails { oath.HookError } {}
+    fn deleted(mut _tx: oath.Tx, _organization: Organization) -> () fails { oath.HookError, oath.StoreError } {}
+}
+
+fn flaky_create_retries() -> ()
+    needs { oath.Auth, Orgs, Store, FlakyRules, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
+{
+    checks.forward(1_000)
+    let ada = person("ada@example.com")?
+
+    // `created` asks for retry once: the whole transaction runs again, but `after_create` once.
+    FlakyRules.set(true, false)
+    let one = Orgs.create(ada.token.clone(), "One", "one")?
+    assert one.slug == "one" && FlakyRules.heard() == "created 2 joined 1 after 1"
+    assert checks.rows("oath_orgs")? == 1 && checks.rows("oath_orgs_members")? == 1
+
+    // `joined` asks for retry once inside creation: `created` runs again too.
+    FlakyRules.set(false, true)
+    let two = Orgs.create(ada.token.clone(), "Two", "two")?
+    assert two.slug == "two" && FlakyRules.heard() == "created 4 joined 3 after 2"
+    assert checks.rows("oath_orgs")? == 2 && checks.rows("oath_orgs_members")? == 2
+}
+
+test "SQLite: org creation hook retries are retried" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
+        fresh()?
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, FlakyHooks, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { flaky_create_retries()? }
+    }
+}
+
+test "PostgreSQL: org creation hook retries are retried" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_retry")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql } {
+            sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_retry CASCADE; CREATE SCHEMA oath_orgs_retry")?
+            fresh()?
+            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, FlakyHooks, oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(small()) } { flaky_create_retries()? }
+        }
+    }
+}

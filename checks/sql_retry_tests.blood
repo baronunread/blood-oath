@@ -1,0 +1,211 @@
+/// Retry mapping and commit cleanup in the SQL provider.
+namespace checks
+
+priv fn bump_deadlock_row(tx: oath.Tx, id: i64) -> () needs { sql.Db } fails { oath.StoreError } {
+    provide { sql.InTx(oath.Tx.handle(tx)) } {
+        match (try sql"UPDATE deadlock_marker SET v = v + 1 WHERE id = $id".exec()) {
+            .Ok(_) => (),
+            .Err(e) => fail oath.sql.store_error(e),
+        }
+    }
+}
+
+/// Two transactions update two rows in opposite order. PostgreSQL kills one with SQLSTATE 40P01
+/// (deadlock), which maps to `sql.Error.Busy`. `with_write` must retry that whole transaction.
+test "PostgreSQL: a deadlocked write is retried" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_checks_deadlock")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), oath.sql.Sql } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_checks_deadlock".exec()?
+            let _ = sql"DROP TABLE IF EXISTS deadlock_marker".exec()?
+            let _ = sql"CREATE TABLE deadlock_marker (id int primary key, v int not null)".exec()?
+            let _ = sql"INSERT INTO deadlock_marker(id, v) VALUES (1, 0), (2, 0)".exec()?
+            let gate = std.sync.Shared.new_mutex<u64>(0u64)
+            defer gate.release_mutex()
+            let attempts = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer attempts.release_mutex()
+            let results = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer results.release_mutex()
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i in 0..2u64 {
+                    tasks.push_linear(fork {
+                        let first: i64 = if i == 0 { 1 } else { 2 }
+                        let second: i64 = if i == 0 { 2 } else { 1 }
+                        let outcome = try {
+                            let _ = oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+                                std.sync.Shared.with_mutex(attempts, { mut all => all.push("$i") })
+                                (try bump_deadlock_row(tx, first))?
+                                std.sync.Shared.with_mutex(gate, { mut g => g = g + 1 })
+                                let waiting = true
+                                while waiting {
+                                    let seen = std.sync.Shared.with_mutex(gate, { g => g })
+                                    if seen >= 2 { waiting = false } else { std.sys.Clock.sleep(std.time.millis(5)) }
+                                }
+                                (try bump_deadlock_row(tx, second))?
+                                Result.Ok(())
+                            })?;
+                            "ok"
+                        } catch {
+                            e => "${e}"
+                        }
+                        std.sync.Shared.with_mutex(results, { mut all => all.push(outcome) })
+                    })
+                }
+                for task in move tasks { task.join_ok() }
+            }
+            let runs: u64 = std.sync.Shared.with_mutex(attempts, { all => all.len() })
+            let ok_count: u64 = std.sync.Shared.with_mutex(results, { all =>
+                let n: u64 = 0
+                for i in 0..all.len() { if all[i] == "ok" { n += 1 } }
+                n
+            })
+            let rows: i64 = sql"SELECT sum(v) FROM deadlock_marker".scalar<i64>()?
+            assert ok_count == 2 && runs == 3 && rows == 4
+        }
+    }
+}
+
+/// Inside with_write the body runs one statement that fails and catches its error, then returns Ok.
+/// The transaction is aborted, so commit fails with `sql.Error.Transaction`, mapped to
+/// `StoreError.Retry`. Every retry must roll the failed transaction back first; otherwise the pool
+/// fills with idle-in-transaction sessions and later reads time out.
+test "PostgreSQL: a failed commit does not leak transactions" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("PG_URL") ?? ""
+        assert url != ""
+        let sep: str = if url.contains("?") { "&" } else { "?" }
+        let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_checks_commit_leak")?
+        defer pool.close()
+        let watch = sql.pg.Pool.open_url(url)?
+        defer watch.close()
+        provide { sql.pg.Pooled(pool), oath.sql.Sql } {
+            let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_checks_commit_leak".exec()?
+            let _ = sql"DROP TABLE IF EXISTS commit_marker".exec()?
+            let _ = sql"CREATE TABLE commit_marker (id int primary key)".exec()?
+            let attempts = std.sync.Shared.new_mutex<u64>(0u64)
+            defer attempts.release_mutex()
+            let outcome = try {
+                let _ = oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+                    std.sync.Shared.with_mutex(attempts, { mut n => n = n + 1 })
+                    provide { sql.InTx(oath.Tx.handle(tx)) } {
+                        try { let _ = sql"INSERT INTO commit_marker(id) VALUES (1), (1)".exec()?; } catch { _ => () }
+                    }
+                    Result.Ok(())
+                })?;
+                "ok"
+            } catch {
+                e => "${e}"
+            }
+            let runs = std.sync.Shared.with_mutex(attempts, { n => n })
+            // The pool must still have a working connection and no abandoned transaction.
+            let read = try {
+                let n = sql"SELECT count(*) FROM commit_marker".scalar<i64>()?;
+                "ok ${n}"
+            } catch {
+                e => "${e}"
+            }
+            provide { sql.pg.Pooled(watch) } {
+                let leaked = sql"SELECT count(*) FROM pg_stat_activity WHERE state LIKE 'idle in transaction%' AND query LIKE '%commit_marker%'".scalar<i64>()?
+                assert outcome == "StoreError.Retry" && runs == 65
+                assert read == "ok 0" && leaked == 0
+            }
+        }
+    }
+}
+
+/// SQLite runs in WAL mode, where readers don't block commit. Another connection holds the write
+/// lock, so `BEGIN IMMEDIATE` in `with_write` hits SQLITE_BUSY. `with_write` must retry the begin
+/// with its backoff until the lock is released.
+test "SQLite: a busy write is retried" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-sql-busy")?
+        defer { dir.close() ?? () }
+        let path = "${dir.path()}/app.db"
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 0 }), oath.sql.Sql } {
+            let _ = sql"CREATE TABLE busy_marker (id int primary key, v int not null)".exec()?
+            let _ = sql"INSERT INTO busy_marker(id, v) VALUES (1, 0)".exec()?
+        }
+        let started = std.sync.Shared.new_mutex<u64>(0u64)
+        defer started.release_mutex()
+        let elapsed = std.sync.Shared.new_mutex<u64>(0u64)
+        defer elapsed.release_mutex()
+        let ready = std.sync.Latch.new(1)
+        let changed = ""
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            tasks.push_linear(fork {
+                let outcome = try {
+                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 0 }) } {
+                        let raw = sql.Db.begin(sql.TxMode.Immediate)?
+                        ready.count_down()
+                        let waiting = true
+                        while waiting {
+                            let seen = std.sync.Shared.with_mutex(started, { n => n })
+                            if seen >= 1u64 { waiting = false } else { std.sys.Clock.sleep(std.time.millis(1)) }
+                        }
+                        std.sys.Clock.sleep(std.time.millis(100))
+                        sql.Db.rollback(raw)?
+                        "holder"
+                    }
+                } catch {
+                    _ => "holder-failed"
+                }
+                if outcome == "holder-failed" { ready.count_down() }
+                outcome
+            })
+            ready.wait()
+            tasks.push_linear(fork {
+                try {
+                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 0 }), oath.sql.Sql } {
+                        std.sync.Shared.with_mutex(started, { mut n => n = 1 })
+                        let before = std.sys.Clock.now()
+                        let _ = oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+                            provide { sql.InTx(oath.Tx.handle(tx)) } {
+                                try { let _ = sql"UPDATE busy_marker SET v = v + 1 WHERE id = 1".exec()?; } catch { e => fail oath.sql.store_error(e) }
+                            }
+                            Result.Ok(())
+                        })?;
+                        let took = (std.sys.Clock.now() - before) / 1_000_000
+                        std.sync.Shared.with_mutex(elapsed, { mut n => n = took })
+                        "ok"
+                    }
+                } catch {
+                    oath.StoreError.Retry => "StoreError.Retry",
+                    oath.StoreError.Conflict => "StoreError.Conflict",
+                    oath.StoreError.Unavailable => "StoreError.Unavailable",
+                    oath.StoreError.UnknownOutcome => "StoreError.UnknownOutcome",
+                    oath.StoreError.Internal => "StoreError.Internal",
+                    sql.Error.Busy => "sql.Error.Busy",
+                    sql.Error.Timeout => "sql.Error.Timeout",
+                    sql.Error.Connection => "sql.Error.Connection",
+                    sql.Error.UniqueViolation => "sql.Error.UniqueViolation",
+                    sql.Error.ForeignKeyViolation => "sql.Error.ForeignKeyViolation",
+                    sql.Error.Constraint => "sql.Error.Constraint",
+                    sql.Error.Transaction => "sql.Error.Transaction",
+                    sql.Error.Syntax { .. } => "sql.Error.Syntax",
+                    sql.Error.NotFound => "sql.Error.NotFound",
+                    sql.Error.Decode => "sql.Error.Decode",
+                    sql.Error.MigrationMismatch { .. } => "sql.Error.MigrationMismatch",
+                    sql.Error.Usage => "sql.Error.Usage",
+                    sql.Error.Internal => "sql.Error.Internal"
+                }
+            })
+            let n: u64 = 0
+            for task in move tasks {
+                let answer = task.join_ok()
+                if n == 1 { changed = answer }
+                n += 1
+            }
+        }
+        let took = std.sync.Shared.with_mutex(elapsed, { n => n })
+        let v: i64 = provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { busy_ms: 0 }) } {
+            sql"SELECT v FROM busy_marker WHERE id = 1".scalar<i64>()?
+        }
+        assert changed == "ok" && took >= 50 && v == 1
+    }
+}

@@ -16,7 +16,14 @@ priv const ORG_WRITE_TRIES: u64 = 64
 priv fn with_org_write<T, E>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body } fails E) -> T needs { oath.Store } fails { oath.StoreError, E } {
     let tries: u64 = 0
     loop {
-        let tx = oath.Store.begin_write()?
+        let tx = match (try oath.Store.begin_write()) {
+            .Ok(tx) => tx,
+            .Err(e) => {
+                // SQLite reports writer contention when BEGIN IMMEDIATE waits out its busy timeout.
+                if e is .Retry && tries < ORG_WRITE_TRIES { tries += 1; continue }
+                fail e
+            },
+        }
         let done = false
         defer {
             if !done { let _ = (try oath.Store.rollback(tx)) }
@@ -27,6 +34,9 @@ priv fn with_org_write<T, E>(body: |mut oath.Tx| -> Result<T, oath.StoreError> f
                 match (try oath.Store.commit(tx)) {
                     .Ok(_) => { done = true; return value }
                     .Err(e) => {
+                        // The commit failed, so the transaction is still ours to end. Release it
+                        // before retrying or returning, or every failed commit leaks a connection.
+                        let _ = (try oath.Store.rollback(tx))
                         done = true
                         if e is .Retry && tries < ORG_WRITE_TRIES { tries += 1; continue }
                         fail e
@@ -34,8 +44,8 @@ priv fn with_org_write<T, E>(body: |mut oath.Tx| -> Result<T, oath.StoreError> f
                 }
             }
             .Err(e) => {
-                done = true
                 let _ = (try oath.Store.rollback(tx))
+                done = true
                 if e is .Retry && tries < ORG_WRITE_TRIES { tries += 1; continue }
                 fail e
             }
@@ -175,10 +185,11 @@ priv fn found_organization(settings: Settings, user: oath.User, session: Option<
         }
         let added = (try Store.insert_organization(tx, organization.clone()))?
         if !added { return .Ok(.Err(.Orgs(Error.SlugTaken))) }
-        Store.add_member(tx, organization.id, user.id, settings.owner, now)?
-        // The rows are written, so a refusal here has to roll back.
-        try { Hooks.created(mut tx, organization.clone(), user.clone())? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
-        try { Hooks.joined(mut tx, organization.clone(), user.id, settings.owner)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, _ => ? }
+        (try Store.add_member(tx, organization.id, user.id, settings.owner, now))?
+        // The rows are written, so a refusal here has to roll back. A store conflict from the hook
+        // returns `.Err(StoreError)` so `with_org_write` retries the whole transaction.
+        try { Hooks.created(mut tx, organization.clone(), user.clone())? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, e => return .Err(e) }
+        try { Hooks.joined(mut tx, organization.clone(), user.id, settings.owner)? } catch { oath.HookError.Refused => fail oath.Error.NotAllowed, e => return .Err(e) }
         .Ok(.Ok(()))
     })?
     settle(outcome)?

@@ -51,7 +51,9 @@ priv fn commit_raw(raw: u64) -> () needs { sql.Db } fails { oath.StoreError } {
         .Ok(_) => (),
         .Err(e) => match e {
             .UniqueViolation | .ForeignKeyViolation | .Constraint => fail oath.StoreError.Conflict,
-            .Transaction => fail oath.StoreError.Retry,
+            // The commit did not happen: busy (serialization failure or deadlock at commit, or
+            // SQLite lock contention) and timeout (a cancelled COMMIT) are safe to retry.
+            .Busy | .Timeout | .Transaction => fail oath.StoreError.Retry,
             _ => fail oath.StoreError.UnknownOutcome,
         },
     }

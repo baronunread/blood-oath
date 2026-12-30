@@ -27,27 +27,38 @@ pub enum Leaving {
 /// rows with `provide { sql.InTx(oath.sql.in_tx(tx)) } { ... }`; on MongoDB use `oath.mongo`'s
 /// document helpers with the same `tx`.
 ///
+/// Those five transactional hooks may run more than once when their transaction retries: MongoDB
+/// retries write conflicts, and SQL retries serialization failures and deadlocks. Make them
+/// idempotent, and keep external side effects out of them: no sending mail, pushing a job, calling
+/// another service or counting in memory. Their writes through `tx` roll back with the transaction
+/// and are applied again on the retry. Do external effects in `after_create`, which runs after the
+/// commit, or after the call returns.
+///
 /// Moving data in with [[add_moved]] and the calls beside it runs no hooks.
 pub service Hooks {
     /// Before anything is read, so a refusal says nothing about which names are taken.
     fn may_create(actor: oath.User, organization: Organization) -> () fails { oath.HookError }
-    /// The organization and its owner are written.
+    /// The organization and its owner are written. May run more than once when the transaction
+    /// retries; see the note above.
     fn created(mut tx: oath.Tx, organization: Organization, owner: oath.User) -> () fails { oath.HookError, oath.StoreError }
-    /// After the transaction. It can't refuse.
+    /// After the transaction, so it runs only when the commit succeeded. It can't refuse.
     fn after_create(organization: Organization, owner: oath.User) -> ()
     /// Somebody became a member by accepting an invitation, or is the first owner, right after
-    /// `created`. Not when somebody who is a member already accepts one: they keep their role.
+    /// `created`. Not when somebody who is a member already accepts one: they keep their role. May
+    /// run more than once when the transaction retries.
     fn joined(mut tx: oath.Tx, organization: Organization, user_id: str, role: str) -> () fails { oath.HookError, oath.StoreError }
     /// A membership ended, and `how` says why. Not for the members of an organization that is deleted:
-    /// `deleted` covers them.
+    /// `deleted` covers them. May run more than once when the transaction retries.
     fn left(mut tx: oath.Tx, organization: Organization, user_id: str, how: Leaving) -> () fails { oath.HookError, oath.StoreError }
-    /// A member's role is another one now. Not when it stays the same.
+    /// A member's role is another one now. Not when it stays the same. May run more than once when
+    /// the transaction retries.
     fn role_changed(mut tx: oath.Tx, organization: Organization, user_id: str, old: str, new: str) -> () fails { oath.HookError, oath.StoreError }
     /// `organization` is what it is now, `name` what it is about to be called.
     fn may_update(actor: oath.User, organization: Organization, name: str) -> () fails { oath.HookError }
     fn may_delete(actor: oath.User, organization: Organization) -> () fails { oath.HookError }
     /// Before the organization's rows go. Also when [[user_deleted]] removes an organization with its
-    /// only member, and then `may_delete` is not asked.
+    /// only member, and then `may_delete` is not asked. May run more than once when the transaction
+    /// retries.
     fn deleted(mut tx: oath.Tx, organization: Organization) -> () fails { oath.HookError, oath.StoreError }
 }
 

@@ -23,11 +23,20 @@ pub enum StepChange {
 }
 
 /// The app writes it, or provides `oath.Hooks.None`. A refusal reaches the caller as `NotAllowed`.
+///
+/// The transactional hooks (`user_created`, `user_deleted`, `email_changed` and
+/// `second_step_changed`) run inside the transaction that makes the change. A retry of that
+/// transaction runs the hook again: MongoDB retries write conflicts, and SQL retries serialization
+/// failures and deadlocks. Make these hooks idempotent, and keep external side effects out of them.
+/// No sending mail, pushing a job, calling another service or counting in memory. Do those in
+/// `signed_in` or after the call returns. Writes through `tx` are rolled back with the transaction
+/// and applied again on the retry.
 pub service Hooks {
     /// At sign-up, before the database is asked about the address, so a refusal says nothing about
     /// who has an account. Again when the account is made, at confirmation or by GitHub.
     fn may_sign_up(who: Newcomer) -> () fails { HookError }
-    /// Inside the transaction that makes the user. Refusing or failing leaves no user behind.
+    /// Inside the transaction that makes the user. Refusing or failing leaves no user behind. May run
+    /// more than once when the transaction retries; see the note above.
     ///
     /// Read and write through `tx` only: another query would wait for this transaction. Don't wait for
     /// anything outside the database. Refuse in `may_sign_up` what you can tell there, because a
@@ -47,7 +56,8 @@ pub service Hooks {
     /// the change, which it can undo. It never gets a secret, a code, a key or a passkey's id. The
     /// rules of `user_created` apply. Deleting the account asks `user_deleted`, not this.
     fn second_step_changed(mut tx: Tx, user: User, change: StepChange) -> () fails { HookError, StoreError }
-    /// After a session is made. It can't refuse.
+    /// After a session is made. It can't refuse. This runs after the commit, so it is the place for
+    /// external effects.
     fn signed_in(current: Current, how: Provider) -> ()
 }
 
