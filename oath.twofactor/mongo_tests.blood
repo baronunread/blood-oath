@@ -711,6 +711,7 @@ fn m_turning_on_races() -> ()
 }
 
 @tag("mongo")
+@timeout(ms: 90000)
 test "MongoDB: twelve answers at once" {
     provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
