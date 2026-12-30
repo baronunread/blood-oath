@@ -8,7 +8,7 @@ inputs:
   sha256:
     description: SHA-256 of the linux-x86_64 release archive.
     required: false
-    default: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+    default: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
 runs:
   using: composite
   steps:
