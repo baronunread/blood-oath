@@ -6,14 +6,50 @@ description: Move an app from Blood Oath 0.1 or 0.2 to the current release, add 
 This page covers **0.2 to 0.3** first, then **0.1 to 0.2**. Existing sessions, links in letters, second steps, API keys, organizations and invitations carry over on all three databases. Your code needs small changes.
 
 :::caution[Not for real users]
-Blood is early pre-alpha, and its cryptography and TLS are unaudited. [What has to change first](/before/).
+Blood is early pre-alpha, and this library is unaudited. 0.3 can hash passwords through Blood's AWS-LC provider (`crypto.awslc`) and use `tls.awslc` for TLS, but those Blood bindings, the primitives Oath still calls directly, and Blood Oath itself have had no audit. [What has to change first](/before/).
 :::
 
 ## Upgrade from 0.2 to 0.3
 
-0.3 separates the rules from the database. `oath` and the feature rules packages no longer depend on SQL, and every backend has a provider package. SQLite and PostgreSQL behaviour is unchanged. MongoDB is new, and requires a replica set.
+0.3 needs **Blood 0.0.28**. It separates the rules from the database, adds MongoDB and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. SQLite and PostgreSQL behaviour is unchanged. MongoDB is new, and requires a replica set.
 
-### 1. Add the storage providers
+### 1. Move to Blood 0.0.28
+
+Update Blood itself first. Add the crypto and TLS interfaces plus the AWS-LC providers to `deps`, and give every explicit `Package.caps` `.Fs` and `.Random` (plus `.Net` if you use HTTP or PostgreSQL). The AWS-LC packages need `allow_ffi: true`:
+
+```blood
+Dep { name: "tls", source: .Blood, caps: [.Fs] }
+Dep { name: "crypto", source: .Blood }
+Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+```
+
+Blood 0.0.28 also changed root grants: every `Grant` needs a `source`, `sql.sqlite` and `bsqlite` need `.Random`, and a direct `tls` dependency replaces the old `http -> tls` and `http -> tls.io` grants. Remove `oath -> sql` grants too, as rules no longer depend on `sql`.
+
+```blood
+Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+```
+
+Provide the real providers at the root, next to `std.sys.Host` and your storage layers:
+
+```blood
+provide {
+    crypto.awslc.Sys, crypto.awslc.Live,
+    tls.awslc.Sys, tls.awslc.Live,
+    sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql,
+} {
+    // migrations and service layers
+}
+```
+
+- Argon2id password hashing now goes through `crypto.Crypto`; `oath.Auth` and the other layers carry that need themselves, so ordinary callers do not add it. Code that calls `oath.better_auth` or the moving helpers directly adds `needs { crypto.Crypto }` and receives it from the root provider.
+- In tests, provide `crypto.Unaudited` and `tls.Disabled` (or the real AWS-LC providers), and give `sql.sqlite.Memory` a `std.sys.Random` provider such as `std.sys.Random.Live`. Add `crypto` and `tls` to `test_deps` when tests use them.
+- `blood-oath upgrade` adds these dependencies and updates simple one-line grants for you; updating the `provide` block is still manual.
+- The crypto service does not expose scrypt, SHA-256, HMAC-SHA-1, ChaCha20-Poly1305, SipKey or constant-time compare, so Better Auth scrypt verification, TOTP, recovery-code hashing, token/PKCE hashing and the existing sealed secret formats stay on `std.crypto` in 0.3.0.
+
+### 2. Add the storage providers
 
 In `package.blood`, add `oath.sql` and the `.sql` provider of every feature you use to `deps`:
 
@@ -29,7 +65,7 @@ Dep { name: "oath.device.sql", source: .Git { url: "https://github.com/baronunre
 Provide the matching layers where `sql.Db` is already provided, next to `sql.sqlite.Open(...)` or `sql.pg.Pooled(pool)`:
 
 ```blood
-provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, oath.device.sql.Sql } {
+provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, oath.device.sql.Sql } {
     // migrations and serve
 }
 ```
@@ -38,7 +74,7 @@ provide { sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql, oa
 - Remove the old `Grant { via: ["oath", "sql"], ... }`; rules no longer depend on `sql`. Apps that write their own SQL tables still depend on `sql` itself.
 - `oath.testing` and its tests also need `oath.sql.Sql` (and feature provider layers) in each test.
 
-### 2. Update hooks and transactions
+### 3. Update hooks and transactions
 
 `oath.Hooks` and `oath.orgs.Hooks` transactional methods now take a neutral `mut tx: oath.Tx` and fail `{ oath.HookError, oath.StoreError }` instead of `sql.Tx` and `sql.Error`.
 
@@ -58,7 +94,7 @@ fn user_created(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, 
 - `oath.SecondStep.kinds` and `check(tx, ...)` are neutral too: `StoreError` and `oath.Tx`.
 - `oath.orgs.user_deleted(mut tx, user, settings)` and `oath.orgs.cancel_invitations_of(mut tx, user_id)` take an `oath.Tx`; calling them needs `oath.orgs.Store` from the provider layer.
 
-### 3. Replace `sql.Error` with `oath.StoreError`
+### 4. Replace `sql.Error` with `oath.StoreError`
 
 Public rule functions no longer fail `sql.Error`; they fail `oath.StoreError` (variants `Unavailable`, `Conflict`, `Retry`, `UnknownOutcome`, `Internal`). `oath.http` maps every `StoreError` to the same HTTP 500 `ServerError` as before; refusals such as `NotAllowed`, `Blocked`, `RateLimited` are unchanged.
 
@@ -66,7 +102,7 @@ Public rule functions no longer fail `sql.Error`; they fail `oath.StoreError` (v
 - `oath.Auth` methods, `oath.http.session`, `oath.http.Routes.answer`, `oath.keys.Keys.*`, `oath.orgs.Orgs.*` and feature services all follow this.
 - `oath.block_user`, `oath.unblock_user` and `oath.sign_out_user` take `oath.Tx`. Use `oath.with_write` for the transaction, as in the [blocking guide](/guides/blocking/).
 
-### 4. Moving code and `sign_in_as`
+### 5. Moving code and `sign_in_as`
 
 - `oath.add_moved_user` moved to `oath.sql.add_moved_user`; `oath.orgs.add_moved*` to `oath.orgs.sql.add_moved*`; `oath.keys.add_moved` to `oath.keys.sql.add_moved`; `oath.twofactor.add_moved_secret` to `oath.twofactor.sql.add_moved_secret`; `oath.passkeys.add_moved` to `oath.passkeys.sql.add_moved`. Their public result types stay in the rules packages (`oath.moving`, `oath.orgs.moving`, etc.).
 - `oath.migrate_package` moved to `oath.sql.migrate_package`; package `migrate()` functions are unchanged.
@@ -77,7 +113,7 @@ Public rule functions no longer fail `sql.Error`; they fail `oath.StoreError` (v
 oath.sign_in_as(user_id, .Passkey, |mut tx: oath.Tx| -> oath.UseUp { spend(mut tx, proof) }, browser, user_agent)?
 ```
 
-### 5. Migrate and deploy
+### 6. Migrate and deploy
 
 Call `migrate()` of every package you use before you serve, as before. SQL migrations are unchanged. On MongoDB there is no schema-version table: each `migrate()` creates its indexes idempotently. Expiry is always checked in code; TTL indexes are optional cleanup only.
 
