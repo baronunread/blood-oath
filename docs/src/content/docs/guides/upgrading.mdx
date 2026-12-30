@@ -115,7 +115,7 @@ oath.sign_in_as(user_id, .Passkey, |mut tx: oath.Tx| -> oath.UseUp { spend(mut t
 
 ### 6. Migrate and deploy
 
-Call `migrate()` of every package you use before you serve, as before. SQL migrations are unchanged. On MongoDB there is no schema-version table: each `migrate()` creates its indexes idempotently. Expiry is always checked in code; TTL indexes are optional cleanup only.
+Call `migrate()` of every package you use before you serve, as before. SQL migrations are unchanged. On MongoDB there is no schema-version table: each `migrate()` creates its indexes idempotently and answers how many were newly created, so a repeat call returns 0 like SQL. Expiry is always checked in code; TTL indexes are optional cleanup only.
 
 ## Upgrade from 0.1 to 0.2
 

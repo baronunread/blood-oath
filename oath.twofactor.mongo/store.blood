@@ -55,8 +55,10 @@ priv fn secret_status_now(user_id: str) -> Option<oath.twofactor.SecretStatus> n
 pub layer Mongo: oath.twofactor.Store needs { oath.Store, oath.mongo.TxContext } {
     fn migrate() -> u64 fails { oath.StoreError } {
         // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
-        oath.mongo.ensure_index(CODES, bson.doc().with("user_id", 1i32).with("hash", 1i32), "oath_twofactor_codes_user_hash_unique", true)?
-        1u64
+        let done: u64 = 0
+        let added = oath.mongo.ensure_index_new(CODES, bson.doc().with("user_id", 1i32).with("hash", 1i32), "oath_twofactor_codes_user_hash_unique", true)?
+        if added { done += 1 }
+        done
     }
 
     fn read_secret(tx: oath.Tx, user_id: str) -> Option<oath.twofactor.SecretRow> fails { oath.StoreError } {

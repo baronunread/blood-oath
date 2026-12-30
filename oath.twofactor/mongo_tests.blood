@@ -159,7 +159,7 @@ fn mongo_flow() -> ()
     fails { oath.StoreError }
 {
     let _ = oath.migrate()?
-    assert migrate()? == 1 && migrate()? == 1
+    assert migrate()? == 1 && migrate()? == 0
     // The indexes exist and the migration is idempotent.
     checks.forward(1_000)
     let ada = m_person("ada@example.com")?

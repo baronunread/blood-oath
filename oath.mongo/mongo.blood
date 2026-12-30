@@ -262,6 +262,31 @@ pub fn list_indexes(collection: str) -> Vec<bson.Document> needs { TxContext } f
     }
 }
 
+/// Creates an index outside any transaction and answers whether it was missing before. It still
+/// calls `ensure_index` on every call, so a different definition under the same name fails the same
+/// way; a repeat on the same definition answers false. `migrate()` implementations sum these to
+/// answer how many indexes were newly created, like SQL returns how many steps were applied.
+pub fn ensure_index_new(collection: str, keys: bson.Document, name: str, unique: bool) -> bool needs { TxContext } fails { oath.StoreError } {
+    let existing = list_indexes(collection)?
+    let had = false
+    for d in existing {
+        if (d.get<str>("name") ?? "") == name { had = true }
+    }
+    ensure_index(collection, keys, name, unique)?
+    !had
+}
+
+/// Reads an integer field that must be present with the BSON integer type. A missing field or one
+/// with another type fails `Internal` instead of becoming zero. Callers use it for security-
+/// sensitive values such as `blocked_until`, so a document written by an older version, a migration
+/// script or another service fails closed. Every document this store creates carries the field.
+pub fn required_i64(d: bson.Document, key: str) -> i64 fails { oath.StoreError } {
+    match (try d.get<i64>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
 // The actor protocol.
 
 priv enum Kind {
@@ -420,7 +445,7 @@ priv fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
 priv fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
 priv fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
 
-priv fn user_row_of(d: bson.Document, password_hash: Option<str>) -> oath.UserRow {
+priv fn user_row_of(d: bson.Document, password_hash: Option<str>) -> oath.UserRow fails { oath.StoreError } {
     oath.UserRow {
         id: doc_str(d, "_id")
         email: doc_str(d, "email")
@@ -429,7 +454,7 @@ priv fn user_row_of(d: bson.Document, password_hash: Option<str>) -> oath.UserRo
         credential_version: doc_i64(d, "credential_version")
         created_at: doc_i64(d, "created_at")
         updated_at: doc_i64(d, "updated_at")
-        blocked_until: doc_i64(d, "blocked_until")
+        blocked_until: required_i64(d, "blocked_until")?
         password_hash: password_hash.clone()
     }
 }
@@ -673,8 +698,17 @@ pub fn with_client<T, E>(client: view mongo.Client, database: str, body: |std.sy
 
 priv const MOST_TX_TRIES: u64 = 8
 
-priv fn migrate_index(jobs: view std.sync.Sink<Envelope>, coll: str, keys: bson.Document, name: str, unique: bool) -> () fails { oath.StoreError } {
+priv fn migrate_index(jobs: view std.sync.Sink<Envelope>, coll: str, keys: bson.Document, name: str, unique: bool) -> bool fails { oath.StoreError } {
+    let existing = match (send_doc(jobs, .None, coll, DocAction.ListIndexes)?) {
+        .Indexes(rows) => rows,
+        _ => fail .Internal,
+    }
+    let had = false
+    for d in existing {
+        if (d.get<str>("name") ?? "") == name { had = true }
+    }
     let _ = send_doc(jobs, .None, coll, DocAction.EnsureIndex { keys: keys.clone(), name: name.clone(), unique })? 
+    !had
 }
 
 priv fn delete_sessions_with_ids(jobs: view std.sync.Sink<Envelope>, tx: Option<u64>, ids: Vec<str>) -> u64 fails { oath.StoreError } {
@@ -809,6 +843,44 @@ priv fn delete_limit_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, key: str) -
     let _ = send_doc(jobs, .Some(tx), "oath_limits", DocAction.DeleteOne { filter: bson.doc().with("_id", key) })?
 }
 
+priv fn consume_sign_up_challenge_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, token_hash: str, now: i64, max_attempts: i64) -> Option<oath.SignUpRow> fails { oath.StoreError } {
+    let filter = bson.doc()
+        .with("_id", token_hash)
+        .with("kind", "sign_up")
+        .with("expires_at", bson.doc().with(r"$gt", now))
+        .with("attempts", bson.doc().with(r"$lt", max_attempts))
+    let update = bson.doc().with(r"$inc", bson.doc().with("attempts", 1i64))
+    let row = as_one(send_doc(jobs, .Some(tx), "oath_challenges", DocAction.FindOneAndUpdate {
+        filter: filter
+        update: update
+        upsert: false
+        return_new: true
+        sort: bson.Document.new()
+    })?)?
+    match row {
+        .Some(d) => .Some(oath.SignUpRow { email: doc_str(d, "email"), name: doc_opt_str(d, "name"), password_hash: doc_str(d, "password_hash"), attempts: doc_i64(d, "attempts") }),
+        .None => .None,
+    }
+}
+
+priv fn take_github_flow_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, handle_hash: str, state_hash: str, now: i64) -> Option<oath.FlowRow> fails { oath.StoreError } {
+    let filter = bson.doc()
+        .with("_id", handle_hash)
+        .with("state_hash", state_hash)
+        .with("kind", "github")
+        .with("expires_at", bson.doc().with(r"$gt", now))
+    let row = as_one(send_doc(jobs, .Some(tx), "oath_challenges", DocAction.FindOneAndDelete { filter: filter, sort: bson.Document.new() })?)?
+    match row {
+        .Some(d) => .Some(oath.FlowRow {
+            user_id: doc_opt_str(d, "user_id")
+            verifier: doc_str(d, "verifier")
+            redirect_to: doc_str(d, "redirect_to")
+            callback: doc_opt_str(d, "callback")
+        }),
+        .None => .None,
+    }
+}
+
 pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     fn run(tx: oath.Tx, collection: str, action: DocAction) -> DocReply fails { oath.StoreError } {
         send_doc(jobs, .Some(oath.Tx.handle(tx)), collection, action.clone())?
@@ -841,26 +913,16 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
 
     fn migrate() -> u64 fails { oath.StoreError } {
         let done: u64 = 0
-        migrate_index(jobs, "oath_users", bson.doc().with("email", 1i32), "oath_users_email_unique", true)? 
-        done += 1
-        migrate_index(jobs, "oath_accounts", bson.doc().with("provider", 1i32).with("subject", 1i32), "oath_accounts_provider_subject_unique", true)? 
-        done += 1
-        migrate_index(jobs, "oath_accounts", bson.doc().with("user_id", 1i32).with("provider", 1i32), "oath_accounts_user_provider_unique", true)? 
-        done += 1
-        migrate_index(jobs, "oath_sessions", bson.doc().with("token_hash", 1i32), "oath_sessions_token_unique", true)? 
-        done += 1
-        migrate_index(jobs, "oath_sessions", bson.doc().with("user_id", 1i32), "oath_sessions_user", false)? 
-        done += 1
-        migrate_index(jobs, "oath_browsers", bson.doc().with("user_id", 1i32), "oath_browsers_user", false)? 
-        done += 1
-        migrate_index(jobs, "oath_browsers", bson.doc().with("expires_at", 1i32), "oath_browsers_expires_at", false)? 
-        done += 1
-        migrate_index(jobs, "oath_challenges", bson.doc().with("user_id", 1i32), "oath_challenges_user", false)? 
-        done += 1
-        migrate_index(jobs, "oath_challenges", bson.doc().with("expires_at", 1i32), "oath_challenges_expires_at", false)? 
-        done += 1
-        migrate_index(jobs, "oath_limits", bson.doc().with("expires_at", 1i32), "oath_limits_expires_at", false)? 
-        done += 1
+        if migrate_index(jobs, "oath_users", bson.doc().with("email", 1i32), "oath_users_email_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_accounts", bson.doc().with("provider", 1i32).with("subject", 1i32), "oath_accounts_provider_subject_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_accounts", bson.doc().with("user_id", 1i32).with("provider", 1i32), "oath_accounts_user_provider_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_sessions", bson.doc().with("token_hash", 1i32), "oath_sessions_token_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_sessions", bson.doc().with("user_id", 1i32), "oath_sessions_user", false)? { done += 1 }
+        if migrate_index(jobs, "oath_browsers", bson.doc().with("user_id", 1i32), "oath_browsers_user", false)? { done += 1 }
+        if migrate_index(jobs, "oath_browsers", bson.doc().with("expires_at", 1i32), "oath_browsers_expires_at", false)? { done += 1 }
+        if migrate_index(jobs, "oath_challenges", bson.doc().with("user_id", 1i32), "oath_challenges_user", false)? { done += 1 }
+        if migrate_index(jobs, "oath_challenges", bson.doc().with("expires_at", 1i32), "oath_challenges_expires_at", false)? { done += 1 }
+        if migrate_index(jobs, "oath_limits", bson.doc().with("expires_at", 1i32), "oath_limits_expires_at", false)? { done += 1 }
         done
     }
 
@@ -870,14 +932,14 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
         let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", id) })?)?
         let .Some(u) = user else { return .None }
         let hash = password_hash_of(jobs, doc_str(u, "_id"))?
-        .Some(user_row_of(u, hash))
+        .Some(user_row_of(u, hash)?)
     }
 
     fn user_with_password(email: str) -> Option<oath.UserRow> fails { oath.StoreError } {
         let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("email", email) })?)?
         let .Some(u) = user else { return .None }
         let hash = password_hash_of(jobs, doc_str(u, "_id"))?
-        .Some(user_row_of(u, hash))
+        .Some(user_row_of(u, hash)?)
     }
 
     fn github_owner(subject: str) -> Option<oath.UserRow> fails { oath.StoreError } {
@@ -887,7 +949,7 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
         let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", uid) })?)?
         let .Some(u) = user else { return .None }
         let hash = password_hash_of(jobs, uid)?
-        .Some(user_row_of(u, hash))
+        .Some(user_row_of(u, hash)?)
     }
 
     fn has_moved_passwords() -> bool fails { oath.StoreError } {
@@ -1095,9 +1157,16 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn read_block(user_id: str, now: i64) -> Option<oath.BlockRow> fails { oath.StoreError } {
-        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", user_id).with("blocked_until", bson.doc().with(r"$gt", now)) })?)?
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", user_id) })?)?
         match user {
-            .Some(u) => .Some(oath.BlockRow { blocked_reason: doc_opt_str(u, "blocked_reason"), blocked_at: doc_i64(u, "blocked_at"), blocked_until: doc_i64(u, "blocked_until") }),
+            .Some(u) => {
+                let until = required_i64(u, "blocked_until")?
+                if until > now {
+                    .Some(oath.BlockRow { blocked_reason: doc_opt_str(u, "blocked_reason"), blocked_at: doc_i64(u, "blocked_at"), blocked_until: until })
+                } else {
+                    .None
+                }
+            },
             .None => .None,
         }
     }
@@ -1164,7 +1233,7 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
         let .Some(u) = user else { return .None }
         let version = doc_i64(s, "credential_version")
         if doc_i64(u, "credential_version") != version { return .None }
-        if doc_i64(u, "blocked_until") > now { return .None }
+        if required_i64(u, "blocked_until")? > now { return .None }
         .Some(oath.SessionUser {
             id: doc_str(s, "_id")
             user_id: doc_str(s, "user_id")
@@ -1423,22 +1492,24 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn consume_sign_up_challenge(token_hash: str, now: i64, max_attempts: i64) -> Option<oath.SignUpRow> fails { oath.StoreError } {
-        let filter = bson.doc()
-            .with("_id", token_hash)
-            .with("kind", "sign_up")
-            .with("expires_at", bson.doc().with(r"$gt", now))
-            .with("attempts", bson.doc().with(r"$lt", max_attempts))
-        let update = bson.doc().with(r"$inc", bson.doc().with("attempts", 1i64))
-        let row = as_one(send_doc(jobs, .None, "oath_challenges", DocAction.FindOneAndUpdate {
-            filter: filter
-            update: update
-            upsert: false
-            return_new: true
-            sort: bson.Document.new()
-        })?)?
-        match row {
-            .Some(d) => .Some(oath.SignUpRow { email: doc_str(d, "email"), name: doc_opt_str(d, "name"), password_hash: doc_str(d, "password_hash"), attempts: doc_i64(d, "attempts") }),
-            .None => .None,
+        let tries: u64 = 0
+        loop {
+            let tx = begin_raw(jobs)?
+            let made = try { consume_sign_up_challenge_tx(jobs, tx, token_hash, now, max_attempts)? }
+            match made {
+                .Ok(value) => match (commit_raw(jobs, tx)) {
+                    .Ok(_) => return value,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = rollback_raw(jobs, tx)
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
         }
     }
 
@@ -1459,20 +1530,24 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn take_github_flow(handle_hash: str, state_hash: str, now: i64) -> Option<oath.FlowRow> fails { oath.StoreError } {
-        let filter = bson.doc()
-            .with("_id", handle_hash)
-            .with("state_hash", state_hash)
-            .with("kind", "github")
-            .with("expires_at", bson.doc().with(r"$gt", now))
-        let row = as_one(send_doc(jobs, .None, "oath_challenges", DocAction.FindOneAndDelete { filter: filter, sort: bson.Document.new() })?)?
-        match row {
-            .Some(d) => .Some(oath.FlowRow {
-                user_id: doc_opt_str(d, "user_id")
-                verifier: doc_str(d, "verifier")
-                redirect_to: doc_str(d, "redirect_to")
-                callback: doc_opt_str(d, "callback")
-            }),
-            .None => .None,
+        let tries: u64 = 0
+        loop {
+            let tx = begin_raw(jobs)?
+            let made = try { take_github_flow_tx(jobs, tx, handle_hash, state_hash, now)? }
+            match made {
+                .Ok(value) => match (commit_raw(jobs, tx)) {
+                    .Ok(_) => return value,
+                    .Err(e) => {
+                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                        fail e
+                    },
+                },
+                .Err(e) => {
+                    let _ = rollback_raw(jobs, tx)
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            }
         }
     }
 
@@ -1507,7 +1582,7 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
         let .Some(uid) = uid_opt else { return .None }
         let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", uid) })?)?
         let .Some(u) = user else { return .None }
-        if doc_i64(u, "blocked_until") > now { return .None }
+        if required_i64(u, "blocked_until")? > now { return .None }
         .Some(oath.ResetRow { user_id: uid, credential_version: doc_opt_i64(c, "credential_version") ?? 0i64 })
     }
 
@@ -1664,7 +1739,7 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
                 }
             },
             .Some(d) => {
-                if doc_i64(d, "blocked_until") > now { return .None }
+                if required_i64(d, "blocked_until")? > now { return .None }
                 let expires = doc_i64(d, "expires_at")
                 let count = doc_i64(d, "count")
                 let next = if expires <= now { 1i64 } else { count + 1i64 }
@@ -1689,7 +1764,7 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     fn limit_blocked_until(tx: oath.Tx, key: str) -> i64 fails { oath.StoreError } {
         let row = as_one(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_limits", DocAction.FindOne { filter: bson.doc().with("_id", key) })?)?
         match row {
-            .Some(d) => doc_i64(d, "blocked_until"),
+            .Some(d) => required_i64(d, "blocked_until")?,
             .None => 0i64,
         }
     }

@@ -227,3 +227,90 @@ test "MongoDB: the unique token hash is an index" {
         client.database(db).drop()?
     }
 }
+
+priv fn damaged_key_refused(token: str, now: i64) -> bool needs { Store } {
+    try {
+        let _ = Store.key_by_token_with_owner_block(token.clone(), now)?
+        false
+    } catch {
+        oath.StoreError.Internal => true,
+        _ => false,
+    }
+}
+
+fn mongo_damaged_key_owner_flow() -> () needs { oath.Store, Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let _ = oath.migrate()?
+    let _ = migrate()?
+    let now = 1_700_000_000_000i64
+    let user = oath.User { id: "u-key-damaged", email: "key-damaged@example.com", name: .None, image: .None, created_at: now, updated_at: now }
+    let tx = oath.Store.begin_write()?
+    assert (oath.Store.insert_user(tx, user)?)
+    let no_data: Option<str> = .None
+    let no_end: Option<i64> = .None
+    let doc = bson.doc()
+        .with("_id", "k-damaged")
+        .with("owner_kind", "user")
+        .with("owner_id", "u-key-damaged")
+        .with("name", "key")
+        .with("token_hash", "tok-hash-damaged")
+        .with("start", "my_app_xxxx")
+        .with("permissions", "")
+        .with("data", no_data)
+        .with("limit_requests", 10i64)
+        .with("limit_window_ms", 60_000i64)
+        .with("ends_at", no_end)
+        .with("created_by", "ada")
+        .with("created_at", now)
+        .with("updated_at", now)
+        .with("last_used_at", no_end)
+        .with("window_started", 0i64)
+        .with("window_count", 0i64)
+    let _ = oath.mongo.insert_doc(tx, "oath_keys", doc)?
+    oath.Store.commit(tx)?
+
+    // An unblocked owner's key works and an integer block holds.
+    assert (Store.key_by_token_with_owner_block("tok-hash-damaged", now)?) is .Some(_)
+    let tb = oath.Store.begin_write()?
+    assert (oath.Store.set_block(tb, "u-key-damaged", now + 50_000i64, now, .Some("spam"))?)
+    oath.Store.commit(tb)?
+    assert (Store.key_by_token_with_owner_block("tok-hash-damaged", now)?) is .None
+
+    // A string blocked_until fails closed instead of looking unblocked.
+    let t1 = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(t1, "oath_users", bson.doc().with("_id", "u-key-damaged"), bson.doc().with(r"$set", bson.doc().with("blocked_until", "9999999999999")), false)?
+    oath.Store.commit(t1)?
+    assert damaged_key_refused("tok-hash-damaged", now)
+
+    // Explicit null too.
+    let t2 = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(t2, "oath_users", bson.doc().with("_id", "u-key-damaged"), bson.doc().with(r"$set", bson.doc().with("blocked_until", bson.Value.Null)), false)?
+    oath.Store.commit(t2)?
+    assert damaged_key_refused("tok-hash-damaged", now)
+
+    // A missing field fails closed as well.
+    let t3 = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(t3, "oath_users", bson.doc().with("_id", "u-key-damaged"), bson.doc().with(r"$unset", bson.doc().with("blocked_until", "")), false)?
+    oath.Store.commit(t3)?
+    assert damaged_key_refused("tok-hash-damaged", now)
+}
+
+@tag("mongo")
+test "MongoDB: damaged blocked_until fails closed for keys" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_keys_mongo_damaged"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { std.sys.Clock.Test, std.sys.Random.Live } {
+                provide { oath.mongo.Mongo(jobs), oath.keys.mongo.KeysMongo } {
+                    try mongo_damaged_key_owner_flow()
+                }
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}

@@ -102,10 +102,14 @@ priv fn retry_wait(body: |mut oath.Tx| -> Result<oath.device.Wait, oath.StoreErr
 pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
     fn migrate() -> u64 fails { oath.StoreError } {
         // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
-        oath.mongo.ensure_index(REQUESTS, bson.doc().with("user_code_hash", 1i32), "oath_device_requests_user_code_unique", true)?
-        oath.mongo.ensure_index(REQUESTS, bson.doc().with("user_id", 1i32), "oath_device_requests_user", false)?
-        oath.mongo.ensure_index(REQUESTS, bson.doc().with("expires_at", 1i32), "oath_device_requests_expiry", false)?
-        3u64
+        let done: u64 = 0
+        let added = oath.mongo.ensure_index_new(REQUESTS, bson.doc().with("user_code_hash", 1i32), "oath_device_requests_user_code_unique", true)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new(REQUESTS, bson.doc().with("user_id", 1i32), "oath_device_requests_user", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new(REQUESTS, bson.doc().with("expires_at", 1i32), "oath_device_requests_expiry", false)?
+        if added { done += 1 }
+        done
     }
 
     fn delete_expired(before: i64) -> bool fails { oath.StoreError } {
@@ -222,18 +226,21 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
         let filter = bson.doc()
             .with("_id", user_id)
             .with("credential_version", version)
-            .with("blocked_until", bson.doc().with(r"$lte", now))
         let reply = (try oath.mongo.TxContext.run(tx, "oath_users", oath.mongo.DocAction.FindOne { filter: filter }))?
         let row = as_one(reply)?
         match row {
-            .Some(u) => .Some(oath.User {
-                id: doc_str(u, "_id")
-                email: doc_str(u, "email")
-                name: doc_opt_str(u, "name")
-                image: doc_opt_str(u, "image")
-                created_at: doc_i64(u, "created_at")
-                updated_at: doc_i64(u, "updated_at")
-            }),
+            .Some(u) => {
+                let until = oath.mongo.required_i64(u, "blocked_until")?
+                if until > now { return .None }
+                .Some(oath.User {
+                    id: doc_str(u, "_id")
+                    email: doc_str(u, "email")
+                    name: doc_opt_str(u, "name")
+                    image: doc_opt_str(u, "image")
+                    created_at: doc_i64(u, "created_at")
+                    updated_at: doc_i64(u, "updated_at")
+                })
+            },
             .None => .None,
         }
     }

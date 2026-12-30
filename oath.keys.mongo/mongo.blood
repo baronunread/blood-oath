@@ -96,10 +96,14 @@ priv fn write<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }
 pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } {
     fn migrate() -> u64 fails { oath.StoreError } {
         // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
-        oath.mongo.ensure_index("oath_keys", bson.doc().with("token_hash", 1i32), "oath_keys_token_unique", true)?
-        oath.mongo.ensure_index("oath_keys", bson.doc().with("owner_kind", 1i32).with("owner_id", 1i32), "oath_keys_owner", false)?
-        oath.mongo.ensure_index("oath_keys", bson.doc().with("ends_at", 1i32), "oath_keys_end", false)?
-        3u64
+        let done: u64 = 0
+        let added = oath.mongo.ensure_index_new("oath_keys", bson.doc().with("token_hash", 1i32), "oath_keys_token_unique", true)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_keys", bson.doc().with("owner_kind", 1i32).with("owner_id", 1i32), "oath_keys_owner", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_keys", bson.doc().with("ends_at", 1i32), "oath_keys_end", false)?
+        if added { done += 1 }
+        done
     }
 
     fn lock_owner(tx: oath.Tx, owner: oath.keys.Owner) -> () fails { oath.StoreError } {
@@ -139,7 +143,7 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
             let owner_id = doc_str(key, "owner_id")
             let user = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", owner_id))?
             if user is .Some(u) {
-                if doc_i64(u, "blocked_until") > now { return .None }
+                if oath.mongo.required_i64(u, "blocked_until")? > now { return .None }
             }
         }
         .Some(key_of_doc(key))

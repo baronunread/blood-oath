@@ -77,16 +77,26 @@ priv fn write<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }
 pub layer Mongo: oath.orgs.Store needs { oath.Store, oath.mongo.TxContext } {
     fn migrate() -> u64 fails { oath.StoreError } {
         // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
-        oath.mongo.ensure_index("oath_orgs", bson.doc().with("slug", 1i32), "oath_orgs_slug_unique", true)?
-        oath.mongo.ensure_index("oath_orgs_members", bson.doc().with("organization_id", 1i32).with("user_id", 1i32), "oath_orgs_members_org_user_unique", true)?
-        oath.mongo.ensure_index("oath_orgs_members", bson.doc().with("organization_id", 1i32).with("created_at", 1i32).with("user_id", 1i32), "oath_orgs_members_joined", false)?
-        oath.mongo.ensure_index("oath_orgs_members", bson.doc().with("user_id", 1i32).with("created_at", 1i32).with("organization_id", 1i32), "oath_orgs_members_user", false)?
-        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("organization_id", 1i32).with("email", 1i32), "oath_orgs_invitations_org_email_unique", true)?
-        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("organization_id", 1i32).with("created_at", 1i32).with("_id", 1i32), "oath_orgs_invitations_sent", false)?
-        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("email", 1i32).with("created_at", 1i32).with("_id", 1i32), "oath_orgs_invitations_received", false)?
-        oath.mongo.ensure_index("oath_orgs_invitations", bson.doc().with("inviter_id", 1i32), "oath_orgs_invitations_inviter", false)?
-        oath.mongo.ensure_index("oath_orgs_active", bson.doc().with("organization_id", 1i32), "oath_orgs_active_org", false)?
-        1u64
+        let done: u64 = 0
+        let added = oath.mongo.ensure_index_new("oath_orgs", bson.doc().with("slug", 1i32), "oath_orgs_slug_unique", true)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_members", bson.doc().with("organization_id", 1i32).with("user_id", 1i32), "oath_orgs_members_org_user_unique", true)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_members", bson.doc().with("organization_id", 1i32).with("created_at", 1i32).with("user_id", 1i32), "oath_orgs_members_joined", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_members", bson.doc().with("user_id", 1i32).with("created_at", 1i32).with("organization_id", 1i32), "oath_orgs_members_user", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_invitations", bson.doc().with("organization_id", 1i32).with("email", 1i32), "oath_orgs_invitations_org_email_unique", true)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_invitations", bson.doc().with("organization_id", 1i32).with("created_at", 1i32).with("_id", 1i32), "oath_orgs_invitations_sent", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_invitations", bson.doc().with("email", 1i32).with("created_at", 1i32).with("_id", 1i32), "oath_orgs_invitations_received", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_invitations", bson.doc().with("inviter_id", 1i32), "oath_orgs_invitations_inviter", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_orgs_active", bson.doc().with("organization_id", 1i32), "oath_orgs_active_org", false)?
+        if added { done += 1 }
+        done
     }
 
     fn seat(user: str, organization: str) -> Option<oath.orgs.Membership> fails { oath.StoreError } {
@@ -165,7 +175,7 @@ pub layer Mongo: oath.orgs.Store needs { oath.Store, oath.mongo.TxContext } {
                 let .Some(o) = org else { continue }
                 let inviter = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", inviter_id))?
                 let .Some(u) = inviter else { continue }
-                if doc_i64(u, "blocked_until") > now { continue }
+                if oath.mongo.required_i64(u, "blocked_until")? > now { continue }
                 let org_id = doc_str(o, "_id")
                 let inviter_mem = oath.mongo.find_doc_unbound("oath_orgs_members", bson.doc().with("_id", member_key(org_id, inviter_id)))?
                 let inviter_role: Option<str> = match inviter_mem {
@@ -358,7 +368,7 @@ pub layer Mongo: oath.orgs.Store needs { oath.Store, oath.mongo.TxContext } {
         let .Some(i) = inv else { return .None }
         let inviter = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", doc_str(i, "inviter_id")))?
         let .Some(u) = inviter else { return .None }
-        if doc_i64(u, "blocked_until") > now { return .None }
+        if oath.mongo.required_i64(u, "blocked_until")? > now { return .None }
         .Some(doc_str(i, "role"))
     }
 
@@ -372,7 +382,7 @@ pub layer Mongo: oath.orgs.Store needs { oath.Store, oath.mongo.TxContext } {
         for i in move invites {
             let inviter = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", doc_str(i, "inviter_id")))?
             let .Some(u) = inviter else { continue }
-            if doc_i64(u, "blocked_until") <= now { count += 1 }
+            if oath.mongo.required_i64(u, "blocked_until")? <= now { count += 1 }
         }
         count
     }
@@ -419,7 +429,7 @@ pub layer Mongo: oath.orgs.Store needs { oath.Store, oath.mongo.TxContext } {
         if doc_str(u, "email") != doc_str(i, "email") { return .None }
         let inviter = oath.mongo.find_doc(tx, "oath_users", bson.doc().with("_id", doc_str(i, "inviter_id")))?
         let .Some(inviter_doc) = inviter else { return .None }
-        if doc_i64(inviter_doc, "blocked_until") > now { return .None }
+        if oath.mongo.required_i64(inviter_doc, "blocked_until")? > now { return .None }
         .Some(oath.orgs.SentRow { role: doc_str(i, "role"), inviter_id: doc_str(i, "inviter_id") })
     }
 

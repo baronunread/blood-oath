@@ -104,7 +104,14 @@ pub layer MongoBench: Bench needs { oath.Store, oath.mongo.TxContext, Store } {
         for coll in ["oath_device_requests", "oath_users", "oath_accounts", "oath_sessions", "oath_browsers", "oath_challenges", "oath_limits", "oath_locks"] {
             mongo_clear(coll)?
         }
-        assert migrate()? == 3
+        // The first call counts the three missing indexes; every later call reports none, like SQL.
+        let existed = !oath.mongo.list_indexes("oath_device_requests")?.is_empty()
+        let added = migrate()?
+        if existed {
+            assert added == 0
+        } else {
+            assert added == 3
+        }
     }
     fn requests() -> i64 fails { sql.Error, oath.StoreError } {
         mongo_count("oath_device_requests", bson.Document.new())?.to_i64()
