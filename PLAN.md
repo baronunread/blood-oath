@@ -362,8 +362,8 @@ The owner accepted every recommendation on 2026-12-24.
 | 3 | One package or several | One repo and one setup block, with small packages inside so each gets only the access it needs |
 | 4 | Databases | SQLite and PostgreSQL |
 | 5 | Link accounts with the same e-mail automatically | Never |
-| 6 | Blood version | Started on v0.0.21, now v0.0.25. Upgrade only between steps |
-| 7 | Password hashing | Blood's Argon2id for now. An audit or an established native library before any real user |
+| 6 | Blood version | Started on v0.0.21, now v0.0.28. Upgrade only between steps. 0.3 uses `crypto.Crypto` and `tls.Tls` with the AWS-LC providers; `mongo.blood` v0.2.3 is vendored and patched for the 0.0.28 TLS provider |
+| 7 | Password hashing | Argon2id through Blood's `crypto.Crypto` provider (AWS-LC in the example, demo and guide). Still unaudited bindings and no full audit, so not for real users yet |
 | 8 | Where Blood runs | A disposable Linux VM, and GitHub's runners |
 | 9 | Licence | MIT |
 | 10 | Going public | With a finished website and a repo in good shape. Remaining blockers are stated openly |
