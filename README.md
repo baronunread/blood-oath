@@ -47,6 +47,7 @@ Package {
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
         Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

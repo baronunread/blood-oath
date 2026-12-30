@@ -148,7 +148,7 @@ export const RECIPES: Record<string, Recipe> = {
     snippets: [BLOOD_028_SNIPPET, SQL_PROVIDERS_SNIPPET, HOOK_SQL_SNIPPET, MONGO_SNIPPET],
     manual: [
       "Back up your database (SQLite file, PostgreSQL dump, or MongoDB backup) first.",
-      "Blood 0.0.28: update Blood first. Add tls, crypto and the AWS-LC providers crypto.awslc and tls.awslc to package.blood (this command adds them), then provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } at the root next to your storage layers. Provide crypto.Unaudited and tls.Unaudited instead only to keep the pure-Blood backends. If you call oath.better_auth or moving helpers directly, add needs { crypto.Crypto } to the calling functions. Add .Random to sql.sqlite/bsqlite caps and remove old http -> tls/tls.io grants; this command updates simple one-line deps and grants. If your Package.caps lists capabilities, include .Fs and .Random there too (plus .Net for HTTP or PostgreSQL).",
+      "Blood 0.0.28: update Blood first. Add tls, crypto and the AWS-LC providers crypto.awslc and tls.awslc to package.blood (this command adds them), then provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } at the root next to your storage layers. Provide crypto.Unaudited and tls.Unaudited instead only to keep the pure-Blood backends. If you call oath.better_auth or moving helpers directly, add needs { crypto.Crypto } to the calling functions. Add .Random to sql.sqlite/bsqlite caps, remove the old http -> tls grant and keep http -> tls.io with source: .Blood; this command updates simple one-line deps and grants. If your Package.caps lists capabilities, include .Fs and .Random there too (plus .Net for HTTP or PostgreSQL).",
       "Add provider layers before migrate() and your service layers: oath.sql.Sql, plus oath.<feature>.sql.Sql for every oath feature package you use (orgs, keys, device, twofactor, passkeys). This command can add the matching package.blood deps; it does not edit your provide block.",
       "Replace sql.Error with oath.StoreError in your own signatures and exhaustive matches (Unavailable, Conflict, Retry, UnknownOutcome, Internal). Do not retry UnknownOutcome silently, and keep refusals that people can cause again and again returning values rather than rolling back.",
       "Hooks: transactional methods take mut tx: oath.Tx and fail oath.StoreError. A hook body that writes its own rows with sql must wrap that SQL in provide { sql.InTx(oath.sql.in_tx(tx)) } { ... } and map sql.Error with oath.sql.store_error(e). oath.sql.in_tx(tx) is oath.Tx.handle(tx). Read and write through tx only, keep external side effects out of hooks, and make each hook idempotent: a retried transaction can run it more than once.",
@@ -202,10 +202,10 @@ const addRandomCap = (line: string): string => {
   })
 }
 
-/** Removes single-line grants that 0.3 replaced with direct deps: http -> tls/tls.io and oath* -> sql. */
+/** Removes single-line grants that 0.3 replaced with direct deps: http -> tls and oath* -> sql. The http -> tls.io grant stays: http still depends on tls.io. */
 const obsoleteGrant = (line: string): boolean => {
   const text = line.trim()
-  return /^Grant \{ via: \["http", "tls(?:\.io)?"\]/.test(text) || /^Grant \{ via: \["oath(?:\.[a-z0-9_]+)?", "sql"\]/.test(text)
+  return /^Grant \{ via: \["http", "tls"\]/.test(text) || /^Grant \{ via: \["oath(?:\.[a-z0-9_]+)?", "sql"\]/.test(text)
 }
 
 /** Blood 0.0.27+ requires a source on every root Grant. All old standard grants are `.Blood`. */

@@ -24,11 +24,12 @@ Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
 Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
 ```
 
-Blood 0.0.28 also changed root grants: every `Grant` needs a `source`, `sql.sqlite` and `bsqlite` need `.Random`, and a direct `tls` dependency replaces the old `http -> tls` and `http -> tls.io` grants. Remove `oath -> sql` grants too, as rules no longer depend on `sql`.
+Blood 0.0.28 also changed root grants: every `Grant` needs a `source`, `sql.sqlite` and `bsqlite` need `.Random`, and a direct `tls` dependency replaces the old `http -> tls` grant. Keep the `http -> tls.io` grant: `http` still depends on `tls.io`. Remove `oath -> sql` grants too, as rules no longer depend on `sql`.
 
 ```blood
 Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
 Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
 ```
 

@@ -459,6 +459,10 @@ test("provider deps follow the app shape, including better_auth, and passkeys ge
         Dep { name: "oath", source: .Git { url: "${REPO}", tag: "v0.2.0", path: "oath" }, caps: [.Clock, .Random] }
         Dep { name: "oath.better_auth", source: .Git { url: "${REPO}", tag: "v0.2.0", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
     ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }
 `,
   )
@@ -470,6 +474,8 @@ test("provider deps follow the app shape, including better_auth, and passkeys ge
   expect(result.after).toContain('Dep { name: "crypto", source: .Blood }')
   expect(result.after).toContain('Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }')
   expect(result.after).toContain('Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }')
+  expect(result.after).not.toContain('via: ["http", "tls"]')
+  expect(result.after).toContain('Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }')
   expect(result.after).not.toContain("oath.device.sql")
   expect(result.after).not.toContain("tag: \"v0.2.0\"")
 

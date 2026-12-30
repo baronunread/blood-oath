@@ -83,7 +83,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oat
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
         let pool = sql.pg.Pool.open_url(std.sys.Env.var("PG_URL") ?? "")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql } {
             let _ = oath.migrate()?
             let _ = sql.migrate(tables())?
             let config = oath.Config { origin: "https://app.example.com" }
