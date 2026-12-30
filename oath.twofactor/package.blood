@@ -2,7 +2,7 @@
 /// reach only the clock and random numbers.
 Package {
     name: "oath.twofactor"
-    version: "0.3.0"
+    version: "0.3.0-rc.1"
     caps: [.Clock, .Random]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

@@ -2,9 +2,11 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## 0.3.0 (unreleased)
+## 0.3.0-rc.1 (2026-12-30)
 
-Needs **Blood 0.0.28**. This release separates the rules from the database, adds MongoDB, and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. It is a breaking change for every app.
+A release candidate: for trying, before 0.3.0. Needs **Blood 0.0.28**.
+
+This release separates the rules from the database, adds MongoDB, and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. It is a breaking change for every app.
 
 Upgrading from 0.2:
 

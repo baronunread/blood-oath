@@ -1,7 +1,7 @@
 /// The MongoDB provider for `oath.passkeys`. Requires a replica set (transactions).
 Package {
     name: "oath.passkeys.mongo"
-    version: "0.3.0"
+    version: "0.3.0-rc.1"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
