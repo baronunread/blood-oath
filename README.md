@@ -5,7 +5,7 @@ Accounts and sign-in for apps written in [Blood](https://blood-lang.org), in the
 **[Get started](https://oath.bloodpkgs.org/start/)** · **[Docs](https://oath.bloodpkgs.org)** · **[Demo](https://demo.blood-oath.dev)**
 
 > [!WARNING]
-> **Not for real users.** Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
+> **Not for real users.** Blood is early pre-alpha, and this library is unaudited. The example wires Blood's AWS-LC backends (`crypto.awslc`, `tls.awslc`) for password hashing and TLS, but those Blood bindings, the primitives Oath still calls directly (SHA-256, HMAC-SHA-1, ChaCha20-Poly1305, scrypt, SipKey), and Blood Oath itself have had no audit. Use it for demos and development. [What has to change first](https://github.com/baronunread/blood-oath/issues/15).
 
 *Came here to prove theorems and found a login form? You're probably looking for [komplexkonjugat/blood-oath](https://github.com/komplexkonjugat/blood-oath). It proves that Blood functions keep their contracts.*
 
@@ -46,8 +46,8 @@ Package {
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }
 ```

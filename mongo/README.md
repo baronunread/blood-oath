@@ -32,8 +32,8 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["mongo", "tls"], caps: [.Fs] }
-        Grant { via: ["mongo", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["mongo", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["mongo", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```

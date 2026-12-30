@@ -29,8 +29,8 @@ Browsers offer passkeys only on **HTTPS**, or on `http://localhost` while you bu
    For MongoDB, use `oath.passkeys.mongo` (with `oath.mongo`) instead of `oath.passkeys.sql`. These lines go in `grants`, because Blood's cryptography asks for files:
 
    ```blood
-   Grant { via: ["oath.passkeys", "passkey"], caps: [.Fs] }
-   Grant { via: ["oath.passkeys.sql", "passkey"], caps: [.Fs] }
+   Grant { via: ["oath.passkeys", "passkey"], source: .Git { url: "https://github.com/ericfode/blood-passkey.git", path: "pkg/passkey" }, caps: [.Fs] }
+   Grant { via: ["oath.passkeys.sql", "passkey"], source: .Git { url: "https://github.com/ericfode/blood-passkey.git", path: "pkg/passkey" }, caps: [.Fs] }
    ```
 
 2. Say what your app is called.

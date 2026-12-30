@@ -23,17 +23,18 @@ The tests here are for the note app of [Protect a page](/guides/protect/). Chang
    test_deps: [
        Dep { name: "oath.testing", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.testing" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
        Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.sql" }, caps: [.Clock, .Random] }
+       Dep { name: "crypto", source: .Blood }
        Dep { name: "sql", source: .Blood, caps: [.Clock] }
-       Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+       Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
    ]
    ```
 
-   `sql.sqlite` is for a database in memory, new for each test. To test on PostgreSQL, provide your pool there instead. Provide `oath.sql.Sql` (and the feature provider layers your app uses) in every test, just as the tests below do.
+   `sql.sqlite` is for a database in memory, new for each test. To test on PostgreSQL, provide your pool there instead. Provide `oath.sql.Sql` (and the feature provider layers your app uses) in every test, and provide `crypto.Unaudited` (or `crypto.awslc.Sys, crypto.awslc.Live` to test the real backend) next to `oath.Auth.With`, just as the tests below do.
 
 2. SQLite needs a grant. Add this line to `grants` in the same file:
 
    ```blood
-   Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+   Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
    ```
 
 3. Run `blood pkg lock`.

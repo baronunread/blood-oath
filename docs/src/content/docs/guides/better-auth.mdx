@@ -99,7 +99,7 @@ Two users whose addresses become one once written our way (capitals, for example
    This line goes in `grants`, because Blood's cryptography asks for files. Then run `blood pkg lock`.
 
    ```blood
-   Grant { via: ["oath.passkeys", "passkey"], caps: [.Fs] }
+   Grant { via: ["oath.passkeys", "passkey"], source: .Git { url: "https://github.com/ericfode/blood-passkey.git", path: "pkg/passkey" }, caps: [.Fs] }
    ```
 
 2. Say where your old tables are, in a new file in the namespace of your server. In these guides that is `app`, so `move.blood` starts with `namespace app`. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned`, `twoFactorEnabled` or `verified` column you didn't name. For passkeys, name `passkeys: .Some(oath.better_auth.PasskeyTable {})`, and [check your site](#passkeys-check-your-site-first).
