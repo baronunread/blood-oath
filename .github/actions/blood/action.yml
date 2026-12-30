@@ -4,7 +4,7 @@ inputs:
   version:
     description: Blood release tag, without the leading v.
     required: false
-    default: "0.0.25"
+    default: "0.0.28"
   sha256:
     description: SHA-256 of the linux-x86_64 release archive.
     required: false
