@@ -1,0 +1,386 @@
+/// Reading `mongodb://` and `mongodb+srv://` connection strings.
+///
+/// Connection strings hold passwords, and a typo can put one anywhere. So no error or warning here
+/// ever contains text from the string, only which part is wrong.
+namespace mongo
+
+/// Reads a connection string.
+///
+/// Unknown options and invalid values are skipped and noted in `warnings`, as MongoDB's
+/// specification asks, unless they would have turned TLS on. Options that weaken or change security in a way this package can't provide
+/// fail with [[Error.Unsupported]] instead.
+pub fn Config.from_url(url: str) -> Config from {} fails { Error } {
+    let srv = url.starts_with("mongodb+srv://")
+    if !srv && !url.starts_with("mongodb://") { fail .Config("it must start with mongodb:// or mongodb+srv://") }
+    let rest: str = url[(if srv { 14u64 } else { 10u64 })..]
+    let slash = first_of(rest, '/', '?')
+    let authority: str = rest[0..slash]
+    let tail: str = rest[(if slash < rest.len() && rest.byte(slash) == '/' { slash + 1 } else { slash })..]
+    let question = std.text.find_byte_in(tail, 0, tail.len(), '?')
+    // An unescaped `/` in the password would end the host list early and leave the `@` in here.
+    if std.bytes.find_byte(tail, 0, question, '@') < question { fail .Config("the username and password must be percent-encoded") }
+    let database = decoded(tail[0..question], "the database name")?
+    for bad in ["/", "\\", " ", "\"", "$$"] {
+        if database.contains(bad) { fail .Config("the database name has a character that isn't allowed") }
+    }
+    let at = std.bytes.rfind_byte(authority, '@')
+    let hosts: str = authority[(if at is .Some(i) { i + 1 } else { 0 })..]
+    let login: Option<Credentials> = if at is .Some(i) { .Some(parse_login(authority[0..i])?) } else { .None }
+
+    let c = Config { hosts: [], database, credentials: login }
+    if srv {
+        if hosts.contains(",") || hosts.contains(":") { fail .Config("mongodb+srv:// takes exactly one name, without a port") }
+        c.srv_name = std.text.lower(decoded(hosts, "the host")?)
+        if c.srv_name.is_empty() { fail .Config("the host is missing") }
+        c.tls = true
+    } else {
+        c.hosts = parse_hosts(hosts)?
+    }
+    let options = Options { auth_source: "", mechanism: .None }
+    if question < tail.len() { read_options(mut c, mut options, tail[question + 1..])? }
+    finish(mut c, options)?
+    c
+}
+
+priv fn parse_hosts(text: str) -> Vec<Address> from {} fails { Error } {
+    let out: Vec<Address> = []
+    for part in text.split(",") {
+        let host = decoded(part, "a host")?
+        if host.ends_with(".sock") { fail .Unsupported("Unix domain sockets") }
+        out.push(Address.parse(host)?)
+    }
+    out
+}
+
+/// Options that depend on each other, so they are applied at the end.
+priv struct Options {
+    priv auth_source: str,
+    priv mechanism: Option<Mechanism>,
+    priv tls_option: Option<bool> = .None,
+    priv socket_timeout_ms: u64 = 0,
+}
+
+priv fn first_of(text: str, a: u8, b: u8) -> u64 { std.bytes.find_byte2(text, 0, text.len(), a, b) }
+
+/// Undoes percent-encoding. `part` names what is being read, for the error.
+priv fn decoded(text: str, part: str) -> str from {} fails { Error } {
+    let src: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let at: u64 = 0
+    while at < src.len() {
+        if src[at] != '%' {
+            out.push(src[at])
+            at += 1
+            continue
+        }
+        let digits: Option<(u8, u8)> = if src.len() - at < 3 { .None } else {
+            match (std.enc.hex_nibble(src[at + 1]), std.enc.hex_nibble(src[at + 2])) {
+                (.Some(high), .Some(low)) => .Some((high, low)),
+                _ => .None,
+            }
+        }
+        let .Some((high, low)) = digits else { fail .Config("${part} has a % that isn't followed by two hex digits") }
+        out.push(high * 16 + low)
+        at += 3
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => fail .Config("${part} isn't valid UTF-8") }
+}
+
+priv fn parse_login(text: str) -> Credentials from {} fails { Error } {
+    let colon = std.text.find_byte_in(text, 0, text.len(), ':')
+    let password: str = text[std.num.min(colon + 1, text.len())..]
+    if text.contains("@") || password.contains(":") { fail .Config("the username and password must be percent-encoded") }
+    let username = decoded(text[0..colon], "the username")?
+    if username.is_empty() { fail .Config("the username is empty") }
+    Credentials { username, password: decoded(password, "the password")?, source: "" }
+}
+
+/// Digits only, or `.None`.
+priv fn parse_count(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    for b in bytes { if !std.text.is_ascii_digit(b) { return .None } }
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn read_options(mut c: Config, mut options: Options, query: str) fails { Error } {
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    for pair in query.split("&") {
+        let offset = at
+        at += pair.len() + 1
+        if pair.is_empty() { continue }
+        let eq = std.text.find_byte_in(pair, 0, pair.len(), '=')
+        if eq == 0 || eq == pair.len() { fail .Config("an option must look like name=value") }
+        let key = std.text.lower(decoded(pair[0..eq], "an option's name")?)
+        let value = decoded(pair[eq + 1..], "an option's value")?
+        let name = option_name(key)
+        if name.is_empty() {
+            c.warnings.push("unknown option at offset ${offset} of the options")
+            continue
+        }
+        if seen.contains(name) && name == "authMechanism" { fail .Config("authMechanism must only be set once") }
+        if seen.contains(name) && name != "readPreferenceTags" { c.warnings.push("option '${name}' is set more than once") }
+        seen.push(name.clone())
+        if value.is_empty() && name != "readPreferenceTags" {
+            if turns_on_tls(name) || name == "authMechanism" { fail .Config("option '${name}' has no value") }
+            c.warnings.push("option '${name}' has no value")
+            continue
+        }
+        if apply_option(mut c, mut options, name, value)? { continue }
+        if turns_on_tls(name) { fail .Config("option '${name}' must be true or false") }
+        c.warnings.push("invalid value for option '${name}'")
+    }
+    check_tls_conflicts(seen)?
+}
+
+/// Options that ask for encryption. Skipping a mistake in one would connect in plain text.
+priv fn turns_on_tls(name: str) -> bool { name == "tls" || name == "ssl" || name == "tlsCAFile" }
+
+/// MongoDB refuses these combinations even when both options are false.
+priv fn check_tls_conflicts(seen: Vec<str>) fails { Error } {
+    let checks: [str; 5] = [
+        "tlsInsecure", "tlsAllowInvalidCertificates", "tlsDisableCertificateRevocationCheck", "tlsDisableOCSPEndpointCheck", "tlsAllowInvalidHostnames",
+    ]
+    let found = [name.clone() for name in checks if seen.contains(name)]
+    let only_names = found.len() == 2 && found[1] == "tlsAllowInvalidHostnames" && found[0] != "tlsInsecure"
+    if found.len() > 1 && !only_names { fail .Config("options '${found[0]}' and '${found[1]}' can't be used together") }
+}
+
+/// The usual spelling of an option this package knows, or `""`.
+priv fn option_name(key: str) -> str {
+    match key {
+        "appname" => "appName",
+        "authmechanism" => "authMechanism",
+        "authmechanismproperties" => "authMechanismProperties",
+        "authsource" => "authSource",
+        "compressors" => "compressors",
+        "connecttimeoutms" => "connectTimeoutMS",
+        "directconnection" => "directConnection",
+        "heartbeatfrequencyms" => "heartbeatFrequencyMS",
+        "journal" => "journal",
+        "loadbalanced" => "loadBalanced",
+        "localthresholdms" => "localThresholdMS",
+        "maxidletimems" => "maxIdleTimeMS",
+        "maxpoolsize" => "maxPoolSize",
+        "maxstalenessseconds" => "maxStalenessSeconds",
+        "minpoolsize" => "minPoolSize",
+        "proxyhost" => "proxyHost",
+        "proxypassword" => "proxyPassword",
+        "proxyport" => "proxyPort",
+        "proxyusername" => "proxyUsername",
+        "readconcernlevel" => "readConcernLevel",
+        "readpreference" => "readPreference",
+        "readpreferencetags" => "readPreferenceTags",
+        "replicaset" => "replicaSet",
+        "retryreads" => "retryReads",
+        "retrywrites" => "retryWrites",
+        "serverselectiontimeoutms" => "serverSelectionTimeoutMS",
+        "sockettimeoutms" => "socketTimeoutMS",
+        "srvallowedhostssuffix" => "srvAllowedHostsSuffix",
+        "srvmaxhosts" => "srvMaxHosts",
+        "srvservicename" => "srvServiceName",
+        "ssl" => "ssl",
+        "timeoutms" => "timeoutMS",
+        "tls" => "tls",
+        "tlsallowinvalidcertificates" => "tlsAllowInvalidCertificates",
+        "tlsallowinvalidhostnames" => "tlsAllowInvalidHostnames",
+        "tlscafile" => "tlsCAFile",
+        "tlscertificatekeyfile" => "tlsCertificateKeyFile",
+        "tlscertificatekeyfilepassword" => "tlsCertificateKeyFilePassword",
+        "tlsdisablecertificaterevocationcheck" => "tlsDisableCertificateRevocationCheck",
+        "tlsdisableocspendpointcheck" => "tlsDisableOCSPEndpointCheck",
+        "tlsinsecure" => "tlsInsecure",
+        "w" => "w",
+        "waitqueuetimeoutms" => "waitQueueTimeoutMS",
+        "wtimeoutms" => "wTimeoutMS",
+        "zlibcompressionlevel" => "zlibCompressionLevel",
+        _ => "",
+    }
+}
+
+/// A century in milliseconds keeps configured intervals within the clock's range.
+priv const MAX_INTERVAL_MS: u64 = 3_153_600_000_000
+
+/// Applies one option. `false` means the value is invalid and was skipped.
+priv fn apply_option(mut c: Config, mut options: Options, name: str, value: str) -> bool fails { Error } {
+    match name {
+        "appName" => { if value.len() > 128 { return false }; c.app_name = value.clone() },
+        "authSource" => options.auth_source = value.clone(),
+        "authMechanism" => match value {
+            "SCRAM-SHA-256" => options.mechanism = .Some(.ScramSha256),
+            "SCRAM-SHA-1" => options.mechanism = .Some(.ScramSha1),
+            "DEFAULT" => (),
+            "MONGODB-X509" | "GSSAPI" | "PLAIN" | "MONGODB-AWS" | "MONGODB-OIDC" | "MONGODB-CR" => fail .Unsupported("logging in with ${known_mechanism(value)}"),
+            _ => fail .Config("unrecognized authentication mechanism"),
+        },
+        "authMechanismProperties" | "proxyHost" | "proxyPort" | "proxyUsername" | "proxyPassword" | "srvAllowedHostsSuffix" => {
+            fail .Unsupported("option '${name}'")
+        },
+        "maxStalenessSeconds" => { if value != "-1" { fail .Unsupported("option 'maxStalenessSeconds'") } },
+        "srvServiceName" => { if value != "mongodb" { fail .Unsupported("option 'srvServiceName'") } },
+        "srvMaxHosts" => { if value != "0" { fail .Unsupported("option 'srvMaxHosts'") } },
+        "tlsCertificateKeyFile" | "tlsCertificateKeyFilePassword" => fail .Unsupported("client certificates"),
+        "tlsInsecure" | "tlsAllowInvalidCertificates" | "tlsAllowInvalidHostnames" => {
+            let .Some(on) = parse_flag(value) else { return false }
+            if on { fail .Unsupported("connecting without checking the server's certificate") }
+        },
+        "loadBalanced" => {
+            let .Some(on) = parse_flag(value) else { return false }
+            if on { fail .Unsupported("load balancers (loadBalanced=true)") }
+        },
+        // These only affect performance here, so running without them is safe.
+        "compressors" => {
+            for wanted in value.split(",") {
+                let known = [way for way in [Compressor.Snappy, .Zlib, .Zstd] if compressor_name(way) == wanted]
+                if known.is_empty() { c.warnings.push("option 'compressors' names one that isn't supported") } else { c.compressors.push(known[0]) }
+            }
+        },
+        "zlibCompressionLevel" => {
+            if value == "-1" { return true }
+            let level = parse_count(value) ?? 10
+            if level > 9 { return false }
+            c.zlib_level = level.to_u8()
+        },
+        "minPoolSize" => c.warnings.push("option 'minPoolSize' has no effect: connections open when needed"),
+        "waitQueueTimeoutMS" => c.warnings.push("option 'waitQueueTimeoutMS' has no effect: use timeoutMS"),
+        "tlsDisableCertificateRevocationCheck" | "tlsDisableOCSPEndpointCheck" => {
+            if parse_flag(value) is .None { return false }
+            c.warnings.push("option '${name}' has no effect: revocation is never checked")
+        },
+        "tlsCAFile" => { c.tls_ca_file = value.clone(); if options.tls_option is .None { c.tls = true } },
+        "replicaSet" => c.replica_set = value.clone(),
+        "readConcernLevel" => c.read_concern = value.clone(),
+        "readPreference" => {
+            c.read_preference.mode = match value {
+                "primary" => .Primary,
+                "primaryPreferred" => .PrimaryPreferred,
+                "secondary" => .Secondary,
+                "secondaryPreferred" => .SecondaryPreferred,
+                "nearest" => .Nearest,
+                _ => return false,
+            }
+        },
+        "readPreferenceTags" => {
+            let .Some(tags) = parse_tags(value) else { return false }
+            c.read_preference.tag_sets.push(tags)
+        },
+        "w" => {
+            c.write_concern.w = if value == "majority" {
+                .Some(.Majority)
+            } else if value.byte(0) == '-' || std.text.is_ascii_digit(value.byte(0)) {
+                let .Some(n) = parse_count(value) else { fail .Config("option 'w' can't be negative") }
+                if n > 50 { return false }
+                .Some(.Nodes(n.to_u32()))
+            } else {
+                .Some(.Tag(value.clone()))
+            }
+        },
+        "tls" | "ssl" => {
+            let .Some(on) = parse_flag(value) else { return false }
+            if (options.tls_option ?? on) != on { fail .Config("options 'tls' and 'ssl' disagree") }
+            options.tls_option = .Some(on)
+            c.tls = on
+        },
+        "directConnection" | "journal" | "retryReads" | "retryWrites" => {
+            let .Some(on) = parse_flag(value) else { return false }
+            match name {
+                "directConnection" => c.direct = on,
+                "journal" => c.write_concern.journal = .Some(on),
+                "retryReads" => c.retry_reads = on,
+                _ => c.retry_writes = on,
+            }
+        },
+        _ => {
+            let .Some(n) = parse_count(value) else { return false }
+            if n > MAX_INTERVAL_MS { return false }
+            match name {
+                "connectTimeoutMS" => c.connect_timeout_ms = n,
+                "serverSelectionTimeoutMS" => { if n == 0 { return false }; c.server_selection_timeout_ms = n },
+                "heartbeatFrequencyMS" => { if n < 500 { return false }; c.heartbeat_ms = n },
+                "localThresholdMS" => c.local_threshold_ms = n,
+                "maxIdleTimeMS" => c.max_idle_time_ms = n,
+                "maxPoolSize" => c.max_pool_size = n,
+                "socketTimeoutMS" => options.socket_timeout_ms = n,
+                "timeoutMS" => c.timeout_ms = n,
+                _ => c.write_concern.timeout_ms = n,
+            }
+        },
+    }
+    true
+}
+
+/// The mechanism's name from this list, never copied from the connection string.
+priv fn known_mechanism(value: str) -> str {
+    match value {
+        "MONGODB-X509" => "MONGODB-X509",
+        "GSSAPI" => "GSSAPI",
+        "PLAIN" => "PLAIN",
+        "MONGODB-AWS" => "MONGODB-AWS",
+        "MONGODB-OIDC" => "MONGODB-OIDC",
+        _ => "MONGODB-CR",
+    }
+}
+
+priv fn parse_flag(value: str) -> Option<bool> {
+    match value {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// `dc:ny,rack:1` as a document. Empty text is the empty document.
+priv fn parse_tags(value: str) -> Option<bson.Document> {
+    let tags = bson.doc()
+    if value.is_empty() { return .Some(tags) }
+    for pair in value.split(",") {
+        let colon = std.text.find_byte_in(pair, 0, pair.len(), ':')
+        if colon == 0 || colon == pair.len() { return .None }
+        let key: str = pair[0..colon]
+        let tag: str = pair[colon + 1..]
+        tags.insert(key, tag)
+    }
+    .Some(tags)
+}
+
+/// Checks options against each other and fills in what depends on several of them.
+priv fn finish(mut c: Config, options: Options) fails { Error } {
+    if options.mechanism is .Some(_) && c.credentials is .None { fail .Config("option 'authMechanism' needs a username") }
+    if c.credentials is .Some(login) {
+        c.credentials = .Some(Credentials {
+            username: login.username.clone(),
+            password: login.password.clone(),
+            // With mongodb+srv://, DNS may still name it.
+            source: if !options.auth_source.is_empty() || !c.srv_name.is_empty() { options.auth_source.clone() } else { default_source(c) },
+            mechanism: options.mechanism,
+        })
+    }
+    // `socketTimeoutMS` is the older option, so `timeoutMS` wins.
+    if c.timeout_ms == 0 { c.timeout_ms = options.socket_timeout_ms }
+    c.validate()?
+}
+
+/// Where accounts are looked up when nothing else says so.
+priv fn default_source(c: Config) -> str from {} { if c.database.is_empty() { "admin" } else { c.database.clone() } }
+
+/// Checks settings against each other. [[Client.connect_with]] does this for you.
+pub fn Config.validate(c: Config) fails { Error } {
+    for interval in [c.timeout_ms, c.connect_timeout_ms, c.server_selection_timeout_ms, c.max_idle_time_ms, c.heartbeat_ms, c.local_threshold_ms, c.write_concern.timeout_ms] {
+        if interval > MAX_INTERVAL_MS { fail .Config("a configured interval is out of range") }
+    }
+    if c.heartbeat_ms < 500 { fail .Config("heartbeat_ms must be at least 500") }
+    if c.server_selection_timeout_ms == 0 { fail .Config("server_selection_timeout_ms must be positive") }
+    if c.zlib_level > 9 { fail .Config("zlib_level must be between 0 and 9") }
+    if c.app_name.len() > 128 { fail .Config("app_name exceeds 128 bytes") }
+    for a in c.hosts {
+        if a.host.is_empty() || a.host.contains("\0") || a.port == 0 { fail .Config("invalid server address") }
+    }
+    if c.hosts.is_empty() && c.srv_name.is_empty() { fail .Config("at least one host is needed") }
+    if c.direct && (c.hosts.len() > 1 || !c.srv_name.is_empty()) { fail .Config("a direct connection takes exactly one host") }
+    if !c.tls && !c.tls_ca_file.is_empty() { fail .Config("tls_ca_file is set, but TLS is off") }
+    if c.write_concern.w == .Some(.Nodes(0)) && c.write_concern.journal == .Some(true) {
+        fail .Config("a write that isn't acknowledged (w=0) can't wait for the journal")
+    }
+    let tagged = for set in c.read_preference.tag_sets { if !set.is_empty() { break true } } else { false }
+    if tagged && c.read_preference.mode is .Primary { fail .Config("read preference 'primary' can't have tags") }
+}

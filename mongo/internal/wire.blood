@@ -1,0 +1,256 @@
+/// MongoDB's message format, `OP_MSG`: bytes in, bytes out.
+namespace mongo.internal.wire
+
+/// The opcode of every message this package sends.
+pub const OP_MSG: i32 = 2013
+
+/// The opcode of a message with another one compressed inside.
+pub const OP_COMPRESSED: i32 = 2012
+
+pub const HEADER_LEN: u64 = 16
+/// What a compressed message has after its header: the opcode and size of the original, and how it
+/// was compressed.
+priv const COMPRESSED_HEADER_LEN: u64 = 9
+
+/// The largest message MongoDB sends or takes.
+pub const MAX_MESSAGE_LEN: u64 = 48_000_000
+
+priv const MAX_SEQUENCES: u64 = 16
+
+priv const CHECKSUM_PRESENT: u32 = 1
+/// Set on a request, tells the server not to answer. Set on a reply, says another one follows.
+pub const MORE_TO_COME: u32 = 2
+
+/// The 16 bytes in front of every message.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    /// The whole message, header included.
+    pub length: u64,
+    pub request_id: u32,
+    /// The request this answers.
+    pub response_to: u32,
+    pub op_code: i32,
+}
+
+/// Reads a header, refusing messages longer than `max` before any of their bytes are read.
+pub fn Header.parse(bytes: [u8], max: u64) -> Header fails { mongo.Error } {
+    if bytes.len() < HEADER_LEN { fail .Protocol("the message header is cut short") }
+    let length = std.bytes.load_u32_le(bytes, 0).to_u64()
+    if length < HEADER_LEN || length > max { fail .Protocol("the message length ${length} is out of range") }
+    Header {
+        length,
+        request_id: std.bytes.load_u32_le(bytes, 4),
+        response_to: std.bytes.load_u32_le(bytes, 8),
+        op_code: std.bytes.load_i32_le(bytes, 12),
+    }
+}
+
+/// Documents sent next to the command instead of inside it, already as BSON.
+pub struct Sequence {
+    /// The command's field they belong to, such as `documents`.
+    pub name: str,
+    pub docs: Vec<Vec<u8>>,
+}
+
+/// Appends a message with `body`, and `sequence` if there is one.
+pub fn write_message(mut out: std.bytes.Bytes, request_id: u32, flags: u32, body: bson.Document, sequence: Option<Sequence>) fails { mongo.Error } {
+    let start = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(request_id)
+    out.push_u32_le(0)
+    out.push_u32_le(OP_MSG.to_u32())
+    out.push_u32_le(flags)
+    out.push_byte(0)
+    try { body.write_to(mut out)? } catch { e => fail .Bson(e) }
+    if sequence is .Some(s) {
+        out.push_byte(1)
+        let size_at = out.len()
+        out.push_u32_le(0)
+        out.push_str(s.name)
+        out.push_byte(0)
+        for bytes in s.docs { out.push_bytes(bytes) }
+        out.put_u32_le(size_at, (out.len() - size_at).to_u32())
+    }
+    out.put_u32_le(start, (out.len() - start).to_u32())
+}
+
+priv fn mongo.Compressor.id(c: mongo.Compressor) -> u8 {
+    match c {
+        .Snappy => 1,
+        .Zlib => 2,
+        .Zstd => 3,
+    }
+}
+
+/// `message`, header included, as a compressed message.
+pub fn compress(message: [u8], with: mongo.Compressor, zlib_level: u8) -> Vec<u8> fails { mongo.Error } {
+    let out: Vec<u8> = Vec.with_capacity(message.len() / 2)
+    out.push_bytes(message[0..12])
+    out.push_u32_le(OP_COMPRESSED.to_u32())
+    out.push_bytes(message[12..HEADER_LEN])
+    out.push_u32_le((message.len() - HEADER_LEN).to_u32())
+    out.push(with.id())
+    let body: [u8] = message[HEADER_LEN..]
+    match with {
+        .Snappy => out.push_bytes(try { snappy.compress(body)? } catch { _e => fail .Argument("the command is too large to compress") }),
+        .Zlib => { let _ = std.compress.deflate.deflate_zlib_level_into(body, zlib_level, mut out) },
+        .Zstd => { let _ = std.compress.zstd.compress_into(body, mut out) },
+    }
+    out.put_u32_le(0, out.len().to_u32())
+    out
+}
+
+/// The message inside a compressed one. The size it claims is checked first, and then limits how
+/// much is unpacked.
+priv fn decompress(bytes: [u8], agreed: Option<mongo.Compressor>) -> Vec<u8> fails { mongo.Error } {
+    let .Some(way) = agreed else { fail .Protocol("the message is compressed, but that wasn't agreed on") }
+    let start = HEADER_LEN + COMPRESSED_HEADER_LEN
+    if bytes.len() < start { fail .Protocol("the compressed message is cut short") }
+    if std.bytes.load_i32_le(bytes, 16) != OP_MSG { fail .Protocol("unexpected opcode in a compressed message") }
+    if bytes[24] != way.id() { fail .Protocol("the message is compressed in a way that wasn't agreed on") }
+    let size = std.bytes.load_u32_le(bytes, 20).to_u64()
+    if size > MAX_MESSAGE_LEN - HEADER_LEN { fail .Protocol("the compressed message is too large") }
+    let out = bytes[0..12].to_vec()
+    out.push_u32_le(OP_MSG.to_u32())
+    out.put_u32_le(0, (HEADER_LEN + size).to_u32())
+    let data: [u8] = bytes[start..]
+    let got: Option<u64> = match way {
+        .Snappy => try snappy.decompress_into(data, size, mut out),
+        .Zlib => try std.compress.deflate.inflate_zlib_into(data, std.compress.deflate.Options { max_out: size }, mut out),
+        .Zstd => try std.compress.zstd.decompress_into(data, size, mut out),
+    }
+    if got != .Some(size) { fail .Protocol("the compressed message is damaged") }
+    out
+}
+
+/// A cursor field left in its BSON array encoding.
+pub struct RawBatch {
+    pub field: str,
+    pub bytes: Vec<u8>,
+}
+
+/// A message read back.
+pub struct Message {
+    pub header: Header,
+    /// The body, with any document sequences added as arrays.
+    pub body: bson.Document,
+    pub more_to_come: bool,
+    /// The results of a query, as the bytes of a BSON array, if they were asked for that way.
+    pub batch: Option<RawBatch> = .None,
+}
+
+priv const LIMITS: bson.DecodeOptions = bson.DecodeOptions { max_bytes: MAX_MESSAGE_LEN, max_values: 5_000_000 }
+
+/// Reads one whole message, header included. It may be compressed only as `agreed`.
+///
+/// With `lift`, the results in a `cursor` field aren't read, but handed over in `batch`.
+pub fn read_message(bytes: [u8], agreed: Option<mongo.Compressor> = .None, lift: bool = false) -> Message fails { mongo.Error } {
+    let header = Header.parse(bytes, MAX_MESSAGE_LEN)?
+    if header.length != bytes.len() { fail .Protocol("the message length doesn't match its bytes") }
+    if header.op_code == OP_COMPRESSED { return read_plain(decompress(bytes, agreed)?, lift)? }
+    read_plain(bytes, lift)?
+}
+
+priv fn read_plain(bytes: [u8], lift: bool) -> Message fails { mongo.Error } {
+    let header = Header.parse(bytes, MAX_MESSAGE_LEN)?
+    if header.op_code != OP_MSG { fail .Protocol("unexpected opcode ${header.op_code}") }
+    if bytes.len() < HEADER_LEN + 4 { fail .Protocol("the message has no flags") }
+    let flags = std.bytes.load_u32_le(bytes, 16)
+    // The low 16 flags change the message's meaning, so an unknown one can't be skipped.
+    if flags & 0xffff & (CHECKSUM_PRESENT | MORE_TO_COME) != flags & 0xffff { fail .Protocol("unknown message flags") }
+    let end = bytes.len()
+    if flags & CHECKSUM_PRESENT != 0 {
+        if end < HEADER_LEN + 8 { fail .Protocol("the message has no checksum") }
+        end -= 4
+        if std.hash.crc32c(bytes[0..end]) != std.bytes.load_u32_le(bytes, end) { fail .Protocol("the message checksum doesn't match") }
+    }
+    let sections: [u8] = bytes[HEADER_LEN + 4..end]
+    let more_to_come = flags & MORE_TO_COME != 0
+    if lift && !sections.is_empty() && sections[0] == 0 && size_at(sections, 1, 5)? == sections.len() - 1 {
+        let (body, batch) = try { lift_batch(sections[1..])? } catch { e => fail .Protocol("bad document in the message: $e") }
+        return Message { header, body, more_to_come, batch }
+    }
+    Message { header, body: read_sections(sections)?, more_to_come }
+}
+
+/// Reads a reply, but leaves the results in its cursor in their bytes.
+priv fn lift_batch(bytes: [u8]) -> (bson.Document, Option<RawBatch>) fails { bson.Error } {
+    let (body, batch): (bson.Document, Option<RawBatch>) = (bson.doc(), .None)
+    let it = bson.RawDocument.new(bytes)?.iter()
+    while it.next()? is .Some(e) {
+        let key = std.text.from_utf8_lossy(e.key)
+        if key != "cursor" || e.value.kind() != .Document {
+            body.push_value(key, e.value.to_value()?)
+            continue
+        }
+        let cursor = bson.doc()
+        let inner = bson.RawDocument.new(e.value.bytes())?.iter()
+        while inner.next()? is .Some(f) {
+            let name = std.text.from_utf8_lossy(f.key)
+            if (name == "firstBatch" || name == "nextBatch") && f.value.kind() == .Array {
+                if batch is .Some(_) { fail .Malformed { at: 0, reason: "the reply contains multiple cursor batches" } }
+                batch = .Some(RawBatch { field: name, bytes: f.value.bytes().to_vec() })
+            } else {
+                cursor.push_value(name, f.value.to_value()?)
+            }
+        }
+        body.push_value(key, .Document(cursor))
+    }
+    (body, batch)
+}
+
+/// Reads the sections that make up a message, and joins them into one document.
+priv fn read_sections(bytes: [u8]) -> bson.Document fails { mongo.Error } {
+    let body: Option<bson.Document> = .None
+    let extra: Vec<bson.Entry> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let kind = bytes[at]
+        at += 1
+        match kind {
+            0 => {
+                if body is .Some(_) { fail .Protocol("the message has two bodies") }
+                body = .Some(document_at(bytes, mut at)?)
+            },
+            1 => {
+                // Servers send at most one or two. The limit keeps the check for repeats below cheap.
+                if extra.len() == MAX_SEQUENCES { fail .Protocol("the message has too many sections") }
+                extra.push(sequence_at(bytes, mut at)?)
+            },
+            _ => fail .Protocol("unknown message section"),
+        }
+    }
+    let .Some(doc) = body else { fail .Protocol("the message has no body") }
+    for e in move extra {
+        let bson.Entry { key, value } = move e
+        if doc.contains(key) { fail .Protocol("a message section repeats a field of the body") }
+        doc.push_value(key, move value)
+    }
+    doc
+}
+
+priv fn size_at(bytes: [u8], at: u64, least: u64) -> u64 fails { mongo.Error } {
+    if bytes.len() - at < 4 { fail .Protocol("a message section is cut short") }
+    let size = std.bytes.load_u32_le(bytes, at).to_u64()
+    if size < least || size > bytes.len() - at { fail .Protocol("a message section's size is out of range") }
+    size
+}
+
+priv fn document_at(bytes: [u8], mut at: u64) -> bson.Document from {} fails { mongo.Error } {
+    let size = size_at(bytes, at, 5)?
+    let start = at
+    at += size
+    try { bson.Document.from_bytes_with(bytes[start..at], LIMITS)? } catch { e => fail .Protocol("bad document in the message: $e") }
+}
+
+priv fn sequence_at(bytes: [u8], mut at: u64) -> bson.Entry from {} fails { mongo.Error } {
+    let end = at + size_at(bytes, at, 5)?
+    let name_at = at + 4
+    let name_end = std.bytes.find_byte(bytes, name_at, end, 0)
+    if name_end == end { fail .Protocol("a message section's name has no end") }
+    let name = try { std.bytes.to_str(bytes[name_at..name_end])? } catch { std.Malformed { .. } => fail .Protocol("a message section's name isn't UTF-8") }
+    at = name_end + 1
+    let docs: Vec<bson.Value> = []
+    while at < end { docs.push(.Document(document_at(bytes[0..end], mut at)?)) }
+    bson.Entry { key: name, value: .Array(docs) }
+}

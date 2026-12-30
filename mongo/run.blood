@@ -1,0 +1,243 @@
+/// Running a command: pick a server, borrow a connection, send, and try once more if that is safe.
+namespace mongo
+
+@derive(Copy)
+priv enum CallKind {
+    Read,
+    Write,
+    /// Ends a transaction.
+    End,
+    Other,
+}
+
+priv struct Call {
+    priv database: str,
+    priv body: bson.Document,
+    priv docs: Option<internal.wire.Sequence> = .None,
+    priv kind: CallKind,
+    priv need: internal.topology.Need,
+    /// May run twice if the first try fails in a way that makes a second one safe.
+    priv retry: bool = false,
+    /// The one server that can do it, for cursors.
+    priv to: Option<Address> = .None,
+    priv deadline: u64,
+    /// The server must not answer.
+    priv quiet: bool = false,
+    /// Leave the results in the reply's cursor in their bytes.
+    priv lift: bool = false,
+}
+
+priv struct Answer {
+    priv reply: bson.Document,
+    /// The results, as the bytes of a BSON array, if the call asked for that.
+    priv batch: Option<internal.wire.RawBatch>,
+    priv from: Address,
+}
+
+/// One attempt that failed.
+priv struct Miss {
+    priv error: Error,
+    priv retry: bool,
+    /// The command never left.
+    priv unsent: bool = false,
+    /// Keep counts and statement errors if the retry can't confirm this write.
+    priv unconfirmed: Option<Answer> = .None,
+}
+
+/// Let the caller read a write concern failure like any other write reply.
+priv fn Miss.report(move m: Miss) -> Answer fails { Error } {
+    if move m.unconfirmed is .Some(answer) { return answer }
+    fail m.error
+}
+
+/// Codes after which a read can simply be tried again, here or on another server.
+priv fn is_retryable_read(code: i32) -> bool {
+    match code {
+        6 | 7 | 89 | 91 | 134 | 189 | 262 | 9001 | 10107 | 11600 | 11602 | 13435 | 13436 => true,
+        _ => false,
+    }
+}
+
+/// True if the server refused a repeated write without checking whether the first try happened: it
+/// says so, isn't the primary, gives no permission, or no longer remembers.
+priv fn refused_unseen(e: Error) -> bool {
+    if e.has_label("NoWritesPerformed") { return true }
+    match e.code() ?? 0 {
+        13 | 217 | 225 | 10058 | 10107 | 13435 => true,
+        _ => false,
+    }
+}
+
+priv fn call_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } { if timeout_ms == 0 { NO_DEADLINE } else { deadline_after(timeout_ms) } }
+
+/// Runs `call` in `session` if there is one, or else in a server session kept in `own`.
+priv fn run(c: Client, session: Option<view Session>, mut own: Option<ServerSession>, call: Call) -> Answer from {} needs { Io } fails { Error } {
+    let deadline = if session is .Some(s) { operation_deadline(s, call.deadline) } else { call.deadline }
+    let number: Option<i64> = .None
+    let first: Option<Miss> = .None
+    let avoid: Vec<Address> = []
+    loop {
+        let address: Address = if call.to is .Some(only) { only.clone() } else {
+            try { pick_server(c, call.need, avoid, deadline)? } catch { e => {
+                if move first is .Some(earlier) { return earlier.report()? }
+                fail e
+            } }
+        }
+        let tried: Result<(bson.Document, Option<internal.wire.RawBatch>), Miss> = attempt(c, session, mut own, mut number, call, deadline, address, first is .Some(_))
+        match move tried {
+            .Ok((reply, batch)) => break Answer { reply, batch, from: address },
+            .Err(miss) => {
+                if move first is .Some(earlier) {
+                    // A failed confirmation cannot undo the counts in the first reply.
+                    if earlier.unconfirmed is .Some(_) || miss.unsent || (call.kind is .Write && refused_unseen(miss.error)) {
+                        return earlier.report()?
+                    }
+                    fail miss.error
+                }
+                if !miss.retry { fail miss.error }
+                first = .Some(miss)
+                avoid.push(address)
+            },
+        }
+    }
+}
+
+priv fn attempt(
+    c: Client,
+    session: Option<view Session>,
+    mut own: Option<ServerSession>,
+    mut number: Option<i64>,
+    call: Call,
+    deadline: u64,
+    address: Address,
+    second: bool,
+) -> Result<(bson.Document, Option<internal.wire.RawBatch>), Miss> from {} needs { Io } {
+    let may_retry = call.retry && !in_transaction(session) && (match call.kind {
+        .Read => c.config.retry_reads,
+        .Write => c.config.retry_writes,
+        .End | .Other => false,
+    })
+    let borrowed: Result<Option<Lease>, Error> = try { .Ok(check_out(c, address, true, deadline)?) } catch { e => .Err(e) }
+    let lease = match move borrowed {
+        .Ok(.Some(l)) => l,
+        .Ok(.None) => return .Err(Miss { error: .Timeout { doing: "waiting for a connection", sent: false }, retry: false, unsent: true }),
+        .Err(e) => {
+            // Nothing was sent, so nothing can happen twice.
+            let broken = e is .Network { .. }
+            if e is .Network { reason, .. } { change_topology(c) { mut t => t.on_unreachable(address, reason) } }
+            return .Err(Miss { error: e, retry: may_retry && broken, unsent: true })
+        },
+    }
+    let (about, generation) = (lease.conn.about.clone(), lease.conn.generation)
+    let numbered = may_retry && call.kind is .Write && about.session_minutes is .Some(_) && about.kind is .Primary | .Mongos
+    let got: Result<(bson.Document, Option<internal.wire.RawBatch>), Error> = try {
+        let body = dress(c, session, mut own, mut number, call, deadline, about, numbered)?
+        if call.quiet {
+            conn_tell(mut lease.conn, call.database, body, call.docs, deadline)?
+            .Ok((bson.doc().with("ok", 1i32), .None))
+        } else {
+            let message = conn_await(mut lease.conn, call.database, body, call.docs, call.lift, c.config, c.roots, deadline)?
+            .Ok((message.body, message.batch))
+        }
+    } catch { e => .Err(e) }
+    // A connection counts as broken from the moment a command starts to leave.
+    let unsent = !lease.conn.broken
+    check_in(c, move lease)
+    // A command that couldn't be encoded never left, so it didn't start the transaction either.
+    if !(got is .Err(.Bson(_) | .Argument(_))) { note_sent(session) }
+    match move got {
+        .Err(e) => {
+            let (broken, timed_out) = (e is .Network { .. }, e is .Timeout { .. })
+            if broken || timed_out || e is .Protocol(_) {
+                mark_dirty(session, mut own)
+                change_topology(c) { mut t => t.on_network_error(address, generation, timed_out) }
+            }
+            .Err(Miss { error: if unsent { e } else { after_sending(move e) }, retry: broken && (numbered || (may_retry && call.kind is .Read)), unsent })
+        },
+        .Ok((reply, batch)) => {
+            note_times(c, session, reply)
+            let unconfirmed = reply.contains("writeConcernError")
+            if unconfirmed || (try internal.command.check(reply)) is .Err(_) { change_topology(c) { mut t => { let _ = t.on_reply_error(address, generation, reply, true) } } }
+            let labels = reply.get<Vec<str>>("errorLabels") ?? []
+            let again = numbered && labels.contains("RetryableWriteError")
+            match (try internal.command.check(reply)) {
+                .Err(e) => .Err(Miss { retry: again || (may_retry && call.kind is .Read && is_retryable_read(e.code() ?? 0)), error: e }),
+                // The write happened but wasn't confirmed. Asking again confirms it without writing twice.
+                .Ok(_) => if again && !second && (try internal.command.check_concern(reply)) is .Err(e) {
+                    .Err(Miss { retry: e is .Write(_), error: e, unconfirmed: .Some(Answer { reply, batch, from: address.clone() }) })
+                } else { .Ok((reply, batch)) },
+            }
+        },
+    }
+}
+
+/// Adds what every command carries: the session, cluster time, read preference and time limit.
+priv fn dress(
+    c: Client,
+    session: Option<view Session>,
+    mut own: Option<ServerSession>,
+    mut number: Option<i64>,
+    call: Call,
+    deadline: u64,
+    about: internal.topology.Server,
+    numbered: bool,
+) -> bson.Document from {} needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let body = call.body.clone()
+    if session is .Some(s) {
+        dress_for_session(s, call, about, numbered, mut number, mut body)?
+    } else if about.session_minutes is .Some(_) && !call.quiet {
+        let mine = if own is .Some(kept) { kept } else { take_session(c)? }
+        if numbered {
+            if number is .None {
+                mine.number += 1
+                number = .Some(mine.number)
+            }
+            body.insert("txnNumber", number)
+        }
+        mine.used_ns = std.sys.Clock.now()
+        own = .Some(mine)
+        body.insert("lsid", bson.doc().with("id", mine.id))
+    }
+    if !(about.kind is .Standalone) {
+        let known = std.sync.Shared.with_mutex(c.state) { mut s => s.cluster_time.clone() }
+        if known is .Some(time) { body.insert(r"$clusterTime", time) }
+        if call.need is .Read(p) && !in_transaction(session) {
+            let direct = std.sync.Shared.with_mutex(c.state) { mut s => s.topology.kind() is .Single }
+            if !(p.mode is .Primary) {
+                body.insert(r"$readPreference", internal.command.read_preference(p))
+            } else if direct && !(about.kind is .Mongos) {
+                // The user chose this server, so it should answer whatever its role is.
+                body.insert(r"$readPreference", bson.doc().with("mode", "primaryPreferred"))
+            }
+        }
+    }
+    // The server would count the time of all batches together, but `deadline` is for the first one.
+    let batches = call.lift && call.need is .Read(_) && !body.contains("singleBatch")
+    if time_left(deadline, "preparing a command")? is .Some(left) && !in_transaction(session) && !(call.kind is .Other) && !batches {
+        body.insert("maxTimeMS", (left / MS + 1).to_i64())
+    }
+    body
+}
+
+/// Remembers the newest cluster time and, for a session, the newest operation time.
+priv fn note_times(c: Client, session: Option<view Session>, reply: bson.Document) {
+    if (reply.get<Option<bson.Document>>(r"$clusterTime") ?? .None) is .Some(new) {
+        let at = new.get<bson.Timestamp>("clusterTime") ?? bson.Timestamp { time: 0, increment: 0 }
+        std.sync.Shared.with_mutex(c.state) { mut s =>
+            let newer = if s.cluster_time is .Some(old) { (old.get<bson.Timestamp>("clusterTime") ?? at) < at } else { true }
+            if newer { s.cluster_time = .Some(new.clone()) }
+        }
+    }
+    if session is .Some(s) && (reply.get<Option<bson.Timestamp>>("operationTime") ?? .None) is .Some(at) { note_operation(s, at) }
+}
+
+/// Runs a command that needs no session of its own afterwards.
+priv fn run_once(c: Client, session: Option<view Session>, call: Call) -> bson.Document from {} needs { Io } fails { Error } {
+    let own: Option<ServerSession> = .None
+    let got: Result<bson.Document, Error> = try { .Ok(run(c, session, mut own, call)?.reply) } catch { e => .Err(e) }
+    return_session(c, own)
+    match move got {
+        .Ok(reply) => reply,
+        .Err(e) => fail e,
+    }
+}

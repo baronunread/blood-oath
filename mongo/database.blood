@@ -1,0 +1,52 @@
+/// One database.
+namespace mongo
+
+pub struct Database {
+    priv client: view Client,
+    priv session: Option<view Session>,
+    priv name: str,
+}
+
+pub fn Database.collection(d: Database, name: view str) -> Collection from { d } {
+    Collection { client: d.client, session: d.session, database: d.name.clone(), name: name.to_owned() }
+}
+
+/// Creates a collection with settings, such as `{capped: true, size: 1048576}`, `validator` or
+/// `timeseries`. Without settings there is no need: the first write creates it.
+pub fn Database.create_collection(d: Database, name: view str, options: bson.Document = bson.Document.new()) needs { Io } fails { Error } {
+    let body = bson.doc().with("create", name.to_owned())
+    add_more(mut body, options, .Create)?
+    internal.command.check_names(d.name, name.to_owned())?
+    manage(d.client, d.session, d.name, d.client.config.write_concern, d.client.config.timeout_ms, move body)?
+}
+
+/// Runs any command on the primary and returns its reply.
+///
+/// This is the way to everything that has no method of its own. The command's name must be the
+/// document's first field.
+pub fn Database.run_command(d: Database, body: bson.Document) -> bson.Document from {} needs { Io } fails { Error } {
+    internal.command.check_database(d.name)?
+    let need: internal.topology.Need = if d.client.config.direct { .Read(ReadPreference {}) } else { .Write }
+    run_once(d.client, d.session, Call { database: d.name.clone(), body: body.clone(), kind: .Other, need, deadline: call_deadline(d.client.config.timeout_ms) })?
+}
+
+/// The names of the database's collections and views.
+pub fn Database.collection_names(d: Database) -> Vec<str> from {} needs { Io } fails { Error } {
+    internal.command.check_database(d.name)?
+    let call = Call {
+        database: d.name.clone(),
+        body: bson.doc().with("listCollections", 1i32).with("cursor", bson.doc()).with("nameOnly", true),
+        kind: .Read,
+        need: .Read(ReadPreference {}),
+        retry: true,
+        deadline: call_deadline(d.client.config.timeout_ms),
+    }
+    let list = query(d.client, d.session, move call, r"$cmd.listCollections", d.client.config.timeout_ms, 0)?
+    [item.get<str>("name") ?? "" for item in list.all<bson.Document>()?]
+}
+
+/// Deletes the database and everything in it.
+pub fn Database.drop(d: Database) needs { Io } fails { Error } {
+    internal.command.check_database(d.name)?
+    manage(d.client, d.session, d.name, d.client.config.write_concern, d.client.config.timeout_ms, bson.doc().with("dropDatabase", 1i32))?
+}

@@ -1,0 +1,341 @@
+/// The client: finds servers, keeps connections and hands them out.
+namespace mongo
+
+/// Connections to a MongoDB server, replica set or sharded cluster.
+///
+/// Make one and share it: tasks can use the same client at the same time. Close it when done.
+///
+/// ```blood
+/// let client = mongo.Client.connect("mongodb://localhost:27017")?
+/// defer client.close()
+/// let users = client.collection("app", "users")
+/// ```
+pub struct Client {
+    priv config: Config,
+    priv roots: Option<tls.TrustStore>,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    /// Answers instead of a server, in tests.
+    priv fake: Option<FakeScript>,
+}
+
+/// What tasks share. The lock is only held to look at it, never while waiting for a server.
+priv struct State {
+    priv topology: internal.topology.Topology,
+    priv pool: pool.KeyedPool<Address, Conn>,
+    priv sessions: Vec<ServerSession>,
+    /// The latest cluster time any server reported, passed on to the others.
+    priv cluster_time: Option<bson.Document>,
+    priv ids: bson.ObjectIdGenerator,
+    /// When the servers were last looked at.
+    priv looked_ns: u64,
+}
+
+/// A connection on loan from the pool.
+priv struct Lease {
+    priv conn: Conn,
+    priv ticket: pool.KeyedTicket,
+    priv fresh: bool,
+}
+
+priv const MS: u64 = 1_000_000
+/// How often one server may be tried while an operation waits for it.
+priv const RETRY_CHECK_NS: u64 = 500 * MS
+/// How long an unreachable server is left alone while the others can do the work.
+priv const UNREACHABLE_REST_NS: u64 = 30_000 * MS
+/// How long an operation may be held up to look at the servers again.
+priv const REFRESH_LIMIT_MS: u64 = 1_000
+/// Idle connections older than this are checked before use, because servers and firewalls close them.
+priv const TRUST_IDLE_NS: u64 = 1_000 * MS
+priv const NO_POOL_LIMIT: u64 = 0x1_0000_0000
+
+/// Nanoseconds from `then` to `now`, or 0 if another task stamped `then` a moment after `now` was read.
+priv fn since(then: u64, now: u64) -> u64 { std.u64.saturating_sub(now, then) }
+
+/// Connects with a `mongodb://` connection string. See [[Client.connect_with]].
+pub fn Client.connect(url: str) -> Client needs { Io } fails { Error } { Client.connect_with(Config.from_url(url)?)? }
+
+/// Connects, and checks that a server answers and accepts the login.
+pub fn Client.connect_with(config: Config) -> Client needs { Io } fails { Error } { connect_to(config, .None)? }
+
+priv fn connect_to(config: Config, fake: Option<view FakeScript>) -> Client needs { Io } fails { Error } {
+    config.validate()?
+    let settings = config.clone()
+    if !settings.srv_name.is_empty() {
+        resolve_srv(mut settings)?
+        if settings.credentials is .Some(login) && login.source.is_empty() {
+            settings.credentials = .Some(Credentials { source: default_source(settings), ..login.clone() })
+        }
+    }
+    let roots: Option<tls.TrustStore> = if settings.tls { .Some(load_roots(settings.tls_ca_file)?) } else { .None }
+    let seed: [u8; 8] = [0u8; 8]
+    fill_random(mut seed)?
+    let ids = bson.ObjectIdGenerator.new([seed[0], seed[1], seed[2], seed[3], seed[4]], std.bytes.load_u32_le(seed, 4))
+    let limit = if settings.max_pool_size == 0 { NO_POOL_LIMIT } else { settings.max_pool_size }
+    let options = pool.Config { max_size: NO_POOL_LIMIT, idle_ttl_ns: std.u64.saturating_mul(settings.max_idle_time_ms, MS) }
+    let conns = try { pool.KeyedPool.new<Address, Conn>(options, limit)? } catch { _e => fail .Config("max_pool_size is out of range") }
+    let state = State {
+        topology: internal.topology.Topology.new(settings),
+        pool: conns,
+        sessions: [],
+        cluster_time: .None,
+        ids,
+        looked_ns: 0,
+    }
+    let client = Client { config: settings, roots, state: std.sync.Shared.new_mutex(state), fake: if fake is .Some(script) { .Some(share_script(script)) } else { .None } }
+    errdefer client.close()
+    let _ = client.database("admin").run_command(bson.doc().with("ping", 1i32))?
+    client
+}
+
+priv fn load_roots(path: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Error } {
+    if path.is_empty() {
+        return try { tls.TrustStore.system()? } catch { e => fail .Config("can't load the system's trusted certificates: ${std.text.show(e)}") }
+    }
+    let pem = try { std.sys.Fs.read(path)? } catch { e => fail .Config("can't read tls_ca_file: ${std.text.show(e)}") }
+    let roots = try { tls.TrustStore.from_pem(pem)? } catch { e => fail .Config("tls_ca_file has no usable certificates: ${std.text.show(e)}") }
+    if roots.len() == 0 { fail .Config("tls_ca_file has no usable certificates") }
+    roots
+}
+
+/// A database on the server. It doesn't have to exist yet.
+pub fn Client.database(c: Client, name: view str) -> Database from { c } {
+    Database { client: c, session: .None, name: name.to_owned() }
+}
+
+/// A collection on the server. It doesn't have to exist yet: the first write creates it.
+pub fn Client.collection(c: Client, database: view str, name: view str) -> Collection from { c } {
+    Collection { client: c, session: .None, database: database.to_owned(), name: name.to_owned() }
+}
+
+/// The names of all databases the login may see.
+pub fn Client.database_names(c: Client) -> Vec<str> needs { Io } fails { Error } {
+    let reply = c.database("admin").run_command(bson.doc().with("listDatabases", 1i32).with("nameOnly", true))?
+    let found = decode<Vec<bson.Document>>(reply, "databases")?
+    [d.get<str>("name") ?? "" for d in found]
+}
+
+/// Ends the client's sessions and closes its connections. Close cursors and sessions first.
+pub fn Client.close(move c: Client) needs { Io } {
+    let Client { state, fake, .. } = move c
+    let State { pool: conns, sessions, .. } = sole_state(move state)
+    let idle = conns.close()
+    if !idle.is_empty() && !sessions.is_empty() {
+        // Saves the server from keeping them for half an hour. If it fails, that is what happens.
+        let ids = [bson.doc().with("id", s.id) for s in sessions]
+        let _ = end_sessions(mut idle, ids) ?? ()
+    }
+    close_all(move idle)
+    close_all(move conns.into_idle())
+    match move fake {
+        .Some(script) => release_script(move script),
+        .None => (),
+    }
+}
+
+priv fn end_sessions(mut idle: Vec<Conn>, ids: Vec<bson.Document>) needs { Io } fails { Error } {
+    let _ = conn_call(mut idle[0], "admin", bson.doc().with("endSessions", ids), .None, deadline_after(REFRESH_LIMIT_MS))?
+}
+
+priv fn sole_state(move shared: std.sync.Shared<std.sync.Mutex<State>>) -> State {
+    loop (cur: std.sync.Shared<std.sync.Mutex<State>> = move shared) {
+        match move std.sync.Shared.try_unwrap_mutex<State>(move cur) {
+            .Ok(s) => break move s,
+            // Can't happen: nothing else ever shares `Client.state`.
+            .Err(still) => continue(move still),
+        }
+    }
+}
+
+priv fn close_all(move conns: Vec<Conn>) needs { tls.Tls, std.sys.Net, std.sys.Poll } { for conn in move conns { close_conn(move conn) } }
+
+/// Reads a field of a server's reply. Its absence is the server's fault, not the caller's.
+priv fn decode<T: bson.Decode>(reply: bson.Document, key: str) -> T from {} fails { Error } {
+    try { reply.get<T>(key)? } catch { e => fail .Protocol("bad reply: $e") }
+}
+
+/// A new unique `_id`.
+priv fn new_id(c: Client) -> bson.ObjectId needs { std.sys.Clock } {
+    let seconds = std.num.clamp(std.sys.Clock.wall().ns / 1_000_000_000, 0, std.u32.MAX.to_i64()).to_u32()
+    std.sync.Shared.with_mutex(c.state) { mut s => s.ids.next(seconds) }
+}
+
+// Connections
+
+/// Borrows a connection to `address`, opening one if none is idle. When all are busy it waits, or
+/// returns `.None` if `wait` is off.
+priv fn check_out(c: Client, address: Address, wait: bool, deadline: u64) -> Option<Lease>
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limit = std.num.min(deadline, deadline_after(c.config.server_selection_timeout_ms))
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= limit { fail .Timeout { doing: "waiting for a connection", sent: false } }
+        let (taken, generation, retired) = std.sync.Shared.with_mutex(c.state) { mut s =>
+            let got = try s.pool.acquire(address, now)
+            (got, s.topology.generation(address), s.pool.drain_retired())
+        }
+        close_all(move retired)
+        match move taken {
+            .Ok(.Reused { value: conn, ticket }) => {
+                if conn.generation == generation && (since(conn.used_ns, now) < TRUST_IDLE_NS || link_is_quiet(mut conn.link)) {
+                    break .Some(Lease { conn, ticket, fresh: false })
+                }
+                give_up(c, move ticket)
+                close_conn(move conn)
+            },
+            .Ok(.Create { ticket }) => {
+                let opened: Result<Conn, Error> = try {
+                    .Ok(open_conn(address, c.config, c.roots, c.fake, generation, std.num.min(limit, call_deadline(c.config.connect_timeout_ms)))?)
+                } catch { e => .Err(e) }
+                match move opened {
+                    .Ok(conn) => break .Some(Lease { conn, ticket, fresh: true }),
+                    .Err(e) => {
+                        give_up(c, move ticket)
+                        // The operation still has time, so this says something about the server.
+                        if e is .Timeout { .. } && std.sys.Clock.now() < limit { fail network(address, "timed out connecting") }
+                        fail e
+                    },
+                }
+            },
+            .Err(_) => {
+                if !wait { break .None }
+                pause_until(limit, 1)
+            },
+        }
+    }
+}
+
+priv fn give_up(c: Client, move ticket: pool.KeyedTicket) {
+    std.sync.Shared.with_mutex(c.state) { mut s => s.pool.discard(move ticket) }
+}
+
+/// Puts a connection back, or closes it if it can't be used again.
+priv fn check_in(c: Client, move lease: Lease) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Lease { conn, ticket, .. } = move lease
+    let now = std.sys.Clock.now()
+    let clean = conn_is_clean(conn)
+    let rejected = std.sync.Shared.with_mutex(c.state) { mut s =>
+        let current = s.topology.server(conn.link.address) is .Some(known) && known.generation == conn.generation
+        s.pool.release_if_healthy(move ticket, move conn, clean && current, now)
+    }
+    if move rejected is .Some(old) { close_conn(move old) }
+}
+
+/// Changes the topology, then closes idle connections to servers that failed or left.
+priv fn change_topology(c: Client, change: |mut internal.topology.Topology| -> () from { change }) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let dropped = std.sync.Shared.with_mutex(c.state) { mut s =>
+        let before = [(server.address.clone(), server.generation) for server in s.topology.servers()]
+        change(mut s.topology)
+        let out: Vec<Conn> = Vec.new<Conn>()
+        for (address, generation) in before {
+            let same = s.topology.server(address) is .Some(known) && known.generation == generation
+            if !same { drain(mut s.pool, address, now, mut out) }
+        }
+        out
+    }
+    close_all(move dropped)
+}
+
+/// Moves every idle connection to `address` out of the pool.
+priv fn drain(mut conns: pool.KeyedPool<Address, Conn>, address: Address, now: u64, mut out: Vec<Conn>) {
+    loop {
+        match move (try conns.acquire(address, now)) {
+            .Ok(.Reused { value, ticket }) => {
+                conns.discard(move ticket)
+                out.push(move value)
+            },
+            .Ok(.Create { ticket }) => {
+                conns.discard(move ticket)
+                break
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+// Choosing a server
+
+priv fn pause_until(limit: u64, ms: u64) needs { std.sys.Clock } {
+    let left = std.u64.saturating_sub(limit, std.sys.Clock.now())
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(ms * MS, left)))
+}
+
+/// The address of a server that can take the operation, looking for one if needed.
+priv fn pick_server(c: Client, need: internal.topology.Need, avoid: Vec<Address>, deadline: u64) -> Address
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limit = std.num.min(deadline, deadline_after(c.config.server_selection_timeout_ms))
+    let heartbeat = std.u64.saturating_mul(c.config.heartbeat_ms, MS)
+    let blame: Option<Error> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= limit {
+            if blame is .Some(e) { fail e.clone() }
+            if now >= deadline { fail .Timeout { doing: "selecting a server", sent: false } }
+            fail .NoServer { reason: std.sync.Shared.with_mutex(c.state) { mut s => s.topology.describe() } }
+        }
+        // Only the task that finds the news old refreshes it. The others go on with what is known.
+        let (found, refresh, too_old) = std.sync.Shared.with_mutex(c.state) { mut s =>
+            let list = [s.topology.servers()[i].address.clone() for i in s.topology.select(need, c.config.local_threshold_ms, avoid)]
+            let stale = !list.is_empty() && since(s.looked_ns, now) >= heartbeat
+            if stale { s.looked_ns = now }
+            (list, stale, s.topology.incompatibility())
+        }
+        if too_old is .Some(why) { fail .NoServer { reason: why } }
+        if refresh {
+            refresh_servers(c, now, limit)
+            continue
+        }
+        if !found.is_empty() { break found[now % found.len()].clone() }
+
+        if next_check(c, .Any, since(RETRY_CHECK_NS, now), now) is .Some(address) {
+            // Wrong credentials or certificates don't fix themselves, so waiting longer is pointless.
+            let checked = try look_at(c, address, std.num.min(limit, call_deadline(c.config.connect_timeout_ms)))
+            if checked is .Err(e) && e is .Auth(_) | .Tls { .. } | .Config(_) { blame = .Some(e) }
+            continue
+        }
+        if blame is .Some(e) { fail e.clone() }
+        pause_until(limit, 10)
+    }
+}
+
+priv fn next_check(c: Client, which: internal.topology.Which, before_ns: u64, now: u64) -> Option<Address> {
+    std.sync.Shared.with_mutex(c.state) { mut s => s.topology.next_check(which, before_ns, now) }
+}
+
+/// Asks the servers that answered last time again, and now and then one that didn't.
+priv fn refresh_servers(c: Client, now: u64, limit: u64) needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline = std.num.min(limit, deadline_after(REFRESH_LIMIT_MS))
+    while std.sys.Clock.now() < deadline && next_check(c, .Known, now, now) is .Some(address) { look_at(c, address, deadline) ?? () }
+    if std.sys.Clock.now() < deadline && next_check(c, .Unknown, since(UNREACHABLE_REST_NS, now), now) is .Some(address) { look_at(c, address, deadline) ?? () }
+}
+
+/// Says hello to one server and takes in the answer, or marks it unreachable. A server whose
+/// connections are all busy is left alone: it is plainly there.
+priv fn look_at(c: Client, address: Address, deadline: u64)
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let news: Result<internal.topology.Server, Error> = try {
+        let .Some(lease) = check_out(c, address, false, deadline)? else { return }
+        let asked: Result<(), Error> = if lease.fresh { .Ok(()) } else { try { let _ = conn_hello(mut lease.conn, c.config, deadline)?; .Ok(()) } catch { e => .Err(e) } }
+        let about = lease.conn.about.clone()
+        check_in(c, move lease)
+        match move asked {
+            .Ok(_) => .Ok(about),
+            .Err(e) => .Err(e),
+        }
+    } catch { e => .Err(e) }
+    let now = std.sys.Clock.now()
+    match move news {
+        .Ok(about) => {
+            change_topology(c) { mut t => t.update(about.clone()) }
+            std.sync.Shared.with_mutex(c.state) { mut s => if s.looked_ns == 0 { s.looked_ns = now } }
+        },
+        .Err(e) => {
+            let why = match e {
+                .Network { reason, .. } | .Tls { reason, .. } => reason.clone(),
+                other => "$other",
+            }
+            change_topology(c) { mut t => t.on_unreachable(address, why) }
+            fail e
+        },
+    }
+}

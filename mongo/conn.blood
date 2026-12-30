@@ -1,0 +1,255 @@
+/// One connection to one server: handshake, login, then a request at a time.
+namespace mongo
+
+/// An open connection that has said hello and logged in.
+priv struct Conn {
+    priv link: Link,
+    /// What the server said about itself.
+    priv about: internal.topology.Server,
+    /// The pool generation it belongs to.
+    priv generation: u64,
+    priv tx: std.bytes.Bytes,
+    priv rx: std.bytes.Bytes,
+    /// The largest reply to accept.
+    priv most: u64,
+    priv last_id: u32,
+    priv hello_ok: bool,
+    /// How messages are compressed. Set once the server has proved who it is.
+    priv compressor: Option<Compressor>,
+    priv zlib_level: u8,
+    /// Set while a message is only partly sent or read. After a failure nobody can tell where the
+    /// next message starts, so the connection must be closed.
+    priv broken: bool,
+    priv used_ns: u64,
+}
+
+/// Buffers bigger than this are given back after use.
+priv const KEEP_BUFFER: u64 = 1_048_576
+priv const READ_SIZE: u64 = 65_536
+/// The largest reply before the server has proved who it is. Real ones take a few kilobytes.
+priv const MAX_EARLY_REPLY: u64 = 1_048_576
+
+/// How long [[still_answers]] waits if there is no limit for connecting.
+priv const PROBE_MS: u64 = 10_000
+
+/// Connects to `address`, or to `fake` if there is one, and gets ready for commands.
+priv fn open_conn(address: Address, config: Config, roots: Option<tls.TrustStore>, fake: Option<FakeScript>, generation: u64, deadline: u64) -> Conn
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if fake is .Some(script) { return start_conn(move open_fake_link(address, script)?, config, generation, deadline)? }
+    start_conn(move open_link(address, roots, deadline)?, config, generation, deadline)?
+}
+
+/// Says hello and logs in. Closes the link on failure.
+priv fn start_conn(move link: Link, config: Config, generation: u64, deadline: u64) -> Conn
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let conn = Conn {
+        about: internal.topology.Server { address: link.address.clone() },
+        link,
+        generation,
+        tx: std.bytes.Bytes.new(),
+        rx: std.bytes.Bytes.new(),
+        most: MAX_EARLY_REPLY,
+        last_id: 0,
+        hello_ok: false,
+        compressor: .None,
+        zlib_level: config.zlib_level,
+        broken: false,
+        used_ns: 0,
+    }
+    errdefer close_conn(move conn)
+    let reply = conn_hello(mut conn, config, deadline)?
+    // Arbiters hold no accounts, so nobody can log in to one.
+    if config.credentials is .Some(login) {
+        if !(conn.about.kind is .Arbiter) { conn.log_in(login, reply, deadline)? }
+    }
+    conn.most = internal.wire.MAX_MESSAGE_LEN
+    let offered = reply.get<Vec<str>>("compression") ?? []
+    for way in config.compressors { if conn.compressor is .None && offered.contains(compressor_name(way)) { conn.compressor = .Some(way) } }
+    conn
+}
+
+priv fn os_name() -> str {
+    match std.os.target() {
+        .Linux => "Linux",
+        .MacOs => "Darwin",
+        .Windows => "Windows",
+        .Wasm => "Unknown",
+    }
+}
+
+/// Asks the server what it is, and measures how long it takes to answer.
+priv fn conn_hello(mut c: Conn, config: Config, deadline: u64) -> bson.Document
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let body = if c.hello_ok { bson.doc().with("hello", 1i32) } else { bson.doc().with("isMaster", 1i32).with("helloOk", true) }
+    // The server takes this once per connection.
+    if c.last_id == 0 {
+        let client = bson.doc()
+        if !config.app_name.is_empty() { client.insert("application", bson.doc().with("name", config.app_name)) }
+        client.insert("driver", bson.doc().with("name", "mongo.blood").with("version", VERSION))
+        client.insert("os", bson.doc().with("type", os_name()))
+        body.insert("client", client)
+        if !config.compressors.is_empty() { body.insert("compression", [compressor_name(way) for way in config.compressors]) }
+        if config.credentials is .Some(login) && login.mechanism is .None { body.insert("saslSupportedMechs", "${login.source}.${login.username}") }
+    }
+    let started = std.sys.Clock.now()
+    let reply = conn_call(mut c, "admin", body, .None, deadline)?
+    if c.last_id == 1 && config.credentials is .Some(_) && (try internal.command.check(reply)) is .Err(_) {
+        fail .Auth("the server rejected the initial handshake")
+    }
+    internal.command.check(reply)?
+    if c.last_id == 1 { c.hello_ok = reply.get<bool>("helloOk") ?? false }
+    let about = internal.topology.Server.from_hello(c.link.address, reply)
+    about.rtt_ns = std.num.max(std.sys.Clock.now() - started, 1)
+    about.generation = c.generation
+    c.about = about
+    reply
+}
+
+/// Proves the password with SCRAM, and checks that the server knows it too.
+priv fn Conn.log_in(mut c: Conn, login: Credentials, hello: bson.Document, deadline: u64)
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let offered = hello.get<Vec<str>>("saslSupportedMechs") ?? []
+    let mechanism: Mechanism = login.mechanism ?? (if offered.contains("SCRAM-SHA-256") { .ScramSha256 } else { .ScramSha1 })
+    let random: [u8; 24] = [0u8; 24]
+    fill_random(mut random)?
+    let (proof, first) = internal.scram.Login.start(mechanism, login.username, login.password, std.enc.base64_str(random, .Standard))?
+    let start = bson.doc()
+        .with("saslStart", 1i32)
+        .with("mechanism", if mechanism is .ScramSha256 { "SCRAM-SHA-256" } else { "SCRAM-SHA-1" })
+        .with_value("payload", login_payload(move first))
+        .with("options", bson.doc().with("skipEmptyExchange", true))
+    let reply = c.sasl(login, start, deadline)?
+    let id = reply.get<bson.Value>("conversationId") ?? bson.Value.Int32(1)
+    let answer = proof.respond(payload(reply)?)?
+    reply = c.sasl(login, next_step(id, move answer), deadline)?
+    proof.verify(payload(reply)?)?
+    // Servers that ignore `skipEmptyExchange` want one more empty message.
+    if !(reply.get<bool>("done") ?? false) { reply = c.sasl(login, next_step(id, ""), deadline)? }
+    if !(reply.get<bool>("done") ?? false) { fail .Auth("the server didn't finish the login") }
+}
+
+priv fn login_payload(move message: str) -> bson.Value {
+    .Binary(bson.Binary.new(std.text.into_bytes(move message).into_vec()))
+}
+
+priv fn next_step(id: bson.Value, move message: str) -> bson.Document {
+    bson.doc().with("saslContinue", 1i32).with("conversationId", id)
+        .with_value("payload", login_payload(move message))
+}
+
+priv fn payload(reply: bson.Document) -> str from {} fails { Error } {
+    let bytes = try { reply.get<bson.Binary>("payload")? } catch { _e => fail .Auth("the server's reply has no payload") }
+    try { std.bytes.to_str(bytes.bytes)? } catch { std.Malformed { .. } => fail .Auth("the server's reply isn't text") }
+}
+
+priv fn Conn.sasl(mut c: Conn, login: Credentials, body: bson.Document, deadline: u64) -> bson.Document
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let reply = conn_call(mut c, login.source, body, .None, deadline)?
+    try { internal.command.check(reply)? } catch {
+        Error.Server(e) => fail .Auth("authentication refused (code ${e.code})"),
+        e => fail e,
+    }
+    reply
+}
+
+/// Sends a command and waits for its reply, which may report an error.
+priv fn conn_call(mut c: Conn, database: str, body: bson.Document, docs: Option<internal.wire.Sequence>, deadline: u64) -> bson.Document
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_ask(mut c, database, body, docs, false, deadline)?.body
+}
+
+/// Like [[conn_call]]. With `lift`, the results of a query stay in their bytes.
+priv fn conn_ask(mut c: Conn, database: str, body: bson.Document, docs: Option<internal.wire.Sequence>, lift: bool, deadline: u64) -> internal.wire.Message
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.send(database, body, docs, 0, deadline)?
+    c.receive(lift, deadline)?
+}
+
+/// Like [[conn_ask]], but waits for as long as the server works on the command. A machine that froze
+/// or lost its network doesn't close its connections, so after each `heartbeat_ms` without a reply,
+/// a second connection checks that the server still answers.
+priv fn conn_await(
+    mut c: Conn, database: str, body: bson.Document, docs: Option<internal.wire.Sequence>, lift: bool, config: Config, roots: Option<tls.TrustStore>, deadline: u64,
+) -> internal.wire.Message
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.send(database, body, docs, 0, deadline)?
+    if c.link.channel is .Fake { .. } { return c.receive(lift, deadline)? }
+    loop {
+        match move (try c.receive(lift, std.num.min(deadline, deadline_after(config.heartbeat_ms)))) {
+            .Ok(message) => break message,
+            .Err(e) => if !(e is .Timeout { .. }) || std.sys.Clock.now() >= deadline { fail e },
+        }
+        if !still_answers(c.link.address, config, roots, deadline) {
+            let _ = time_left(deadline, "waiting for ${c.link.address} to answer")?
+            fail network(c.link.address, "the server stopped answering")
+        }
+    }
+}
+
+/// Says hello on a new connection, without logging in. A server that accepts the connection and
+/// then refuses to talk, because it has too many for example, is still there.
+priv fn still_answers(address: Address, config: Config, roots: Option<tls.TrustStore>, deadline: u64) -> bool
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let limit = std.num.min(deadline, deadline_after(if config.connect_timeout_ms == 0 { PROBE_MS } else { config.connect_timeout_ms }))
+    let .Ok(fd) = move (try dial(address, limit)) else { return false }
+    let greeted: Result<(), Error> = try {
+        close_conn(move start_conn(move link_from_fd(address, move fd, roots, limit)?, Config { credentials: .None, ..config.clone() }, 0, limit)?)
+        .Ok(())
+    } catch { e => .Err(e) }
+    !(greeted is .Err(.Timeout { .. }))
+}
+
+/// Sends a command that the server must not answer.
+priv fn conn_tell(mut c: Conn, database: str, body: bson.Document, docs: Option<internal.wire.Sequence>, deadline: u64)
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.send(database, body, docs, internal.wire.MORE_TO_COME, deadline)?
+    c.broken = false
+}
+
+priv fn Conn.send(mut c: Conn, database: str, body: bson.Document, docs: Option<internal.wire.Sequence>, flags: u32, deadline: u64)
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.broken { fail .Closed("the connection failed earlier") }
+    let id = c.last_id.wrapping_add(1)
+    c.tx.clear()
+    internal.wire.write_message(mut c.tx, id, flags, body.clone().with(r"$db", database), docs)?
+    if c.tx.len() > c.about.max_message { fail .Argument("the command is ${c.tx.len()} bytes, and the server takes at most ${c.about.max_message}") }
+    let packed: Option<Vec<u8>> = if c.compressor is .Some(way) && may_compress(body) { .Some(internal.wire.compress(c.tx, way, c.zlib_level)?) } else { .None }
+    c.last_id = id
+    c.broken = true
+    if packed is .Some(bytes) { link_write(mut c.link, bytes, deadline)? } else { link_write(mut c.link, c.tx, deadline)? }
+    if c.tx.cap() > KEEP_BUFFER { c.tx = std.bytes.Bytes.new() }
+}
+
+/// False for commands with secrets, whose compressed size could give something away, and for the
+/// handshake. MongoDB's specification lists them.
+priv fn may_compress(body: bson.Document) -> bool {
+    if body.is_empty() { return false }
+    match body.entries()[0].key {
+        "hello" | "isMaster" | "ismaster" | "saslStart" | "saslContinue" | "getnonce" | "authenticate" | "createUser" | "updateUser"
+        | "copydbSaslStart" | "copydbgetnonce" | "copydb" => false,
+        _ => true,
+    }
+}
+
+priv fn Conn.receive(mut c: Conn, lift: bool, deadline: u64) -> internal.wire.Message needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while c.rx.len() < internal.wire.HEADER_LEN { link_read(mut c.link, mut c.rx, READ_SIZE, deadline)? }
+    let header = internal.wire.Header.parse(c.rx, c.most)?
+    if header.response_to != c.last_id { fail .Protocol("the reply is for another request") }
+    // The buffer grows with the data that arrives, not with the length the server claims.
+    while c.rx.len() < header.length { link_read(mut c.link, mut c.rx, READ_SIZE, deadline)? }
+    let message = internal.wire.read_message(c.rx.view_range(0, header.length), c.compressor, lift)?
+    if message.more_to_come { fail .Protocol("the server wants to send more than was asked for") }
+    c.rx.consume(header.length)
+    if c.rx.is_empty() && c.rx.cap() > KEEP_BUFFER { c.rx = std.bytes.Bytes.new() }
+    c.broken = false
+    c.used_ns = std.sys.Clock.now()
+    message
+}
+
+/// True if the connection can serve another request: nothing failed and nothing is left unread.
+priv fn conn_is_clean(c: Conn) -> bool { !c.broken && c.rx.is_empty() }
+
+priv fn close_conn(move c: Conn) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let Conn { link, .. } = move c
+    close_link(move link)
+}

@@ -1,0 +1,218 @@
+/// The parts of commands that need no server: checking arguments, splitting batches and reading
+/// replies.
+namespace mongo.internal.command
+
+priv fn server_error(d: bson.Document) -> mongo.ServerError from {} {
+    let message = d.get<str>("errmsg") ?? ""
+    mongo.ServerError {
+        code: d.get<i32>("code") ?? 0,
+        name: d.get<str>("codeName") ?? "",
+        message: if message.is_empty() { "the reply has no reason" } else { message },
+        details: d.get<bson.Document>("errInfo") ?? bson.doc(),
+        labels: d.get<Vec<str>>("errorLabels") ?? [],
+    }
+}
+
+/// Fails with [[mongo.Error.Server]] unless the reply says `ok: 1`.
+pub fn check(reply: bson.Document) fails { mongo.Error } {
+    if (reply.get<f64>("ok") ?? 0.0) != 1.0 { fail .Server(server_error(reply)) }
+}
+
+priv fn required<T: bson.Decode>(d: bson.Document, key: str) -> T from {} fails { mongo.Error } {
+    try { d.get<T>(key)? } catch { _e => fail .Protocol("missing or invalid $key in a write reply") }
+}
+
+priv fn count(d: bson.Document, key: str) -> u64 fails { mongo.Error } {
+    match d.get_view(key) {
+        .Some(.Int32(n)) if n >= 0 => n.to_u64(),
+        .Some(.Int64(n)) if n >= 0 => n.to_u64(),
+        _ => fail .Protocol("missing or invalid $key in a write reply"),
+    }
+}
+
+priv fn add_count(total: u64, n: u64) -> u64 fails { mongo.Error } {
+    if n > std.u64.MAX - total { fail .Protocol("write count overflow") }
+    total + n
+}
+
+priv fn labels(d: bson.Document) -> Vec<str> from {} fails { mongo.Error } {
+    if d.contains("errorLabels") { required<Vec<str>>(d, "errorLabels")? } else { [] }
+}
+
+priv fn concern(reply: bson.Document) -> mongo.ServerError from {} fails { mongo.Error } {
+    let d = required<bson.Document>(reply, "writeConcernError")?
+    let _ = required<i32>(d, "code")?
+    let _ = required<str>(d, "errmsg")?
+    let _ = labels(d)?
+    server_error(d)
+}
+
+/// Used by write commands without per-statement counts, including transaction commits.
+pub fn check_concern(reply: bson.Document) fails { mongo.Error } {
+    if reply.contains("writeConcernError") {
+        fail .Write(mongo.WriteFailure { errors: [], concern: .Some(concern(reply)?), result: mongo.BulkResult {}, labels: labels(reply)? })
+    }
+}
+
+/// Adds up the replies of one or more write commands.
+pub struct Outcome {
+    priv result: mongo.BulkResult,
+    priv errors: Vec<mongo.WriteError>,
+    priv concern: Option<mongo.ServerError>,
+    priv labels: Vec<str>,
+    /// How many commands the server has answered.
+    priv answers: u64,
+    /// Commands were sent that the server doesn't answer.
+    pub unanswered: bool,
+}
+
+pub fn Outcome.new() -> Outcome { Outcome { result: mongo.BulkResult {}, errors: [], concern: .None, labels: [], answers: 0, unanswered: false } }
+
+/// The error for a write that `e` ended early: `e` alone if nothing went through before it.
+pub fn Outcome.cut_short(o: Outcome, move e: mongo.Error) -> mongo.Error from {} {
+    if o.answers == 0 { return e }
+    .Write(mongo.WriteFailure { errors: o.errors.clone(), concern: o.concern.clone(), result: o.result.clone(), labels: o.labels.clone(), interrupted: .Some(move e) })
+}
+
+/// True once a document or statement failed, which ends an ordered write.
+pub fn Outcome.has_errors(o: Outcome) -> bool { !o.errors.is_empty() }
+
+/// `positions` holds, for each statement of the command, its place in the caller's list.
+pub fn Outcome.add_insert(mut o: Outcome, reply: bson.Document, positions: Vec<u64>) fails { mongo.Error } {
+    let n = count(reply, "n")?
+    let prior = o.errors.len()
+    o.add_failures(reply, positions)?
+    let failures = o.errors.len() - prior
+    if n > positions.len() || failures > positions.len() - n || (n < positions.len() && failures == 0 && !reply.contains("writeConcernError")) {
+        fail .Protocol("inconsistent insert count")
+    }
+    o.result.inserted = add_count(o.result.inserted, n)?
+}
+
+pub fn Outcome.add_delete(mut o: Outcome, reply: bson.Document, positions: Vec<u64>) fails { mongo.Error } {
+    let n = count(reply, "n")?
+    o.add_failures(reply, positions)?
+    o.result.deleted = add_count(o.result.deleted, n)?
+}
+
+/// The server counts upserts as matches. They are taken out here.
+pub fn Outcome.add_update(mut o: Outcome, reply: bson.Document, positions: Vec<u64>) fails { mongo.Error } {
+    let n = count(reply, "n")?
+    let changed = count(reply, "nModified")?
+    let upserts = if reply.contains("upserted") { required<Vec<bson.Document>>(reply, "upserted")? } else { [] }
+    if upserts.len() > positions.len() || upserts.len() > n || changed > n - upserts.len() { fail .Protocol("inconsistent update counts") }
+    for u in upserts {
+        o.result.upserted.push(mongo.Upserted { index: position(positions, u)?, id: required<bson.Value>(u, "_id")? })
+    }
+    o.add_failures(reply, positions)?
+    o.result.matched = add_count(o.result.matched, n - upserts.len())?
+    o.result.modified = add_count(o.result.modified, changed)?
+}
+
+priv fn position(positions: Vec<u64>, d: bson.Document) -> u64 fails { mongo.Error } {
+    let i = count(d, "index")?
+    if i >= positions.len() { fail .Protocol("statement index outside the batch") }
+    positions[i]
+}
+
+priv fn Outcome.add_failures(mut o: Outcome, reply: bson.Document, positions: Vec<u64>) fails { mongo.Error } {
+    o.answers += 1
+    let errors = if reply.contains("writeErrors") { required<Vec<bson.Document>>(reply, "writeErrors")? } else { [] }
+    for e in errors {
+        let details = bson.doc()
+        for field in e.entries() {
+            if field.key != "index" && field.key != "code" && field.key != "errmsg" { details.push_value(field.key, field.value.clone()) }
+        }
+        o.errors.push(mongo.WriteError { index: position(positions, e)?, code: required<i32>(e, "code")?, message: required<str>(e, "errmsg")?, details })
+    }
+    if reply.contains("writeConcernError") { o.concern = .Some(concern(reply)?) }
+    for label in labels(reply)? { if !o.labels.contains(label) { o.labels.push(label.clone()) } }
+}
+
+/// The counts, or [[mongo.Error.Write]] with the counts inside if anything failed.
+pub fn Outcome.finish(move o: Outcome) -> mongo.BulkResult fails { mongo.Error } {
+    let Outcome { result, errors, concern, labels } = move o
+    if errors.is_empty() && concern is .None { return result }
+    fail .Write(mongo.WriteFailure { errors, concern, result, labels })
+}
+
+/// Where the batch that starts at `from` ends: at most `max_count` items and `max_bytes` bytes,
+/// but always at least one item.
+pub fn batch_end(sizes: Vec<u64>, from: u64, max_count: u64, max_bytes: u64) -> u64 {
+    let end = from
+    let bytes: u64 = 0
+    while end < sizes.len() && end - from < max_count {
+        bytes += sizes[end]
+        if bytes > max_bytes && end > from { break }
+        end += 1
+    }
+    end
+}
+
+pub fn read_preference(p: mongo.ReadPreference) -> bson.Document from {} {
+    let mode = match p.mode {
+        .Primary => "primary",
+        .PrimaryPreferred => "primaryPreferred",
+        .Secondary => "secondary",
+        .SecondaryPreferred => "secondaryPreferred",
+        .Nearest => "nearest",
+    }
+    let d = bson.doc().with("mode", mode)
+    if !p.tag_sets.is_empty() { d.insert("tags", p.tag_sets) }
+    d
+}
+
+/// Empty when everything is left to the server.
+pub fn write_concern(c: mongo.WriteConcern) -> bson.Document from {} {
+    let d = bson.doc()
+    match c.w {
+        .Some(.Nodes(n)) => d.insert_value("w", if n <= 50 { .Int32(n.to_i32()) } else { .Int64(n.to_i64()) }),
+        .Some(.Majority) => d.insert("w", "majority"),
+        .Some(.Tag(tag)) => d.insert("w", tag),
+        .None => (),
+    }
+    if c.journal is .Some(on) { d.insert("j", on) }
+    if c.timeout_ms > 0 { d.insert_value("wtimeout", if c.timeout_ms <= std.i32.MAX.to_u64() { .Int32(c.timeout_ms.to_i32()) } else { bson.value(c.timeout_ms) }) }
+    d
+}
+
+priv fn starts_with_operator(d: bson.Document) -> bool { !d.is_empty() && d.entries()[0].key.starts_with("$$") }
+
+/// An update is a document of operators such as `$set`, or a list of pipeline stages. Without
+/// this check, a plain document would replace what it was meant to change.
+pub fn check_update(update: bson.Value) fails { mongo.Error } {
+    let ok = match update {
+        .Document(d) => starts_with_operator(d),
+        .Array(stages) => !stages.is_empty(),
+        _ => false,
+    }
+    if !ok { fail .Argument("an update needs operators such as $$set: use replace_one to replace a whole document") }
+}
+
+pub fn check_replacement(d: bson.Document) fails { mongo.Error } {
+    if starts_with_operator(d) { fail .Argument("a replacement can't have operators such as $$set: use update_one to change some fields") }
+}
+
+pub fn check_database(database: str) fails { mongo.Error } {
+    if database.is_empty() { fail .Argument("the database name is empty") }
+    for bad in ["/", "\\", ".", " ", "\"", "$$", "\0"] {
+        if database.contains(bad) { fail .Argument("the database name has a character that isn't allowed") }
+    }
+}
+
+pub fn check_names(database: str, collection: str) fails { mongo.Error } {
+    check_database(database)?
+    if collection.is_empty() || collection.starts_with(".") || collection.ends_with(".") || collection.contains("\0") {
+        fail .Argument("the collection name isn't allowed")
+    }
+}
+
+/// The name MongoDB's shell gives an index, such as `email_1`.
+pub fn index_name(keys: bson.Document) -> str from {} {
+    let parts: Vec<str> = []
+    for e in keys.entries() {
+        let kind = if e.value is .Str(s) { s.clone() } else { "${e.value}" }
+        parts.push("${e.key}_${kind}")
+    }
+    std.text.join(parts, "_")
+}

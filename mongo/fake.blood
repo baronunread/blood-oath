@@ -1,0 +1,217 @@
+/// A stand-in for a MongoDB server, for testing code that uses this package.
+namespace mongo
+
+/// A server that answers what you tell it to, and remembers what it was asked. It needs no network
+/// and no MongoDB.
+///
+/// Your code gets a real [[Client]], so cursors, retries and transactions behave as they do in
+/// production. The fake doesn't store documents or understand queries: it can't tell you if a
+/// filter is right, only that it was sent. It always acts as a replica set, so transactions and
+/// change streams work here even if your server is a standalone one that refuses them.
+///
+/// ```blood
+/// let fake = mongo.Fake.new()?
+/// defer fake.close()
+/// fake.reply("find", .Documents([bson.doc().with("name", "Rex")]))
+/// assert greet_pet(fake.client(), 7)? == "Hello, Rex"
+/// assert fake.sent()[0].name() == "find"
+/// ```
+///
+/// By default inserts succeed, transactions commit and change streams wait without events.
+/// An ordinary cursor needs a reply for each `getMore`.
+pub struct Fake {
+    priv client: Client,
+    priv script: FakeScript,
+}
+
+/// What a [[Fake]] answers to one command.
+pub enum FakeReply {
+    /// Results of `find`, `aggregate` or `getMore`.
+    Documents(Vec<bson.Document>),
+    /// Any other reply, as MongoDB would send it. `ok: 1` is added.
+    Document(bson.Document),
+    /// The command fails. Code 11000 on an insert or update is reported as a duplicate key.
+    Error { code: i32, message: str },
+    /// The connection breaks after the command arrived, so its sender can't tell if it ran.
+    Disconnect,
+}
+
+/// A command that a [[Fake]] received.
+pub struct SentCommand {
+    pub database: str,
+    /// The command without the parts that differ from run to run, such as session ids.
+    pub command: bson.Document,
+}
+
+/// The command's name, such as `find` or `insert`.
+pub fn SentCommand.name(s: SentCommand) -> str { if s.command.is_empty() { "" } else { s.command.entries()[0].key.clone() } }
+
+priv struct FakeState {
+    /// Replies that weren't used yet, with the command each is for.
+    priv replies: Vec<(str, FakeReply)>,
+    priv sent: Vec<SentCommand>,
+}
+
+/// The script that all connections of one fake share.
+priv struct FakeScript { priv shared: std.sync.Shared<std.sync.Mutex<FakeState>> }
+
+/// One connection to a fake.
+priv struct FakeLine {
+    priv script: FakeScript,
+    /// Bytes on their way to the client.
+    priv answer: Vec<u8>,
+    /// How long to wait before they arrive.
+    priv pause_ns: u64,
+    priv hung_up: bool,
+}
+
+priv const FAKE_HOST: str = "fake"
+
+/// Starts a fake server, with a client that is connected to it.
+pub fn Fake.new() -> Fake needs { Io } fails { Error } {
+    let script = FakeScript { shared: std.sync.Shared.new_mutex(FakeState { replies: [], sent: [] }) }
+    errdefer release_script(move script)
+    let client = connect_to(Config { hosts: [Address { host: FAKE_HOST }] }, .Some(script))?
+    Fake { client, script }
+}
+
+priv fn share_script(s: FakeScript) -> FakeScript { FakeScript { shared: s.shared.share() } }
+
+/// The client to hand to the code under test.
+pub fn Fake.client(f: Fake) -> view Client from { f } { f.client }
+
+/// Sets the answer to the next `command` that has none yet, such as `find` or `update`. Several
+/// answers for the same command are used in order.
+pub fn Fake.reply(f: Fake, command: str, move reply: FakeReply) {
+    std.sync.Shared.with_mutex(f.script.shared) { mut s => s.replies.push((command.clone(), move reply)) }
+}
+
+/// Every command so far, oldest first. Handshakes and clean-up aren't included.
+pub fn Fake.sent(f: Fake) -> Vec<SentCommand> { std.sync.Shared.with_mutex(f.script.shared) { mut s => s.sent.clone() } }
+
+pub fn Fake.close(move f: Fake) needs { Io } {
+    let Fake { client, script } = move f
+    client.close()
+    release_script(move script)
+}
+
+priv fn release_script(move script: FakeScript) {
+    let FakeScript { shared } = move script
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv fn open_fake_link(address: Address, script: FakeScript) -> Link needs { std.sys.Poll } fails { Error } {
+    let poll = try { std.sys.Poll.open()? } catch { e => fail io_error(address, e) }
+    let line = FakeLine { script: share_script(script), answer: [], pause_ns: 0, hung_up: false }
+    Link { channel: .Fake { line }, poll, events: [], address: address.clone() }
+}
+
+priv fn fake_hang_up(move line: FakeLine) {
+    let FakeLine { script, .. } = move line
+    release_script(move script)
+}
+
+/// Takes in one message from the client, and gets the answer ready.
+priv fn fake_hear(mut line: FakeLine, data: [u8]) fails { Error } {
+    if data.is_empty() { return }
+    let message = internal.wire.read_message(data)?
+    let answer = std.sync.Shared.with_mutex(line.script.shared) { mut s => fake_answer(mut s, message.body) }
+    if message.more_to_come { return }
+    let .Some(body) = answer else {
+        line.hung_up = true
+        return
+    }
+    // The server holds back an empty batch of a change stream until something happens or time is up.
+    let waits = message.body.contains("getMore") && is_empty_batch(body)
+    line.pause_ns = if waits { std.u64.saturating_mul(message.body.get<u64>("maxTimeMS") ?? 0, MS) } else { 0 }
+    let out = std.bytes.Bytes.new()
+    internal.wire.write_message(mut out, 1, 0, body, .None)?
+    out.put_u32_le(8, message.header.request_id)
+    line.answer = out.into_vec()
+}
+
+priv fn fake_say(mut line: FakeLine, mut out: std.bytes.Bytes) -> Moved {
+    if line.hung_up { return .Ended }
+    if line.answer.is_empty() || line.pause_ns > 0 { return .Blocked }
+    let n = line.answer.len()
+    out.push_bytes(line.answer)
+    line.answer.clear()
+    .Bytes(n)
+}
+
+priv fn is_empty_batch(reply: bson.Document) -> bool {
+    let cursor = reply.get<bson.Document>("cursor") ?? bson.doc()
+    cursor.get_view("nextBatch") is .Some(.Array(items)) && items.is_empty()
+}
+
+/// The reply to `body`, or `.None` to break the connection.
+priv fn fake_answer(mut s: FakeState, body: bson.Document) -> Option<bson.Document> {
+    if body.is_empty() { return .Some(fake_error(59, "the command is empty")) }
+    let name = body.entries()[0].key.clone()
+    let ok = bson.doc().with("ok", 1i32)
+    match name {
+        "hello" | "isMaster" => return .Some(fake_hello()),
+        "ping" | "endSessions" | "killCursors" => return .Some(ok),
+        _ => (),
+    }
+    s.sent.push(SentCommand { database: body.get<str>(r"$db") ?? "", command: without_plumbing(body) })
+    let at: Option<u64> = for i in 0..s.replies.len() { if s.replies[i].0 == name { break Option<u64>.Some(i) } } else { Option<u64>.None }
+    let .Some(i) = at else { return .Some(fake_default(name, body)) }
+    let (_, reply) = s.replies.remove(i) ?? return .Some(ok)
+    match move reply {
+        .Documents(found) => .Some(fake_batch(name, body, found)),
+        .Document(d) => .Some(if d.contains("ok") { d } else { d.with("ok", 1i32) }),
+        .Error { code: DUPLICATE_KEY, message } if name == "insert" || name == "update" => {
+            let e = bson.doc().with("index", 0i32).with("code", DUPLICATE_KEY).with("errmsg", message)
+            .Some(ok.with("n", 0i32).with("nModified", 0i32).with("writeErrors", bson.array([e])))
+        },
+        .Error { code, message } => {
+            let e = fake_error(code, message)
+            // MongoDB marks the errors after which a transaction can start over. 112 is a write conflict.
+            if code == 112 && body.contains("autocommit") { e.insert("errorLabels", bson.array(["TransientTransactionError"])) }
+            .Some(e)
+        },
+        .Disconnect => .None,
+    }
+}
+
+/// The answer to a command that has no reply waiting.
+priv fn fake_default(name: str, body: bson.Document) -> bson.Document {
+    let ok = bson.doc().with("ok", 1i32)
+    match name {
+        "commitTransaction" | "abortTransaction" => ok,
+        "insert" => ok.with("n", if body.get_view("documents") is .Some(.Array(items)) { items.len() } else { 0 }),
+        // An open cursor of a change stream, on which nothing happens.
+        "getMore" if body.contains("maxTimeMS") => fake_batch(name, body, []),
+        _ => fake_error(59, "mongo.Fake has no reply for `${name}`: set one with `reply(\"${name}\", ..)`"),
+    }
+}
+
+priv fn fake_error(code: i32, message: str) -> bson.Document { bson.doc().with("ok", 0i32).with("code", code).with("errmsg", message) }
+
+/// A reply with results. The cursor stays open only for change streams, which have no end.
+priv fn fake_batch(name: str, body: bson.Document, found: Vec<bson.Document>) -> bson.Document {
+    let streaming = if name == "getMore" { body.contains("maxTimeMS") } else { is_change_stream(body) }
+    let field = if name == "getMore" { "nextBatch" } else { "firstBatch" }
+    bson.doc().with("cursor", bson.doc().with("id", if streaming { 1i64 } else { 0i64 }).with(field, found)).with("ok", 1i32)
+}
+
+priv fn is_change_stream(body: bson.Document) -> bool {
+    let stages = body.get<Vec<bson.Document>>("pipeline") ?? []
+    !stages.is_empty() && stages[0].contains(r"$changeStream")
+}
+
+/// A replica set with one member, because transactions and change streams need one.
+priv fn fake_hello() -> bson.Document {
+    let me = "${FAKE_HOST}:27017"
+    bson.doc().with("ok", 1i32).with("helloOk", true).with("isWritablePrimary", true).with("setName", "fake").with("setVersion", 1i32)
+        .with("hosts", bson.array([me.clone()])).with("me", me).with("primary", me).with("minWireVersion", 0i32).with("maxWireVersion", 21i32)
+        .with("logicalSessionTimeoutMinutes", 30i32)
+}
+
+/// The command as its sender thinks of it: without the database, session and time limit.
+priv fn without_plumbing(body: bson.Document) -> bson.Document {
+    let out = body.clone()
+    for key in [r"$db", "lsid", "txnNumber", "startTransaction", "autocommit", r"$clusterTime", r"$readPreference", "maxTimeMS"] { let _ = out.remove(key) }
+    out
+}
