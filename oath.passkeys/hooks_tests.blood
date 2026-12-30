@@ -122,7 +122,7 @@ test "SQLite: the app hears of passkeys" {
 }
 
 test "SQLite: the app hears once of passkey changes, twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-passkeys-hooks")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
@@ -133,7 +133,7 @@ test "SQLite: the app hears once of passkey changes, twelve at once" {
 }
 
 test "PostgreSQL: the app hears of passkeys, also twelve at once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }

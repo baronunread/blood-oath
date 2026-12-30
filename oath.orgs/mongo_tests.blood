@@ -349,7 +349,7 @@ fn mongo_races() -> ()
 
 @tag("mongo")
 test "MongoDB: every flow" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -374,7 +374,7 @@ test "MongoDB: every flow" {
 
 @tag("mongo")
 test "MongoDB: every refusal" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -399,7 +399,7 @@ test "MongoDB: every refusal" {
 
 @tag("mongo")
 test "MongoDB: hooks write in the transaction and roll back on refusal" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -424,7 +424,7 @@ test "MongoDB: hooks write in the transaction and roll back on refusal" {
 
 @tag("mongo")
 test "MongoDB: deleting an organization or account removes its children" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -449,7 +449,7 @@ test "MongoDB: deleting an organization or account removes its children" {
 
 @tag("mongo")
 test "MongoDB: twelve threads and the limits hold" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?

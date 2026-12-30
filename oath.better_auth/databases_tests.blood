@@ -13,7 +13,7 @@ test "SQLite: a whole app moves" {
 }
 
 test "PostgreSQL: a whole app moves" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_whole"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -28,7 +28,7 @@ test "SQLite: users left behind" {
 }
 
 test "PostgreSQL: users left behind" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_users"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -43,7 +43,7 @@ test "SQLite: organizations left behind" {
 }
 
 test "PostgreSQL: organizations left behind" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_orgs"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -58,7 +58,7 @@ test "SQLite: keys left behind" {
 }
 
 test "PostgreSQL: keys left behind" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_keys"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -73,7 +73,7 @@ test "SQLite: renamed tables and columns" {
 }
 
 test "PostgreSQL: renamed tables and columns" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_renamed"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -88,7 +88,7 @@ test "SQLite: a cut off move goes on" {
 }
 
 test "PostgreSQL: a cut off move goes on" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_cut"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -103,7 +103,7 @@ test "SQLite: more than a page" {
 }
 
 test "PostgreSQL: more than a page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_many"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -118,7 +118,7 @@ test "SQLite: the packages check for themselves" {
 }
 
 test "PostgreSQL: the packages check for themselves" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_core"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -133,7 +133,7 @@ test "SQLite: second steps move" {
 }
 
 test "PostgreSQL: second steps move" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_steps"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -148,7 +148,7 @@ test "SQLite: no second step without the right names and secrets" {
 }
 
 test "PostgreSQL: no second step without the right names and secrets" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_secrets"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -163,7 +163,7 @@ test "SQLite: passkeys move" {
 }
 
 test "PostgreSQL: passkeys move" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -178,7 +178,7 @@ test "SQLite: passkeys left behind" {
 }
 
 test "PostgreSQL: passkeys left behind" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys_left"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -193,7 +193,7 @@ test "SQLite: passkeys of a move that goes on" {
 }
 
 test "PostgreSQL: passkeys of a move that goes on" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys_on"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -208,7 +208,7 @@ test "SQLite: more passkeys than a page" {
 }
 
 test "PostgreSQL: more passkeys than a page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_passkeys_many"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {

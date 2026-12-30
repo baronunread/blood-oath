@@ -10,7 +10,7 @@ test "SQLite: blocking a user" {
 }
 
 test "PostgreSQL: blocking a user" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }

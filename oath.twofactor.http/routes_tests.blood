@@ -349,7 +349,7 @@ test "HTTP: nothing secret in an error or a log" {
 }
 
 test "PostgreSQL: every route" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.
@@ -440,7 +440,7 @@ fn mongo_every_route() -> ()
 
 @tag("mongo")
 test "MongoDB: every route" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }

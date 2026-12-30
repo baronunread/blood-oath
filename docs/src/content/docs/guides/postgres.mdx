@@ -8,7 +8,7 @@ import manifest from "../../../snippets/package.blood.txt?raw"
 
 Every SQL database needs the provider package `oath.sql` in `deps`, and `oath.sql.Sql` where the database is provided. Add a feature's provider package (`oath.orgs.sql`, `oath.keys.sql`, `oath.twofactor.sql`, `oath.passkeys.sql`, `oath.device.sql`) with the feature, and its layer in the same `provide`. The rules packages do not depend on SQL.
 
-In `package.blood`, replace the two lines about `sql.sqlite` with these. The first goes in `deps`, the second in `grants`:
+In `package.blood`, replace the two lines about `sql.sqlite` with these. The first goes in `deps`, the second in `grants`. Keep the `tls`, `crypto`, `crypto.awslc` and `tls.awslc` dependencies that wire the real TLS and crypto providers:
 
 ```blood
 Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

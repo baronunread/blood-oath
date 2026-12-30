@@ -88,7 +88,7 @@ test "SQLite: an invitation doesn't count while its sender is blocked" {
 }
 
 test "PostgreSQL: the same, and a member removed while they leave" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
@@ -240,7 +240,7 @@ test "SQLite: the invitations of a blocked user take no room, and can be cancell
 }
 
 test "PostgreSQL: requests while somebody is being blocked, and their invitations" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }

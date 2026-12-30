@@ -31,7 +31,7 @@ test "SQLite: keys" {
 }
 
 test "SQLite: keys under twelve threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-keys")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
@@ -49,7 +49,7 @@ fn address(schema: str) -> str needs { std.sys.Env } {
 }
 
 test "PostgreSQL: keys" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_keys"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
@@ -65,7 +65,7 @@ test "PostgreSQL: keys" {
 }
 
 test "PostgreSQL: keys under twelve threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_races"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {

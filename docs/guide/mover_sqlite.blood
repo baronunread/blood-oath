@@ -3,6 +3,6 @@
 namespace mover_sqlite
 
 pub fn main() fails { std.sys.IoError, std.Malformed, sql.Error, oath.Error, oath.StoreError, oath.better_auth.Error } {
-    provide { std.sys.Host, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { guide.better_auth_program()? }
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, sql.sqlite.Open("app.db", sql.sqlite.OpenOptions {}), oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } { guide.better_auth_program()? }
 }
 // #endregion

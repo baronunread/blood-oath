@@ -142,7 +142,7 @@ test "SQLite: a signed-in user and the letters" {
 }
 
 test "PostgreSQL: a signed-in user and the letters" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_testing_whole"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql } {
@@ -158,7 +158,7 @@ test "SQLite: a request from the app's pages, over HTTPS" {
 }
 
 test "PostgreSQL: a request from the app's pages, over HTTPS" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_testing_https"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql } {
@@ -174,7 +174,7 @@ test "SQLite: sign-ups that are refused" {
 }
 
 test "PostgreSQL: sign-ups that are refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_testing_refused"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql } {

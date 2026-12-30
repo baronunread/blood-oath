@@ -359,7 +359,7 @@ fn m_hooks() -> ()
 
 @tag("mongo")
 test "MongoDB: every flow and refusal" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }
@@ -380,7 +380,7 @@ test "MongoDB: every flow and refusal" {
 
 @tag("mongo")
 test "MongoDB: passkeys, twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -405,7 +405,7 @@ test "MongoDB: passkeys, twelve at once" {
 
 @tag("mongo")
 test "MongoDB: the app hears of passkeys" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }

@@ -503,7 +503,7 @@ fn together() -> ()
 }
 
 test "SQLite: one approval gives one token when polls arrive together" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-device-http")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.device.sql.Sql } { together()? }
@@ -511,7 +511,7 @@ test "SQLite: one approval gives one token when polls arrive together" {
 }
 
 test "PostgreSQL: device login over HTTP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.

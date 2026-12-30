@@ -113,7 +113,7 @@ fn mongo_flow() -> ()
 
 @tag("mongo")
 test "MongoDB: device login over HTTP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?

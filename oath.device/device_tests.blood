@@ -681,7 +681,7 @@ test "SQLite: device login" {
 }
 
 test "SQLite: device login under twelve threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-device")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.device.sql.Sql, SqlBench } { with_races()? }
@@ -689,7 +689,7 @@ test "SQLite: device login under twelve threads" {
 }
 
 test "PostgreSQL: device login" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.
@@ -974,7 +974,7 @@ priv fn mongo_races() -> Result<(), Failed>
 
 @tag("mongo")
 test "MongoDB: device login" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -995,7 +995,7 @@ test "MongoDB: device login" {
 
 @tag("mongo")
 test "MongoDB: device login under twelve threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?

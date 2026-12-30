@@ -487,7 +487,7 @@ fn mongo_refusals() -> ()
 
 @tag("mongo")
 test "MongoDB: every refusal, fail-closed and another second step" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }
@@ -712,7 +712,7 @@ fn m_turning_on_races() -> ()
 
 @tag("mongo")
 test "MongoDB: twelve answers at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }
@@ -741,7 +741,7 @@ test "MongoDB: twelve answers at once" {
 
 @tag("mongo")
 test "MongoDB: turning on at twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }
@@ -954,7 +954,7 @@ fn m_told_once() -> ()
 
 @tag("mongo")
 test "MongoDB: the app hears of two-factor, and once at twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }
@@ -1151,7 +1151,7 @@ fn m_phase_damaged() -> ()
 
 @tag("mongo")
 test "MongoDB: changing the key and damaged rows" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let addr = std.sys.Env.var("MONGO_URL") ?? ""
             if addr == "" { return }

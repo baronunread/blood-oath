@@ -220,7 +220,7 @@ fn address(schema: str) -> str needs { std.sys.Env } {
 }
 
 test "PostgreSQL: list, create, update and delete" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_http"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, std.sys.Random.Live, oath.sql.Sql, oath.keys.sql.Sql } {

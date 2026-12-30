@@ -155,6 +155,7 @@ pub fn main() fails {
 } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory
+        crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live
         oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql
     } {
         let origin = std.sys.Env.var("ORIGIN") ?? "http://localhost:$PORT"

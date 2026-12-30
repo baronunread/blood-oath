@@ -47,7 +47,7 @@ fn other_ids(kind: str, id: str) -> ()
 }
 
 test "PostgreSQL: ids that are numbers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_numbers"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
@@ -58,7 +58,7 @@ test "PostgreSQL: ids that are numbers" {
 }
 
 test "PostgreSQL: ids that are UUIDs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_ba_uuids"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {

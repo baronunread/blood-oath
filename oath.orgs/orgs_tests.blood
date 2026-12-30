@@ -94,7 +94,7 @@ test "SQLite: an invitation whose letter can't be sent stays, and can be sent ag
 }
 
 test "SQLite: the tables are made once, next to the core's" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         checks.fresh_tables()?
         assert migrate()? == 1
         assert migrate()? == 0
@@ -103,7 +103,7 @@ test "SQLite: the tables are made once, next to the core's" {
 }
 
 test "SQLite: twelve threads and the last owner" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-orgs-owners")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.orgs.sql.Sql } {
@@ -114,7 +114,7 @@ test "SQLite: twelve threads and the last owner" {
 }
 
 test "SQLite: twelve threads and the limits" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-orgs-limits")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.orgs.sql.Sql } {
@@ -125,7 +125,7 @@ test "SQLite: twelve threads and the limits" {
 }
 
 test "SQLite: twelve threads and deletions" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-orgs-deletion")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.orgs.sql.Sql } {
@@ -143,7 +143,7 @@ fn empty_schema() -> () needs { oath.Store, Store, sql.Db } fails { oath.StoreEr
 
 /// One test, because tests run side by side and there is one schema.
 test "PostgreSQL: every flow, every refusal, twelve threads at once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }

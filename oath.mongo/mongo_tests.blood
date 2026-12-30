@@ -260,7 +260,7 @@ fn retry_flow() -> () needs { oath.Store, std.tasks.Tasks } fails { oath.StoreEr
 
 @tag("mongo")
 test "MongoDB: with_write retries a real write conflict" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -390,7 +390,7 @@ fn cascade_flow() -> () needs { oath.Store, TxContext } fails { oath.StoreError 
 
 @tag("mongo")
 test "MongoDB: core sessions, credential versions and block" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -407,7 +407,7 @@ test "MongoDB: core sessions, credential versions and block" {
 
 @tag("mongo")
 test "MongoDB: rate limit increments race" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -424,7 +424,7 @@ test "MongoDB: rate limit increments race" {
 
 @tag("mongo")
 test "MongoDB: write conflict maps to Retry" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -441,7 +441,7 @@ test "MongoDB: write conflict maps to Retry" {
 
 @tag("mongo")
 test "MongoDB: hook insert commits with the transaction" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -458,7 +458,7 @@ test "MongoDB: hook insert commits with the transaction" {
 
 @tag("mongo")
 test "MongoDB: hook insert rolls back with a refused transaction" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -475,7 +475,7 @@ test "MongoDB: hook insert rolls back with a refused transaction" {
 
 @tag("mongo")
 test "MongoDB: deleting a user deletes children and refuses organization members" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -626,7 +626,7 @@ fn auth_flow() -> () needs { oath.Store, oath.Auth, TxContext, Tokens, std.sys.C
 
 @tag("mongo")
 test "MongoDB: Auth sign-up, confirm, sign-in, change password, block and delete" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -684,7 +684,7 @@ fn retry_race_flow() -> () needs { oath.Store, std.tasks.Tasks } fails { oath.St
 
 @tag("mongo")
 test "MongoDB: with_write settles twelve contenders on one user" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -741,7 +741,7 @@ fn unbound_flow() -> () needs { TxContext } fails { oath.StoreError } {
 
 @tag("mongo")
 test "MongoDB: unbound document helpers, indexes and topology" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = mongo_url()
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?

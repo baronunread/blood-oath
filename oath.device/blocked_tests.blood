@@ -97,7 +97,7 @@ priv fn mongo_blocked_check() -> Result<(), Failed>
 
 @tag("mongo")
 test "MongoDB: a device approved on 0.1 by a blocked user" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?

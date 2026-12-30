@@ -51,7 +51,7 @@ fn never_revived() -> ()
 }
 
 test "SQLite: an update can't bring an expired key back" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-keys-expiry")?
         defer { dir.close() ?? () }
         // Outside the test clock, so waiting for SQLite's lock takes real time.
@@ -65,7 +65,7 @@ test "SQLite: an update can't bring an expired key back" {
 }
 
 test "PostgreSQL: an update can't bring an expired key back" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_expiry"))?
         defer pool.close()
         provide { std.sys.Clock.Test, std.sys.Random.Live } {

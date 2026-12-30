@@ -33,7 +33,7 @@ test "SQLite: every flow and refusal" {
 }
 
 test "PostgreSQL: every flow and refusal" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.

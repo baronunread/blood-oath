@@ -55,7 +55,7 @@ test "SQLite: a sign-in that a reset overtakes" {
 }
 
 test "PostgreSQL: a sign-in that a reset overtakes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
@@ -82,7 +82,7 @@ fn wrong_try(email: str) -> u64 needs { oath.Auth, sql.Db, std.sys.Clock } fails
 }
 
 test "a wrong password takes as long for a moved account as for none" {
-    provide { std.sys.Host } { provide { sql.sqlite.Memory, oath.sql.Sql } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } { provide { sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         let stored = oath.phc.from_better_auth("${std.text.repeat("ab", 16)}:${std.text.repeat("cd", 64)}")?
         let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES('m', 'moved@example.com', 1, 0, 0)".exec()?

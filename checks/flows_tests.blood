@@ -1,7 +1,7 @@
 namespace checks
 
 test "SQLite: our tables next to the app's" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, oath.sql.Sql } { tables()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } { tables()? }
 }
 
 test "SQLite: every flow" {
@@ -42,7 +42,7 @@ test "SQLite: GitHub" {
 }
 
 test "SQLite: twelve threads at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-races")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql } {
@@ -55,7 +55,7 @@ test "SQLite: twelve threads at once" {
 
 /// One test, because tests run side by side and there is one database.
 test "PostgreSQL: every flow, every refusal, twelve threads at once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let pool = sql.pg.Pool.open_url(url)?

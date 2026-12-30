@@ -88,7 +88,7 @@ test "SQLite: the owner's role takes a fresh sign-in and second step" {
 }
 
 test "PostgreSQL: the owner's role takes a fresh sign-in and second step" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }

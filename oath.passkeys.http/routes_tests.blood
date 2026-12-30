@@ -655,7 +655,7 @@ test "SQLite: a database failure is a 500 without details" {
 }
 
 test "PostgreSQL: the main path" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.

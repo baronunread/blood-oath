@@ -312,7 +312,7 @@ test "SQLite: a limit that servers share" {
 }
 
 test "SQLite: a restart keeps the count" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let dir = std.r#test.TempDir.with_prefix("oath-keys-restart")?
         defer { dir.close() ?? () }
         let path = "${dir.path()}/app.db"
@@ -326,7 +326,7 @@ test "SQLite: a restart keeps the count" {
 }
 
 test "SQLite: servers race for a shared limit" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-keys-shared")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
@@ -339,7 +339,7 @@ test "SQLite: servers race for a shared limit" {
 // The servers above take turns on one writer. These open the file themselves, as servers that share
 // it do, so SQLite's own lock is all that stands between them.
 test "SQLite: servers with a connection each race for the last request" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-keys-connections")?
         defer { dir.close() ?? () }
         let path = "${dir.path()}/app.db"
@@ -376,7 +376,7 @@ test "SQLite: servers with a connection each race for the last request" {
 }
 
 test "PostgreSQL: a limit that servers share" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_shared"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), std.sys.Clock.Test, oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {
@@ -409,7 +409,7 @@ test "PostgreSQL: a limit that servers share" {
 }
 
 test "PostgreSQL: servers race for a shared limit" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let pool = sql.pg.Pool.open_url(address("oath_keys_shared_races"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.keys.sql.Sql, TestSql, TestFaultSql } {

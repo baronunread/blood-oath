@@ -199,7 +199,7 @@ fn serving() -> str
 
 /// `call_exchange` skips the threads and the limit, so this one serves for real.
 test "HTTP: routes of a package, on the threads and under the limit for each client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup } {
         let dir = std.r#test.TempDir.with_prefix("oath-routes")?
         defer { dir.close() ?? () }
         provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql } {

@@ -129,7 +129,7 @@ fn mongo_unique_flow() -> ()
 
 @tag("mongo")
 test "MongoDB: keys flows, refusals and cleaning" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -150,7 +150,7 @@ test "MongoDB: keys flows, refusals and cleaning" {
 
 @tag("mongo")
 test "MongoDB: a limit that servers share" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -171,7 +171,7 @@ test "MongoDB: a limit that servers share" {
 
 @tag("mongo")
 test "MongoDB: keys under twelve threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -190,7 +190,7 @@ test "MongoDB: keys under twelve threads" {
 
 @tag("mongo")
 test "MongoDB: an update can't bring an expired key back" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
@@ -211,7 +211,7 @@ test "MongoDB: an update can't bring an expired key back" {
 
 @tag("mongo")
 test "MongoDB: the unique token hash is an index" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let addr = std.sys.Env.var("MONGO_URL") ?? ""
         if addr == "" { return }
         let client = mongo.Client.connect(addr)?
