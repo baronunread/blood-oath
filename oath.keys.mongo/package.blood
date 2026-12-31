@@ -1,7 +1,7 @@
 /// The MongoDB provider for the `oath.keys` rules. Requires a replica set (transactions).
 Package {
     name: "oath.keys.mongo"
-    version: "0.3.0-rc.2"
+    version: "0.3.0-rc.3"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }

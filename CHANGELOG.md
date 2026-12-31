@@ -2,9 +2,9 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## 0.3.0-rc.2 (2026-12-31)
+## 0.3.0-rc.3 (2026-12-31)
 
-A second release candidate: for trying, before 0.3.0. Needs **Blood 0.0.28**.
+A third release candidate: for trying, before 0.3.0. Needs **Blood 0.0.28**.
 
 This release separates the rules from the database, adds MongoDB, and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. It is a breaking change for every app.
 
@@ -21,6 +21,7 @@ Upgrading from 0.2:
 
 What is new:
 
+- **Cleanup.** Write retries across the rules and MongoDB providers now share `oath.with_write`'s rollback, backoff and jitter. The Mongo actor uses one transaction helper, and the SQL and Mongo error and document helpers are centralized. No API changes.
 - **Two-factor secrets on AWS-LC.** New two-factor secrets are sealed with AES-256-GCM through `crypto.Crypto`; rows sealed by 0.3.0-rc.1 and earlier still open through the legacy ChaCha20-Poly1305 path. The AES-GCM provider is covered by the native AWS-LC test.
 - **Blood 0.0.28 crypto and TLS providers.** `oath` hashes and verifies Argon2id passwords through `crypto.Crypto`; the example, demo and guide entry points wire `crypto.awslc` and `tls.awslc`, while tests use `crypto.Unaudited` and `tls.Disabled`. A native AWS-LC known-answer test proves the provider matches the existing PHC format. HTTP, PostgreSQL and MongoDB store packages require `tls.Tls`; the Mongo client is vendored from `mongo.blood` v0.2.3 and patched for Blood 0.0.28's TLS needs.
 - **MongoDB.** A third database, requiring a one-node replica set or larger. Rules stay backend-neutral; `oath.sql` and the feature `.sql` packages keep SQLite and PostgreSQL unchanged, while `oath.mongo` and the feature `.mongo` packages implement the same stores on MongoDB.
