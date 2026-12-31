@@ -2,9 +2,9 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## 0.3.0-rc.3 (2026-12-31)
+## 0.3.0 (2026-12-31)
 
-A third release candidate: for trying, before 0.3.0. Needs **Blood 0.0.28**.
+Needs **Blood 0.0.28**.
 
 This release separates the rules from the database, adds MongoDB, and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. It is a breaking change for every app.
 
@@ -34,7 +34,7 @@ What is new:
 - **Mongo helpers.** `oath.mongo` adds unbound reads, `ensure_index`, `ensure_index_new`, `list_indexes`, `required_i64` and `TxContext.run_unbound`. `ensure_index_new` answers whether an index was missing before creating it, and `required_i64` is the strict decoder used for security-sensitive fields. Unbound writes are not safe while another task may hold an open transaction on the same document.
 - **Fail-closed Mongo reads.** A missing or wrong-typed `blocked_until` (or another security field read through `required_i64`) fails `StoreError.Internal` instead of decoding as zero and unblocking a user. This covers core sessions, blocks, sign-in, reset challenges, limits, API-key owner blocks, organization invitations and device approvals.
 - **Upgrade command.** `blood-oath upgrade` is dry-run by default, with `--write`, `--to`, `--tag`, `--dir`, `--install`, `--no-lock` and `--no-check`. It covers the 0.1 to 0.2 and 0.2 to 0.3 recipes.
-- **Tests and CI.** The whole workspace now runs on SQLite, PostgreSQL and MongoDB: 380 tests. MongoDB 7 runs in CI on a `mongo:7` replica set in the `mongo` job, which sets `MONGO_URL`. The `blood` job has no MongoDB, and MongoDB tests return early and count as passed when `MONGO_URL` is unset. The example app has a local fake GitHub browser test. CI caches the Blood toolchain and package store, builds the README and guide apps in parallel, and no longer makes docs deployment wait for `install`.
+- **Tests and CI.** The whole workspace now runs on SQLite, PostgreSQL and MongoDB: 382 tests. MongoDB 7 runs in CI on a `mongo:7` replica set in the `mongo` job, which sets `MONGO_URL`. The `blood` job has no MongoDB, and MongoDB tests return early and count as passed when `MONGO_URL` is unset. The example app has a local fake GitHub browser test. CI caches the Blood toolchain and package store, builds the README and guide apps in parallel, and no longer makes docs deployment wait for `install`.
 
 ## 0.2.0 (2026-12-28)
 

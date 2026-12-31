@@ -21,9 +21,9 @@ Browsers offer passkeys only on **HTTPS**, or on `http://localhost` while you bu
 1. Add the two packages to `deps` in `package.blood`, and allow `blood-passkey` to read files, which Blood's cryptography asks for. Then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.3", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.3", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-   Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.3", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
    ```
 
    For MongoDB, use `oath.passkeys.mongo` (with `oath.mongo`) instead of `oath.passkeys.sql`. These lines go in `grants`, because Blood's cryptography asks for files:
