@@ -214,52 +214,11 @@ priv fn touch(id: str, now: i64) -> bool needs { Store } fails { oath.StoreError
     Store.touch_key(id, now)?
 }
 
-priv const MOST_WRITE_TRIES: u64 = 64
-
-/// Runs `body` inside a write transaction, retrying the whole body on a write conflict after a
-/// rollback. The core `oath.with_write` stops after eight tries; MongoDB aborts a conflicting
-/// transaction at once instead of waiting on a row lock, and twelve servers making keys for one
-/// owner conflict on its lock document more often than that.
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
 priv fn write_keys<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T
     needs { Store, oath.Store } fails { oath.StoreError }
 {
-    let tries: u64 = 0
-    loop {
-        let tx = match (try oath.Store.begin_write()) {
-            .Ok(tx) => tx,
-            .Err(e) => {
-                // SQLite reports writer contention when BEGIN IMMEDIATE waits out its busy timeout.
-                if e is .Retry && tries < MOST_WRITE_TRIES { tries += 1; continue }
-                fail e
-            },
-        }
-        let done = false
-        defer {
-            if !done { let _ = (try oath.Store.rollback(tx)) }
-        }
-        let out = body(mut tx)
-        match move out {
-            .Ok(value) => {
-                match (try oath.Store.commit(tx)) {
-                    .Ok(_) => { done = true; return value },
-                    .Err(e) => {
-                        // The commit failed, so the transaction is still ours to end. Release it
-                        // before retrying or returning, or every failed commit leaks a connection.
-                        let _ = (try oath.Store.rollback(tx))
-                        done = true
-                        if e is .Retry && tries < MOST_WRITE_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                }
-            },
-            .Err(e) => {
-                let _ = (try oath.Store.rollback(tx))
-                done = true
-                if e is .Retry && tries < MOST_WRITE_TRIES { tries += 1; continue }
-                fail e
-            },
-        }
-    }
+    oath.with_write<T, oath.StoreError>(body)?
 }
 
 priv fn new_counts(settings: Settings) -> std.sync.Shared<std.sync.Mutex<Counts>>

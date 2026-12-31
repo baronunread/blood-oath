@@ -10,47 +10,9 @@ priv const ADDRESS_LIMIT: oath.limits.Limit = oath.limits.Limit { free: 3, first
 priv const NAME_CHARS: u64 = 100
 
 
-/// The same contract as `oath.with_write`, with enough retries for MongoDB write conflicts.
-priv const ORG_WRITE_TRIES: u64 = 64
-
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
 priv fn with_org_write<T, E>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body } fails E) -> T needs { oath.Store } fails { oath.StoreError, E } {
-    let tries: u64 = 0
-    loop {
-        let tx = match (try oath.Store.begin_write()) {
-            .Ok(tx) => tx,
-            .Err(e) => {
-                // SQLite reports writer contention when BEGIN IMMEDIATE waits out its busy timeout.
-                if e is .Retry && tries < ORG_WRITE_TRIES { tries += 1; continue }
-                fail e
-            },
-        }
-        let done = false
-        defer {
-            if !done { let _ = (try oath.Store.rollback(tx)) }
-        }
-        let out = body(mut tx)?
-        match move out {
-            .Ok(value) => {
-                match (try oath.Store.commit(tx)) {
-                    .Ok(_) => { done = true; return value }
-                    .Err(e) => {
-                        // The commit failed, so the transaction is still ours to end. Release it
-                        // before retrying or returning, or every failed commit leaks a connection.
-                        let _ = (try oath.Store.rollback(tx))
-                        done = true
-                        if e is .Retry && tries < ORG_WRITE_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                }
-            }
-            .Err(e) => {
-                let _ = (try oath.Store.rollback(tx))
-                done = true
-                if e is .Retry && tries < ORG_WRITE_TRIES { tries += 1; continue }
-                fail e
-            }
-        }
-    }
+    oath.with_write<T, E>(body)?
 }
 
 /// Why a transaction changed nothing.

@@ -4,15 +4,6 @@ namespace oath.keys.mongo
 priv const TOUCH_MS: i64 = 60_000
 /// Clean-up step. A key's `ends_at` window is checked in code; there is no TTL index.
 priv const STEP: u64 = 200
-/// Ways a conflicted transaction is tried again. Mongo aborts on a write conflict at once, so a
-/// contested document can need more tries than the core's eight.
-priv const WRITE_TRIES: u64 = 64
-
-priv fn doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
-priv fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
-priv fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
-priv fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
-
 priv fn key_doc(key: oath.keys.KeyRow) -> bson.Document {
     bson.doc()
         .with("_id", key.id)
@@ -36,61 +27,27 @@ priv fn key_doc(key: oath.keys.KeyRow) -> bson.Document {
 
 priv fn key_of_doc(d: bson.Document) -> oath.keys.KeyRow {
     oath.keys.KeyRow {
-        id: doc_str(d, "_id")
-        owner_kind: doc_str(d, "owner_kind")
-        owner_id: doc_str(d, "owner_id")
-        name: doc_str(d, "name")
-        token_hash: doc_str(d, "token_hash")
-        start: doc_str(d, "start")
-        permissions: doc_str(d, "permissions")
-        data: doc_opt_str(d, "data")
-        limit_requests: doc_i64(d, "limit_requests")
-        limit_window_ms: doc_i64(d, "limit_window_ms")
-        ends_at: doc_opt_i64(d, "ends_at")
-        created_by: doc_str(d, "created_by")
-        created_at: doc_i64(d, "created_at")
-        updated_at: doc_i64(d, "updated_at")
-        last_used_at: doc_opt_i64(d, "last_used_at")
+        id: oath.mongo.doc_str(d, "_id")
+        owner_kind: oath.mongo.doc_str(d, "owner_kind")
+        owner_id: oath.mongo.doc_str(d, "owner_id")
+        name: oath.mongo.doc_str(d, "name")
+        token_hash: oath.mongo.doc_str(d, "token_hash")
+        start: oath.mongo.doc_str(d, "start")
+        permissions: oath.mongo.doc_str(d, "permissions")
+        data: oath.mongo.doc_opt_str(d, "data")
+        limit_requests: oath.mongo.doc_i64(d, "limit_requests")
+        limit_window_ms: oath.mongo.doc_i64(d, "limit_window_ms")
+        ends_at: oath.mongo.doc_opt_i64(d, "ends_at")
+        created_by: oath.mongo.doc_str(d, "created_by")
+        created_at: oath.mongo.doc_i64(d, "created_at")
+        updated_at: oath.mongo.doc_i64(d, "updated_at")
+        last_used_at: oath.mongo.doc_opt_i64(d, "last_used_at")
     }
 }
 
-priv fn write<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
-    let tries: u64 = 0
-    loop {
-        let tx = match (try oath.Store.begin_write()) {
-            .Ok(tx) => tx,
-            .Err(e) => {
-                if e is .Retry && tries < WRITE_TRIES { tries += 1; continue }
-                fail e
-            },
-        }
-        let done = false
-        defer {
-            if !done { let _ = (try oath.Store.rollback(tx)) }
-        }
-        let out = body(mut tx)
-        match move out {
-            .Ok(value) => {
-                match (try oath.Store.commit(tx)) {
-                    .Ok(_) => { done = true; return value },
-                    .Err(e) => {
-                        // The commit failed, so the transaction is still ours to end. Release it
-                        // before retrying or returning, or every failed commit leaks a connection.
-                        let _ = (try oath.Store.rollback(tx))
-                        done = true
-                        if e is .Retry && tries < WRITE_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                }
-            },
-            .Err(e) => {
-                let _ = (try oath.Store.rollback(tx))
-                done = true
-                if e is .Retry && tries < WRITE_TRIES { tries += 1; continue }
-                fail e
-            },
-        }
-    }
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
+priv fn write<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T needs { oath.Store } fails { oath.StoreError } {
+    oath.with_write<T, oath.StoreError>(body)?
 }
 
 pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } {
@@ -139,8 +96,8 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
     fn key_by_token_with_owner_block(token_hash: str, now: i64) -> Option<oath.keys.KeyRow> fails { oath.StoreError } {
         let found = oath.mongo.find_doc_unbound("oath_keys", bson.doc().with("token_hash", token_hash))?
         let .Some(key) = found else { return .None }
-        if doc_str(key, "owner_kind") == "user" {
-            let owner_id = doc_str(key, "owner_id")
+        if oath.mongo.doc_str(key, "owner_kind") == "user" {
+            let owner_id = oath.mongo.doc_str(key, "owner_id")
             let user = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", owner_id))?
             if user is .Some(u) {
                 if oath.mongo.required_i64(u, "blocked_until")? > now { return .None }
@@ -167,7 +124,7 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
             sort: bson.Document.new()
         }
         match (try oath.mongo.TxContext.run(tx, "oath_keys", action)) {
-            .Ok(.One(.Some(d))) => .Some(oath.keys.HeldKey { ends_at: doc_opt_i64(d, "ends_at") }),
+            .Ok(.One(.Some(d))) => .Some(oath.keys.HeldKey { ends_at: oath.mongo.doc_opt_i64(d, "ends_at") }),
             .Ok(.One(.None)) => .None,
             .Ok(_) => fail oath.StoreError.Internal,
             .Err(e) => fail e,
@@ -217,10 +174,10 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
         write(|mut tx: oath.Tx| -> Result<Option<i64>, oath.StoreError> {
             let found = (try oath.mongo.find_doc(tx, "oath_keys", bson.doc().with("_id", id)))?
             let .Some(key) = found else { return Result.Ok(.None) }
-            let limit = doc_i64(key, "limit_requests")
-            let window = doc_i64(key, "limit_window_ms")
-            let started = doc_i64(key, "window_started")
-            let count = doc_i64(key, "window_count")
+            let limit = oath.mongo.doc_i64(key, "limit_requests")
+            let window = oath.mongo.doc_i64(key, "limit_window_ms")
+            let started = oath.mongo.doc_i64(key, "window_started")
+            let count = oath.mongo.doc_i64(key, "window_count")
             // The limit is read from the row too, so a changed one applies to the window that is running.
             let running = count > 0 && started > now - window && started <= now + 60_000
             if !running || count < limit {
@@ -242,7 +199,7 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
             let sort = bson.doc().with("ends_at", 1i32)
             let step = (try oath.mongo.find_docs(tx, "oath_keys", filter, sort, STEP, 1))?
             let more = step.len() > 0
-            let bound: i64 = if more { doc_i64(step[0], "ends_at") } else { older_than }
+            let bound: i64 = if more { oath.mongo.doc_i64(step[0], "ends_at") } else { older_than }
             let _ = (try oath.mongo.delete_docs(tx, "oath_keys", bson.doc().with("ends_at", bson.doc().with(r"$lte", bound))))?
             Result.Ok(more)
         })?
