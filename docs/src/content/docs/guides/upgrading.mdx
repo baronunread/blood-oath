@@ -55,12 +55,12 @@ provide {
 In `package.blood`, add `oath.sql` and the `.sql` provider of every feature you use to `deps`:
 
 ```blood
-Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
-Dep { name: "oath.device.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.device.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
+Dep { name: "oath.device.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.device.sql" }, caps: [.Clock, .Random] }
 ```
 
 Provide the matching layers where `sql.Db` is already provided, next to `sql.sqlite.Open(...)` or `sql.pg.Pooled(pool)`:

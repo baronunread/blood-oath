@@ -2,15 +2,15 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## 0.3.0-rc.1 (2026-12-30)
+## 0.3.0-rc.2 (2026-12-31)
 
-A release candidate: for trying, before 0.3.0. Needs **Blood 0.0.28**.
+A second release candidate: for trying, before 0.3.0. Needs **Blood 0.0.28**.
 
 This release separates the rules from the database, adds MongoDB, and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. It is a breaking change for every app.
 
 Upgrading from 0.2:
 
-- **Blood 0.0.28.** Add `tls`, `crypto`, `crypto.awslc` and `tls.awslc` to `deps` (AWS-LC needs `allow_ffi: true`), put `.Fs` and `.Random` in explicit `Package.caps`, and provide `crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live` at the root (or `crypto.Unaudited`/`tls.Unaudited` for pure-Blood backends). Root `Grant`s need `source: .Blood`, `sql.sqlite`/`bsqlite` need `.Random`, the old `http -> tls` and `oath -> sql` grants go away, and `http -> tls.io` stays with a source. Argon2id now uses `crypto.Crypto`; code calling `oath.better_auth` or the moving helpers directly adds `needs { crypto.Crypto }`. Tests can use `crypto.Unaudited` and `tls.Disabled`, and `sql.sqlite.Memory` needs a `std.sys.Random` provider. The crypto service does not expose scrypt, SHA-256, HMAC-SHA-1, ChaCha20-Poly1305, SipKey or constant-time compare, so those stay on `std.crypto` in 0.3.0.
+- **Blood 0.0.28.** Add `tls`, `crypto`, `crypto.awslc` and `tls.awslc` to `deps` (AWS-LC needs `allow_ffi: true`), put `.Fs` and `.Random` in explicit `Package.caps`, and provide `crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live` at the root (or `crypto.Unaudited`/`tls.Unaudited` for pure-Blood backends). Root `Grant`s need `source: .Blood`, `sql.sqlite`/`bsqlite` need `.Random`, the old `http -> tls` and `oath -> sql` grants go away, and `http -> tls.io` stays with a source. Argon2id now uses `crypto.Crypto`; code calling `oath.better_auth` or the moving helpers directly adds `needs { crypto.Crypto }`. Tests can use `crypto.Unaudited` and `tls.Disabled`, and `sql.sqlite.Memory` needs a `std.sys.Random` provider. The crypto service does not expose scrypt, SHA-256, HMAC-SHA-1, legacy ChaCha20-Poly1305 rows, SipKey or constant-time compare, so those stay on `std.crypto` in 0.3.0.
 - Rules packages no longer depend on SQL or fail `sql.Error`. Their public functions fail `oath.StoreError` (`Unavailable`, `Conflict`, `Retry`, `UnknownOutcome`, `Internal`). Add the storage providers (`oath.sql` or `oath.mongo`, plus each feature's `.sql` or `.mongo` provider) and provide their layers next to the database driver.
 - Transactional hooks in `oath.Hooks` and `oath.orgs.Hooks` take `mut tx: oath.Tx` and fail `{ oath.HookError, oath.StoreError }`. On SQL, write app rows through `provide { sql.InTx(oath.sql.in_tx(tx)) } { ... }` and map `sql.Error` with `oath.sql.store_error(e)`. On MongoDB use the `oath.mongo` document helpers. They may run more than once when their transaction retries (MongoDB write conflicts, SQL serialization failures and deadlocks), so make them idempotent and keep external side effects out: writes through `tx` follow the transaction, while mail, queues and other external effects belong in `signed_in`, `after_create` or after the call returns.
 - `oath.block_user`, `oath.unblock_user`, `oath.sign_out_user`, `oath.orgs.user_deleted`, `oath.orgs.cancel_invitations_of`, `oath.keys.delete_all` and `oath.SecondStep.check` take `oath.Tx`; use `oath.with_write` or pass the transaction from a hook. `oath.SecondStep.kinds` fails `StoreError`.
@@ -21,6 +21,7 @@ Upgrading from 0.2:
 
 What is new:
 
+- **Two-factor secrets on AWS-LC.** New two-factor secrets are sealed with AES-256-GCM through `crypto.Crypto`; rows sealed by 0.3.0-rc.1 and earlier still open through the legacy ChaCha20-Poly1305 path. The AES-GCM provider is covered by the native AWS-LC test.
 - **Blood 0.0.28 crypto and TLS providers.** `oath` hashes and verifies Argon2id passwords through `crypto.Crypto`; the example, demo and guide entry points wire `crypto.awslc` and `tls.awslc`, while tests use `crypto.Unaudited` and `tls.Disabled`. A native AWS-LC known-answer test proves the provider matches the existing PHC format. HTTP, PostgreSQL and MongoDB store packages require `tls.Tls`; the Mongo client is vendored from `mongo.blood` v0.2.3 and patched for Blood 0.0.28's TLS needs.
 - **MongoDB.** A third database, requiring a one-node replica set or larger. Rules stay backend-neutral; `oath.sql` and the feature `.sql` packages keep SQLite and PostgreSQL unchanged, while `oath.mongo` and the feature `.mongo` packages implement the same stores on MongoDB.
 - **Safer retries and handles.** SQL busy/deadlock/serialization failures retry as `StoreError.Retry`, failed commits roll back before retrying so connections are not leaked, `Orgs.create` hook conflicts retry, and the core Mongo writes run in bounded transactions so a write conflict cannot stall the whole store actor. Mongo transaction handles are unique across actors and unknown handles fail; body errors that cannot have committed retry instead of surfacing as `UnknownOutcome`.

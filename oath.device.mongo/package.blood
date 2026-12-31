@@ -1,7 +1,7 @@
 /// MongoDB provider for the device rules.
 Package {
     name: "oath.device.mongo"
-    version: "0.3.0-rc.1"
+    version: "0.3.0-rc.2"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }

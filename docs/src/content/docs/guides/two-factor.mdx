@@ -17,9 +17,9 @@ export const part = (name) =>
 1. Add the two packages to `deps` in `package.blood`, then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.1", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0-rc.2", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
    ```
 
    For MongoDB, use `oath.twofactor.mongo` (with `oath.mongo`) instead of `oath.twofactor.sql`.

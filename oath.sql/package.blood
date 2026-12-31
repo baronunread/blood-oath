@@ -1,7 +1,7 @@
 /// The SQLite and PostgreSQL provider for the core `oath` rules.
 Package {
     name: "oath.sql"
-    version: "0.3.0-rc.1"
+    version: "0.3.0-rc.2"
     caps: [.Clock, .Random]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }

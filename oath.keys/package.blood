@@ -2,7 +2,7 @@
 /// random numbers.
 Package {
     name: "oath.keys"
-    version: "0.3.0-rc.1"
+    version: "0.3.0-rc.2"
     caps: [.Clock, .Random]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
