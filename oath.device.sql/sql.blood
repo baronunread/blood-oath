@@ -18,37 +18,24 @@ priv struct IntervalRowSql { interval_ms: i64 }
 @derive(sql.Row)
 priv struct UserSql { id: str, email: str, name: Option<str>, image: Option<str>, created_at: i64, updated_at: i64 }
 
-priv fn map_query_error(e: sql.Error) -> oath.StoreError {
-    match e {
-        // PostgreSQL maps 40001 (serialization failure), 40P01 (deadlock), 55P03 and 53300 to
-        // `Busy`, and SQLite maps writer contention to it. Retrying the whole transaction is safe.
-        .Busy => .Retry,
-        // A pool acquire or statement timeout is not a conflict and must not spin.
-        .Timeout | .Connection => .Unavailable,
-        .UniqueViolation | .ForeignKeyViolation | .Constraint => .Conflict,
-        .Transaction => .Retry,
-        .Syntax { .. } | .NotFound | .Decode | .MigrationMismatch { .. } | .Usage | .Internal => .Internal,
-    }
-}
-
 priv fn exec_query(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
-    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail map_query_error(e) }
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail oath.sql.store_error(e) }
 }
 
 priv fn scalar_i64(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
-    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
 }
 
 priv fn scalar_opt_i64(q: sql.Query) -> Option<i64> needs { sql.Db } fails { oath.StoreError } {
-    match (try q.scalar_opt<i64>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+    match (try q.scalar_opt<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
 }
 
 priv fn row_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
-    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
 }
 
 priv fn returning_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
-    match (try q.returning_opt<T>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+    match (try q.returning_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
 }
 
 pub layer Sql: oath.device.Store needs { sql.Db } {

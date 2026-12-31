@@ -11,11 +11,6 @@ priv const ASK_LOCK: str = "device ask"
 priv const STEP: i64 = 200
 priv const SLOWER_MS: i64 = 5_000
 
-priv fn doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
-priv fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
-priv fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
-priv fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
-
 priv fn as_one(move d: oath.mongo.DocReply) -> Option<bson.Document> fails { oath.StoreError } {
     match move d {
         .One(row) => row,
@@ -49,54 +44,14 @@ priv fn count_of(tx: oath.Tx, coll: str, filter: bson.Document) -> u64 needs { o
     as_count(reply)?
 }
 
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
 priv fn retry_bool(body: |mut oath.Tx| -> Result<bool, oath.StoreError> from { body }) -> bool needs { oath.Store } fails { oath.StoreError } {
-    let rounds: u64 = 0
-    loop {
-        let outcome: Result<bool, oath.StoreError> = try {
-            let value = oath.with_write<bool, oath.StoreError>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> { body(mut tx) })?
-            Result.Ok(value)
-        } catch {
-            oath.StoreError.Unavailable => Result.Err(oath.StoreError.Unavailable),
-            oath.StoreError.Conflict => Result.Err(oath.StoreError.Conflict),
-            oath.StoreError.Retry => Result.Err(oath.StoreError.Retry),
-            oath.StoreError.UnknownOutcome => Result.Err(oath.StoreError.UnknownOutcome),
-            oath.StoreError.Internal => Result.Err(oath.StoreError.Internal),
-        }
-        match move outcome {
-            .Ok(value) => return value.clone(),
-            .Err(.Retry) => {
-                rounds += 1
-                if rounds >= 32u64 { fail oath.StoreError.Retry }
-            },
-            .Err(e) => fail e,
-        }
-    }
+    oath.with_write<bool, oath.StoreError>(body)?
 }
 
-/// Retries `oath.with_write` if its own bounded retry budget is used up by a Mongo write-conflict
-/// spike with many contenders on one request. Each rollback has completed, so rerunning is safe.
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
 priv fn retry_wait(body: |mut oath.Tx| -> Result<oath.device.Wait, oath.StoreError> from { body }) -> oath.device.Wait needs { oath.Store } fails { oath.StoreError } {
-    let rounds: u64 = 0
-    loop {
-        let outcome: Result<oath.device.Wait, oath.StoreError> = try {
-            let value = oath.with_write<oath.device.Wait, oath.StoreError>(|mut tx: oath.Tx| -> Result<oath.device.Wait, oath.StoreError> { body(mut tx) })?
-            Result.Ok(value)
-        } catch {
-            oath.StoreError.Unavailable => Result.Err(oath.StoreError.Unavailable),
-            oath.StoreError.Conflict => Result.Err(oath.StoreError.Conflict),
-            oath.StoreError.Retry => Result.Err(oath.StoreError.Retry),
-            oath.StoreError.UnknownOutcome => Result.Err(oath.StoreError.UnknownOutcome),
-            oath.StoreError.Internal => Result.Err(oath.StoreError.Internal),
-        }
-        match move outcome {
-            .Ok(value) => return value.clone(),
-            .Err(.Retry) => {
-                rounds += 1
-                if rounds >= 32u64 { fail oath.StoreError.Retry }
-            },
-            .Err(e) => fail e,
-        }
-    }
+    oath.with_write<oath.device.Wait, oath.StoreError>(body)?
 }
 
 pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
@@ -123,7 +78,7 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
                 limit: 1
             }))?
             let docs = (try as_many(reply))?
-            let boundary = if docs.len() == 0 { before } else { doc_i64(docs[0], "expires_at") }
+            let boundary = if docs.len() == 0 { before } else { oath.mongo.doc_i64(docs[0], "expires_at") }
             let _ = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.DeleteMany { filter: bson.doc().with("expires_at", bson.doc().with(r"$lte", boundary)) }))?
             Result.Ok(docs.len() > 0)
         })?
@@ -196,11 +151,11 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
     fn session_version(token_hash: str) -> Option<i64> fails { oath.StoreError } {
         let session = oath.mongo.find_doc_unbound("oath_sessions", bson.doc().with("token_hash", token_hash))?
         let .Some(s) = session else { return .None }
-        let uid = doc_str(s, "user_id")
+        let uid = oath.mongo.doc_str(s, "user_id")
         let user = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", uid))?
         let .Some(u) = user else { return .None }
-        let version = doc_i64(s, "credential_version")
-        if doc_i64(u, "credential_version") != version { return .None }
+        let version = oath.mongo.doc_i64(s, "credential_version")
+        if oath.mongo.doc_i64(u, "credential_version") != version { return .None }
         .Some(version)
     }
 
@@ -214,9 +169,9 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
         let row = as_one(reply)?
         match row {
             .Some(d) => .Some(oath.device.ApprovedRow {
-                user_id: doc_str(d, "user_id")
-                credential_version: doc_i64(d, "credential_version")
-                app_data: doc_opt_str(d, "app_data")
+                user_id: oath.mongo.doc_str(d, "user_id")
+                credential_version: oath.mongo.doc_i64(d, "credential_version")
+                app_data: oath.mongo.doc_opt_str(d, "app_data")
             }),
             .None => .None,
         }
@@ -233,12 +188,12 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
                 let until = oath.mongo.required_i64(u, "blocked_until")?
                 if until > now { return .None }
                 .Some(oath.User {
-                    id: doc_str(u, "_id")
-                    email: doc_str(u, "email")
-                    name: doc_opt_str(u, "name")
-                    image: doc_opt_str(u, "image")
-                    created_at: doc_i64(u, "created_at")
-                    updated_at: doc_i64(u, "updated_at")
+                    id: oath.mongo.doc_str(u, "_id")
+                    email: oath.mongo.doc_str(u, "email")
+                    name: oath.mongo.doc_opt_str(u, "name")
+                    image: oath.mongo.doc_opt_str(u, "image")
+                    created_at: oath.mongo.doc_i64(u, "created_at")
+                    updated_at: oath.mongo.doc_i64(u, "updated_at")
                 })
             },
             .None => .None,
@@ -253,10 +208,10 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
         let row = oath.mongo.find_doc_unbound(REQUESTS, filter)?
         match row {
             .Some(d) => .Some(oath.device.AskingRow {
-                client_id: doc_str(d, "client_id")
-                device_name: doc_opt_str(d, "device_name")
-                created_at: doc_i64(d, "created_at")
-                expires_at: doc_i64(d, "expires_at")
+                client_id: oath.mongo.doc_str(d, "client_id")
+                device_name: oath.mongo.doc_opt_str(d, "device_name")
+                created_at: oath.mongo.doc_i64(d, "created_at")
+                expires_at: oath.mongo.doc_i64(d, "expires_at")
             }),
             .None => .None,
         }
@@ -266,7 +221,7 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
         let filter = bson.doc().with("_id", device_hash).with("client_id", client_id)
         let row = oath.mongo.find_doc_unbound(REQUESTS, filter)?
         match row {
-            .Some(d) => .Some(oath.device.RequestRow { status: doc_str(d, "status"), expires_at: doc_i64(d, "expires_at") }),
+            .Some(d) => .Some(oath.device.RequestRow { status: oath.mongo.doc_str(d, "status"), expires_at: oath.mongo.doc_i64(d, "expires_at") }),
             .None => .None,
         }
     }
@@ -276,8 +231,8 @@ pub layer Mongo: oath.device.Store needs { oath.mongo.TxContext, oath.Store } {
             let reply = (try oath.mongo.TxContext.run(tx, REQUESTS, oath.mongo.DocAction.FindOne { filter: bson.doc().with("_id", hashed).with("status", "pending") }))?
             let row = (try as_one(reply))?
             let .Some(d) = row else { return Result.Ok(.Decided) }
-            let polled = doc_opt_i64(d, "polled_at")
-            let interval = doc_i64(d, "interval_ms")
+            let polled = oath.mongo.doc_opt_i64(d, "polled_at")
+            let interval = oath.mongo.doc_i64(d, "interval_ms")
             let on_time = match polled {
                 .None => true,
                 .Some(at) => at + interval <= now,

@@ -317,21 +317,10 @@ priv fn drop_envelope(move e: Envelope) {
     e.reply.release()
 }
 
-priv fn map_err(e: mongo.Error) -> oath.StoreError {
-    if e.is_duplicate_key() { return .Conflict }
-    if e.has_label("TransientTransactionError") || e.code() == .Some(112) || e.code() == .Some(251) { return .Retry }
-    if e.has_label("UnknownTransactionCommitResult") || e.is_outcome_unknown() { return .UnknownOutcome }
-    if e.code() == .Some(24) { return .Retry }
-    match e {
-        .Network { .. } | .Timeout { .. } | .NoServer { .. } => .Unavailable,
-        .UnknownCommit(_) | .WriteDecode(_) => .UnknownOutcome,
-        .Tls { .. } | .Auth(_) | .Config(_) | .Unsupported(_) | .Argument(_) | .Protocol(_) | .Bson(_) | .Closed(_) | .Server(_) | .Write(_) => .Internal,
-    }
-}
-
-/// Maps an error from inside a transaction. Only a commit can leave the outcome unknown: a Begin
-/// or body statement that failed cannot have committed, so a dropped connection or an interrupted
-/// server there aborts the transaction and the whole unit is retried.
+/// Maps a mongo driver error to the neutral store error. `commit` is true for an unbound operation
+/// and for a transaction commit, where the outcome can be unknown; false for Begin and body
+/// statements, which cannot have committed, so a dropped connection or an interrupted server there
+/// aborts the transaction and the whole unit is retried.
 priv fn map_tx_err(e: mongo.Error, commit: bool) -> oath.StoreError {
     if e.is_duplicate_key() { return .Conflict }
     if e.has_label("TransientTransactionError") || e.code() == .Some(112) || e.code() == .Some(251) { return .Retry }
@@ -438,12 +427,17 @@ priv fn as_updated(move d: DocReply) -> (u64, u64, bool) fails { oath.StoreError
     }
 }
 
-// Document field decoding helpers.
+// Document field decoding helpers. Lenient: a missing field or one with another type becomes the
+// empty or zero value. Security-sensitive fields use `required_i64` or the strict helpers.
 
-priv fn doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
-priv fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
-priv fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
-priv fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
+/// Reads a string field, answering `""` when it is missing or has another type.
+pub fn doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
+/// Reads an integer field, answering `0` when it is missing or has another type.
+pub fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
+/// Reads an optional string field, answering `None` when it is missing or has another type.
+pub fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
+/// Reads an optional integer field, answering `None` when it is missing or has another type.
+pub fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
 
 priv fn user_row_of(d: bson.Document, password_hash: Option<str>) -> oath.UserRow fails { oath.StoreError } {
     oath.UserRow {
@@ -661,7 +655,7 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                             let c = client.collection(database, coll)
                             match (run_action(c, move action)) {
                                 .Ok(d) => answer(move reply, .Doc(d)),
-                                .Err(e) => answer(move reply, .Failed(map_err(e))),
+                                .Err(e) => answer(move reply, .Failed(map_tx_err(e, true))),
                             }
                         },
                     }
@@ -697,6 +691,31 @@ pub fn with_client<T, E>(client: view mongo.Client, database: str, body: |std.sy
 // Internal helpers used by the Store implementation.
 
 priv const MOST_TX_TRIES: u64 = 8
+
+/// Runs `body` in a raw transaction owned by the actor, retrying the whole body on
+/// `StoreError.Retry` up to `MOST_TX_TRIES`. The actor closes the session on commit success and
+/// failure, so a commit error leaves nothing to roll back here.
+priv fn with_tx<T>(jobs: view std.sync.Sink<Envelope>, body: |u64| -> Result<T, oath.StoreError> from { body }) -> T fails { oath.StoreError } {
+    let tries: u64 = 0
+    loop {
+        let tx = begin_raw(jobs)?
+        let made = body(tx)
+        match move made {
+            .Ok(value) => match (commit_raw(jobs, tx)) {
+                .Ok(_) => return value,
+                .Err(e) => {
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            },
+            .Err(e) => {
+                let _ = rollback_raw(jobs, tx)
+                if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                fail e
+            },
+        }
+    }
+}
 
 priv fn migrate_index(jobs: view std.sync.Sink<Envelope>, coll: str, keys: bson.Document, name: str, unique: bool) -> bool fails { oath.StoreError } {
     let existing = match (send_doc(jobs, .None, coll, DocAction.ListIndexes)?) {
@@ -1044,25 +1063,9 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn update_password_hash_if_old(user_id: str, old: str, new_hash: str) -> bool fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { update_password_hash_if_old_tx(jobs, tx, user_id, old, new_hash)? }
-            match made {
-                .Ok(value) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return value,
-                    .Err(e) => {
-                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<bool, oath.StoreError> {
+            try { update_password_hash_if_old_tx(jobs, tx, user_id, old, new_hash)? }
+        })?
     }
 
     fn set_password_hash(tx: oath.Tx, user_id: str, hash: str, now: i64) -> i64 fails { oath.StoreError } {
@@ -1281,53 +1284,21 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn delete_session_by_token(token_hash: str) -> u64 fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { delete_session_by_token_tx(jobs, tx, token_hash)? }
-            match made {
-                .Ok(value) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return value,
-                    .Err(e) => {
-                        if e is .Retry && tries < 8 { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < 8 { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<u64, oath.StoreError> {
+            try { delete_session_by_token_tx(jobs, tx, token_hash)? }
+        })?
     }
 
     fn update_session_seen(session_id: str, now: i64, idle_expires_at: i64) -> () fails { oath.StoreError } {
         // Best effort: a busy session yields after the same bounded retries and is touched next time.
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { update_session_seen_tx(jobs, tx, session_id, now, idle_expires_at)? }
-            match made {
-                .Ok(_) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return,
-                    .Err(e) => {
-                        if e is .Retry {
-                            if tries < MOST_TX_TRIES { tries += 1; continue }
-                            return
-                        }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry {
-                        if tries < MOST_TX_TRIES { tries += 1; continue }
-                        return
-                    }
-                    fail e
-                },
-            }
+        match (try {
+            with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+                try { update_session_seen_tx(jobs, tx, session_id, now, idle_expires_at)? }
+            })?
+        }) {
+            .Ok(_) => (),
+            .Err(.Retry) => (),
+            .Err(e) => fail e,
         }
     }
 
@@ -1369,47 +1340,15 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn delete_session_for_user(session_id: str, user_id: str) -> u64 fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { delete_session_for_user_tx(jobs, tx, session_id, user_id)? }
-            match made {
-                .Ok(value) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return value,
-                    .Err(e) => {
-                        if e is .Retry && tries < 8 { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < 8 { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<u64, oath.StoreError> {
+            try { delete_session_for_user_tx(jobs, tx, session_id, user_id)? }
+        })?
     }
 
     fn delete_other_sessions(user_id: str, keep_id: str) -> u64 fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { delete_other_sessions_tx(jobs, tx, user_id, keep_id)? }
-            match made {
-                .Ok(value) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return value,
-                    .Err(e) => {
-                        if e is .Retry && tries < 8 { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < 8 { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<u64, oath.StoreError> {
+            try { delete_other_sessions_tx(jobs, tx, user_id, keep_id)? }
+        })?
     }
 
     fn delete_sessions_except(tx: oath.Tx, user_id: str, keep_id: str) -> u64 fails { oath.StoreError } {
@@ -1446,71 +1385,23 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn trim_sessions(user_id: str, keep_id: str) -> () fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { trim_sessions_tx(jobs, tx, user_id, keep_id)? }
-            match made {
-                .Ok(_) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return,
-                    .Err(e) => {
-                        if e is .Retry && tries < 8 { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < 8 { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { trim_sessions_tx(jobs, tx, user_id, keep_id)? }
+        })?
     }
 
     // Challenges.
 
     fn insert_challenge(c: oath.ChallengeInsert) -> () fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { insert_challenge_tx(jobs, tx, c.clone())? }
-            match made {
-                .Ok(_) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return,
-                    .Err(e) => {
-                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { insert_challenge_tx(jobs, tx, c.clone())? }
+        })?
     }
 
     fn consume_sign_up_challenge(token_hash: str, now: i64, max_attempts: i64) -> Option<oath.SignUpRow> fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { consume_sign_up_challenge_tx(jobs, tx, token_hash, now, max_attempts)? }
-            match made {
-                .Ok(value) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return value,
-                    .Err(e) => {
-                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<Option<oath.SignUpRow>, oath.StoreError> {
+            try { consume_sign_up_challenge_tx(jobs, tx, token_hash, now, max_attempts)? }
+        })?
     }
 
     fn take_challenge(tx: oath.Tx, token_hash: str) -> bool fails { oath.StoreError } {
@@ -1530,25 +1421,9 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn take_github_flow(handle_hash: str, state_hash: str, now: i64) -> Option<oath.FlowRow> fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { take_github_flow_tx(jobs, tx, handle_hash, state_hash, now)? }
-            match made {
-                .Ok(value) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return value,
-                    .Err(e) => {
-                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<Option<oath.FlowRow>, oath.StoreError> {
+            try { take_github_flow_tx(jobs, tx, handle_hash, state_hash, now)? }
+        })?
     }
 
     fn read_step(handle_hash: str, now: i64, max_attempts: i64) -> Option<oath.StepRow> fails { oath.StoreError } {
@@ -1637,25 +1512,9 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn clean_up(now: i64, step: i64) -> bool fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { clean_up_tx(jobs, tx, now, step)? }
-            match made {
-                .Ok(value) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return value,
-                    .Err(e) => {
-                        if e is .Retry && tries < 8 { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < 8 { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<bool, oath.StoreError> {
+            try { clean_up_tx(jobs, tx, now, step)? }
+        })?
     }
 
     // Browsers and limits.
@@ -1701,25 +1560,9 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn trim_browsers(user_id: str, keep_hash: str) -> () fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { trim_browsers_tx(jobs, tx, user_id, keep_hash)? }
-            match made {
-                .Ok(_) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return,
-                    .Err(e) => {
-                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { trim_browsers_tx(jobs, tx, user_id, keep_hash)? }
+        })?
     }
 
     fn delete_browsers_by_user(tx: oath.Tx, user_id: str) -> u64 fails { oath.StoreError } {
@@ -1778,24 +1621,8 @@ pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
     }
 
     fn delete_limit(key: str) -> () fails { oath.StoreError } {
-        let tries: u64 = 0
-        loop {
-            let tx = begin_raw(jobs)?
-            let made = try { delete_limit_tx(jobs, tx, key)? }
-            match made {
-                .Ok(_) => match (commit_raw(jobs, tx)) {
-                    .Ok(_) => return,
-                    .Err(e) => {
-                        if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                        fail e
-                    },
-                },
-                .Err(e) => {
-                    let _ = rollback_raw(jobs, tx)
-                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
-                    fail e
-                },
-            }
-        }
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { delete_limit_tx(jobs, tx, key)? }
+        })?
     }
 }

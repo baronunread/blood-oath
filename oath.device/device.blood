@@ -118,55 +118,14 @@ pub service Devices {
 priv enum Added { Yes, Full, CodeTaken }
 
 
-/// Retries `oath.with_write` when its own bounded retries are used up by a Mongo write-conflict spike
-/// with many contenders on one lock. Each rollback has completed, so the whole transaction is safe to
-/// run again.
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
 priv fn retry_poll(body: |mut oath.Tx| -> Result<Poll, oath.StoreError> from { body }) -> Poll needs { oath.Store } fails { oath.StoreError } {
-    let rounds: u64 = 0
-    loop {
-        let outcome: Result<Poll, oath.StoreError> = try {
-            let value = oath.with_write<Poll, oath.StoreError>(|mut tx: oath.Tx| -> Result<Poll, oath.StoreError> { body(mut tx) })?
-            Result.Ok(value)
-        } catch {
-            oath.StoreError.Unavailable => Result.Err(oath.StoreError.Unavailable),
-            oath.StoreError.Conflict => Result.Err(oath.StoreError.Conflict),
-            oath.StoreError.Retry => Result.Err(oath.StoreError.Retry),
-            oath.StoreError.UnknownOutcome => Result.Err(oath.StoreError.UnknownOutcome),
-            oath.StoreError.Internal => Result.Err(oath.StoreError.Internal),
-        }
-        match move outcome {
-            .Ok(value) => return value.clone(),
-            .Err(.Retry) => {
-                rounds += 1
-                if rounds >= 32u64 { fail oath.StoreError.Retry }
-            },
-            .Err(e) => fail e,
-        }
-    }
+    oath.with_write<Poll, oath.StoreError>(body)?
 }
 
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
 priv fn retry_added(body: |mut oath.Tx| -> Result<Added, oath.StoreError> from { body }) -> Added needs { oath.Store } fails { oath.StoreError } {
-    let rounds: u64 = 0
-    loop {
-        let outcome: Result<Added, oath.StoreError> = try {
-            let value = oath.with_write<Added, oath.StoreError>(|mut tx: oath.Tx| -> Result<Added, oath.StoreError> { body(mut tx) })?
-            Result.Ok(value)
-        } catch {
-            oath.StoreError.Unavailable => Result.Err(oath.StoreError.Unavailable),
-            oath.StoreError.Conflict => Result.Err(oath.StoreError.Conflict),
-            oath.StoreError.Retry => Result.Err(oath.StoreError.Retry),
-            oath.StoreError.UnknownOutcome => Result.Err(oath.StoreError.UnknownOutcome),
-            oath.StoreError.Internal => Result.Err(oath.StoreError.Internal),
-        }
-        match move outcome {
-            .Ok(value) => return value.clone(),
-            .Err(.Retry) => {
-                rounds += 1
-                if rounds >= 32u64 { fail oath.StoreError.Retry }
-            },
-            .Err(e) => fail e,
-        }
-    }
+    oath.with_write<Added, oath.StoreError>(body)?
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
