@@ -1,9 +1,9 @@
 namespace checks
 
 test "HTTP: another address" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } {
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(two_addresses()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let cookie = "__Host-blood_oath_session=${key(account("ada@example.com")?)}"

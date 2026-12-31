@@ -47,6 +47,7 @@ fn b64(bytes: [u8]) -> str {
 }
 
 test "known answers verify and re-hash byte for byte" {
+    provide { crypto.Unaudited } {
     assert verify("correct horse", V1)?
     assert !verify("correct horsf", V1)?
     assert hash("correct horse", "0123456789abcdef", Params { memory_kib: 4096u32, iterations: 2u32, parallelism: 1u32, hash_len: 32u64 })? == V1
@@ -69,6 +70,8 @@ test "known answers verify and re-hash byte for byte" {
 
     assert verify("12345678", V7)?
     assert hash("12345678", "12345678", SMALL)? == V7
+
+    }
 }
 
 test "parse reads every field and encode round-trips" {
@@ -141,6 +144,7 @@ test "parse bounds m, t, p, salt and hash before hashing" {
 }
 
 test "hash and verify enforce 8 to 128 characters before hashing" {
+    provide { crypto.Unaudited } {
     let salt: str = "12345678"
     let seven: str = "abcdefg"
     let eight: str = "abcdefgh"
@@ -173,9 +177,12 @@ test "hash and verify enforce 8 to 128 characters before hashing" {
     assert !verify("", made)?
     assert hash("ääääääää", salt, SMALL)? != made
     assert verify("ääääääää", hash("ääääääää", salt, SMALL)?)?
+
+    }
 }
 
 test "hash and encode refuse bad parameters and lengths" {
+    provide { crypto.Unaudited } {
     let salt: str = "12345678"
     let eight: str = "abcdefgh"
     assert (try encode(SMALL, "1234567", "1234567890123456")) is .Err(.SaltLength)
@@ -195,4 +202,6 @@ test "hash and encode refuse bad parameters and lengths" {
     assert (try hash(eight, salt, Params { memory_kib: 1024u32, iterations: 1u32, parallelism: 1u32, hash_len: 15u64 })) is .Err(.OutOfBounds)
     let bad_hash: Result<bool, Error> = try verify(eight, "not-a-hash")
     assert bad_hash is .Err(.InvalidHash)
+
+    }
 }

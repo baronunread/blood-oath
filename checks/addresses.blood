@@ -49,7 +49,7 @@ fn leave_to(callback: str, token: str) -> str needs { oath.Auth } {
 
 pub fn addresses() -> ()
     needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     // The links go to the address the person used.

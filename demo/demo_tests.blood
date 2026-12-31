@@ -16,7 +16,7 @@ fn latest(secret: str) -> Letter needs { Visitors } {
     if visitor.letters.is_empty() { none } else { visitor.letters[visitor.letters.len() - 1].clone() }
 }
 
-fn swear_in(secret: str) -> oath.NewSession needs { oath.Auth, Visitors } fails { oath.Error, sql.Error, Refused } {
+fn swear_in(secret: str) -> oath.NewSession needs { oath.Auth, Visitors } fails { oath.Error, sql.Error, oath.StoreError, Refused } {
     let address = Visitors.invent(secret, "192.0.2.1")?
     oath.Auth.sign_up(address, checks.PASSWORD, .None, checks.HOME)?
     oath.Auth.confirm(token_of(latest(secret).link ?? ""), checks.PASSWORD, .Some("Firefox"))?
@@ -40,7 +40,7 @@ fn rows_left() -> i64 needs { sql.Db } fails { sql.Error } {
 }
 
 fn only_made_up() -> ()
-    needs { oath.Auth, Visitors, sql.Db, std.test.Asserts } fails { oath.Error, sql.Error, Refused }
+    needs { oath.Auth, Visitors, sql.Db, std.test.Asserts, oath.Store } fails { oath.Error, sql.Error, oath.StoreError, Refused }
 {
     checks.no_limits()?
     assert why_not("somebody@example.com") == "NotAllowed"
@@ -54,7 +54,7 @@ fn only_made_up() -> ()
     assert Visitors.find(EVE) is .None
 }
 
-fn letters_are_private() -> () needs { oath.Auth, Visitors, sql.Db, std.test.Asserts } fails { oath.Error, sql.Error, Refused } {
+fn letters_are_private() -> () needs { oath.Auth, Visitors, sql.Db, std.test.Asserts } fails { oath.Error, sql.Error, oath.StoreError, Refused } {
     checks.no_limits()?
     let address = Visitors.invent(ADA, "192.0.2.1")?
     let _ = Visitors.invent(EVE, "192.0.2.2")?
@@ -66,8 +66,8 @@ fn letters_are_private() -> () needs { oath.Auth, Visitors, sql.Db, std.test.Ass
 }
 
 fn wiped() -> ()
-    needs { oath.Auth, oath.keys.Keys, oath.orgs.Orgs, Visitors, sql.Db, std.test.Asserts }
-    fails { oath.Error, oath.keys.Error, oath.orgs.Error, sql.Error, Refused }
+    needs { oath.Auth, oath.keys.Keys, oath.orgs.Orgs, Visitors, sql.Db, std.test.Asserts, oath.Store, oath.keys.Store, oath.orgs.Store }
+    fails { oath.Error, oath.keys.Error, oath.orgs.Error, sql.Error, oath.StoreError, Refused }
 {
     checks.no_limits()?
     let eve = swear_in(EVE)?
@@ -112,7 +112,7 @@ fn not_too_many() -> () needs { Visitors, std.test.Asserts } {
 
 fn asked(move r: http.TestReq) -> http.TestRes needs { http.Exchange } { http.call_exchange(r) }
 
-fn over_http() -> () needs { http.Exchange, oath.Auth, sql.Db, Visitors, std.test.Asserts } fails { sql.Error, std.Malformed, std.json.Bad } {
+fn over_http() -> () needs { http.Exchange, oath.Auth, sql.Db, Visitors, std.test.Asserts } fails { sql.Error, oath.StoreError, std.Malformed, std.json.Bad } {
     let origin = oath.Auth.config().origin
     // Another site can't make addresses or wipe anybody.
     for path in ["/demo/address", "/demo/wipe"] {
@@ -140,11 +140,11 @@ fn over_http() -> () needs { http.Exchange, oath.Auth, sql.Db, Visitors, std.tes
 }
 
 test "demo: only made-up people, whose letters are their own" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         migrate()?
         let everybody = nobody()?
         defer everybody.release_mutex()
-        provide {
+        provide { crypto.Unaudited,
             Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
             oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings())
         } {
@@ -155,11 +155,11 @@ test "demo: only made-up people, whose letters are their own" {
 }
 
 test "demo: a wipe leaves nothing of the visitor and everything of the others" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         migrate()?
         let everybody = nobody()?
         defer everybody.release_mutex()
-        provide {
+        provide { crypto.Unaudited,
             Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
             oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings())
         } { wiped()? }
@@ -175,13 +175,13 @@ test "demo: nobody uses up all the places" {
 }
 
 test "demo: its own routes" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         migrate()?
         let everybody = nobody()?
         defer everybody.release_mutex()
         let found = Vec.new<File>()
         for (name, kind) in names() { found.push(File { path: name.clone(), kind: kind.clone(), bytes: [1] }) }
-        provide {
+        provide { crypto.Unaudited,
             Visitors.InMemory(everybody, checks.config().origin), oath.Github.None, oath.keys.Keys.With(key_settings()), oath.orgs.Hooks.None, OnlyInvented
             oath.SecondStep.None, oath.Auth.With(checks.config()), Pages(found, .None)
         } { over_http()? }

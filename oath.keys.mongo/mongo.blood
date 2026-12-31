@@ -1,0 +1,207 @@
+/// The MongoDB implementation of `oath.keys.Store` over `oath.mongo.TxContext`.
+namespace oath.keys.mongo
+
+priv const TOUCH_MS: i64 = 60_000
+/// Clean-up step. A key's `ends_at` window is checked in code; there is no TTL index.
+priv const STEP: u64 = 200
+priv fn key_doc(key: oath.keys.KeyRow) -> bson.Document {
+    bson.doc()
+        .with("_id", key.id)
+        .with("owner_kind", key.owner_kind)
+        .with("owner_id", key.owner_id)
+        .with("name", key.name)
+        .with("token_hash", key.token_hash)
+        .with("start", key.start)
+        .with("permissions", key.permissions)
+        .with("data", key.data)
+        .with("limit_requests", key.limit_requests)
+        .with("limit_window_ms", key.limit_window_ms)
+        .with("ends_at", key.ends_at)
+        .with("created_by", key.created_by)
+        .with("created_at", key.created_at)
+        .with("updated_at", key.updated_at)
+        .with("last_used_at", key.last_used_at)
+        .with("window_started", 0i64)
+        .with("window_count", 0i64)
+}
+
+priv fn key_of_doc(d: bson.Document) -> oath.keys.KeyRow {
+    oath.keys.KeyRow {
+        id: oath.mongo.doc_str(d, "_id")
+        owner_kind: oath.mongo.doc_str(d, "owner_kind")
+        owner_id: oath.mongo.doc_str(d, "owner_id")
+        name: oath.mongo.doc_str(d, "name")
+        token_hash: oath.mongo.doc_str(d, "token_hash")
+        start: oath.mongo.doc_str(d, "start")
+        permissions: oath.mongo.doc_str(d, "permissions")
+        data: oath.mongo.doc_opt_str(d, "data")
+        limit_requests: oath.mongo.doc_i64(d, "limit_requests")
+        limit_window_ms: oath.mongo.doc_i64(d, "limit_window_ms")
+        ends_at: oath.mongo.doc_opt_i64(d, "ends_at")
+        created_by: oath.mongo.doc_str(d, "created_by")
+        created_at: oath.mongo.doc_i64(d, "created_at")
+        updated_at: oath.mongo.doc_i64(d, "updated_at")
+        last_used_at: oath.mongo.doc_opt_i64(d, "last_used_at")
+    }
+}
+
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
+priv fn write<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T needs { oath.Store } fails { oath.StoreError } {
+    oath.with_write<T, oath.StoreError>(body)?
+}
+
+pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
+        let done: u64 = 0
+        let added = oath.mongo.ensure_index_new("oath_keys", bson.doc().with("token_hash", 1i32), "oath_keys_token_unique", true)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_keys", bson.doc().with("owner_kind", 1i32).with("owner_id", 1i32), "oath_keys_owner", false)?
+        if added { done += 1 }
+        let added = oath.mongo.ensure_index_new("oath_keys", bson.doc().with("ends_at", 1i32), "oath_keys_end", false)?
+        if added { done += 1 }
+        done
+    }
+
+    fn lock_owner(tx: oath.Tx, owner: oath.keys.Owner) -> () fails { oath.StoreError } {
+        let name = "keys owner ${owner.kind.len()}:${owner.kind}${owner.id}"
+        let update = bson.doc().with(r"$inc", bson.doc().with("seq", 1i64))
+        match (try oath.mongo.update_doc(tx, "oath_locks", bson.doc().with("_id", name), update, true)) {
+            .Ok(_) => (),
+            // Two transactions inserting the same lock document for the first time: one wins and
+            // the other retries the whole transaction.
+            .Err(.Conflict) => fail oath.StoreError.Retry,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn count_owner_keys(tx: oath.Tx, owner: oath.keys.Owner) -> i64 fails { oath.StoreError } {
+        let filter = bson.doc().with("owner_kind", owner.kind).with("owner_id", owner.id)
+        (oath.mongo.count_docs(tx, "oath_keys", filter)?).to_i64()
+    }
+
+    fn insert_key(tx: oath.Tx, key: oath.keys.KeyRow) -> () fails { oath.StoreError } {
+        oath.mongo.insert_doc(tx, "oath_keys", key_doc(key))?
+    }
+
+    fn key_of_owner(owner: oath.keys.Owner, id: str) -> Option<oath.keys.KeyRow> fails { oath.StoreError } {
+        let filter = bson.doc().with("_id", id).with("owner_kind", owner.kind).with("owner_id", owner.id)
+        let found = oath.mongo.find_doc_unbound("oath_keys", filter)?
+        match found {
+            .Some(d) => .Some(key_of_doc(d)),
+            .None => .None,
+        }
+    }
+
+    fn key_by_token_with_owner_block(token_hash: str, now: i64) -> Option<oath.keys.KeyRow> fails { oath.StoreError } {
+        let found = oath.mongo.find_doc_unbound("oath_keys", bson.doc().with("token_hash", token_hash))?
+        let .Some(key) = found else { return .None }
+        if oath.mongo.doc_str(key, "owner_kind") == "user" {
+            let owner_id = oath.mongo.doc_str(key, "owner_id")
+            let user = oath.mongo.find_doc_unbound("oath_users", bson.doc().with("_id", owner_id))?
+            if user is .Some(u) {
+                if oath.mongo.required_i64(u, "blocked_until")? > now { return .None }
+            }
+        }
+        .Some(key_of_doc(key))
+    }
+
+    fn list_keys(owner: oath.keys.Owner) -> Vec<oath.keys.KeyRow> fails { oath.StoreError } {
+        let filter = bson.doc().with("owner_kind", owner.kind).with("owner_id", owner.id)
+        let sort = bson.doc().with("created_at", -1i32).with("_id", -1i32)
+        let docs = oath.mongo.find_docs_unbound("oath_keys", filter, sort, 0, 0)?
+        let out: Vec<oath.keys.KeyRow> = []
+        for d in docs { out.push(key_of_doc(d)) }
+        out
+    }
+
+    fn lock_key_ends_at(tx: oath.Tx, id: str) -> Option<oath.keys.HeldKey> fails { oath.StoreError } {
+        let action = oath.mongo.DocAction.FindOneAndUpdate {
+            filter: bson.doc().with("_id", id)
+            update: bson.doc().with(r"$inc", bson.doc().with("_lock", 1i64))
+            upsert: false
+            return_new: true
+            sort: bson.Document.new()
+        }
+        match (try oath.mongo.TxContext.run(tx, "oath_keys", action)) {
+            .Ok(.One(.Some(d))) => .Some(oath.keys.HeldKey { ends_at: oath.mongo.doc_opt_i64(d, "ends_at") }),
+            .Ok(.One(.None)) => .None,
+            .Ok(_) => fail oath.StoreError.Internal,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn update_key(tx: oath.Tx, id: str, patch: oath.keys.KeyPatch, now: i64) -> () fails { oath.StoreError } {
+        let changes = bson.doc().with("updated_at", now)
+        if patch.name is .Some(name) { changes = changes.with("name", name.clone()) }
+        if patch.permissions is .Some(joined) { changes = changes.with("permissions", joined.clone()) }
+        if patch.limit is .Some(limit) { changes = changes.with("limit_requests", limit.requests).with("limit_window_ms", limit.window_ms) }
+        if patch.ends_at is .Some(end) { changes = changes.with("ends_at", end) }
+        if patch.data is .Some(data) { changes = changes.with("data", data) }
+        let update = bson.doc().with(r"$set", changes)
+        let _ = oath.mongo.update_doc(tx, "oath_keys", bson.doc().with("_id", id), update, false)?
+    }
+
+    fn delete_key(owner: oath.keys.Owner, id: str) -> i64 fails { oath.StoreError } {
+        write(|mut tx: oath.Tx| -> Result<i64, oath.StoreError> {
+            let filter = bson.doc().with("_id", id).with("owner_kind", owner.kind).with("owner_id", owner.id)
+            Result.Ok((try oath.mongo.delete_doc(tx, "oath_keys", filter))?.to_i64())
+        })?
+    }
+
+    fn delete_all_keys(tx: oath.Tx, owner: oath.keys.Owner) -> i64 fails { oath.StoreError } {
+        let filter = bson.doc().with("owner_kind", owner.kind).with("owner_id", owner.id)
+        (oath.mongo.delete_docs(tx, "oath_keys", filter)?).to_i64()
+    }
+
+    fn touch_key(id: str, now: i64) -> bool fails { oath.StoreError } {
+        // Writes stay in transactions: an unbound write that meets a document locked by another open
+        // transaction would block the actor that has to finish that transaction.
+        write(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+            // `{last_used_at: null}` matches both a missing field and an explicit null.
+            let stale: Vec<bson.Document> = [
+                bson.doc().with("last_used_at", bson.Value.Null),
+                bson.doc().with("last_used_at", bson.doc().with(r"$lte", now - TOUCH_MS)),
+            ]
+            let filter = bson.doc().with("_id", id).with(r"$or", stale)
+            let update = bson.doc().with(r"$set", bson.doc().with("last_used_at", now))
+            let seen = (try oath.mongo.update_doc(tx, "oath_keys", filter, update, false))?
+            Result.Ok(seen.matched == 1)
+        })?
+    }
+
+    fn charge_key_window(id: str, window_ms: i64, now: i64) -> Option<i64> fails { oath.StoreError } {
+        write(|mut tx: oath.Tx| -> Result<Option<i64>, oath.StoreError> {
+            let found = (try oath.mongo.find_doc(tx, "oath_keys", bson.doc().with("_id", id)))?
+            let .Some(key) = found else { return Result.Ok(.None) }
+            let limit = oath.mongo.doc_i64(key, "limit_requests")
+            let window = oath.mongo.doc_i64(key, "limit_window_ms")
+            let started = oath.mongo.doc_i64(key, "window_started")
+            let count = oath.mongo.doc_i64(key, "window_count")
+            // The limit is read from the row too, so a changed one applies to the window that is running.
+            let running = count > 0 && started > now - window && started <= now + 60_000
+            if !running || count < limit {
+                let set_started: i64 = if running { started } else { now }
+                let new_count: i64 = if running { count + 1 } else { 1 }
+                let update = bson.doc().with(r"$set", bson.doc().with("window_started", set_started).with("window_count", new_count))
+                let _ = (try oath.mongo.update_doc(tx, "oath_keys", bson.doc().with("_id", id), update, false))?
+                return Result.Ok(.Some(0))
+            }
+            // Refused all the same, also when the window has ended since.
+            let left = started + window - now
+            Result.Ok(.Some(std.num.max(std.num.min(left, window_ms), 1)))
+        })? 
+    }
+
+    fn clean_up_keys(older_than: i64) -> bool fails { oath.StoreError } {
+        write(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+            let filter = bson.doc().with("ends_at", bson.doc().with(r"$lte", older_than))
+            let sort = bson.doc().with("ends_at", 1i32)
+            let step = (try oath.mongo.find_docs(tx, "oath_keys", filter, sort, STEP, 1))?
+            let more = step.len() > 0
+            let bound: i64 = if more { oath.mongo.doc_i64(step[0], "ends_at") } else { older_than }
+            let _ = (try oath.mongo.delete_docs(tx, "oath_keys", bson.doc().with("ends_at", bson.doc().with(r"$lte", bound))))?
+            Result.Ok(more)
+        })?
+    }
+}

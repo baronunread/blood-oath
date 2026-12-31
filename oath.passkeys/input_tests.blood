@@ -41,16 +41,24 @@ fn odd_answers() -> Vec<str> needs { std.sys.Random } fails { oath.Error } {
 }
 
 /// The second step, asked inside a transaction as the core asks it. A failure would be a rollback.
-fn checked_in_tx(user_id: str, answer: str) -> str needs { oath.SecondStep, sql.Db } {
+fn checked_in_tx(user_id: str, answer: str) -> str needs { oath.SecondStep, oath.Store, Store } {
     try {
-        let right = sql.tx_write(|mut tx: sql.Tx| -> bool { oath.SecondStep.check(mut tx, user_id, passkey_answer(answer))? })?
+        let right = oath.with_write<bool, oath.StepError>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+            let right = try {
+                oath.SecondStep.check(mut tx, user_id.clone(), passkey_answer(answer.clone()))?
+            } catch {
+                oath.StepError.Failed => fail oath.StepError.Failed,
+                _ => ?,
+            }
+            Result.Ok(right)
+        })?
         if right { "ok" } else { "no" }
     } catch { _ => "failed" }
 }
 
 fn hostile_input() -> ()
-    needs { oath.Auth, Passkeys, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Passkeys, oath.SecondStep, checks.Outbox, Probe, Store, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -101,13 +109,22 @@ fn hostile_input() -> ()
     }
 
     // A row from elsewhere that can't be read is a refusal, not a stop.
-    let _ = sql"DELETE FROM oath_passkeys_challenges".exec()?
+    Probe.clear_challenges()?
+    let credential = checks.passkey_id(device)
     for broken in ["sign_count = -1", "sign_count = 4294967296", "public_key = '!'", "public_key = 'AAAA'", "user_handle = '!x'"] {
-        let _ = sql"UPDATE oath_passkeys SET ${sql.frag(broken)}".exec()?
+        match broken {
+            "sign_count = -1" => Probe.set_sign_count(credential, -1)?
+            "sign_count = 4294967296" => Probe.set_sign_count(credential, 4_294_967_296)?
+            "public_key = '!'" => Probe.set_public_key(credential, "!")?
+            "public_key = 'AAAA'" => Probe.set_public_key(credential, "AAAA")?
+            _ => Probe.set_user_handle(credential, "!x")?
+        }
         let said_of = said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) })
         // A handle that can't be read is like none, and then there is none to compare.
         assert said_of == "Refused" || (broken == "user_handle = '!x'" && said_of == "ok")
-        let _ = sql"UPDATE oath_passkeys SET sign_count = 0, public_key = ${public_key_of(device)}, user_handle = ${device.handle}".exec()?
+        Probe.set_sign_count(credential, 0)?
+        Probe.set_public_key(credential, public_key_of(device))?
+        Probe.set_user_handle(credential, device.handle)?
     }
 }
 
@@ -150,13 +167,13 @@ test "settings" {
 }
 
 test "settings that are refused stop both layers" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
         fresh()?
         let bad = Settings { name: "" }
         let step = try { provide { oath.SecondStep.None, Step(bad.clone(), checks.config()) } { "started" } } catch { _ => "refused" }
         assert step == "refused"
         let service = try {
-            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Passkeys.With(bad) } { "started" }
+            provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), Passkeys.With(bad) } { "started" }
         } catch { _ => "refused" }
         assert service == "refused"
     }

@@ -1,0 +1,25 @@
+/// Adding keys that another system made, for moving an app over to us. `oath.better_auth` uses it.
+///
+/// Nothing here asks who is calling. It is for a program that runs while the app's server is
+/// stopped, never for a request. `keys_per_owner` doesn't apply: keys that worked go on working.
+namespace oath.keys.sql
+
+/// Adds one key inside the caller's transaction. It looks before it writes, so no unique rule
+/// fails, and with `write` false it only says what it would do. The settings are the ones given to
+/// `oath.keys.Keys.With`. Whether the owner exists is for the caller to know.
+pub fn add_moved(mut tx: sql.Tx, key: oath.keys.MovedKey, settings: oath.keys.Settings, write: bool = true) -> oath.Move<oath.keys.MoveProblem>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    if !oath.moved_id_ok(key.id) { return .Refused(.BadId) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_keys WHERE id = ${key.id}")?.is_some() { return .There }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let prepared = match (oath.keys.prepare_moved(key.clone(), settings, now)) {
+        .Ok(values) => values,
+        .Err(why) => return .Refused(why),
+    }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_keys WHERE token_hash = ${key.hash}")?.is_some() { return .Refused(.Duplicate) }
+    if write {
+        let _ = tx.exec(sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at) VALUES(${key.id}, ${key.owner.kind}, ${key.owner.id}, ${prepared.name}, ${key.hash}, ${prepared.start}, ${prepared.permissions}, ${key.data}, ${prepared.limit.requests}, ${prepared.limit.window_ms}, ${prepared.ends_at}, ${key.created_by}, ${key.created_at}, ${key.updated_at}, ${key.last_used_at})")?
+    }
+    .Added
+}

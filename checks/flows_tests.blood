@@ -1,51 +1,51 @@
 namespace checks
 
 test "SQLite: our tables next to the app's" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory } { tables()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } { tables()? }
 }
 
 test "SQLite: every flow" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { flows()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { flows()? }
     }
 }
 
 test "SQLite: every refusal" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { refusals()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { refusals()? }
     }
 }
 
 test "SQLite: a stranger can't keep someone out" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { siege()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { siege()? }
         fresh_tables()?
         new_cost()?
     }
 }
 
 test "SQLite: another address" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { new_email()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { new_email()? }
     }
 }
 
 test "SQLite: GitHub" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { github()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { github()? }
     }
 }
 
 test "SQLite: twelve threads at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-races")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql } {
             first_starts()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { races()? }
@@ -55,12 +55,12 @@ test "SQLite: twelve threads at once" {
 
 /// One test, because tests run side by side and there is one database.
 test "PostgreSQL: every flow, every refusal, twelve threads at once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, std.sys.Clock.Test } {
             tables()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { flows()? }
@@ -94,7 +94,7 @@ test "PostgreSQL: every flow, every refusal, twelve threads at once" {
             provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step()? }
             upgrade()?
         }
-        provide { sql.pg.Pooled(pool), std.tasks.PoolTasks } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, std.tasks.PoolTasks } {
             first_starts()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { races()? }

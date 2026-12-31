@@ -1,10 +1,18 @@
 Workspace {
-    members: ["oath", "oath.http", "oath.github", "oath.twofactor", "oath.twofactor.http", "oath.mail", "oath.mail.cloudflare", "oath.device", "oath.device.http", "oath.keys", "oath.keys.http", "oath.better_auth", "oath.orgs", "oath.orgs.http", "oath.passkeys", "oath.passkeys.http", "oath.testing", "checks", "example", "demo", "demo/layout", "demo/page", "proofs", "docs/guide"]
+    members: [
+        "oath", "mongo", "oath.http", "oath.github", "oath.sql", "oath.mongo",
+        "oath.twofactor", "oath.twofactor.http", "oath.twofactor.sql", "oath.twofactor.mongo",
+        "oath.mail", "oath.mail.cloudflare",
+        "oath.device", "oath.device.http", "oath.device.sql", "oath.device.mongo",
+        "oath.keys", "oath.keys.http", "oath.keys.sql", "oath.keys.mongo",
+        "oath.better_auth",
+        "oath.orgs", "oath.orgs.http", "oath.orgs.sql", "oath.orgs.mongo",
+        "oath.passkeys", "oath.passkeys.http", "oath.passkeys.sql", "oath.passkeys.mongo",
+        "oath.testing", "checks", "example", "demo", "demo/layout", "demo/page", "proofs", "docs/guide"
+    ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["sql.pg", "pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }

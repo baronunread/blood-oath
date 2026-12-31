@@ -1,0 +1,12 @@
+/// MongoDB provider for the device rules.
+Package {
+    name: "oath.device.mongo"
+    version: "0.3.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "oath.device", caps: [.Clock, .Random] }
+        Dep { name: "oath.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+    ]
+}

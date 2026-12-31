@@ -4,25 +4,28 @@ namespace checks
 
 /// Nobody has a second step. But when a row says so, looking resets the password: that is after
 /// `sign_in` has checked the old one, and before it writes anything.
-layer Meanwhile: oath.SecondStep needs { Outbox, oath.Mailer, sql.Db, std.sys.Clock, std.sys.Random } {
-    fn kinds(_user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
-        if sql"DELETE FROM check_armed".exec()? > 0 {
+layer Meanwhile: oath.SecondStep needs { Outbox, oath.Mailer, oath.Store, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn kinds(_user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
+        let armed = try { sql"DELETE FROM check_armed".exec()? } catch { e => fail oath.sql.store_error(e) }
+        if armed > 0 {
             let token = mailed_token()
             provide { oath.Github.None, oath.Hooks.None, oath.SecondStep.None } {
                 let done = try {
-                    provide { oath.Auth.With(config()) } { attempt(.Reset { token, password: "the owner's new one" }) }
+                    provide { crypto.Unaudited, oath.Auth.With(config()) } { attempt(.Reset { token, password: "the owner's new one" }) }
                 } catch { _ => "no" }
-                if done == "ok" { let _ = sql"INSERT INTO check_done VALUES(1)".exec()? }
+                if done == "ok" {
+                    try { let _ = sql"INSERT INTO check_done VALUES(1)".exec()? } catch { e => fail oath.sql.store_error(e) }
+                }
             }
         }
         []
     }
-    fn check(mut _tx: sql.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } { false }
+    fn check(mut _tx: oath.Tx, _user_id: str, _answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } { false }
 }
 
 fn browser_after_reset() -> ()
     needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     sql.exec_script("DROP TABLE IF EXISTS check_armed; DROP TABLE IF EXISTS check_done; CREATE TABLE check_armed(x BIGINT); CREATE TABLE check_done(x BIGINT)")?
     forward(1_000)
@@ -45,20 +48,20 @@ fn browser_after_reset() -> ()
 }
 
 test "SQLite: a sign-in that a reset overtakes" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, Meanwhile, oath.Auth.With(config()) } { browser_after_reset()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, Meanwhile, oath.Auth.With(config()) } { browser_after_reset()? }
     }
 }
 
 test "PostgreSQL: a sign-in that a reset overtakes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_late")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, std.sys.Clock.Test } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_late".exec()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Hooks.None, Meanwhile, oath.Auth.With(config()) } { browser_after_reset()? }
@@ -67,7 +70,7 @@ test "PostgreSQL: a sign-in that a reset overtakes" {
 }
 
 /// The shortest of five wrong tries, in microseconds.
-fn wrong_try(email: str) -> u64 needs { oath.Auth, sql.Db, std.sys.Clock } fails { sql.Error } {
+fn wrong_try(email: str) -> u64 needs { oath.Auth, sql.Db, std.sys.Clock } fails { sql.Error, oath.StoreError } {
     let best: u64 = 1_000_000_000
     for _ in 0..5 {
         no_limits()?
@@ -79,7 +82,7 @@ fn wrong_try(email: str) -> u64 needs { oath.Auth, sql.Db, std.sys.Clock } fails
 }
 
 test "a wrong password takes as long for a moved account as for none" {
-    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } { provide { sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         let stored = oath.phc.from_better_auth("${std.text.repeat("ab", 16)}:${std.text.repeat("cd", 64)}")?
         let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES('m', 'moved@example.com', 1, 0, 0)".exec()?

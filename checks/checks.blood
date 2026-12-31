@@ -49,9 +49,9 @@ pub fn mailed_token() -> str needs { Outbox } {
 }
 
 /// Forgets all attempts, for checks that sign in more often than a person would.
-pub fn no_limits() -> () needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM oath_limits".exec()? }
+pub fn no_limits() -> () needs { sql.Db } fails { sql.Error, oath.StoreError } { let _ = sql"DELETE FROM oath_limits".exec()? }
 
-pub fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error, oath.StoreError } {
     sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
 }
 
@@ -92,7 +92,7 @@ pub enum Try {
     StepAgain { token: str, code: str },
 }
 
-priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error } {
+priv fn run(t: Try) -> () needs { oath.Auth } fails { oath.Error, sql.Error, oath.StoreError } {
     match t {
         .SignUp { email, password } => oath.Auth.sign_up(email, password, .None, HOME)?,
         .Confirm { token, password } => { let _ = oath.Auth.confirm(token, password, .None)? },
@@ -144,6 +144,6 @@ pub fn attempt(t: Try) -> str needs { oath.Auth } {
         oath.Error.GithubError => "GithubError"
         oath.Error.GithubNotConfigured => "GithubNotConfigured"
         oath.Error.Internal => "Internal"
-        e => "database: $e"
+        _ => "database"
     }
 }

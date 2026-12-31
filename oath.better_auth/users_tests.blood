@@ -120,8 +120,8 @@ priv fn hash_of(user: str) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 fn users_left() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, oath.Error, sql.Error }
+    needs {sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store}
+    fails { Error, oath.Error, sql.Error, oath.StoreError }
 {
     fresh()?
     messy_users()?
@@ -160,7 +160,7 @@ fn users_left() -> ()
     // Banned after the move, or unblocked by the app's staff: a second run lists them and blocks nobody.
     yes("ok", "banned")?
     set("ok", "banExpires", SOON)?
-    assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, "banned")? })?
+    assert sql.tx_write(|mut tx: sql.Tx| -> bool { let ntx = oath.Tx.from_provider(sql.Tx.id(tx)); oath.unblock_user(mut ntx, "banned")? })? 
     let second = run(everything_of())?
     assert second.banned == [
         Banned { id: "banned", until: .None, why: .None },
@@ -178,4 +178,4 @@ fn users_left() -> ()
     assert over.until is .None && over.reason is .None
 }
 
-priv fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } { checks.rows(table)? }
+priv fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error, oath.StoreError } { checks.rows(table)? }

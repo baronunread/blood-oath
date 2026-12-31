@@ -21,21 +21,23 @@ Browsers offer passkeys only on **HTTPS**, or on `http://localhost` while you bu
 1. Add the two packages to `deps` in `package.blood`, and allow `blood-passkey` to read files, which Blood's cryptography asks for. Then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.passkeys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
    ```
 
-   This line goes in `grants`:
+   For MongoDB, use `oath.passkeys.mongo` (with `oath.mongo`) instead of `oath.passkeys.sql`. These lines go in `grants`, because Blood's cryptography asks for files:
 
    ```blood
-   Grant { via: ["oath.passkeys", "passkey"], caps: [.Fs] }
+   Grant { via: ["oath.passkeys", "passkey"], source: .Git { url: "https://github.com/ericfode/blood-passkey.git", path: "pkg/passkey" }, caps: [.Fs] }
+   Grant { via: ["oath.passkeys.sql", "passkey"], source: .Git { url: "https://github.com/ericfode/blood-passkey.git", path: "pkg/passkey" }, caps: [.Fs] }
    ```
 
 2. Say what your app is called.
 
    <Code code={part("settings")} lang="blood" />
 
-3. Make the two tables, where `main` in [Protect a page](/guides/protect/) migrates:
+3. Provide `oath.passkeys.sql.Sql` next to `oath.sql.Sql` in `main`, then make the two tables where `main` in [Protect a page](/guides/protect/) migrates:
 
    <Code code={part("migrate")} lang="blood" />
 

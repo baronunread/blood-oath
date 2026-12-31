@@ -1,0 +1,77 @@
+/// Adding passkeys that another system registered, for moving an app over to us. `oath.better_auth`
+/// uses it.
+///
+/// Nothing here asks who is calling, and the owner gets no letter. It is for a program that runs
+/// while the app's server is stopped, never for a request.
+namespace oath.passkeys.sql
+
+/// The longest credential id WebAuthn allows, in bytes.
+priv const MOST_CREDENTIAL_ID: u64 = 1_023
+/// An authenticator's counter is 32 bits.
+priv const MOST_SIGN_COUNT: i64 = 4_294_967_295
+priv const NAME_CHARS: u64 = 100
+priv const UNNAMED: str = "Passkey"
+
+/// Characters that show nothing or change the order of what is around them, as in `names.blood`.
+priv fn hidden(c: std.text.Char) -> bool {
+    c <= 0x1F || (c >= 0x7F && c <= 0x9F)
+        || c == 0xAD || c == 0x34F || c == 0x61C
+        || (c >= 0x115F && c <= 0x1160)
+        || (c >= 0x17B4 && c <= 0x17B5)
+        || (c >= 0x180B && c <= 0x180F)
+        || (c >= 0x200B && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x2069)
+        || c == 0x3164
+        || (c >= 0xFE00 && c <= 0xFE0F)
+        || c == 0xFEFF || c == 0xFFA0
+        || (c >= 0xFFF0 && c <= 0xFFFB)
+        || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// At most 100 characters, without the hidden ones and without spaces at the ends.
+priv fn clean(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == NAME_CHARS { break }
+        if hidden(c) || (n == 0 && c == 32) { continue }
+        out.push_char(c)
+        n += 1
+    }
+    let trimmed = std.text.trim(out).clone()
+    if trimmed.is_empty() { UNNAMED.clone() } else { trimmed }
+}
+
+priv fn b64(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// Adds one passkey inside the caller's transaction. `There` is one whose id is here already, and
+/// nothing about it is changed. It looks before it writes, so no unique rule fails, and with `write`
+/// false it only says what it would do.
+///
+/// The user handle the other system gave the authenticator is not asked for and not kept. Signing in
+/// doesn't need it: the credential id says whose passkey it is.
+pub fn add_moved(mut tx: sql.Tx, moved: oath.passkeys.MovedPasskey, write: bool = true) -> oath.Move<oath.passkeys.MoveProblem>
+    needs { sql.Db } fails { sql.Error }
+{
+    if !oath.moved_id_ok(moved.id) { return .Refused(.BadId) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_passkeys WHERE id = ${moved.id}")?.is_some() { return .There }
+    if moved.credential_id.is_empty() || moved.credential_id.len() > MOST_CREDENTIAL_ID { return .Refused(.BadCredentialId) }
+    let parsed = try passkey.PublicKey.from_cose(moved.public_key.view_of())
+    let .Ok(key) = parsed else { return .Refused(.BadKey) }
+    if moved.sign_count < 0 || moved.sign_count > MOST_SIGN_COUNT { return .Refused(.BadCounter) }
+    let credential_id = b64(moved.credential_id.view_of())
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_passkeys WHERE credential_id = $credential_id")?.is_some() { return .Refused(.Duplicate) }
+    // PostgreSQL would call a zero a broken query. Nobody has such an id.
+    if !oath.moved_id_ok(moved.user_id) { return .Refused(.NoUser) }
+    let have = tx.scalar<i64>(sql"SELECT count(*) FROM oath_passkeys WHERE user_id = ${moved.user_id}")?
+    if have >= oath.passkeys.MOST_MOVED_PASSKEYS { return .Refused(.TooMany) }
+    if tx.scalar_opt<str>(sql"SELECT id FROM oath_users WHERE id = ${moved.user_id}")?.is_none() { return .Refused(.NoUser) }
+    if write {
+        let public_key = b64(key.to_cose().view_of())
+        let backup = if !moved.multi_device { "device" } else if moved.backed_up { "backed_up" } else { "eligible" }
+        let name = clean(moved.name)
+        let _ = tx.exec(sql"INSERT INTO oath_passkeys(id, user_id, credential_id, public_key, sign_count, backup, name, created_at) VALUES(${moved.id}, ${moved.user_id}, $credential_id, $public_key, ${moved.sign_count}, $backup, $name, ${moved.created_at})")?
+    }
+    .Added
+}

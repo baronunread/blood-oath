@@ -16,7 +16,7 @@ fn passkey_site() -> oath.passkeys.Settings { oath.passkeys.Settings { name: "No
 // #endregion
 
 // #region migrate
-fn migrate_with_passkeys() -> () needs { sql.Db } fails { sql.Error } {
+fn migrate_with_passkeys() -> () needs { sql.Db, oath.Store, oath.passkeys.Store } fails { sql.Error, oath.StoreError } {
     let _ = oath.migrate()?
     let _ = oath.passkeys.migrate()?
     let _ = sql.migrate(tables())?
@@ -26,7 +26,7 @@ fn migrate_with_passkeys() -> () needs { sql.Db } fails { sql.Error } {
 // #region serve
 /// `main` has opened the database and migrated it, and provides what `main` in `guide.blood` does.
 fn serve_with_passkeys(config: oath.Config, settings: oath.passkeys.Settings) -> ()
-    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { sql.Db, oath.Store, oath.passkeys.Store, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, crypto.Crypto }
     fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.passkeys.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     provide { Queue, oath.Github.None, oath.Hooks.None } {
@@ -44,7 +44,7 @@ fn serve_with_passkeys(config: oath.Config, settings: oath.passkeys.Settings) ->
 /// With two-factor too. `oath.passkeys.Step` goes over `oath.twofactor.Step`: under it, it would add
 /// nothing.
 fn serve_with_passkeys_and_two_factor(config: oath.Config, settings: oath.passkeys.Settings, totp: oath.twofactor.Settings) -> ()
-    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    needs { sql.Db, oath.Store, oath.twofactor.Store, oath.passkeys.Store, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, crypto.Crypto }
     fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.passkeys.SettingsError, oath.twofactor.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     provide { Queue, oath.Github.None, oath.Hooks.None } {

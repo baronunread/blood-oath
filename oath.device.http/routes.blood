@@ -40,7 +40,7 @@ pub service Grants {
     /// approve again. `data` is what the person's browser sent to `/device/approve`, so check it,
     /// such as that they belong to that team. To refuse, fail with `oath.Error.NotAllowed`: the
     /// program is told `access_denied`.
-    fn grant(client_id: str, user: oath.User, data: Option<str>) -> Granted fails { oath.Error, sql.Error }
+    fn grant(client_id: str, user: oath.User, data: Option<str>) -> Granted fails { oath.Error, oath.StoreError }
 }
 
 /// What a program sends, to either of its routes.
@@ -139,7 +139,7 @@ priv fn sent(req: http.Request) -> Option<Sent> {
 
 /// How many seconds this client address has to wait before it may ask for another code.
 priv fn wait_to_ask(req: http.Request, header: Option<str>) -> Option<u64>
-    needs { sql.Db, std.sys.Clock } fails { oath.Error, sql.Error }
+    needs { oath.Store, std.sys.Clock } fails { oath.Error, oath.StoreError }
 {
     let .Some(name) = header else { return .None }
     let address = oath.http.neighbourhood(req.header(name) ?? "")
@@ -150,7 +150,7 @@ priv fn wait_to_ask(req: http.Request, header: Option<str>) -> Option<u64>
 }
 
 priv fn ask(req: http.Request, header: Option<str>) -> http.Response
-    needs { oath.device.Devices, sql.Db, std.sys.Clock } fails { oath.Error, sql.Error }
+    needs { oath.device.Devices, oath.Store, std.sys.Clock } fails { oath.Error, oath.StoreError }
 {
     if wait_to_ask(req, header)? is .Some(seconds) { return problem(429, "slow_down").with_header("Retry-After", "$seconds") }
     let .Some(fields) = sent(req) else { return problem(400, "invalid_request") }
@@ -177,7 +177,7 @@ priv fn ask(req: http.Request, header: Option<str>) -> http.Response
 }
 
 priv fn hand_out(req: http.Request) -> http.Response
-    needs { oath.device.Devices, Grants } fails { oath.Error, sql.Error }
+    needs { oath.device.Devices, Grants } fails { oath.Error, oath.StoreError }
 {
     let .Some(fields) = sent(req) else { return problem(400, "invalid_request") }
     let .Some(grant_type) = given(fields.grant_type) else { return problem(400, "invalid_request") }
@@ -220,7 +220,7 @@ priv fn refusal(why: oath.device.Error) -> oath.http.Refusal {
 
 /// The routes of the app's page. `session` is read here and nowhere else.
 priv fn page(id: u32, req: http.Request) -> http.Response
-    needs { oath.Auth, oath.device.Devices } fails { oath.Error, oath.device.Error, sql.Error }
+    needs { oath.Auth, oath.device.Devices } fails { oath.Error, oath.device.Error, oath.StoreError }
 {
     let session = oath.http.session_token(req)
     match id {
@@ -249,7 +249,7 @@ priv fn page(id: u32, req: http.Request) -> http.Response
 
 /// Adds the routes of device login to those under it, as `oath.http.Routes` has it.
 pub layer Routes.With(options: Options): oath.http.Routes
-    needs { oath.http.Routes, oath.Auth, oath.device.Devices, Grants, sql.Db, std.sys.Clock }
+    needs { oath.http.Routes, oath.Auth, oath.device.Devices, Grants, oath.Store, std.sys.Clock }
 {
     fn list() -> Vec<oath.http.Route> {
         let all = oath.http.Routes.list()
@@ -263,7 +263,7 @@ pub layer Routes.With(options: Options): oath.http.Routes
         all
     }
 
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         match id {
             CODE => ask(req, options.client_header)?
             TOKEN => hand_out(req)?

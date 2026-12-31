@@ -1,10 +1,10 @@
 namespace checks
 
 test "SQLite: the second step" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         step_tables()?
-        provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step()? }
     }
 }
 
@@ -12,10 +12,10 @@ test "SQLite: the second step, twelve threads at once" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-step")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql } {
             fresh_tables()?
             step_tables()?
-            provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { step_races()? }
+            provide { crypto.Unaudited, Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { step_races()? }
         }
     }
 }
@@ -46,10 +46,10 @@ const BROWSER: str = "__Host-blood_oath_browser"
 test "HTTP: the second step" {
     let app = config()
     app.second_step_path = "/two-factor"
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         step_tables()?
-        provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(app) } {
+        provide { crypto.Unaudited, Memory, FakeGithub, Told, Codes, oath.Auth.With(app) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None } { provide { oath.http.Mount.At("/api/auth") } {
                 forward(1_000)
                 let ada = account("ada@example.com")?

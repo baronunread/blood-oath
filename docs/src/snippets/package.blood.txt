@@ -2,17 +2,21 @@ Package {
     name: "guide"
     entry: "guide.main"
     deps: [
-        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath" }, caps: [.Clock, .Random] }
-        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "oath.github", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.github" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.sql" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.github", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.github" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.pg", "pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }

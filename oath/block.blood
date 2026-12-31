@@ -4,7 +4,10 @@
 /// what else has to stop, or a note of who did it, goes in the same one:
 ///
 /// ```
-/// sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, user_id, .Some("spam"))? })?
+/// oath.with_write(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+///     result = oath.block_user(mut tx, user_id, .Some("spam"))?
+///     Result.Ok(result)
+/// })?
 /// ```
 namespace oath
 
@@ -22,9 +25,6 @@ pub struct Block {
     pub until: Option<i64>
 }
 
-@derive(sql.Row)
-priv struct BlockRow { blocked_reason: Option<str>, blocked_at: i64, blocked_until: i64 }
-
 /// Blocks the user and answers `false` when there is none. What was open is over: sessions, links in
 /// letters, open second steps and approved devices. No way to sign in works until the block ends, and
 /// neither do API keys whose owner is of kind `user`. Unblocked, the user signs in as before.
@@ -34,35 +34,35 @@ priv struct BlockRow { blocked_reason: Option<str>, blocked_at: i64, blocked_unt
 ///
 /// The user's own calls can't undo it, but the same person can sign up with another address. That is
 /// for [[Hooks]]'s `may_sign_up`.
-pub fn block_user(mut tx: sql.Tx, user_id: str, reason: Option<str> = .None, until: Option<i64> = .None) -> bool
-    needs { sql.Db, std.sys.Clock } fails { Error, sql.Error }
+pub fn block_user(mut tx: Tx, user_id: str, reason: Option<str> = .None, until: Option<i64> = .None) -> bool
+    needs { Store, std.sys.Clock } fails { Error, StoreError }
 {
     let now = now_ms()
     let end = until ?? NO_END
     if end <= now { fail Error.InvalidRequest }
     if !start_over(mut tx, user_id)? { return false }
     let why = cut(reason, REASON_CHARS)
-    tx.exec(sql"UPDATE oath_users SET blocked_until = $end, blocked_at = $now, blocked_reason = $why WHERE id = $user_id")? == 1
+    Store.set_block(tx, user_id, end, now, why)?
 }
 
 /// Ends a block and answers whether there was one. Sessions from before it stay closed.
-pub fn unblock_user(mut tx: sql.Tx, user_id: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn unblock_user(mut tx: Tx, user_id: str) -> bool needs { Store, std.sys.Clock } fails { StoreError } {
     if user_id.contains("\u{0}") { return false }
     let now = now_ms()
-    tx.exec(sql"UPDATE oath_users SET blocked_until = 0, blocked_at = NULL, blocked_reason = NULL WHERE id = $user_id AND blocked_until > $now")? == 1
+    Store.clear_block(tx, user_id, now)?
 }
 
 /// Ends every session of the user, and what else [[block_user]] ends, without blocking them. Answers
 /// `false` when there is no such user. API keys go on. Whoever knows the password can sign in again.
-pub fn sign_out_user(mut tx: sql.Tx, user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn sign_out_user(mut tx: Tx, user_id: str) -> bool needs { Store } fails { StoreError } {
     start_over(mut tx, user_id)?
 }
 
 /// The user's block, while it lasts.
-pub fn block_of(user_id: str) -> Option<Block> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn block_of(user_id: str) -> Option<Block> needs { Store, std.sys.Clock } fails { StoreError } {
     if user_id.contains("\u{0}") { return .None }
     let now = now_ms()
-    let row = sql"SELECT blocked_reason, blocked_at, blocked_until FROM oath_users WHERE id = $user_id AND blocked_until > $now".query_opt<BlockRow>()?
+    let row = Store.read_block(user_id, now)?
     let .Some(row) = row else { return .None }
     .Some(Block { reason: row.blocked_reason.clone(), at: row.blocked_at, until: if row.blocked_until == NO_END { .None } else { .Some(row.blocked_until) } })
 }
@@ -70,13 +70,13 @@ pub fn block_of(user_id: str) -> Option<Block> needs { sql.Db, std.sys.Clock } f
 /// Everything that carries the old version is dead from here on, also a sign-in that has read the
 /// user and not yet written its session. See proofs/block.blood. The update holds the user's row, as
 /// [[lock_user]] does.
-priv fn start_over(mut tx: sql.Tx, user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn start_over(mut tx: Tx, user_id: str) -> bool needs { Store } fails { StoreError } {
     // PostgreSQL would call a zero a broken query.
     if user_id.contains("\u{0}") { return false }
-    let found = tx.exec(sql"UPDATE oath_users SET credential_version = credential_version + 1 WHERE id = $user_id")?
-    if found == 0 { return false }
-    let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = $user_id")?
-    let _ = tx.exec(sql"DELETE FROM oath_challenges WHERE user_id = $user_id")?
+    let found = Store.bump_credential_version(tx, user_id)?
+    if !found { return false }
+    let _ = Store.delete_sessions_of_user(tx, user_id)?
+    let _ = Store.delete_challenges_by_user(tx, user_id)?
     true
 }
 

@@ -1,0 +1,172 @@
+/// Changes as they happen.
+namespace mongo
+
+/// Options for `watch`.
+pub struct WatchOptions {
+    /// Carry on where another stream was: its [[ChangeStream.resume_token]].
+    pub resume_after: Option<bson.Document> = .None,
+    /// Send the whole document with each update, as it is by then, and not just what changed.
+    pub full_document: bool = false,
+    /// Additional change stream settings such as `startAtOperationTime`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
+/// Changes to a collection or database, as documents in MongoDB's change event format.
+///
+/// After a broken connection or a new primary, the stream carries on where it was. It needs a
+/// replica set or a sharded cluster.
+///
+/// ```blood
+/// let stream = orders.watch([])?
+/// defer stream.close()
+/// while running() {
+///     if stream.next<bson.Document>(1_000)? is .Some(event) { handle(event) }
+/// }
+/// ```
+pub linear struct ChangeStream {
+    priv cursor: Cursor,
+    priv query: WatchQuery,
+    /// The position after the last event that was handed out.
+    priv token: Option<bson.Document>,
+    /// The cursor broke, and has to be opened again.
+    priv broken: bool,
+}
+
+/// What it takes to open the stream again.
+priv struct WatchQuery {
+    priv database: str,
+    /// `.None` watches the whole database.
+    priv collection: Option<str>,
+    priv settings: CollectionOptions,
+    priv stage: bson.Document,
+    priv pipeline: Vec<bson.Document>,
+}
+
+/// Time for an answer to arrive, on top of the time the server may wait for a change.
+priv const ANSWER_MS: u64 = 10_000
+
+/// Watches this collection. `pipeline` can filter and reshape the events, but must keep their `_id`.
+pub fn Collection.watch(c: Collection, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { c } needs { Io } fails { Error } {
+    if in_transaction(c.session) { fail .Argument("a change stream can't be part of a transaction") }
+    let settings = CollectionOptions {
+        read_preference: c.options.read_preference.clone(),
+        read_concern: c.options.read_concern.clone(),
+        timeout_ms: c.options.timeout_ms,
+    }
+    start_watch(c.client, c.session, WatchQuery { database: c.database.clone(), collection: .Some(c.name.clone()), settings, stage: first_stage(options)?, pipeline: pipeline.clone() }, options)?
+}
+
+/// Watches every collection of this database. See [[Collection.watch]].
+pub fn Database.watch(d: Database, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { d } needs { Io } fails { Error } {
+    if in_transaction(d.session) { fail .Argument("a change stream can't be part of a transaction") }
+    start_watch(d.client, d.session, WatchQuery { database: d.name.clone(), collection: .None, settings: CollectionOptions {}, stage: first_stage(options)?, pipeline: pipeline.clone() }, options)?
+}
+
+priv fn first_stage(options: WatchOptions) -> bson.Document from {} fails { Error } {
+    let stage = bson.doc()
+    if options.full_document { stage.insert("fullDocument", "updateLookup") }
+    add_more(mut stage, options.more, .Watch)?
+    if (options.resume_after is .Some(_) && (stage.contains("startAfter") || stage.contains("startAtOperationTime")))
+        || (stage.contains("startAfter") && stage.contains("startAtOperationTime")) {
+        fail .Argument("a change stream can have only one starting position")
+    }
+    stage
+}
+
+priv fn start_watch(c: Client, session: Option<view Session>, move watched: WatchQuery, options: WatchOptions) -> ChangeStream from { c, session } needs { Io } fails { Error } {
+    let call = watch_call(c, session, watched, options.resume_after)?
+    let name: str = if watched.collection is .Some(own) { own.clone() } else { r"$cmd.aggregate" }
+    let cursor = query(c, session, move call, name, watched.settings.timeout_ms ?? c.config.timeout_ms, 0)?
+    let token = if is_drained(cursor) && cursor.token is .Some(_) { cursor.token.clone() } else { options.resume_after.clone() }
+    ChangeStream { cursor, query: watched, token, broken: false }
+}
+
+/// The command that opens the stream at `after`.
+priv fn watch_call(c: Client, session: Option<view Session>, q: WatchQuery, after: Option<bson.Document>) -> Call from {} needs { std.sys.Clock } fails { Error } {
+    let stage = q.stage.clone()
+    if after is .Some(token) {
+        // The position replaces wherever the stream first started.
+        for old in ["startAfter", "startAtOperationTime"] { let _ = stage.remove(old) }
+        stage.insert_value("resumeAfter", .Document(token.clone()))
+    }
+    let stages: Vec<bson.Document> = [bson.doc().with(r"$changeStream", stage)]
+    for s in q.pipeline { stages.push(s.clone()) }
+    let target: bson.Value = if q.collection is .Some(name) { .Str(name.clone()) } else { .Int32(1) }
+    let body = bson.doc().with_value("aggregate", move target).with("pipeline", stages).with("cursor", bson.doc())
+    let source = Collection { client: c, session, database: q.database.clone(), name: "watch", options: q.settings.clone() }
+    read_call(source, move body)?
+}
+
+/// The next change as a `T`, waiting up to `wait_ms` for one. `.None` means nothing happened.
+///
+/// Fails with [[Error.Closed]] once the server has ended the stream, which it does when the
+/// collection is dropped or renamed. If typed decoding fails, the event remains queued and
+/// the checkpoint stays put. Use `next<bson.Document>` to read the event as a document.
+pub fn ChangeStream.next<T: bson.Decode>(mut s: ChangeStream, wait_ms: u64) -> Option<T> from {} needs { Io } fails { Error } {
+    let until = deadline_after(wait_ms)
+    let reopened = false
+    loop {
+        let after = s.cursor.at
+        if step(s.cursor.batch, mut after)? is .Some((start, end)) {
+            let event = try { bson.RawDocument.new(s.cursor.batch[start..end])?.to_document()? } catch { e => fail .Protocol("bad document in the results: $e") }
+            let .Some(.Document(token)) = event.get_view("_id") else { fail .Argument("a change stream's pipeline must keep _id") }
+            // Keep the event and the previous checkpoint available if typed decoding fails.
+            let item = try { bson.from_document<T>(event)? } catch { e => fail .Bson(e) }
+            s.cursor.at = after
+            s.token = if is_drained(s.cursor) && s.cursor.token is .Some(_) { s.cursor.token.clone() } else { .Some(token.clone()) }
+            return .Some(item)
+        }
+        if s.broken {
+            s.reopen()?
+            reopened = true
+            continue
+        }
+        if s.cursor.id == 0 { fail .Closed("the server ended the change stream") }
+        let left = std.u64.saturating_sub(until, std.sys.Clock.now()) / MS
+        let asked = try fetch(mut s.cursor, .Some(std.num.max(left, 1)))
+        if asked is .Err(e) {
+            s.broken = can_resume(e)
+            if !s.broken || reopened { fail e.clone() }
+            continue
+        }
+        if is_drained(s.cursor) {
+            if s.cursor.token is .Some(token) { s.token = .Some(token.clone()) }
+            if std.sys.Clock.now() >= until { return .None }
+        }
+    }
+}
+
+priv fn ChangeStream.reopen(mut s: ChangeStream) needs { Io } fails { Error } {
+    let call = watch_call(s.cursor.client, s.cursor.session, s.query, s.token)?
+    let Opened { own, from: server, first } = open(s.cursor.client, s.cursor.session, move call)?
+    return_session(s.cursor.client, s.cursor.own)
+    s.cursor.own = own
+    s.cursor.from = server
+    s.cursor.id = first.id
+    s.cursor.batch = first.bytes
+    s.cursor.at = BATCH_START
+    s.cursor.token = first.token
+    if is_drained(s.cursor) && s.cursor.token is .Some(_) { s.token = s.cursor.token.clone() }
+    s.broken = false
+}
+
+/// True if a stream that failed this way can carry on with a new cursor.
+priv fn can_resume(e: Error) -> bool {
+    match e {
+        .Network { .. } | .Timeout { .. } | .NoServer { .. } => true,
+        // 43 means the server no longer knows the cursor. The other codes are for servers that don't
+        // send the label yet.
+        .Server(s) => e.has_label("ResumableChangeStreamError") || s.code == 43 || is_retryable_read(s.code),
+        _ => false,
+    }
+}
+
+/// Where the stream is now. Save it to carry on later, even in another process, with
+/// `WatchOptions.resume_after`.
+pub fn ChangeStream.resume_token(s: ChangeStream) -> Option<bson.Document> from {} { s.token.clone() }
+
+/// Tells the server that no more changes are wanted.
+pub fn ChangeStream.close(move s: ChangeStream) needs { Io } {
+    let ChangeStream { cursor, .. } = move s
+    cursor.close()
+}

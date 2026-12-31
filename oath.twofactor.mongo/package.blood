@@ -1,0 +1,12 @@
+/// The MongoDB provider for `oath.twofactor`. Requires a replica set (transactions).
+Package {
+    name: "oath.twofactor.mongo"
+    version: "0.3.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
+        Dep { name: "oath.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+    ]
+}

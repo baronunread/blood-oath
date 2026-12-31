@@ -1,0 +1,170 @@
+/// The SQLite/PostgreSQL implementation of [[oath.passkeys.Store]] over `sql.Db`.
+namespace oath.passkeys.sql
+
+@derive(sql.Row)
+priv struct PasskeyRowSql {
+    id: str
+    name: str
+    created_at: i64
+    last_used_at: Option<i64>
+    backup: str
+}
+
+@derive(sql.Row)
+priv struct KeyRowSql {
+    id: str
+    user_id: str
+    user_handle: Option<str>
+    public_key: str
+    sign_count: i64
+    backup: str
+}
+
+@derive(sql.Row)
+priv struct CredentialRowSql { credential_id: str }
+
+priv fn exec_query(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_i64(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_opt_i64(q: sql.Query) -> Option<i64> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar_opt<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn row_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn rows_as<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_as<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn returning_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.returning_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn to_passkey_row(move r: PasskeyRowSql) -> oath.passkeys.PasskeyRow {
+    oath.passkeys.PasskeyRow { id: r.id, name: r.name, created_at: r.created_at, last_used_at: r.last_used_at, backup: r.backup }
+}
+
+priv fn to_key_row(move r: KeyRowSql) -> oath.passkeys.KeyRow {
+    oath.passkeys.KeyRow { id: r.id, user_id: r.user_id, user_handle: r.user_handle, public_key: r.public_key, sign_count: r.sign_count, backup: r.backup }
+}
+
+pub layer Sql: oath.passkeys.Store needs { sql.Db } {
+    fn migrate() -> u64 fails { oath.StoreError } { migrate()? }
+
+    // Reads.
+    fn list_passkeys(user_id: str) -> Vec<oath.passkeys.PasskeyRow> fails { oath.StoreError } {
+        let rows = rows_as<PasskeyRowSql>(sql"SELECT id, name, created_at, last_used_at, backup FROM oath_passkeys WHERE user_id = $user_id ORDER BY created_at, id")?
+        let out: Vec<oath.passkeys.PasskeyRow> = []
+        for r in move rows { out.push(to_passkey_row(move r)) }
+        out
+    }
+
+    fn credential_ids(user_id: str) -> Vec<str> fails { oath.StoreError } {
+        let out: Vec<str> = []
+        for row in rows_as<CredentialRowSql>(sql"SELECT credential_id FROM oath_passkeys WHERE user_id = $user_id")? {
+            out.push(row.credential_id.clone())
+        }
+        out
+    }
+
+    fn any_key_of_credential(credential_id: str) -> Option<oath.passkeys.KeyRow> fails { oath.StoreError } {
+        let row = row_opt<KeyRowSql>(sql"SELECT id, user_id, user_handle, public_key, sign_count, backup FROM oath_passkeys WHERE credential_id = $credential_id")?
+        match row { .Some(r) => .Some(to_key_row(move r)), .None => .None }
+    }
+
+    // One-time challenge statements.
+
+    fn take_add_challenge(hash: str, session_id: str, now: i64) -> bool fails { oath.StoreError } {
+        let taken = exec_query(sql"DELETE FROM oath_passkeys_challenges WHERE challenge_hash = $hash AND kind = 'add' AND session_id = $session_id AND expires_at > $now")?
+        taken != 0
+    }
+
+    fn take_sign_in_challenge(hash: str, now: i64) -> bool fails { oath.StoreError } {
+        let taken = exec_query(sql"DELETE FROM oath_passkeys_challenges WHERE challenge_hash = $hash AND kind = 'sign_in' AND expires_at > $now")?
+        taken != 0
+    }
+
+    fn insert_sign_in_challenge(hash: str, expires_at: i64) -> () fails { oath.StoreError } {
+        let _ = exec_query(sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, expires_at) VALUES($hash, 'sign_in', $expires_at)")?
+    }
+
+    fn insert_step_challenge(hash: str, user_id: str, expires_at: i64) -> () fails { oath.StoreError } {
+        let _ = exec_query(sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, user_id, expires_at) VALUES($hash, 'step', $user_id, $expires_at)")?
+    }
+
+    fn delete_expired_challenges(now: i64) -> bool fails { oath.StoreError } {
+        // Up to the time of the last row in the step, as `oath.Auth.clean_up` does and for its reason.
+        let last = scalar_opt_i64(sql"SELECT expires_at FROM oath_passkeys_challenges WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET 200")?
+        let _ = exec_query(sql"DELETE FROM oath_passkeys_challenges WHERE expires_at <= ${last ?? now}")?
+        last.is_some()
+    }
+
+    fn rename_passkey(id: str, user_id: str, name: str) -> Option<oath.passkeys.PasskeyRow> fails { oath.StoreError } {
+        let row = returning_opt<PasskeyRowSql>(sql"UPDATE oath_passkeys SET name = $name WHERE id = $id AND user_id = $user_id RETURNING id, name, created_at, last_used_at, backup")?
+        match row { .Some(r) => .Some(to_passkey_row(move r)), .None => .None }
+    }
+
+    // Transactional reads and writes.
+
+    fn count_passkeys(tx: oath.Tx, user_id: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_passkeys WHERE user_id = $user_id")?
+        }
+    }
+
+    fn still_open(tx: oath.Tx, session_id: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let open = scalar_i64(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = $session_id")?
+            open == 1
+        }
+    }
+
+    fn key_of_credential(tx: oath.Tx, credential_id: str, user_id: str) -> Option<oath.passkeys.KeyRow> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let row = row_opt<KeyRowSql>(sql"SELECT id, user_id, user_handle, public_key, sign_count, backup FROM oath_passkeys WHERE credential_id = $credential_id AND user_id = $user_id")?
+            match row { .Some(r) => .Some(to_key_row(move r)), .None => .None }
+        }
+    }
+
+    fn take_step_challenge(tx: oath.Tx, hash: str, user_id: str, now: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let taken = exec_query(sql"DELETE FROM oath_passkeys_challenges WHERE challenge_hash = $hash AND kind = 'step' AND user_id = $user_id AND expires_at > $now")?
+            taken != 0
+        }
+    }
+
+    fn insert_add_challenge(tx: oath.Tx, hash: str, session_id: str, expires_at: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"INSERT INTO oath_passkeys_challenges(challenge_hash, kind, session_id, expires_at) VALUES($hash, 'add', $session_id, $expires_at)")?
+        }
+    }
+
+    fn insert_passkey_if_new(tx: oath.Tx, passkey: oath.passkeys.NewPasskey) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            // A passkey has one owner, also when two people send the same one at once.
+            let added = exec_query(sql"INSERT INTO oath_passkeys(id, user_id, credential_id, user_handle, public_key, sign_count, backup, name, created_at) VALUES(${passkey.id}, ${passkey.user_id}, ${passkey.credential_id}, ${passkey.user_handle}, ${passkey.public_key}, ${passkey.sign_count}, ${passkey.backup}, ${passkey.name}, ${passkey.created_at}) ON CONFLICT(credential_id) DO NOTHING")?
+            added == 1
+        }
+    }
+
+    fn delete_passkey(tx: oath.Tx, id: str, user_id: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let gone = exec_query(sql"DELETE FROM oath_passkeys WHERE id = $id AND user_id = $user_id")?
+            gone == 1
+        }
+    }
+
+    fn use_passkey(tx: oath.Tx, use: oath.passkeys.PasskeyUse, now: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let changed = exec_query(sql"UPDATE oath_passkeys SET sign_count = ${use.new_sign_count}, backup = ${use.new_backup}, last_used_at = $now WHERE id = ${use.id} AND user_id = ${use.user_id} AND sign_count = ${use.old_sign_count} AND backup = ${use.old_backup}")?
+            changed == 1
+        }
+    }
+}

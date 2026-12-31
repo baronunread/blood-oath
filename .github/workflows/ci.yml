@@ -33,6 +33,59 @@ jobs:
         env:
           PG_URL: postgres://oath:oath@127.0.0.1:5432/oath?sslmode=disable
 
+  # MongoDB 7 replica set. Every MongoDB test block is tagged @tag("mongo") and named
+  # "MongoDB: ..."; this job runs only those tests (`blood test --tag mongo` exits 2 when no
+  # test matches).
+  #
+  # Why not a services: container: GitHub Actions does not let a service container receive a
+  # command (`mongo:7 --replSet rs0`), and `services.<id>.options` only accepts docker create
+  # flags. Starting the container in a step lets us pass `--replSet rs0`, as mongo.blood's own
+  # CI does. The SQLite/PostgreSQL `blood` job above stays unchanged.
+  mongo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/blood
+      - name: Start MongoDB 7 replica set
+        run: |
+          docker run -d --name mongo-ci \
+            -p 127.0.0.1:27017:27017 \
+            -v "$PWD/.github/mongo:/scripts:ro" \
+            --ulimit nofile=64000:64000 \
+            --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok || quit(1)'" \
+            --health-interval 2s \
+            --health-timeout 3s \
+            --health-retries 30 \
+            mongo:7 --replSet rs0 --bind_ip_all --wiredTigerCacheSizeGB 0.5
+      - name: Initialize replica set and wait for primary
+        run: |
+          for i in $(seq 1 60); do
+            if docker exec mongo-ci mongosh --quiet --host 127.0.0.1:27017 \
+                --eval 'db.adminCommand({ping:1}).ok' >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$i" = 60 ]; then
+              echo "MongoDB did not answer ping within 60s" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          docker exec mongo-ci mongosh --quiet --host 127.0.0.1:27017 --file /scripts/init-rs.js
+      - name: Blood tests on MongoDB 7
+        env:
+          MONGO_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0
+        run: blood test --tag mongo
+      - name: MongoDB diagnostics
+        if: failure()
+        run: |
+          docker ps -a || true
+          docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} health={{json .State.Health}}' mongo-ci || true
+          docker logs --tail 200 mongo-ci || true
+      - name: Stop MongoDB
+        if: always()
+        run: docker rm -f mongo-ci || true
+
   # The checker as the website runs it.
   proofs:
     runs-on: ubuntu-latest
@@ -127,7 +180,7 @@ jobs:
   # https://oath.bloodpkgs.org
   publish-docs:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [blood, install, docs]
+    needs: [blood, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -160,6 +213,13 @@ jobs:
     needs: example
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # Point the example app and its test at the pretend GitHub that e2e.ts starts on loopback.
+      # The values are not secrets and nothing leaves the machine.
+      GITHUB_CLIENT_ID: fake-client-id
+      GITHUB_CLIENT_SECRET: fake-client-secret
+      GITHUB_WEB: http://127.0.0.1:4010
+      GITHUB_API: http://127.0.0.1:4010
     strategy:
       fail-fast: false
       matrix:

@@ -1,0 +1,212 @@
+/// Results that arrive in batches.
+namespace mongo
+
+/// The documents a query found, fetched a batch at a time.
+///
+/// ```blood
+/// let cursor = users.find(bson.doc())?
+/// defer cursor.close()
+/// while cursor.next<User>()? is .Some(user) { greet(user) }
+/// ```
+///
+/// Results stay in the bytes they arrived in until you ask for them. When you need only a few
+/// fields of large documents, read them in place:
+///
+/// ```blood
+/// while cursor.advance()? {
+///     if cursor.current()?.get("total")? is .Some(total) { sum += total.as_i64() ?? 0 }
+/// }
+/// ```
+pub linear struct Cursor {
+    priv client: view Client,
+    priv session: Option<view Session>,
+    priv own: Option<ServerSession>,
+    priv database: str,
+    priv collection: str,
+    /// The server that keeps the cursor. No other can continue it.
+    priv from: Address,
+    /// 0 once the server has nothing more.
+    priv id: i64,
+    /// The current batch, as the bytes of a BSON array.
+    priv batch: Vec<u8>,
+    /// Where the rest of the batch starts.
+    priv at: u64,
+    /// Where the current document is, once [[Cursor.advance]] found one.
+    priv here: Option<(u64, u64)>,
+    priv batch_size: u32,
+    priv timeout_ms: u64,
+    /// Where a change stream stands after the current batch.
+    priv token: Option<bson.Document>,
+}
+
+/// What a cursor starts with.
+priv struct Opened {
+    priv own: Option<ServerSession>,
+    priv from: Address,
+    priv first: Batch,
+}
+
+/// Runs a call that answers with a cursor.
+priv fn open(c: Client, session: Option<view Session>, move call: Call) -> Opened from {} needs { Io } fails { Error } {
+    call.lift = true
+    let own: Option<ServerSession> = .None
+    let got: Result<(Batch, Address), Error> = try {
+        let answer = run(c, session, mut own, call)?
+        if call.need is .Write { internal.command.check_concern(answer.reply)? }
+        let server = answer.from.clone()
+        .Ok((read_batch(move answer, "firstBatch")?, server))
+    } catch { e => .Err(e) }
+    match move got {
+        .Ok((first, server)) => Opened { own, from: server, first },
+        .Err(e) => {
+            return_session(c, own)
+            fail e
+        },
+    }
+}
+
+/// Runs a call that answers with a cursor over `collection`.
+priv fn query(c: Client, session: Option<view Session>, move call: Call, collection: str, timeout_ms: u64, batch_size: u32) -> Cursor from { c, session } needs { Io } fails { Error } {
+    let database = call.database.clone()
+    let Opened { own, from: server, first } = open(c, session, move call)?
+    Cursor {
+        client: c,
+        session,
+        own,
+        database,
+        collection: collection.clone(),
+        from: server,
+        id: first.id,
+        batch: first.bytes,
+        at: BATCH_START,
+        here: .None,
+        batch_size,
+        timeout_ms,
+        token: first.token,
+    }
+}
+
+priv struct Batch {
+    priv id: i64,
+    /// The bytes of a BSON array.
+    priv bytes: Vec<u8>,
+    priv token: Option<bson.Document>,
+}
+
+/// Reads a reply with a `cursor` field.
+priv fn read_batch(move answer: Answer, field: str) -> Batch from {} fails { Error } {
+    let Answer { reply, batch, .. } = move answer
+    let .Some(.Document(cursor)) = reply.remove("cursor") else { fail .Protocol("the reply has no cursor") }
+    let id = decode<i64>(cursor, "id")?
+    let .Some(raw) = batch else { fail .Protocol("the reply has no $field") }
+    if raw.field != field { fail .Protocol("expected $field, got ${raw.field}") }
+    let token: Option<bson.Document> = if cursor.contains("postBatchResumeToken") { .Some(decode<bson.Document>(cursor, "postBatchResumeToken")?) } else { .None }
+    Batch { id, bytes: raw.bytes, token }
+}
+
+/// The next document as a `T`, or `.None` at the end. Ask for a [[bson.Document]] to get it as it is.
+pub fn Cursor.next<T: bson.Decode>(mut c: Cursor) -> Option<T> from {} needs { Io } fails { Error } {
+    if !c.advance()? { return .None }
+    let raw = c.current()?
+    let d = try { raw.to_document()? } catch { e => fail .Protocol("bad document in the results: $e") }
+    .Some(try { bson.Decode.from_bson<T>(.Document(d))? } catch { e => fail .Bson(e) })
+}
+
+/// Moves to the next document, fetching more if needed. `false` means there are no more.
+pub fn Cursor.advance(mut c: Cursor) -> bool needs { Io } fails { Error } {
+    c.here = .None
+    loop {
+        c.here = step(c.batch, mut c.at)?
+        if c.here is .Some(_) { return true }
+        if c.id == 0 { return false }
+        fetch(mut c, .None)?
+    }
+}
+
+/// The document that [[Cursor.advance]] moved to, in place. Nothing is copied, and only the fields
+/// you look at are checked. It is gone after the next `advance`.
+pub fn Cursor.current(c: Cursor) -> bson.RawDocument from { c } fails { Error } {
+    let .Some((start, end)) = c.here else { fail .Closed("the cursor isn't at a document: call advance first") }
+    try { bson.RawDocument.new(c.batch[start..end])? } catch { e => fail .Protocol("bad document in the results: $e") }
+}
+
+/// Where the first element of a BSON array starts: after its length.
+priv const BATCH_START: u64 = 4
+
+/// Moves `at` past the next document of a batch, and returns where that document is.
+priv fn step(batch: [u8], mut at: u64) -> Option<(u64, u64)> fails { Error } {
+    // The last byte ends the array.
+    let end = std.u64.saturating_sub(batch.len(), 1)
+    if at >= end { return .None }
+    if batch[at] != DOCUMENT_TAG { fail .Protocol("a result isn't a document") }
+    let start = std.bytes.find_byte(batch, at + 1, end, 0) + 1
+    if start + 4 > end { fail .Protocol("a result is cut short") }
+    let size = std.bytes.load_u32_le(batch, start).to_u64()
+    if size < 5 || size > end - start { fail .Protocol("a result's length is wrong") }
+    at = start + size
+    .Some((start, at))
+}
+
+/// True once every document of the batch was handed out.
+priv fn is_drained(c: Cursor) -> bool { c.at + 1 >= c.batch.len() }
+
+/// The type byte of a nested document in BSON.
+priv const DOCUMENT_TAG: u8 = 3
+
+/// Asks for the next batch. A cursor that fails is over. The server may hold back an empty answer
+/// for `wait_ms`, in case something turns up.
+priv fn fetch(mut c: Cursor, wait_ms: Option<u64>) needs { Io } fails { Error } {
+    let id = c.id
+    c.id = 0
+    let body = bson.doc().with("getMore", id).with("collection", c.collection)
+    if c.batch_size > 0 { body.insert("batchSize", c.batch_size) }
+    if wait_ms is .Some(ms) { body.insert("maxTimeMS", ms) }
+    let call = Call {
+        database: c.database.clone(),
+        body,
+        kind: .Other,
+        need: .Read(ReadPreference { mode: .PrimaryPreferred }),
+        to: .Some(c.from.clone()),
+        lift: true,
+        deadline: if wait_ms is .Some(ms) { deadline_after(std.u64.saturating_add(ms, if c.timeout_ms == 0 { ANSWER_MS } else { c.timeout_ms })) } else { call_deadline(c.timeout_ms) },
+    }
+    let next = read_batch(move run(c.client, c.session, mut c.own, call)?, "nextBatch")?
+    c.id = next.id
+    c.batch = next.bytes
+    c.at = BATCH_START
+    c.token = next.token
+}
+
+/// Reads everything that is left into a list and closes the cursor.
+pub fn Cursor.all<T: bson.Decode>(move c: Cursor) -> Vec<T> from {} needs { Io } fails { Error } {
+    let out: Vec<T> = []
+    let read: Result<(), Error> = try {
+        while c.next<T>()? is .Some(item) { out.push(item) }
+        .Ok(())
+    } catch { e => .Err(e) }
+    c.close()
+    if read is .Err(e) { fail e }
+    out
+}
+
+/// Tells the server that the rest isn't needed.
+pub fn Cursor.close(move c: Cursor) needs { Io } {
+    let Cursor { client, session, own, database, collection, from: server, id, .. } = move c
+    if id != 0 {
+        let call = Call {
+            database,
+            body: bson.doc().with("killCursors", collection).with("cursors", bson.array([id])),
+            kind: .Other,
+            need: .Read(ReadPreference { mode: .PrimaryPreferred }),
+            to: .Some(server),
+            deadline: deadline_after(REFRESH_LIMIT_MS),
+        }
+        // If this fails, the server drops the cursor by itself after ten minutes.
+        run_quietly(client, session, mut own, call) ?? ()
+    }
+    return_session(client, own)
+}
+
+priv fn run_quietly(c: Client, session: Option<view Session>, mut own: Option<ServerSession>, call: Call) needs { Io } fails { Error } {
+    let _ = run(c, session, mut own, call)?
+}

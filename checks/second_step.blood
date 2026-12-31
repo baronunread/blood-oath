@@ -6,21 +6,29 @@ namespace checks
 /// can see what the core itself allows once, `broken` fails, and `leave` is right but ends the user's
 /// sessions, as another request could on PostgreSQL while this one is on its way.
 pub layer Codes: oath.SecondStep needs { sql.Db } {
-    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { sql.Error } {
-        let found = sql"SELECT DISTINCT kind FROM check_codes WHERE user_id = $user_id ORDER BY kind".query_as<KindRow>()?
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
+        let found = try { sql"SELECT DISTINCT kind FROM check_codes WHERE user_id = $user_id ORDER BY kind".query_as<KindRow>()? } catch { e => fail oath.sql.store_error(e) }
         let out: Vec<oath.StepKind> = []
         for row in move found { out.push(if row.kind == "recovery" { .Recovery } else { .Code }) }
         out
     }
-    fn check(mut tx: sql.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, sql.Error } {
+    fn check(mut tx: oath.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } {
         if answer.text == "lasting" { return true }
         if answer.text == "broken" { fail oath.StepError.Failed }
         if answer.text == "leave" {
-            let _ = tx.exec(sql"DELETE FROM oath_sessions WHERE user_id = $user_id")?
+            try {
+                provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                    let _ = sql"DELETE FROM oath_sessions WHERE user_id = $user_id".exec()?
+                }
+            } catch { e => fail oath.sql.store_error(e) }
             return true
         }
         let kind = if answer.kind == .Recovery { "recovery" } else { "code" }
-        let used = tx.exec(sql"DELETE FROM check_codes WHERE user_id = $user_id AND kind = $kind AND code = ${answer.text}")?
+        let used = try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                sql"DELETE FROM check_codes WHERE user_id = $user_id AND kind = $kind AND code = ${answer.text}".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
         used == 1
     }
 }
@@ -32,29 +40,29 @@ struct KindRow { kind: str }
 layer Told: oath.Hooks needs { sql.Db } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(current: oath.Current, how: oath.Provider) -> () {
         let word = if how == .Github { "github" } else { "password" }
         let _ = sql"INSERT INTO check_told(session_id, how) VALUES(${current.session.id}, $word)".exec() ?? 0
     }
 }
 
-pub fn step_tables() -> () needs { sql.Db } fails { sql.Error } {
+pub fn step_tables() -> () needs { sql.Db } fails { sql.Error, oath.StoreError } {
     sql.exec_script("DROP TABLE IF EXISTS check_codes; DROP TABLE IF EXISTS check_told; CREATE TABLE check_codes(user_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL); CREATE TABLE check_told(session_id TEXT NOT NULL, how TEXT NOT NULL)")?
 }
 
-fn give(user_id: str, code: str, kind: str = "code") -> () needs { sql.Db } fails { sql.Error } {
+fn give(user_id: str, code: str, kind: str = "code") -> () needs { sql.Db } fails { sql.Error, oath.StoreError } {
     let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($user_id, $kind, $code)".exec()?
 }
 
-fn unused(code: str) -> bool needs { sql.Db } fails { sql.Error } {
+fn unused(code: str) -> bool needs { sql.Db } fails { sql.Error, oath.StoreError } {
     sql"SELECT count(*) FROM check_codes WHERE code = $code".scalar<i64>()? > 0
 }
 
-fn told(how: str) -> i64 needs { sql.Db } fails { sql.Error } {
+fn told(how: str) -> i64 needs { sql.Db } fails { sql.Error, oath.StoreError } {
     sql"SELECT count(*) FROM check_told WHERE how = $how".scalar<i64>()?
 }
 
@@ -66,11 +74,11 @@ fn handle_of(made: oath.SignIn) -> str {
     }
 }
 
-fn left_open(email: str, browser: str = "") -> str needs { oath.Auth } fails { oath.Error, sql.Error } {
+fn left_open(email: str, browser: str = "") -> str needs { oath.Auth } fails { oath.Error, sql.Error, oath.StoreError } {
     handle_of(oath.Auth.sign_in(email, PASSWORD, browser, .None)?)
 }
 
-fn answered(handle: str, code: str, browser: str = "") -> oath.NewSession needs { oath.Auth } fails { oath.Error, sql.Error } {
+fn answered(handle: str, code: str, browser: str = "") -> oath.NewSession needs { oath.Auth } fails { oath.Error, sql.Error, oath.StoreError } {
     oath.Auth.finish_sign_in(handle, oath.Answer { kind: .Code, text: code.clone() }, browser, .None)?
 }
 
@@ -96,7 +104,7 @@ fn risky(token: str) -> str needs { oath.Auth } {
     }
 }
 
-fn passed(token: str) -> Option<i64> needs { oath.Auth } fails { oath.Error, sql.Error } {
+fn passed(token: str) -> Option<i64> needs { oath.Auth } fails { oath.Error, sql.Error, oath.StoreError } {
     oath.Auth.signed_in(token)?.session.second_step_at
 }
 
@@ -106,7 +114,7 @@ fn browser_of(s: oath.NewSession) -> str {
 
 pub fn second_step() -> ()
     needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     // Without a second step nothing changes.
@@ -337,13 +345,13 @@ pub fn second_step() -> ()
 }
 
 /// One answer from a thread with services of its own. 1 when it got through, 1000 when it went wrong.
-fn answer_once(t: Try) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    let said = try { provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { attempt(t) } } catch { _ => "setup" }
+fn answer_once(t: Try) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
+    let said = try { provide { crypto.Unaudited, Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { attempt(t) } } catch { _ => "setup" }
     if said == "ok" { 1 } else if said.starts_with("database") || said == "setup" || said == "Internal" { 1_000 } else { 0 }
 }
 
 /// How many of the answers got through, all given at once, and how many went wrong.
-fn at_once(tries: Vec<Try>) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn at_once(tries: Vec<Try>) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, oath.Store } {
     let total: u64 = 0
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
@@ -354,13 +362,13 @@ fn at_once(tries: Vec<Try>) -> Crowd needs { sql.Db, std.sys.Clock, std.sys.Rand
 }
 
 /// The token of the session an answer opened, or an empty string.
-fn step_in(handle: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
-    try { provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { key(answered(handle, "lasting")?) } } catch { _ => "" }
+fn step_in(handle: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Store } {
+    try { provide { crypto.Unaudited, Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { key(answered(handle, "lasting")?) } } catch { _ => "" }
 }
 
 pub fn step_races() -> ()
-    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts, oath.Store }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     let ada = account("ada@example.com")?
     let user = ada.current.user.id.clone()

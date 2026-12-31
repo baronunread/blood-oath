@@ -1,0 +1,9 @@
+{
+  "name": "oldapp-web",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "blood-oath": "0.1.0",
+    "effect": "4.2.2"
+  }
+}

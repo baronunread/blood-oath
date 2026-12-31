@@ -24,7 +24,7 @@ priv fn moved(id: str, user_id: str, seed: u8) -> MovedPasskey {
 }
 
 priv fn adding(passkey: MovedPasskey, write: bool = true) -> oath.Move<MoveProblem> needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> oath.Move<MoveProblem> { add_moved(mut tx, passkey, write)? })?
+    sql.tx_write(|mut tx: sql.Tx| -> oath.Move<MoveProblem> { oath.passkeys.sql.add_moved(mut tx, passkey, write)? })?
 }
 
 priv fn stored(id: str) -> str needs { sql.Db } fails { sql.Error } {
@@ -32,8 +32,8 @@ priv fn stored(id: str) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn moving() -> ()
-    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, sql.Db, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
 {
     let ada = person("ada@x.example")?
     let bob = person("bob@x.example")?
@@ -41,7 +41,7 @@ priv fn moving() -> ()
 
     // A dry run says what would happen and writes nothing.
     assert adding(moved("one", ada.id, 1), false)? == .Added
-    assert checks.rows("oath_passkeys")? == 0
+    assert Probe.passkeys()? == 0
     assert adding(moved("one", ada.id, 1))? == .Added
     assert stored("one")? == "${ada.id} 0 backed_up Phone 1000 - 0"
     // The same id again changes nothing, whatever else the row says now.
@@ -96,7 +96,7 @@ priv fn moving() -> ()
     wrong.public_key = []
     assert adding(wrong, false)? == .Refused(.BadKey)
     assert adding(moved("lost", "nobody", 1), false)? == .Refused(.Duplicate)
-    assert checks.rows("oath_passkeys")? == 4
+    assert Probe.passkeys()? == 4
 
     for i in 0..MOST_MOVED_PASSKEYS {
         assert adding(moved("bob-$i", bob.id, (50 + i).to_u8()))? == .Added
@@ -104,31 +104,31 @@ priv fn moving() -> ()
     assert adding(moved("bob-over", bob.id, 90), false)? == .Refused(.TooMany)
     assert adding(moved("bob-over", bob.id, 90))? == .Refused(.TooMany)
     assert adding(moved("bob-3", bob.id, 53))? == .There
-    assert checks.rows("oath_passkeys")? == 4 + MOST_MOVED_PASSKEYS
+    assert Probe.passkeys()? == 4 + MOST_MOVED_PASSKEYS
     // Nobody hears of a move.
     assert checks.Outbox.count() == letters
 }
 
 priv fn moving_check() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, oath.ConfigError, SettingsError, Error, sql.Error }
+    needs { sql.Db, Probe, Store, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, SettingsError, Error, oath.StoreError, sql.Error }
 {
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { moving()? }
+    provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { moving()? }
 }
 
 test "SQLite: moved passkeys" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { moving_check()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } { moving_check()? }
 }
 
 test "PostgreSQL: moved passkeys" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys_moving")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys_moving CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_passkeys_moving".exec()?
             provide { std.sys.Clock.Test } { moving_check()? }

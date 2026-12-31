@@ -150,10 +150,14 @@ priv fn broken(what: str) -> http.Response needs { std.Log } {
 }
 
 pub fn main() fails {
-    std.sys.IoError, std.Malformed, std.os.Errno, sql.Error, oath.Error, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
+    std.sys.IoError, std.Malformed, std.os.Errno, sql.Error, oath.Error, oath.StoreError, oath.ConfigError, http.RouteConflict, http.WorkerLimitExceeded
     oath.twofactor.SettingsError, oath.passkeys.SettingsError, oath.orgs.SettingsError, oath.keys.SettingsError, oath.keys.Error
 } {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, sql.sqlite.Memory
+        crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live
+        oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql
+    } {
         let origin = std.sys.Env.var("ORIGIN") ?? "http://localhost:$PORT"
         let client_header = std.sys.Env.var("CLIENT_HEADER")
         let found = files(std.sys.Env.var("WEB") ?? "demo/web/dist")?

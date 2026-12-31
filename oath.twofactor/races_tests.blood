@@ -5,15 +5,15 @@ const THREADS: u64 = 12
 const ROUNDS: u64 = 3
 
 /// Each thread gets services of its own, as separate servers on one database would have.
-fn alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn alone(act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
 }
 
-fn run_all(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn run_all(acts: Vec<Act>) -> Vec<str> needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answers: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -25,25 +25,25 @@ fn run_all(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Ra
 
 /// The answer to a second step inside a transaction of its own, with no lock of the core around it.
 fn check_in_tx(user_id: str, answer: oath.Answer, hold_ms: i64) -> bool
-    needs { oath.SecondStep, sql.Db, std.sys.Clock, std.tasks.Tasks } fails { oath.StepError, sql.Error }
+    needs { oath.SecondStep, oath.Store, std.sys.Clock, std.tasks.Tasks } fails { oath.StepError, oath.StoreError }
 {
-    sql.tx_write(|mut tx: sql.Tx| -> bool {
-        let right = oath.SecondStep.check(mut tx, user_id, answer)?
+    oath.with_write<bool, oath.StepError>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+        let right = oath.SecondStep.check(mut tx, user_id, answer.clone())?
         if hold_ms > 0 { std.tasks.sleep(std.time.millis(hold_ms)) ?? () }
-        right
+        Result.Ok(right)
     })?
 }
 
-fn check_alone(user_id: str, kind: oath.StepKind, text: str, wait_ms: i64, hold_ms: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn check_alone(user_id: str, kind: oath.StepKind, text: str, wait_ms: i64, hold_ms: i64) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if wait_ms > 0 { std.tasks.sleep(std.time.millis(wait_ms)) ?? () }
     try {
-        provide { oath.SecondStep.None, Step(plain()) } {
+        provide { crypto.Unaudited, oath.SecondStep.None, Step(plain()) } {
             if check_in_tx(user_id, oath.Answer { kind, text: text.clone() }, hold_ms)? { "ok" } else { "no" }
         }
     } catch { _ => "broken" }
 }
 
-fn check_all(user_id: str, kind: oath.StepKind, text: str) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn check_all(user_id: str, kind: oath.StepKind, text: str) -> Vec<str> needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answers: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -54,9 +54,9 @@ fn check_all(user_id: str, kind: oath.StepKind, text: str) -> Vec<str> needs { s
 }
 
 /// Turns on, and answers the recovery codes it was shown, or the refusal.
-fn turn_on_alone(token: str, code: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn turn_on_alone(token: str, code: str) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             try { "ok ${std.text.join(shown(TwoFactor.turn_on(token, code)?), " ")}" } catch {
                 Error.AlreadyOn => "AlreadyOn"
                 oath.Error.SecondStepRequired => "SecondStepRequired"
@@ -82,7 +82,7 @@ fn trouble(answers: Vec<str>) -> str {
 }
 
 /// Somebody with two-factor on, with no attempts counted against anyone.
-fn enrolled(email: str) -> (Person, Enrolled) needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock } fails { oath.Error, Error, sql.Error } {
+fn enrolled(email: str) -> (Person, Enrolled) needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock } fails { oath.Error, Error, sql.Error, oath.StoreError } {
     checks.no_limits()?
     let who = person(email)?
     let what = enrol(who)?
@@ -95,8 +95,8 @@ fn unused_code(what: Enrolled) -> str needs { std.sys.Clock } { code_in(what.sec
 
 /// Each way there is to answer with one code or one recovery code, by twelve at once.
 fn once_races() -> ()
-    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     for round in 0..ROUNDS {
         // Straight to the second step, where no lock of the core lines them up.
@@ -158,8 +158,8 @@ fn once_races() -> ()
 }
 
 fn turning_on_races() -> ()
-    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error, oath.StepError }
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError, oath.StepError }
 {
     for round in 0..ROUNDS {
         // Twelve turn on with one code: one set of codes is shown, and it is the one that works.
@@ -223,7 +223,7 @@ fn turning_on_races() -> ()
 
 /// Does `first` in a transaction and holds it open while `act` runs. PostgreSQL only: SQLite lets one
 /// write at a time, whatever we do.
-fn during(first: Vec<str>, user_id: str, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn during(first: Vec<str>, user_id: str, act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answer = ""
     scope {
         let holding = fork { hold_open(first, user_id) }
@@ -244,7 +244,7 @@ fn hold_open(statements: Vec<str>, user_id: str) -> str needs { sql.Db, std.sys.
     } catch { _ => "failed" }
 }
 
-fn later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn later(act: Act) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     std.tasks.sleep(std.time.millis(300)) ?? ()
     alone(act)
 }
@@ -258,8 +258,8 @@ fn password_change() -> Vec<str> {
 }
 
 fn overlaps() -> ()
-    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     // One code, and one recovery code, checked while the first check is not committed.
     let (ada, hers) = enrolled("ada@example.com")?
@@ -314,10 +314,10 @@ fn overlaps() -> ()
 }
 
 test "SQLite: twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-twofactor")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.twofactor.sql.Sql } {
             fresh()?
             provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
                 once_races()?
@@ -330,13 +330,13 @@ test "SQLite: twelve at once" {
 }
 
 test "PostgreSQL: twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_twofactor_races")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.twofactor.sql.Sql } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_twofactor_races".exec()?
             fresh()?
             provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {

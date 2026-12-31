@@ -1,0 +1,554 @@
+/// Which servers there are, what each one is, and which one should take an operation. No I/O:
+/// the client feeds in `hello` replies and errors.
+///
+/// Follows MongoDB's "Server Discovery and Monitoring" and "Server Selection" specifications.
+namespace mongo.internal.topology
+
+@derive(Copy, Eq, Show)
+pub enum ServerKind {
+    /// Not reached yet, or not reachable any more.
+    Unknown,
+    Standalone,
+    /// A router in front of a sharded cluster.
+    Mongos,
+    Primary,
+    Secondary,
+    Arbiter,
+    /// A replica set member that can't take operations now, such as a hidden or starting one.
+    Other,
+    /// A server that was told to join a replica set, but hasn't yet.
+    Ghost,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Unknown,
+    Single,
+    /// A replica set whose primary isn't known.
+    NoPrimary,
+    WithPrimary,
+    Sharded,
+}
+
+/// Grows whenever a server changes state, so older news can be told from newer.
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub process: bson.ObjectId,
+    pub counter: i64,
+}
+
+/// What is known about one server.
+pub struct Server {
+    pub address: mongo.Address,
+    pub kind: ServerKind = .Unknown,
+    pub set_name: str = "",
+    pub set_version: Option<i64> = .None,
+    pub election_id: Option<bson.ObjectId> = .None,
+    /// Every member the server listed.
+    pub members: Vec<mongo.Address> = [],
+    /// The address the server knows itself by.
+    pub me: Option<mongo.Address> = .None,
+    pub tags: bson.Document = bson.Document.new(),
+    pub min_wire: i32 = 0,
+    pub max_wire: i32 = 0,
+    /// Minutes a session lives without being used, or `.None` if the server has no sessions.
+    pub session_minutes: Option<i64> = .None,
+    pub version: Option<Version> = .None,
+    /// Largest document, in bytes.
+    pub max_document: u64 = 16_777_216,
+    /// Largest message, in bytes.
+    pub max_message: u64 = mongo.internal.wire.MAX_MESSAGE_LEN,
+    /// Most writes in one command.
+    pub max_batch: u64 = 100_000,
+    /// How long a round trip takes, averaged.
+    pub rtt_ns: u64 = 0,
+    /// Why the server is unknown.
+    pub error: str = "",
+    /// When the client last tried to reach it, on the monotonic clock. 0 means never.
+    pub checked_ns: u64 = 0,
+    /// Counts how often the pool was cleared. Older connections must not be reused.
+    pub generation: u64 = 0,
+}
+
+/// More than any replica set can have, so a hostile reply can't keep the client busy.
+priv const MAX_MEMBERS: u64 = 100
+
+priv fn unknown(address: mongo.Address, error: str) -> Server { Server { address: address.clone(), error: error.clone() } }
+
+priv fn text(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
+
+priv fn flag(d: bson.Document, key: str) -> bool { d.get<bool>(key) ?? false }
+
+/// A limit from the server, or `fallback` if it's missing or makes no sense.
+priv fn limit(d: bson.Document, key: str, fallback: u64) -> u64 {
+    let n = d.get<u64>(key) ?? fallback
+    if n == 0 || n > fallback { fallback } else { n }
+}
+
+priv fn parse_address(name: str) -> Option<mongo.Address> from {} {
+    (try mongo.Address.parse(name)).ok()
+}
+
+/// Reads a `hello` reply. Anything but success is an unknown server.
+pub fn Server.from_hello(address: mongo.Address, reply: bson.Document) -> Server from {} {
+    if (reply.get<f64>("ok") ?? 0.0) != 1.0 {
+        let why = text(reply, "errmsg")
+        return unknown(address, if why.is_empty() { "no answer to hello" } else { why })
+    }
+    let set_name = text(reply, "setName")
+    let kind: ServerKind = if text(reply, "msg") == "isdbgrid" {
+        .Mongos
+    } else if !set_name.is_empty() {
+        if flag(reply, "hidden") { .Other }
+        else if flag(reply, "isWritablePrimary") || flag(reply, "ismaster") { .Primary }
+        else if flag(reply, "secondary") { .Secondary }
+        else if flag(reply, "arbiterOnly") { .Arbiter }
+        else { .Other }
+    } else if flag(reply, "isreplicaset") {
+        .Ghost
+    } else {
+        .Standalone
+    }
+    let members: Vec<mongo.Address> = []
+    for list in ["hosts", "passives", "arbiters"] {
+        for name in reply.get<Vec<str>>(list) ?? [] {
+            if members.len() < MAX_MEMBERS && parse_address(name) is .Some(member) { members.push(member) }
+        }
+    }
+    Server {
+        address: address.clone(),
+        kind,
+        set_name,
+        set_version: reply.get<Option<i64>>("setVersion") ?? .None,
+        election_id: reply.get<Option<bson.ObjectId>>("electionId") ?? .None,
+        members,
+        me: parse_address(text(reply, "me")),
+        tags: reply.get<bson.Document>("tags") ?? bson.doc(),
+        min_wire: reply.get<i32>("minWireVersion") ?? 0,
+        max_wire: reply.get<i32>("maxWireVersion") ?? 0,
+        session_minutes: reply.get<Option<i64>>("logicalSessionTimeoutMinutes") ?? .None,
+        version: read_version(reply),
+        max_document: limit(reply, "maxBsonObjectSize", 16_777_216),
+        max_message: limit(reply, "maxMessageSizeBytes", mongo.internal.wire.MAX_MESSAGE_LEN),
+        max_batch: limit(reply, "maxWriteBatchSize", 100_000),
+    }
+}
+
+priv fn read_version(reply: bson.Document) -> Option<Version> {
+    let d = reply.get<Option<bson.Document>>("topologyVersion") ?? .None
+    let .Some(v) = d else { return .None }
+    let (.Some(process), .Some(counter)) = (v.get<Option<bson.ObjectId>>("processId") ?? .None, v.get<Option<i64>>("counter") ?? .None) else { return .None }
+    .Some(Version { process, counter })
+}
+
+/// True when `new` tells nothing that `old` didn't. A restarted server has another process id, so
+/// its news always counts.
+priv fn is_stale(old: Option<Version>, new: Option<Version>, equal_is_stale: bool) -> bool {
+    let (.Some(a), .Some(b)) = (old, new) else { return false }
+    a.process == b.process && (a.counter > b.counter || (equal_is_stale && a.counter == b.counter))
+}
+
+/// True for servers that hold data, and so can take operations.
+pub fn Server.has_data(s: Server) -> bool { s.kind is .Standalone | .Mongos | .Primary | .Secondary }
+
+/// All servers together.
+pub struct Topology {
+    priv kind: Kind,
+    priv set_name: str,
+    /// The set name the user asked for, or `""`.
+    priv wanted_set: str,
+    priv servers: Vec<Server>,
+    priv seeds: u64,
+    priv max_set_version: Option<i64>,
+    priv max_election_id: Option<bson.ObjectId>,
+    /// Why the last server that didn't belong was dropped.
+    priv dropped: str,
+}
+
+/// Starts from the configured hosts, all unknown.
+pub fn Topology.new(c: mongo.Config) -> Topology from {} {
+    let kind: Kind = if c.direct { .Single } else if !c.replica_set.is_empty() { .NoPrimary } else { .Unknown }
+    let servers: Vec<Server> = []
+    for host in c.hosts {
+        if index_in(servers, host) is .None { servers.push(unknown(host, "")) }
+    }
+    Topology {
+        kind,
+        set_name: c.replica_set.clone(),
+        wanted_set: c.replica_set.clone(),
+        seeds: servers.len(),
+        servers,
+        max_set_version: .None,
+        max_election_id: .None,
+        dropped: "",
+    }
+}
+
+/// A topology in a known state, for tests.
+pub fn Topology.from_parts(kind: Kind, move servers: Vec<Server>) -> Topology {
+    Topology { kind, set_name: "", wanted_set: "", seeds: servers.len(), servers, max_set_version: .None, max_election_id: .None, dropped: "" }
+}
+
+pub fn Topology.kind(t: Topology) -> Kind { t.kind }
+
+/// The replica set's name, or `""`.
+pub fn Topology.set_name(t: Topology) -> str { t.set_name.clone() }
+
+pub fn Topology.servers(t: Topology) -> [Server] { t.servers.view_of() }
+
+pub fn Topology.max_set_version(t: Topology) -> Option<i64> { t.max_set_version }
+
+/// The shortest session lifetime of any server with data, or `.None` if one has no sessions.
+pub fn Topology.session_minutes(t: Topology) -> Option<i64> {
+    let least: Option<i64> = .None
+    for s in t.servers {
+        if !s.has_data() { continue }
+        let .Some(minutes) = s.session_minutes else { return .None }
+        least = .Some(std.num.min(minutes, least ?? minutes))
+    }
+    least
+}
+
+priv fn index_in(servers: Vec<Server>, address: mongo.Address) -> Option<u64> {
+    for i in 0..servers.len() { if servers[i].address == address { return .Some(i) } }
+    .None
+}
+
+/// Borrows what is known about `address`.
+pub fn Topology.server(t: Topology, address: mongo.Address) -> Option<view Server> {
+    let i = index_in(t.servers, address)?
+    .Some(t.servers[i])
+}
+
+/// The current pool generation of `address`, or 0 if it isn't part of the topology.
+pub fn Topology.generation(t: Topology, address: mongo.Address) -> u64 {
+    let .Some(i) = index_in(t.servers, address) else { return 0 }
+    t.servers[i].generation
+}
+
+/// Takes in what a server said about itself.
+pub fn Topology.update(mut t: Topology, move new: Server) {
+    let .Some(i) = index_in(t.servers, new.address) else { return }
+    if is_stale(t.servers[i].version, new.version, false) { return }
+    let address = new.address.clone()
+    let kind = new.kind
+    new.generation = t.servers[i].generation
+    new.checked_ns = t.servers[i].checked_ns
+    if new.kind is .Unknown {
+        if new.version is .None { new.version = t.servers[i].version }
+    } else {
+        new.rtt_ns = average(t.servers[i].rtt_ns, new.rtt_ns)
+    }
+    t.servers[i] = new
+    match t.kind {
+        .Single => {
+            if !t.wanted_set.is_empty() && !(kind is .Unknown) && t.servers[i].set_name != t.wanted_set {
+                forget(mut t, address, "it isn't in replica set '${t.wanted_set}'")
+            }
+        },
+        .Unknown => match kind {
+            .Unknown | .Ghost => (),
+            .Standalone => { if t.seeds == 1 { t.kind = .Single } else { remove(mut t, address) } },
+            .Mongos => t.kind = .Sharded,
+            .Primary => from_primary(mut t, address),
+            .Secondary | .Arbiter | .Other => {
+                t.kind = .NoPrimary
+                from_member(mut t, address)
+            },
+        },
+        .Sharded => { if !(kind is .Unknown | .Mongos) { remove(mut t, address) } },
+        .NoPrimary | .WithPrimary => match kind {
+            .Unknown | .Ghost => check_primary(mut t),
+            .Standalone | .Mongos => {
+                remove(mut t, address)
+                check_primary(mut t)
+            },
+            .Primary => from_primary(mut t, address),
+            .Secondary | .Arbiter | .Other => from_member(mut t, address),
+        },
+    }
+}
+
+/// New samples count for a fifth, so one slow reply doesn't move work to another server.
+priv fn average(old: u64, new: u64) -> u64 { if old == 0 { new } else { old / 5 * 4 + new / 5 } }
+
+priv fn remove(mut t: Topology, address: mongo.Address) {
+    if index_in(t.servers, address) is .Some(i) {
+        let found = t.servers[i].set_name.clone()
+        t.dropped = if found.is_empty() { "$address isn't in a replica set" } else if found != t.set_name { "$address is in replica set '${found}'" } else { "the replica set doesn't know $address by that name" }
+    }
+    t.servers.retain { s => s.address != address }
+}
+
+/// Turns the server back into an unknown one, keeping its generation.
+priv fn forget(mut t: Topology, address: mongo.Address, why: str) {
+    let .Some(i) = index_in(t.servers, address) else { return }
+    let (generation, version, checked_ns) = (t.servers[i].generation, t.servers[i].version, t.servers[i].checked_ns)
+    t.servers[i] = Server { generation, version, checked_ns, ..unknown(address, why) }
+}
+
+priv fn check_primary(mut t: Topology) {
+    t.kind = for s in t.servers { if s.kind is .Primary { break .WithPrimary } } else { .NoPrimary }
+}
+
+priv fn add_missing(mut t: Topology, members: Vec<mongo.Address>) {
+    for m in members { if index_in(t.servers, m) is .None { t.servers.push(unknown(m, "")) } }
+}
+
+/// News from a member that isn't the primary.
+priv fn from_member(mut t: Topology, address: mongo.Address) {
+    let .Some(i) = index_in(t.servers, address) else { return }
+    let s = t.servers[i].clone()
+    if t.set_name.is_empty() { t.set_name = s.set_name.clone() }
+    if s.set_name != t.set_name {
+        remove(mut t, address)
+        check_primary(mut t)
+        return
+    }
+    if !(t.kind is .WithPrimary) { add_missing(mut t, s.members) }
+    // The server answers to another name, so the set's own list has to name it.
+    if s.me is .Some(me) && me != address { remove(mut t, address) }
+    check_primary(mut t)
+}
+
+priv fn newer(a: Option<bson.ObjectId>, b: Option<bson.ObjectId>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x > y,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+}
+
+/// News from a server that says it is the primary. After a network split two can say so, and the
+/// election id and set version tell which one is out of date.
+priv fn from_primary(mut t: Topology, address: mongo.Address) {
+    let .Some(i) = index_in(t.servers, address) else { return }
+    let s = t.servers[i].clone()
+    if t.set_name.is_empty() { t.set_name = s.set_name.clone() }
+    if s.set_name != t.set_name {
+        remove(mut t, address)
+        check_primary(mut t)
+        return
+    }
+    let stale = if s.max_wire >= 17 {
+        let current = newer(s.election_id, t.max_election_id)
+            || (s.election_id == t.max_election_id && (s.set_version ?? std.i64.MIN) >= (t.max_set_version ?? std.i64.MIN))
+        if current {
+            t.max_election_id = s.election_id
+            t.max_set_version = s.set_version
+        }
+        !current
+    } else {
+        older_rules(mut t, s)
+    }
+    if stale {
+        forget(mut t, address, "primary marked stale due to electionId/setVersion mismatch")
+        check_primary(mut t)
+        return
+    }
+    for j in 0..t.servers.len() {
+        if t.servers[j].kind is .Primary && t.servers[j].address != address {
+            let old = t.servers[j].address.clone()
+            forget(mut t, old, "primary marked stale due to discovery of newer primary")
+        }
+    }
+    add_missing(mut t, s.members)
+    t.servers.retain { other => s.members.contains(other.address) }
+    check_primary(mut t)
+}
+
+/// Servers before MongoDB 6.0 compare the set version first. Returns whether `s` is out of date.
+priv fn older_rules(mut t: Topology, s: Server) -> bool {
+    if s.set_version is .Some(version) && s.election_id is .Some(id) {
+        if t.max_set_version is .Some(max_version) && t.max_election_id is .Some(max_id) {
+            if max_version > version || (max_version == version && max_id > id) { return true }
+        }
+        t.max_election_id = .Some(id)
+    }
+    if s.set_version is .Some(version) && version > (t.max_set_version ?? std.i64.MIN) { t.max_set_version = .Some(version) }
+    false
+}
+
+/// Which servers to look at.
+@derive(Copy, Eq)
+pub enum Which {
+    /// The ones that answered last time.
+    Known,
+    /// The ones that didn't, or were never asked.
+    Unknown,
+    /// All of them.
+    Any,
+}
+
+/// Picks a server that hasn't been tried since `before_ns` and marks it as tried now. The one that
+/// waited longest goes first, so one that never answers can't keep the others from being tried.
+pub fn Topology.next_check(mut t: Topology, which: Which, before_ns: u64, now_ns: u64) -> Option<mongo.Address> {
+    let pick: Option<u64> = .None
+    for i in 0..t.servers.len() {
+        let due = t.servers[i].checked_ns == 0 || t.servers[i].checked_ns < before_ns
+        let known = t.servers[i].is_known()
+        if !due || (which is .Known && !known) || (which is .Unknown && known) { continue }
+        let sooner = match pick {
+            .None => true,
+            .Some(best) => t.servers[i].checked_ns < t.servers[best].checked_ns
+                || (t.servers[i].checked_ns == t.servers[best].checked_ns && !known && t.servers[best].is_known()),
+        }
+        if sooner { pick = .Some(i) }
+    }
+    let .Some(i) = pick else { return .None }
+    t.servers[i].checked_ns = std.num.max(now_ns, 1)
+    .Some(t.servers[i].address.clone())
+}
+
+/// Marks a server that couldn't be reached while looking at the servers.
+pub fn Topology.on_unreachable(mut t: Topology, address: mongo.Address, why: str) {
+    if index_in(t.servers, address) is .None { return }
+    forget(mut t, address, why)
+    clear_pool(mut t, address)
+    if t.kind is .NoPrimary | .WithPrimary { check_primary(mut t) }
+}
+
+priv fn clear_pool(mut t: Topology, address: mongo.Address) {
+    let .Some(i) = index_in(t.servers, address) else { return }
+    t.servers[i].generation += 1
+}
+
+/// A connection from pool `generation` broke. A timeout says nothing about the server, which may
+/// simply be slow, so it changes nothing.
+pub fn Topology.on_network_error(mut t: Topology, address: mongo.Address, generation: u64, timed_out: bool) {
+    if timed_out || generation < t.generation(address) { return }
+    t.on_unreachable(address, "the connection broke")
+}
+
+/// Whether an error code says the server changed its role, and whether it is shutting down.
+priv fn state_change(code: i32, message: str) -> (bool, bool) {
+    match code {
+        11600 | 91 => (true, true),
+        11602 | 13436 | 189 | 10107 | 13435 | 10058 => (true, false),
+        0 => (message.contains("not master") || message.contains("node is recovering"), false),
+        _ => (false, false),
+    }
+}
+
+/// A server answered with an error. Some errors mean that it is no longer what it was.
+/// Returns whether this one did.
+pub fn Topology.on_reply_error(mut t: Topology, address: mongo.Address, generation: u64, reply: bson.Document, after_handshake: bool) -> bool {
+    let .Some(i) = index_in(t.servers, address) else { return false }
+    if generation < t.servers[i].generation { return false }
+    let version = read_version(reply)
+    if is_stale(t.servers[i].version, version, true) { return false }
+    let failed = (reply.get<f64>("ok") ?? 0.0) != 1.0
+    let concern = reply.get<bson.Document>("writeConcernError") ?? bson.doc()
+    let source = if failed { reply } else { concern }
+    let message = text(source, "errmsg")
+    let (changed, shutting_down) = state_change(source.get<i32>("code") ?? 0, message)
+    if !changed && after_handshake { return false }
+    forget(mut t, address, message)
+    if index_in(t.servers, address) is .Some(j) && version is .Some(_) { t.servers[j].version = version }
+    if shutting_down || !after_handshake { clear_pool(mut t, address) }
+    if t.kind is .NoPrimary | .WithPrimary { check_primary(mut t) }
+    true
+}
+
+/// The oldest server this package talks to: MongoDB 4.2.
+priv const MIN_WIRE: i32 = 8
+/// The newest server this package knows the protocol of.
+priv const MAX_WIRE: i32 = 29
+
+/// Why a server can't be used at all, if one can't.
+pub fn Topology.incompatibility(t: Topology) -> Option<str> {
+    for s in t.servers {
+        if s.kind is .Unknown { continue }
+        if s.max_wire < MIN_WIRE { return .Some("${s.address} is too old: this package needs MongoDB 4.2 or newer") }
+        if s.min_wire > MAX_WIRE { return .Some("${s.address} is too new for this version of the package") }
+    }
+    .None
+}
+
+/// What an operation needs from a server.
+pub enum Need {
+    /// Writes, and anything else only a primary can do.
+    Write,
+    Read(mongo.ReadPreference),
+}
+
+/// Every server that can take the operation, by position in [[Topology.servers]].
+///
+/// Servers in `avoid`, which just failed the same operation, are used only if no other will do.
+pub fn Topology.suitable(t: Topology, need: Need, avoid: Vec<mongo.Address> = []) -> Vec<u64> {
+    let usable = [i for i in 0..t.servers.len() if t.servers[i].is_known() && !avoid.contains(t.servers[i].address)]
+    let found: Vec<u64> = match t.kind {
+        .Unknown => [],
+        .Single | .Sharded => usable,
+        .NoPrimary | .WithPrimary => match need {
+            .Write => t.of_kind(usable, .Primary, []),
+            .Read(p) => match p.mode {
+                .Primary => t.of_kind(usable, .Primary, []),
+                .Secondary => t.of_kind(usable, .Secondary, p.tag_sets),
+                .PrimaryPreferred => {
+                    let first = t.of_kind(usable, .Primary, [])
+                    if first.is_empty() { t.of_kind(usable, .Secondary, p.tag_sets) } else { first }
+                },
+                .SecondaryPreferred => {
+                    let first = t.of_kind(usable, .Secondary, p.tag_sets)
+                    if first.is_empty() { t.of_kind(usable, .Primary, []) } else { first }
+                },
+                .Nearest => t.with_tags([i for i in usable if t.servers[i].kind is .Primary | .Secondary], p.tag_sets),
+            },
+        },
+    }
+    if found.is_empty() && !avoid.is_empty() { t.suitable(need) } else { found }
+}
+
+/// A single server can be used directly whatever its role, once it has answered.
+priv fn Server.is_known(s: Server) -> bool { !(s.kind is .Unknown) }
+
+priv fn Topology.of_kind(t: Topology, from: Vec<u64>, kind: ServerKind, tag_sets: Vec<bson.Document>) -> Vec<u64> {
+    t.with_tags([i for i in from if t.servers[i].kind == kind], tag_sets)
+}
+
+/// The servers that match the first tag set that any server matches.
+priv fn Topology.with_tags(t: Topology, found: Vec<u64>, tag_sets: Vec<bson.Document>) -> Vec<u64> {
+    if tag_sets.is_empty() { return found.clone() }
+    for set in tag_sets {
+        let matching = [i for i in found if has_tags(t.servers[i].tags, set)]
+        if !matching.is_empty() { return matching }
+    }
+    []
+}
+
+priv fn has_tags(tags: bson.Document, wanted: bson.Document) -> bool {
+    for e in wanted.entries() {
+        let .Some(got) = tags.get_view(e.key) else { return false }
+        if got.to_owned() != e.value { return false }
+    }
+    true
+}
+
+/// The suitable servers that are at most `threshold_ms` slower than the fastest of them.
+pub fn Topology.select(t: Topology, need: Need, threshold_ms: u64, avoid: Vec<mongo.Address> = []) -> Vec<u64> {
+    let found = t.suitable(need, avoid)
+    let fastest = std.u64.MAX
+    for i in found { fastest = std.num.min(fastest, t.servers[i].rtt_ns) }
+    [i for i in found if t.servers[i].rtt_ns - fastest <= std.u64.saturating_mul(threshold_ms, 1_000_000)]
+}
+
+/// What every server is, for error messages.
+pub fn Topology.describe(t: Topology) -> str {
+    if t.servers.is_empty() { return if t.wanted_set.is_empty() { t.dropped.clone() } else { "${t.dropped}, and '${t.wanted_set}' was asked for" } }
+    let parts: Vec<str> = []
+    for s in t.servers {
+        let what = match s.kind {
+            .Unknown => "unknown",
+            .Standalone => "a standalone server",
+            .Mongos => "a mongos",
+            .Primary => "the primary",
+            .Secondary => "a secondary",
+            .Arbiter => "an arbiter",
+            .Other => "a member that can't take operations",
+            .Ghost => "not in a replica set yet",
+        }
+        parts.push(if s.error.is_empty() { "${s.address} is ${what}" } else { "${s.address} is ${what} (${s.error})" })
+    }
+    std.text.join(parts, "; ")
+}

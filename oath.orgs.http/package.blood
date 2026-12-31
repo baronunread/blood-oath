@@ -1,7 +1,7 @@
 /// Organizations over HTTP: the routes of `oath.orgs`.
 Package {
     name: "oath.orgs.http"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -9,12 +9,16 @@ Package {
         Dep { name: "oath", caps: [.Clock, .Random] }
         Dep { name: "oath.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
-        Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
         Dep { name: "checks", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "oath.sql", caps: [.Clock, .Random] }
+        Dep { name: "oath.orgs.sql", caps: [.Clock, .Random] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

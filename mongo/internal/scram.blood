@@ -1,0 +1,121 @@
+/// SCRAM login (RFC 5802 and RFC 7677): proves the password without sending it, and checks that
+/// the server knows it too. No I/O.
+namespace mongo.internal.scram
+
+/// Fewer rounds than this would make a stolen reply too easy to guess from. MongoDB requires it.
+priv const MIN_ITERATIONS: u64 = 4_096
+/// More rounds than this only serve to keep the client busy.
+priv const MAX_ITERATIONS: u64 = 10_000_000
+
+/// One login attempt. Call [[Login.start]], then [[Login.respond]], then [[Login.verify]].
+pub struct Login {
+    priv mechanism: mongo.Mechanism,
+    /// The password for SHA-256, or MongoDB's digest of it for SHA-1.
+    priv secret: std.Redacted<str>,
+    priv nonce: str,
+    priv first_bare: str,
+    /// What the server must send to prove it knows the password. Empty before `respond`.
+    priv expected: Vec<u8>,
+}
+
+impl std.Show for Login { fn show(_l: Self, mut out: str) { out.push("Login(<redacted>)") } }
+
+/// Begins a login. `nonce` must be random and never used before. Returns the first message.
+pub fn Login.start(mechanism: mongo.Mechanism, username: str, password: str, nonce: str) -> (Login, str) from {} fails { mongo.Error } {
+    if username.contains("\0") || password.contains("\0") { fail .Auth("names and passwords can't contain a NUL byte") }
+    let secret = match mechanism {
+        .ScramSha256 => {
+            // Printable ASCII is unchanged by SASLprep. Blood has no Unicode 3.2 SASLprep.
+            let bytes: [u8] = password
+            for b in bytes {
+                if b < 32 || b > 126 { fail .Auth("SCRAM-SHA-256 requires a printable ASCII password until SASLprep is available") }
+            }
+            password.clone()
+        },
+        .ScramSha1 => std.enc.hex_str(md5("${username}:mongo:${password}")),
+    }
+    let name = username.replace("=", "=3D").replace(",", "=2C")
+    let first_bare = "n=${name},r=${nonce}"
+    let message = "n,,${first_bare}"
+    (Login { mechanism, secret: std.Redacted.new(secret), nonce: nonce.clone(), first_bare, expected: [] }, message)
+}
+
+/// Answers the server's first message.
+pub fn Login.respond(mut l: Login, server_first: str) -> str from {} fails { mongo.Error } {
+    let parts = server_first.split(",")
+    if parts.len() < 3 || !parts[0].starts_with("r=") || !parts[1].starts_with("s=") || !parts[2].starts_with("i=") {
+        fail .Auth("the server's first SCRAM message is malformed")
+    }
+    let nonce: str = parts[0][2..]
+    if !nonce.starts_with(l.nonce) || nonce.len() == l.nonce.len() { fail .Auth("the server didn't extend the nonce") }
+    let salt = try { std.enc.base64_decode_vec(parts[1][2..], .Standard)? } catch { std.Malformed { .. } => fail .Auth("the server's salt isn't base64") }
+    if salt.is_empty() { fail .Auth("the server's salt is empty") }
+    let rounds: Option<u64> = try { .Some(std.num.parse_u64(parts[2][2..])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    let .Some(iterations) = rounds else { fail .Auth("the server's iteration count isn't a number") }
+    if iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS { fail .Auth("the server's iteration count is out of range") }
+
+    let salted = match l.mechanism {
+        .ScramSha256 => stretch_sha256(l.secret.expose(), salt, iterations),
+        .ScramSha1 => stretch_sha1(l.secret.expose(), salt, iterations),
+    }
+    let without_proof = "c=biws,r=${nonce}"
+    let signed = "${l.first_bare},${server_first},${without_proof}"
+    let client_key = l.mechanism.hmac(salted, "Client Key")
+    let proof = l.mechanism.hmac(l.mechanism.hash(client_key), signed)
+    for i in 0..proof.len() { proof[i] = proof[i] ^ client_key[i] }
+    l.expected = l.mechanism.hmac(l.mechanism.hmac(salted, "Server Key"), signed)
+    "${without_proof},p=${std.enc.base64_str(proof, .Standard)}"
+}
+
+/// Checks the server's last message, which proves that it knows the password.
+pub fn Login.verify(l: Login, server_final: str) fails { mongo.Error } {
+    if l.expected.is_empty() { fail .Auth("the server finished the login too early") }
+    if server_final.starts_with("e=") { fail .Auth("the server refused the proof") }
+    let got: Vec<u8> = if server_final.starts_with("v=") { std.enc.base64_decode_vec(server_final[2..], .Standard) ?? [] } else { [] }
+    if got.len() != l.expected.len() || !std.crypto.ct_eq(got, l.expected) { fail .Auth("the server couldn't prove that it knows the password") }
+}
+
+priv fn mongo.Mechanism.hmac(m: mongo.Mechanism, key: [u8], data: [u8]) -> Vec<u8> {
+    match m {
+        .ScramSha256 => std.crypto.hmac_sha256(key, data).to_vec(),
+        .ScramSha1 => std.crypto.hmac_sha1(key, data).to_vec(),
+    }
+}
+
+priv fn mongo.Mechanism.hash(m: mongo.Mechanism, data: [u8]) -> Vec<u8> {
+    match m {
+        .ScramSha256 => std.crypto.sha256(data).to_vec(),
+        .ScramSha1 => std.crypto.sha1(data).to_vec(),
+    }
+}
+
+/// PBKDF2 with HMAC-SHA-256 and one block of output. Keeps the keyed state between rounds.
+priv fn stretch_sha256(secret: view str, salt: [u8], iterations: u64) -> Vec<u8> {
+    let keyed = std.crypto.HmacSha256.new(secret)
+    defer keyed.wipe()
+    let first = keyed.fork()
+    first.update(salt)
+    first.update([0u8, 0, 0, 1])
+    let last = first.finish()
+    let out = last
+    for _ in 1..iterations {
+        let round = keyed.fork()
+        round.update(last)
+        last = round.finish()
+        for i in 0u64..32 { out[i] = out[i] ^ last[i] }
+    }
+    out.to_vec()
+}
+
+/// PBKDF2 with HMAC-SHA-1 and one block of output.
+priv fn stretch_sha1(secret: view str, salt: [u8], iterations: u64) -> Vec<u8> {
+    let block = std.slice.to_vec(salt)
+    block.push_bytes([0u8, 0, 0, 1])
+    let last = std.crypto.hmac_sha1(secret, block)
+    let out = last
+    for _ in 1..iterations {
+        last = std.crypto.hmac_sha1(secret, last)
+        for i in 0u64..20 { out[i] = out[i] ^ last[i] }
+    }
+    out.to_vec()
+}

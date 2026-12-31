@@ -2,13 +2,13 @@
 /// second step and a reset link. Setting `blocked_until` alone gives the same rows.
 namespace checks
 
-fn marked(id: str, until: i64) -> () needs { sql.Db } fails { sql.Error } {
+fn marked(id: str, until: i64) -> () needs { sql.Db } fails { sql.Error, oath.StoreError } {
     let _ = sql"UPDATE oath_users SET blocked_until = $until WHERE id = $id".exec()?
 }
 
 fn second_step_from_old()
     needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     let ada = account("ada@example.com")?
     let id = ada.current.user.id.clone()
@@ -26,7 +26,7 @@ fn second_step_from_old()
 
 fn reset_from_old()
     needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     let ada = account("ada@example.com")?
     let id = ada.current.user.id.clone()
@@ -38,16 +38,16 @@ fn reset_from_old()
 }
 
 test "SQLite: an open second step from 0.1 doesn't count for a blocked user" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         step_tables()?
-        provide { Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step_from_old()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, Told, Codes, oath.Auth.With(config()) } { second_step_from_old()? }
     }
 }
 
 test "SQLite: a reset link from 0.1 doesn't count for a blocked user" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { reset_from_old()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { reset_from_old()? }
     }
 }

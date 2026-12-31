@@ -2,8 +2,8 @@
 namespace oath.device
 
 fn approved_on_old()
-    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Devices, checks.Outbox, Bench, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     let ada = checks.account("ada@example.com")?
     let id = ada.current.user.id.clone()
@@ -11,17 +11,107 @@ fn approved_on_old()
     Devices.approve(checks.key(ada), started.user_code, .None)?
     let later = std.sys.Clock.wall().ns / 1_000_000 + 3_600_000
     // What 0.1 leaves: the approval of a blocked user, with the version as it is now.
-    let _ = sql"UPDATE oath_users SET blocked_until = $later WHERE id = $id".exec()?
+    Bench.block_user_until(id.clone(), later)?
     assert polled(started)? == "unknown"
 }
 
 test "SQLite: a device approved on 0.1 by a blocked user" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
-        checks.fresh_tables()?
-        let _ = sql.exec_script("DROP TABLE IF EXISTS oath_device_requests; DROP TABLE IF EXISTS oath_device_migrations")?
-        let _ = migrate()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.device.sql.Sql, SqlBench } {
+        fresh()?
+        provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { Devices.With(settings()) } { approved_on_old()? }
         }
+    }
+}
+
+priv fn mongo_blocked_check() -> Result<(), Failed>
+    needs { Bench, oath.Store, Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+{
+    try {
+        let _ = oath.migrate()?
+        fresh()?
+        provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+            provide { Devices.With(settings()) } { approved_on_old()? }
+        }
+        Result.Ok(())
+    } catch {
+        oath.Error.InvalidRequest => Result.Err(failed("oath.Error.InvalidRequest"))
+        oath.Error.WeakPassword => Result.Err(failed("oath.Error.WeakPassword"))
+        oath.Error.InvalidToken => Result.Err(failed("oath.Error.InvalidToken"))
+        oath.Error.InvalidCredentials => Result.Err(failed("oath.Error.InvalidCredentials"))
+        oath.Error.Unauthorized => Result.Err(failed("oath.Error.Unauthorized"))
+        oath.Error.FreshSignInRequired => Result.Err(failed("oath.Error.FreshSignInRequired"))
+        oath.Error.SecondStepRequired => Result.Err(failed("oath.Error.SecondStepRequired"))
+        oath.Error.InvalidAnswer => Result.Err(failed("oath.Error.InvalidAnswer"))
+        oath.Error.Blocked => Result.Err(failed("oath.Error.Blocked"))
+        oath.Error.NotAllowed => Result.Err(failed("oath.Error.NotAllowed"))
+        oath.Error.SessionNotFound => Result.Err(failed("oath.Error.SessionNotFound"))
+        oath.Error.AccountNotFound => Result.Err(failed("oath.Error.AccountNotFound"))
+        oath.Error.EmailTaken => Result.Err(failed("oath.Error.EmailTaken"))
+        oath.Error.LastSignInMethod => Result.Err(failed("oath.Error.LastSignInMethod"))
+        oath.Error.NoPassword => Result.Err(failed("oath.Error.NoPassword"))
+        oath.Error.InvalidState => Result.Err(failed("oath.Error.InvalidState"))
+        oath.Error.AccountTaken => Result.Err(failed("oath.Error.AccountTaken"))
+        oath.Error.GithubEmailUnverified => Result.Err(failed("oath.Error.GithubEmailUnverified"))
+        oath.Error.GithubEmailMismatch => Result.Err(failed("oath.Error.GithubEmailMismatch"))
+        oath.Error.GithubError => Result.Err(failed("oath.Error.GithubError"))
+        oath.Error.GithubNotConfigured => Result.Err(failed("oath.Error.GithubNotConfigured"))
+        oath.Error.RateLimited { .. } => Result.Err(failed("oath.Error.RateLimited"))
+        oath.Error.Internal => Result.Err(failed("oath.Error.Internal"))
+        oath.ConfigError.Origin => Result.Err(failed("oath.ConfigError.Origin"))
+        oath.ConfigError.Schemes => Result.Err(failed("oath.ConfigError.Schemes"))
+        oath.ConfigError.Path => Result.Err(failed("oath.ConfigError.Path"))
+        oath.ConfigError.Hash => Result.Err(failed("oath.ConfigError.Hash"))
+        oath.ConfigError.ShortestPassword => Result.Err(failed("oath.ConfigError.ShortestPassword"))
+        oath.ConfigError.Lasting => Result.Err(failed("oath.ConfigError.Lasting"))
+        oath.device.Error.InvalidClient => Result.Err(failed("oath.device.Error.InvalidClient"))
+        oath.device.Error.TooMany => Result.Err(failed("oath.device.Error.TooMany"))
+        oath.device.Error.UnknownCode => Result.Err(failed("oath.device.Error.UnknownCode"))
+        oath.device.Error.InvalidData => Result.Err(failed("oath.device.Error.InvalidData"))
+        oath.device.Error.Internal => Result.Err(failed("oath.device.Error.Internal"))
+        oath.device.ConfigError.Clients => Result.Err(failed("oath.device.ConfigError.Clients"))
+        oath.device.ConfigError.Lifetime => Result.Err(failed("oath.device.ConfigError.Lifetime"))
+        oath.device.ConfigError.Interval => Result.Err(failed("oath.device.ConfigError.Interval"))
+        oath.device.ConfigError.PagePath => Result.Err(failed("oath.device.ConfigError.PagePath"))
+        oath.device.ConfigError.MostOpen => Result.Err(failed("oath.device.ConfigError.MostOpen"))
+        oath.StoreError.Unavailable => Result.Err(failed("oath.StoreError.Unavailable"))
+        oath.StoreError.Conflict => Result.Err(failed("oath.StoreError.Conflict"))
+        oath.StoreError.Retry => Result.Err(failed("oath.StoreError.Retry"))
+        oath.StoreError.UnknownOutcome => Result.Err(failed("oath.StoreError.UnknownOutcome"))
+        oath.StoreError.Internal => Result.Err(failed("oath.StoreError.Internal"))
+        sql.Error.Busy => Result.Err(failed("sql.Error.Busy"))
+        sql.Error.Timeout => Result.Err(failed("sql.Error.Timeout"))
+        sql.Error.Connection => Result.Err(failed("sql.Error.Connection"))
+        sql.Error.UniqueViolation => Result.Err(failed("sql.Error.UniqueViolation"))
+        sql.Error.ForeignKeyViolation => Result.Err(failed("sql.Error.ForeignKeyViolation"))
+        sql.Error.Constraint => Result.Err(failed("sql.Error.Constraint"))
+        sql.Error.Transaction => Result.Err(failed("sql.Error.Transaction"))
+        sql.Error.Syntax { .. } => Result.Err(failed("sql.Error.Syntax"))
+        sql.Error.NotFound => Result.Err(failed("sql.Error.NotFound"))
+        sql.Error.Decode => Result.Err(failed("sql.Error.Decode"))
+        sql.Error.MigrationMismatch { .. } => Result.Err(failed("sql.Error.MigrationMismatch"))
+        sql.Error.Usage => Result.Err(failed("sql.Error.Usage"))
+        sql.Error.Internal => Result.Err(failed("sql.Error.Internal"))
+    }
+}
+
+@tag("mongo")
+test "MongoDB: a device approved on 0.1 by a blocked user" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_device_mongo_blocked"
+        let _ = client.database(db).drop()?
+        provide { std.sys.Clock.Test } {
+            let out = oath.mongo.with_client<(), Failed>(client, db, { jobs =>
+                provide { oath.mongo.Mongo(jobs), oath.device.mongo.Mongo, MongoBench } {
+                    mongo_blocked_check()
+                }
+            })
+            let _ = out?
+        }
+        let _ = client.database(db).drop()?
     }
 }

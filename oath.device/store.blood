@@ -1,0 +1,80 @@
+/// The storage operations the device rules need. SQL and MongoDB providers implement this with their
+/// own primitives and locks. No SQL or driver type appears here.
+namespace oath.device
+
+/// The fields of a new device request, before anybody has decided it.
+pub struct RequestInsert {
+    pub device_code_hash: str
+    pub user_code_hash: str
+    pub client_id: str
+    pub device_name: Option<str>
+    pub interval_ms: i64
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+/// What a person sees before deciding.
+pub struct AskingRow {
+    pub client_id: str
+    pub device_name: Option<str>
+    pub created_at: i64
+    pub expires_at: i64
+}
+
+/// The state a poll needs to know about a request.
+pub struct RequestRow {
+    pub status: str
+    pub expires_at: i64
+}
+
+/// An approval taken out of the table, still to be checked against the user.
+pub struct ApprovedRow {
+    pub user_id: str
+    pub credential_version: i64
+    pub app_data: Option<str>
+}
+
+/// What a poll of a request that is still pending did to its timing.
+pub enum Wait {
+    OnTime { interval_ms: i64 },
+    Slower { interval_ms: i64 },
+    /// It was decided or deleted since it was looked at.
+    Decided,
+}
+
+/// Storage for device login. Transactions are opened by the core `oath.Store` and passed here as
+/// `oath.Tx`; operations that take a transaction are called inside `oath.with_write`.
+pub service Store {
+    /// Creates the table or indexes idempotently and answers how many steps were created.
+    fn migrate() -> u64 fails { oath.StoreError }
+
+    /// Deletes expired requests up to the boundary of one small step, and answers whether there may be
+    /// more. Only requests that expired a whole lifetime ago are deleted, so a late poll still hears
+    /// that its code expired.
+    fn delete_expired(before: i64) -> bool fails { oath.StoreError }
+
+    /// Serializes asks so many at once cannot all see the last free place.
+    fn lock_asks(tx: oath.Tx) -> () fails { oath.StoreError }
+    fn count_open(tx: oath.Tx, now: i64) -> i64 fails { oath.StoreError }
+    /// Answers false when the user code hash is already taken; no request is inserted then.
+    fn insert_request(tx: oath.Tx, request: RequestInsert) -> bool fails { oath.StoreError }
+
+    /// Approves or denies a pending unexpired request. Answers false if no open request has that code.
+    fn decide_request(code_hash: str, status: str, user_id: str, version: Option<i64>, data: Option<str>, now: i64) -> bool fails { oath.StoreError }
+
+    /// The credential version of the user whose session has this token hash, when they still match.
+    fn session_version(token_hash: str) -> Option<i64> fails { oath.StoreError }
+
+    /// Takes an approved request out of the table, once. The caller checks the user in the same
+    /// transaction; an approval whose user is gone is still used up.
+    fn take_approved(tx: oath.Tx, device_hash: str, client_id: str, now: i64) -> Option<ApprovedRow> fails { oath.StoreError }
+    fn user_if_version_unblocked(tx: oath.Tx, user_id: str, version: i64, now: i64) -> Option<oath.User> fails { oath.StoreError }
+
+    /// A pending, unexpired request by its user code hash.
+    fn look_request(code_hash: str, now: i64) -> Option<AskingRow> fails { oath.StoreError }
+    /// Any request of this client, decided or not, by its device code hash.
+    fn request_status(device_hash: str, client_id: str) -> Option<RequestRow> fails { oath.StoreError }
+
+    /// Records a poll of a pending request. Two polls at once cannot both be on time.
+    fn poll_waiting(hashed: str, now: i64) -> Wait fails { oath.StoreError }
+}

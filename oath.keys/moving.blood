@@ -46,6 +46,15 @@ pub struct MovedKey {
     pub last_used_at: Option<i64>
 }
 
+/// The fields of a moved key after the rules' checks, ready for the store to write.
+pub struct MovedValues {
+    pub name: str
+    pub start: str
+    pub permissions: str
+    pub limit: Limit
+    pub ends_at: Option<i64>
+}
+
 priv fn moved_name(name: str) -> str {
     let out = ""
     let chars: u64 = 0
@@ -78,30 +87,19 @@ priv fn moved_end(asked: Option<i64>, longest: Option<i64>, created_at: i64) -> 
     .Some(std.num.min(end, latest))
 }
 
-/// Adds one key inside the caller's transaction. It looks before it writes, so no unique rule
-/// fails, and with `write` false it only says what it would do. The settings are the ones given to
-/// [[Keys.With]]. Whether the owner exists is for the caller to know.
-pub fn add_moved(mut tx: sql.Tx, key: MovedKey, settings: Settings, write: bool = true) -> oath.Move<MoveProblem>
-    needs { sql.Db, std.sys.Clock } fails { sql.Error }
-{
-    if !oath.moved_id_ok(key.id) { return .Refused(.BadId) }
-    if tx.scalar_opt<str>(sql"SELECT id FROM oath_keys WHERE id = ${key.id}")?.is_some() { return .There }
-    if !owner_ok(key.owner) || !plain(key.created_by, MOST_ID) { return .Refused(.BadOwner) }
+/// Checks a moved key that is not in the store yet. `now` is Unix milliseconds. Whether its id or
+/// hash is already there is for the store to say.
+pub fn prepare_moved(key: MovedKey, settings: Settings, now: i64) -> Result<MovedValues, MoveProblem> {
+    if !owner_ok(key.owner) || !plain(key.created_by, MOST_ID) { return .Err(.BadOwner) }
     let permissions: str = match (try granted(key.permissions, key.permissions)) {
         .Ok(asked) => stored(asked),
-        .Err(_) => return .Refused(.BadPermissions),
+        .Err(_) => return .Err(.BadPermissions),
     }
-    if !data_ok(key.data) { return .Refused(.BadData) }
-    if key.hash.len() != 64 || !std.enc.is_lower_hex(key.hash) { return .Refused(.BadHash) }
+    if !data_ok(key.data) { return .Err(.BadData) }
+    if key.hash.len() != 64 || !std.enc.is_lower_hex(key.hash) { return .Err(.BadHash) }
     let ends_at = moved_end(key.ends_at, settings.longest_life_ms, key.created_at)
-    if ended(ends_at, now_ms()) { return .Refused(.Expired) }
-    if tx.scalar_opt<str>(sql"SELECT id FROM oath_keys WHERE token_hash = ${key.hash}")?.is_some() { return .Refused(.Duplicate) }
-    if write {
-        let asked = key.limit ?? settings.default_limit
-        let limit = if limit_ok(asked) { asked } else { settings.default_limit }
-        let name = moved_name(key.name)
-        let start = moved_start(key.start)
-        let _ = tx.exec(sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at) VALUES(${key.id}, ${key.owner.kind}, ${key.owner.id}, $name, ${key.hash}, $start, $permissions, ${key.data}, ${limit.requests}, ${limit.window_ms}, $ends_at, ${key.created_by}, ${key.created_at}, ${key.updated_at}, ${key.last_used_at})")?
-    }
-    .Added
+    if ended(ends_at, now) { return .Err(.Expired) }
+    let asked = key.limit ?? settings.default_limit
+    let limit = if limit_ok(asked) { asked } else { settings.default_limit }
+    Result.Ok(MovedValues { name: moved_name(key.name), start: moved_start(key.start), permissions, limit, ends_at })
 }

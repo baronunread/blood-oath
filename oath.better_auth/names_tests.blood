@@ -9,7 +9,7 @@ priv fn spoil(table: str, column: str) -> () needs { sql.Db } fails { sql.Error 
 priv const READ: str = "é\u{FFFD}\u{FFFD}\u{FFFD}!"
 
 test "names that are not UTF-8 stop nobody" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         fresh()?
         person("ada")?
         old_password("ada")?
@@ -36,7 +36,7 @@ test "names that are not UTF-8 stop nobody" {
 }
 
 test "a slug that is not UTF-8 leaves only its organization behind" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         fresh()?
         person("ada")?
         old_password("ada")?
@@ -62,7 +62,7 @@ test "text is read to its last byte" {
 }
 
 test "ids that are blobs are refused before anything is written" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { crypto.Unaudited, std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         fresh()?
         person("ada")?
         old_passkey(Finger { id: "pk-ada" })?

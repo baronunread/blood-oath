@@ -15,10 +15,14 @@ API keys are for programs. They are not sessions: a key opens what your own hand
 1. Add `oath.keys` and `oath.keys.http` to `deps` in `package.blood`, then run `blood pkg lock`. Add `oath.orgs` too if organizations manage keys.
 
    ```blood
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.keys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.keys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
    ```
+
+   For MongoDB use `oath.keys.mongo` and `oath.orgs.mongo` (with `oath.mongo`). Provide the matching `.sql` or `.mongo` layers in `main` next to `oath.sql.Sql` (or `oath.mongo.Mongo(jobs)`); `Keys.With` and `oath.orgs.Orgs.With` need their feature stores.
 
 2. Migrate at your start, after `oath.migrate()`:
 
@@ -136,11 +140,11 @@ Each server counts the requests of a key in its own memory. Behind several serve
 oath.keys.Keys.With(oath.keys.Settings { prefix: "notes", count_in_database: true })
 ```
 
-`oath.keys.migrate()` adds the two columns it needs to `oath_keys`. Set it on all your servers: one without it counts for itself. The rules stay the same: a window starts with its first request, a refused request isn't counted, and a changed limit applies to the window that is running.
+On SQL, `oath.keys.migrate()` adds the two columns it needs to `oath_keys` (on MongoDB it creates its indexes idempotently and returns 0 on a repeat call, like SQL). Set it on all your servers: one without it counts for itself. The rules stay the same: a window starts with its first request, a refused request isn't counted, and a changed limit applies to the window that is running.
 
 **It costs a database write for every request with a key that is let through.** SQLite takes one write at a time, so these queue behind each other and behind the other writes of your app. A refused request writes nothing, but on SQLite it waits its turn too. On PostgreSQL, requests with the same key take turns, so a very busy key answers more slowly.
 
-- If the database can't count a request, `check` fails with `sql.Error`, so nobody gets in uncounted.
+- If the database can't count a request, `check` fails with `oath.StoreError`, so nobody gets in uncounted.
 - On PostgreSQL the database's clock counts, so your servers' clocks may differ. Servers that share a SQLite file share a machine, and so its clock.
 - If that clock is set back, a running window lasts that much longer. One that then starts more than a minute ahead of the clock starts over.
 - In your tests, moving `std.sys.Clock.Test` doesn't end a window counted in the database. Leave `count_in_database` off in a test that moves the clock past one.

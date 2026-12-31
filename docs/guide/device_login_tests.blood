@@ -28,12 +28,12 @@ layer KeyPages: http.Exchange needs { oath.keys.Keys, sql.Db } {
 }
 
 test "a tool signs in and gets a key of the person who approved" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, std.Log.Null } {
         let _ = oath.migrate()?
         let _ = sql.migrate(tables())?
         let _ = oath.device.migrate()?
         let _ = oath.keys.migrate()?
-        provide { Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: HOME }) } {
+        provide { crypto.Unaudited, Queue, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: HOME }) } {
             provide { oath.device.Devices.With(device_settings()), oath.keys.Keys.With(key_settings()), ApiKeys } {
                 let cookie = ""
                 provide { Pages, oath.http.Routes.None, oath.device.http.Routes.With(oath.device.http.Options {}), oath.keys.http.Managers.Own(["notes:read", "notes:write"]), oath.keys.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {

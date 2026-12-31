@@ -9,7 +9,7 @@ pub fn forward(minutes: i64) -> () needs { std.sys.Clock.TestControl } {
 
 /// Makes an account and answers its first session.
 pub fn account(email: str) -> oath.NewSession
-    needs { oath.Auth, Outbox } fails { oath.Error, sql.Error }
+    needs { oath.Auth, Outbox } fails { oath.Error, sql.Error, oath.StoreError }
 {
     oath.Auth.sign_up(email, PASSWORD, .Some("Ada"), HOME)?
     oath.Auth.confirm(mailed_token(), PASSWORD, .Some("Firefox"))?
@@ -18,11 +18,11 @@ pub fn account(email: str) -> oath.NewSession
 /// The session token itself, which a browser would keep in its cookie.
 pub fn key(s: oath.NewSession) -> str { s.token.expose().to_owned() }
 
-fn opens(token: str) -> bool needs { oath.Auth } fails { sql.Error } { oath.Auth.current(token)?.is_some() }
+fn opens(token: str) -> bool needs { oath.Auth } fails { sql.Error, oath.StoreError } { oath.Auth.current(token)?.is_some() }
 
 pub fn flows() -> ()
     needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     // Signing up makes no user until the address is confirmed.
@@ -148,7 +148,7 @@ priv fn unlinking(token: str, password: str) -> str needs { oath.Auth } {
 
 pub fn refusals() -> ()
     needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     for bad in ["", "ada", "ada@", "@x", "a@b@c", "a b@c", "a@b,c@d", "Ada <a@b>", "a@b\nBcc: c@d"] {
@@ -271,7 +271,7 @@ pub fn refusals() -> ()
 /// A stranger who never stops, against somebody who only wants to sign in.
 pub fn siege() -> ()
     needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     let ada = account("ada@example.com")?
@@ -323,11 +323,11 @@ pub fn siege() -> ()
 }
 
 /// Raising the cost of a hash reaches old accounts the next time their owners sign in.
-pub fn new_cost() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { oath.Error, oath.ConfigError, sql.Error } {
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { let _ = account("ada@example.com")? }
+pub fn new_cost() -> () needs { sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts, oath.Store } fails { oath.Error, oath.ConfigError, sql.Error, oath.StoreError } {
+    provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { let _ = account("ada@example.com")? }
     let costly = config()
     costly.hash = oath.phc.Params { memory_kib: 128, iterations: 2, parallelism: 1 }
-    provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(costly) } {
+    provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(costly) } {
         assert attempt(.SignIn { email: "ada@example.com", password: "wrong password" }) == "InvalidCredentials"
         assert sql"SELECT count(*) FROM oath_accounts WHERE password_hash LIKE '%m=64,t=1%'".scalar<i64>()? == 1
         assert attempt(.SignIn { email: "ada@example.com", password: PASSWORD }) == "ok"

@@ -96,7 +96,7 @@ pub layer Routes: oath.http.Routes needs { oath.http.Routes, oath.orgs.Orgs, oat
         all
     }
 
-    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, sql.Error, oath.http.Refusal } {
+    fn answer(id: u32, req: http.Request) -> http.Response fails { oath.Error, oath.StoreError, oath.http.Refusal } {
         try {
             let token = oath.http.session_token(req)
             match id {

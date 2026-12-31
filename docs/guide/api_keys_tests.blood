@@ -27,12 +27,12 @@ layer KeysKept: oath.Mailer, KeysLetters {
 
 fn keys_session_token(s: oath.NewSession) -> str { s.token.expose().to_owned() }
 
-fn keys_account(email: str) -> oath.NewSession needs { oath.Auth, KeysLetters } fails { oath.Error, sql.Error } {
+fn keys_account(email: str) -> oath.NewSession needs { oath.Auth, KeysLetters } fails { oath.Error, oath.StoreError } {
     oath.Auth.sign_up(email, "correct horse", .None, KEYS_ORIGIN)?
     oath.Auth.confirm(KeysLetters.token(), "correct horse", .None)?
 }
 
-fn keys_signed_in(email: str) -> oath.NewSession needs { oath.Auth } fails { oath.Error, sql.Error } {
+fn keys_signed_in(email: str) -> oath.NewSession needs { oath.Auth } fails { oath.Error, oath.StoreError } {
     match oath.Auth.sign_in(email, "correct horse", "", .None)? {
         .Session(made) => made,
         .SecondStep(_) => fail oath.Error.Internal,
@@ -70,7 +70,7 @@ fn keys_made_body(r: http.TestRes) -> KeysMadeBody fails { std.json.Bad } {
 }
 
 /// Your own exchange with a page that takes an API key.
-layer KeysPages: http.Exchange needs { oath.keys.Keys, sql.Db, std.sys.Clock } {
+layer KeysPages: http.Exchange needs { oath.keys.Keys, oath.Store, sql.Db, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/posts", 1)?
     }
@@ -85,9 +85,9 @@ layer KeysPages: http.Exchange needs { oath.keys.Keys, sql.Db, std.sys.Clock } {
 }
 
 test "people manage their own keys and a handler checks one" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         keys_migrate()?
-        provide { KeysKept, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.keys.Keys.With(keys_settings()), oath.keys.http.Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
+        provide { crypto.Unaudited, KeysKept, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.keys.Keys.With(keys_settings()), oath.keys.http.Managers.Own(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
             provide { oath.http.Mount.At("/api/auth") } {
                 let ada = keys_account("ada@example.com")?
                 let ada_id = ada.current.user.id.clone()
@@ -124,9 +124,9 @@ test "people manage their own keys and a handler checks one" {
 }
 
 test "organization keys through roles, and keys removed with their owner" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         keys_migrate()?
-        provide { KeysKept, oath.Github.None, KeysOrgHooks, KeysAppHooks, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.orgs.Orgs.With(keys_org_settings()), oath.keys.Keys.With(keys_settings()), KeysOrgManagers(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
+        provide { crypto.Unaudited, KeysKept, oath.Github.None, KeysOrgHooks, KeysAppHooks, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.orgs.Orgs.With(keys_org_settings()), oath.keys.Keys.With(keys_settings()), KeysOrgManagers(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
             provide { oath.http.Mount.At("/api/auth") } {
                 let ada = keys_account("ada@example.com")?
                 let ada_id = ada.current.user.id.clone()
@@ -201,15 +201,15 @@ fn keys_read(key: str) -> u16 needs { http.Exchange } {
     http.call_exchange(http.TestReq.get("/posts").header("Authorization", "Bearer $key")).status
 }
 
-fn keys_join(owner: str, organization: str, email: str, token: str) -> () needs { oath.orgs.Orgs } fails { oath.Error, oath.orgs.Error, sql.Error } {
+fn keys_join(owner: str, organization: str, email: str, token: str) -> () needs { oath.orgs.Orgs } fails { oath.Error, oath.orgs.Error, oath.StoreError } {
     let invitation = oath.orgs.Orgs.invite(owner.clone(), organization.clone(), email.clone(), "member")?
     let _ = oath.orgs.Orgs.accept(token.clone(), invitation.id)?
 }
 
 test "a person's key for a team ends with their membership" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         keys_migrate()?
-        provide { KeysKept, oath.Github.None, KeysOrgHooks, KeysAppHooks, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.orgs.Orgs.With(keys_org_settings()), oath.keys.Keys.With(keys_settings()), KeysOrgManagers(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
+        provide { crypto.Unaudited, KeysKept, oath.Github.None, KeysOrgHooks, KeysAppHooks, oath.SecondStep.None, oath.Auth.With(oath.Config { origin: KEYS_ORIGIN }), oath.orgs.Orgs.With(keys_org_settings()), oath.keys.Keys.With(keys_settings()), KeysOrgManagers(["posts:read".clone(), "posts:write".clone()]), std.Log.Null, oath.http.Routes.None, oath.keys.http.Routes, KeysPages } {
             provide { oath.http.Mount.At("/api/auth") } {
                 let ada = keys_account("ada@example.com")?
                 let ada_id = ada.current.user.id.clone()
@@ -233,9 +233,9 @@ test "a person's key for a team ends with their membership" {
 
                 // A block stops them while it lasts.
                 assert keys_read(elsewhere) == 200
-                assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, bob_id)? })?
+                assert sql.tx_write(|mut tx: sql.Tx| -> bool { let ntx = oath.Tx.from_provider(sql.Tx.id(tx)); oath.block_user(mut ntx, bob_id)? })? 
                 assert keys_read(elsewhere) == 401 && keys_read(hers) == 200
-                assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, bob_id)? })?
+                assert sql.tx_write(|mut tx: sql.Tx| -> bool { let ntx = oath.Tx.from_provider(sql.Tx.id(tx)); oath.unblock_user(mut ntx, bob_id)? })? 
                 let bob_token = keys_session_token(keys_signed_in("bob@example.com")?)
                 let bob_jar = keys_cookie(bob_token.clone())
                 assert keys_read(elsewhere) == 200

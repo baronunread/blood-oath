@@ -21,32 +21,32 @@ fn small() -> Settings {
 }
 
 /// An app that lets the package clean up after a deleted account.
-layer AppHooks(settings: Settings): oath.Hooks needs { sql.Db, Hooks } {
+layer AppHooks(settings: Settings): oath.Hooks needs { Store, Hooks } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
         user_deleted(mut tx, user, settings)?
     }
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
 }
 
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh() -> () needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     checks.fresh_tables()?
     let _ = migrate()?
 }
 
 struct Person { token: str, id: str, email: str }
 
-fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, oath.StoreError, sql.Error  } {
     let session = checks.account(email)?
     Person { token: checks.key(session), id: session.current.user.id.clone(), email: email.clone() }
 }
 
 /// A new session for someone who has an account.
-fn again(who: Person) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn again(who: Person) -> str needs { oath.Store, Store, oath.Auth, sql.Db } fails { oath.Error, oath.StoreError, sql.Error  } {
     checks.no_limits()?
     checks.key(checks.opened(oath.Auth.sign_in(who.email, checks.PASSWORD, "", .None)?)?)
 }
@@ -59,13 +59,13 @@ fn mailed_id() -> str needs { checks.Outbox } {
 }
 
 /// Puts someone in an organization the way a person gets in: invited and accepting.
-fn join(owner: Person, organization: str, who: Person, role: str) -> () needs { Orgs, sql.Db } fails { oath.Error, Error, sql.Error } {
+fn join(owner: Person, organization: str, who: Person, role: str) -> () needs { oath.Store, Store, Orgs, sql.Db } fails { oath.Error, Error, oath.StoreError, sql.Error  } {
     checks.no_limits()?
     let invitation = Orgs.invite(owner.token, organization, who.email, role)?
     let _ = Orgs.accept(who.token, invitation.id)?
 }
 
-fn role_of(who: Person, organization: str) -> str needs { Orgs } fails { sql.Error } {
+fn role_of(who: Person, organization: str) -> str needs { Orgs } fails { oath.StoreError, sql.Error  } {
     let .Some(found) = Orgs.access_of(who.id, organization)? else { return "none" }
     found.role.clone()
 }
@@ -98,7 +98,7 @@ enum Act {
     SignOut { token: str },
 }
 
-fn run(act: Act) -> () needs { Orgs, oath.Auth } fails { oath.Error, Error, sql.Error } {
+fn run(act: Act) -> () needs { Orgs, oath.Auth } fails { oath.Error, Error, oath.StoreError } {
     match act {
         .Create { token, name, slug } => { let _ = Orgs.create(token, name, slug)? },
         .Get { token, organization } => { let _ = Orgs.get(token, organization)? },
@@ -128,12 +128,9 @@ fn run(act: Act) -> () needs { Orgs, oath.Auth } fails { oath.Error, Error, sql.
 }
 
 /// `ok`, the name of the refusal, or `database`.
-fn said(act: Act) -> str needs { Orgs, oath.Auth } {
-    try { refusal_or_ok(act)? } catch { e => "database: $e" }
-}
+fn said(act: Act) -> str needs { Orgs, oath.Auth } { refusal_or_ok(act) }
 
-// Apart from `said`: one catch-all arm can print only one type of error.
-fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } fails { sql.Error } {
+fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } {
     try { run(act)?; "ok" } catch {
         Error.OrganizationNotFound => "OrganizationNotFound"
         Error.MemberNotFound => "MemberNotFound"
@@ -167,6 +164,10 @@ fn refusal_or_ok(act: Act) -> str needs { Orgs, oath.Auth } fails { sql.Error } 
         oath.Error.GithubEmailMismatch => "GithubEmailMismatch"
         oath.Error.GithubError => "GithubError"
         oath.Error.GithubNotConfigured => "GithubNotConfigured"
-        _ => ?
+        oath.StoreError.Unavailable => "database: Unavailable"
+        oath.StoreError.Conflict => "database: Conflict"
+        oath.StoreError.Retry => "database: Retry"
+        oath.StoreError.UnknownOutcome => "database: UnknownOutcome"
+        oath.StoreError.Internal => "database: Internal"
     }
 }

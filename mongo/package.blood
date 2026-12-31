@@ -1,0 +1,18 @@
+/// A MongoDB client. Not for production yet: Blood's cryptography and TLS are unaudited.
+///
+/// Vendored from infinitytmbots/mongo.blood v0.2.3 and patched for Blood 0.0.28 TLS providers.
+///
+/// `.Fs` is for reading trusted certificates and, for `mongodb+srv://`, `/etc/resolv.conf`.
+Package {
+    name: "mongo"
+    version: "0.2.3"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "snappy", source: .Blood, caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

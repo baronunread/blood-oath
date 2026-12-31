@@ -1,0 +1,618 @@
+/// The SQLite/PostgreSQL implementation of [[oath.Store]] over `sql.Db`.
+namespace oath.sql
+
+priv const MOST_PER_USER: i64 = 100
+priv const WRITE_BATCH: i64 = 200
+
+@derive(sql.Row)
+priv struct IdRowSql { id: str }
+
+@derive(sql.Row)
+priv struct UserRowSql {
+    id: str
+    email: str
+    name: Option<str>
+    image: Option<str>
+    credential_version: i64
+    created_at: i64
+    updated_at: i64
+    blocked_until: i64
+    password_hash: Option<str>
+}
+
+@derive(sql.Row)
+priv struct SessionUserSql {
+    id: str
+    user_id: str
+    user_agent: Option<str>
+    created_at: i64
+    signed_in_at: i64
+    last_seen_at: i64
+    idle_expires_at: i64
+    expires_at: i64
+    second_step_at: Option<i64>
+    email: str
+    name: Option<str>
+    image: Option<str>
+    user_created_at: i64
+    user_updated_at: i64
+    credential_version: i64
+}
+
+@derive(sql.Row)
+priv struct SessionRowSql {
+    id: str
+    user_id: str
+    user_agent: Option<str>
+    created_at: i64
+    signed_in_at: i64
+    last_seen_at: i64
+    idle_expires_at: i64
+    expires_at: i64
+    second_step_at: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct AccountRowSql { id: str, provider: str, created_at: i64, updated_at: i64 }
+
+@derive(sql.Row)
+priv struct SignUpRowSql { email: str, name: Option<str>, password_hash: str, attempts: i64 }
+
+@derive(sql.Row)
+priv struct ResetRowSql { user_id: str, credential_version: i64 }
+
+@derive(sql.Row)
+priv struct StepRowSql { user_id: str, provider: str, redirect_to: Option<str> }
+
+@derive(sql.Row)
+priv struct TryRowSql { attempts: i64, credential_version: i64 }
+
+@derive(sql.Row)
+priv struct FlowRowSql { user_id: Option<str>, verifier: str, redirect_to: str, callback: Option<str> }
+
+@derive(sql.Row)
+priv struct BlockRowSql { blocked_reason: Option<str>, blocked_at: i64, blocked_until: i64 }
+
+@derive(sql.Row)
+priv struct BrowserRowSql { second_step_at: Option<i64> }
+
+@derive(sql.Row)
+priv struct LimitRowSql { count: i64 }
+
+priv fn map_query_error(e: sql.Error) -> oath.StoreError {
+    match e {
+        // PostgreSQL maps 40001 (serialization failure), 40P01 (deadlock), 55P03 and 53300 to
+        // `Busy`, and SQLite maps writer contention to it. Retrying the whole transaction is safe.
+        .Busy => .Retry,
+        // A pool acquire or statement timeout is not a conflict and must not spin.
+        .Timeout | .Connection => .Unavailable,
+        .UniqueViolation | .ForeignKeyViolation | .Constraint => .Conflict,
+        .Transaction => .Retry,
+        .Syntax { .. } | .NotFound | .Decode | .MigrationMismatch { .. } | .Usage | .Internal => .Internal,
+    }
+}
+
+priv fn exec_query(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn scalar_i64(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn scalar_str(q: sql.Query) -> str needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar<str>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn scalar_opt_i64(q: sql.Query) -> Option<i64> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar_opt<i64>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn scalar_opt_str(q: sql.Query) -> Option<str> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar_opt<str>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn row_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn rows_as<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_as<T>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn returning_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.returning_opt<T>()) { .Ok(v) => v, .Err(e) => fail map_query_error(e) }
+}
+
+priv fn to_user_row(move r: UserRowSql) -> oath.UserRow {
+    oath.UserRow {
+        id: r.id, email: r.email, name: r.name, image: r.image
+        credential_version: r.credential_version, created_at: r.created_at, updated_at: r.updated_at
+        blocked_until: r.blocked_until, password_hash: r.password_hash
+    }
+}
+
+priv fn to_session_user(move r: SessionUserSql) -> oath.SessionUser {
+    oath.SessionUser {
+        id: r.id, user_id: r.user_id, user_agent: r.user_agent
+        created_at: r.created_at, signed_in_at: r.signed_in_at, last_seen_at: r.last_seen_at
+        idle_expires_at: r.idle_expires_at, expires_at: r.expires_at, second_step_at: r.second_step_at
+        email: r.email, name: r.name, image: r.image
+        user_created_at: r.user_created_at, user_updated_at: r.user_updated_at
+        credential_version: r.credential_version
+    }
+}
+
+priv fn to_session(move r: SessionRowSql) -> oath.Session {
+    oath.Session {
+        id: r.id, user_id: r.user_id, user_agent: r.user_agent
+        created_at: r.created_at, signed_in_at: r.signed_in_at, last_seen_at: r.last_seen_at
+        idle_expires_at: r.idle_expires_at, expires_at: r.expires_at, second_step_at: r.second_step_at
+    }
+}
+
+pub layer Sql: oath.Store needs { sql.Db } {
+    fn begin_write() -> oath.Tx fails { oath.StoreError } {
+        match (try sql.Db.begin(sql.TxMode.Immediate)) {
+            .Ok(id) => oath.Tx.from_provider(id),
+            .Err(e) => fail map_query_error(e),
+        }
+    }
+
+    fn commit(tx: oath.Tx) -> () fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        match (try sql.Db.commit(raw)) {
+            .Ok(_) => (),
+            .Err(e) => match e {
+                .UniqueViolation | .ForeignKeyViolation | .Constraint => fail oath.StoreError.Conflict,
+                // The commit did not happen: busy (serialization failure or deadlock at commit, or
+                // SQLite lock contention) and timeout (a cancelled COMMIT) are safe to retry.
+                .Busy | .Timeout | .Transaction => fail oath.StoreError.Retry,
+                _ => fail oath.StoreError.UnknownOutcome,
+            },
+        }
+    }
+
+    fn rollback(tx: oath.Tx) -> () fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        match (try sql.Db.rollback(raw)) {
+            .Ok(_) => (),
+            .Err(e) => fail map_query_error(e),
+        }
+    }
+
+    fn migrate() -> u64 fails { oath.StoreError } {
+        apply_core()?
+    }
+
+    // Users and accounts.
+    fn user_by_id(id: str) -> Option<oath.UserRow> fails { oath.StoreError } {
+        let row = row_opt<UserRowSql>(sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, u.blocked_until, a.password_hash FROM oath_users u LEFT JOIN oath_accounts a ON a.user_id = u.id AND a.provider = 'password' WHERE u.id = $id")?
+        match row { .Some(r) => .Some(to_user_row(move r)), .None => .None }
+    }
+
+    fn user_with_password(email: str) -> Option<oath.UserRow> fails { oath.StoreError } {
+        let row = row_opt<UserRowSql>(sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, u.blocked_until, a.password_hash FROM oath_users u LEFT JOIN oath_accounts a ON a.user_id = u.id AND a.provider = 'password' WHERE u.email = $email")?
+        match row { .Some(r) => .Some(to_user_row(move r)), .None => .None }
+    }
+
+    fn github_owner(subject: str) -> Option<oath.UserRow> fails { oath.StoreError } {
+        let row = row_opt<UserRowSql>(sql"SELECT u.id, u.email, u.name, u.image, u.credential_version, u.created_at, u.updated_at, u.blocked_until, a.password_hash FROM oath_accounts a JOIN oath_users u ON u.id = a.user_id WHERE a.provider = 'github' AND a.subject = $subject")?
+        match row { .Some(r) => .Some(to_user_row(move r)), .None => .None }
+    }
+
+    fn has_moved_passwords() -> bool fails { oath.StoreError } {
+        let like = "$$scrypt$$%"
+        match (try sql"SELECT count(*) FROM (SELECT 1 FROM oath_accounts WHERE password_hash LIKE $like LIMIT 1) AS one".scalar<i64>()) {
+            .Ok(found) => found > 0,
+            .Err(e) => match e {
+                .Busy => fail oath.StoreError.Unavailable,
+                .Connection => fail oath.StoreError.Unavailable,
+                .Timeout => fail oath.StoreError.Unavailable,
+                // The tables are not made yet.
+                _ => false,
+            },
+        }
+    }
+
+    fn lock_user(tx: oath.Tx, user_id: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let q = if sql.Db.dialect() == sql.Dialect.Postgres {
+                sql"SELECT id FROM oath_users WHERE id = $user_id FOR UPDATE"
+            } else {
+                sql"SELECT id FROM oath_users WHERE id = $user_id"
+            }
+            let found = row_opt<IdRowSql>(q)?
+            found.is_some()
+        }
+    }
+
+    fn user_credential_version(tx: oath.Tx, user_id: str) -> Option<i64> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let version = scalar_opt_i64(sql"SELECT credential_version FROM oath_users WHERE id = $user_id")?
+            version
+        }
+    }
+
+    fn insert_user(tx: oath.Tx, user: oath.User) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let added = exec_query(sql"INSERT INTO oath_users(id, email, name, image, credential_version, created_at, updated_at) VALUES(${user.id}, ${user.email}, ${user.name}, ${user.image}, 1, ${user.created_at}, ${user.updated_at}) ON CONFLICT(email) DO NOTHING")?
+            added == 1
+        }
+    }
+
+    fn insert_account(tx: oath.Tx, account_id: str, user_id: str, provider: str, subject: str, password_hash: Option<str>, created_at: i64, updated_at: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account_id, $user_id, $provider, $subject, $password_hash, $created_at, $updated_at)")?
+        }
+    }
+
+    fn insert_account_if_free(tx: oath.Tx, account_id: str, user_id: str, provider: str, subject: str, password_hash: Option<str>, created_at: i64, updated_at: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let added = exec_query(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account_id, $user_id, $provider, $subject, $password_hash, $created_at, $updated_at) ON CONFLICT DO NOTHING")?
+            added == 1
+        }
+    }
+
+    fn upsert_password_account(tx: oath.Tx, account_id: str, user_id: str, password_hash: str, now: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"INSERT INTO oath_accounts(id, user_id, provider, subject, password_hash, created_at, updated_at) VALUES($account_id, $user_id, 'password', $user_id, $password_hash, $now, $now) ON CONFLICT(provider, subject) DO UPDATE SET password_hash = excluded.password_hash, updated_at = excluded.updated_at")?
+        }
+    }
+
+    fn update_password_hash_if_old(user_id: str, old: str, new_hash: str) -> bool fails { oath.StoreError } {
+        let changed = exec_query(sql"UPDATE oath_accounts SET password_hash = $new_hash WHERE user_id = $user_id AND provider = 'password' AND password_hash = $old")?
+        changed == 1
+    }
+
+    fn set_password_hash(tx: oath.Tx, user_id: str, hash: str, now: i64) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let changed = exec_query(sql"UPDATE oath_accounts SET password_hash = $hash, updated_at = $now WHERE user_id = $user_id AND provider = 'password'")?
+            changed
+        }
+    }
+
+    fn delete_account_by_provider(tx: oath.Tx, user_id: str, provider: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let deleted = exec_query(sql"DELETE FROM oath_accounts WHERE user_id = $user_id AND provider = $provider")?
+            deleted
+        }
+    }
+
+    fn count_accounts(tx: oath.Tx, user_id: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let n = scalar_i64(sql"SELECT count(*) FROM oath_accounts WHERE user_id = $user_id")?
+            n
+        }
+    }
+
+    fn count_accounts_provider(tx: oath.Tx, user_id: str, provider: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let n = scalar_i64(sql"SELECT count(*) FROM oath_accounts WHERE user_id = $user_id AND provider = $provider")?
+            n
+        }
+    }
+
+    fn list_accounts(user_id: str) -> Vec<oath.AccountRow> fails { oath.StoreError } {
+        let rows = rows_as<AccountRowSql>(sql"SELECT id, provider, created_at, updated_at FROM oath_accounts WHERE user_id = $user_id ORDER BY created_at, id")?
+        let out: Vec<oath.AccountRow> = []
+        for r in move rows {
+            out.push(oath.AccountRow { id: r.id, provider: r.provider, created_at: r.created_at, updated_at: r.updated_at })
+        }
+        out
+    }
+
+    fn account_owner(subject: str, provider: str) -> Option<str> fails { oath.StoreError } {
+        let owner = scalar_opt_str(sql"SELECT user_id FROM oath_accounts WHERE provider = $provider AND subject = $subject")?
+        owner
+    }
+
+    fn count_users_by_email(tx: oath.Tx, email: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let n = scalar_i64(sql"SELECT count(*) FROM oath_users WHERE email = $email")?
+            n
+        }
+    }
+
+    fn update_user_email_if_version(tx: oath.Tx, user_id: str, expected_version: i64, email: str, now: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let changed = exec_query(sql"UPDATE oath_users SET email = $email, credential_version = credential_version + 1, updated_at = $now WHERE id = $user_id AND credential_version = $expected_version")?
+            changed > 0
+        }
+    }
+
+    fn delete_user(tx: oath.Tx, user_id: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let deleted = exec_query(sql"DELETE FROM oath_users WHERE id = $user_id")?
+            deleted > 0
+        }
+    }
+
+    fn read_block(user_id: str, now: i64) -> Option<oath.BlockRow> fails { oath.StoreError } {
+        let row = row_opt<BlockRowSql>(sql"SELECT blocked_reason, blocked_at, blocked_until FROM oath_users WHERE id = $user_id AND blocked_until > $now")?
+        match row {
+            .Some(r) => .Some(oath.BlockRow { blocked_reason: r.blocked_reason, blocked_at: r.blocked_at, blocked_until: r.blocked_until }),
+            .None => .None,
+        }
+    }
+
+    fn set_block(tx: oath.Tx, user_id: str, until: i64, at: i64, reason: Option<str>) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let changed = exec_query(sql"UPDATE oath_users SET blocked_until = $until, blocked_at = $at, blocked_reason = $reason WHERE id = $user_id")?
+            changed == 1
+        }
+    }
+
+    fn clear_block(tx: oath.Tx, user_id: str, now: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let changed = exec_query(sql"UPDATE oath_users SET blocked_until = 0, blocked_at = NULL, blocked_reason = NULL WHERE id = $user_id AND blocked_until > $now")?
+            changed == 1
+        }
+    }
+
+    fn bump_credential_version(tx: oath.Tx, user_id: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let found = exec_query(sql"UPDATE oath_users SET credential_version = credential_version + 1 WHERE id = $user_id")?
+            found != 0
+        }
+    }
+
+    fn change_credential_version_if(tx: oath.Tx, user_id: str, expected_version: i64, now: i64) -> Option<str> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let email = scalar_opt_str(sql"UPDATE oath_users SET credential_version = credential_version + 1, updated_at = $now WHERE id = $user_id AND credential_version = $expected_version RETURNING email")?
+            email
+        }
+    }
+
+    // Sessions.
+    fn read_session_by_token(token_hash: str, now: i64) -> Option<oath.SessionUser> fails { oath.StoreError } {
+        let row = row_opt<SessionUserSql>(sql"SELECT s.id, s.user_id, s.user_agent, s.created_at, s.signed_in_at, s.last_seen_at, s.idle_expires_at, s.expires_at, s.second_step_at, u.email, u.name, u.image, u.created_at AS user_created_at, u.updated_at AS user_updated_at, u.credential_version FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.token_hash = $token_hash AND s.idle_expires_at > $now AND s.expires_at > $now AND u.blocked_until <= $now")?
+        match row { .Some(r) => .Some(to_session_user(move r)), .None => .None }
+    }
+
+    fn insert_session(tx: oath.Tx, session: oath.Session, token_hash: str, credential_version: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"INSERT INTO oath_sessions(id, user_id, token_hash, credential_version, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at, second_step_at) VALUES(${session.id}, ${session.user_id}, $token_hash, $credential_version, ${session.user_agent}, ${session.created_at}, ${session.signed_in_at}, ${session.last_seen_at}, ${session.idle_expires_at}, ${session.expires_at}, ${session.second_step_at})")?
+        }
+    }
+
+    fn delete_session_by_token(token_hash: str) -> u64 fails { oath.StoreError } {
+        let ended = exec_query(sql"DELETE FROM oath_sessions WHERE token_hash = $token_hash")?
+        ended.to_u64()
+    }
+
+    fn update_session_seen(session_id: str, now: i64, idle_expires_at: i64) -> () fails { oath.StoreError } {
+        let _ = exec_query(sql"UPDATE oath_sessions SET last_seen_at = $now, idle_expires_at = $idle_expires_at WHERE id = $session_id")?
+    }
+
+    fn session_is_open(tx: oath.Tx, session_id: str, version: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let open = scalar_i64(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = $session_id AND s.credential_version = $version")?
+            open == 1
+        }
+    }
+
+    fn lock_session(tx: oath.Tx, session_id: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let q = if sql.Db.dialect() == sql.Dialect.Postgres {
+                sql"SELECT id FROM oath_sessions WHERE id = $session_id FOR KEY SHARE"
+            } else {
+                sql"SELECT id FROM oath_sessions WHERE id = $session_id"
+            }
+            let found = row_opt<IdRowSql>(q)?
+            found.is_some()
+        }
+    }
+
+    fn list_sessions(user_id: str, credential_version: i64, now: i64) -> Vec<oath.Session> fails { oath.StoreError } {
+        let rows = rows_as<SessionRowSql>(sql"SELECT id, user_id, user_agent, created_at, signed_in_at, last_seen_at, idle_expires_at, expires_at, second_step_at FROM oath_sessions WHERE user_id = $user_id AND credential_version = $credential_version AND idle_expires_at > $now AND expires_at > $now ORDER BY last_seen_at DESC, id LIMIT ${MOST_PER_USER}")?
+        let out: Vec<oath.Session> = []
+        for r in move rows { out.push(to_session(move r)) }
+        out
+    }
+
+    fn delete_session_for_user(session_id: str, user_id: str) -> u64 fails { oath.StoreError } {
+        let ended = exec_query(sql"DELETE FROM oath_sessions WHERE id = $session_id AND user_id = $user_id")?
+        ended.to_u64()
+    }
+
+    fn delete_other_sessions(user_id: str, keep_id: str) -> u64 fails { oath.StoreError } {
+        let ended = exec_query(sql"DELETE FROM oath_sessions WHERE user_id = $user_id AND id <> $keep_id")?
+        ended.to_u64()
+    }
+
+    fn delete_sessions_except(tx: oath.Tx, user_id: str, keep_id: str) -> u64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let ended = exec_query(sql"DELETE FROM oath_sessions WHERE user_id = $user_id AND id <> $keep_id")?
+            ended.to_u64()
+        }
+    }
+
+    fn delete_sessions_of_user(tx: oath.Tx, user_id: str) -> u64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let ended = exec_query(sql"DELETE FROM oath_sessions WHERE user_id = $user_id")?
+            ended.to_u64()
+        }
+    }
+
+    fn update_kept_session(tx: oath.Tx, session_id: str, new_version: i64, new_token_hash: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let kept = exec_query(sql"UPDATE oath_sessions SET credential_version = $new_version, token_hash = $new_token_hash WHERE id = $session_id")?
+            kept != 0
+        }
+    }
+
+    fn update_session_second_step(tx: oath.Tx, session_id: str, now: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let kept = exec_query(sql"UPDATE oath_sessions SET second_step_at = $now WHERE id = $session_id")?
+            kept != 0
+        }
+    }
+
+    fn trim_sessions(user_id: str, keep_id: str) -> () fails { oath.StoreError } {
+        let old = rows_as<IdRowSql>(sql"SELECT id FROM oath_sessions WHERE user_id = $user_id AND id <> $keep_id ORDER BY last_seen_at DESC, id LIMIT 100 OFFSET ${MOST_PER_USER - 1}")?
+        for o in old { let _ = exec_query(sql"DELETE FROM oath_sessions WHERE id = ${o.id}")? }
+    }
+
+    // Challenges.
+    fn insert_challenge(c: oath.ChallengeInsert) -> () fails { oath.StoreError } {
+        let _ = exec_query(sql"INSERT INTO oath_challenges(token_hash, kind, user_id, credential_version, email, name, password_hash, state_hash, verifier, redirect_to, callback, provider, attempts, created_at, expires_at) VALUES(${c.token_hash}, ${c.kind}, ${c.user_id}, ${c.credential_version}, ${c.email}, ${c.name}, ${c.password_hash}, ${c.state_hash}, ${c.verifier}, ${c.redirect_to}, ${c.callback}, ${c.provider}, ${c.attempts}, ${c.created_at}, ${c.expires_at})")?
+    }
+
+    fn consume_sign_up_challenge(token_hash: str, now: i64, max_attempts: i64) -> Option<oath.SignUpRow> fails { oath.StoreError } {
+        let row = returning_opt<SignUpRowSql>(sql"UPDATE oath_challenges SET attempts = attempts + 1 WHERE token_hash = $token_hash AND kind = 'sign_up' AND expires_at > $now AND attempts < $max_attempts RETURNING email, name, password_hash, attempts")?
+        match row {
+            .Some(r) => .Some(oath.SignUpRow { email: r.email, name: r.name, password_hash: r.password_hash, attempts: r.attempts }),
+            .None => .None,
+        }
+    }
+
+    fn take_challenge(tx: oath.Tx, token_hash: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let taken = exec_query(sql"DELETE FROM oath_challenges WHERE token_hash = $token_hash")?
+            taken != 0
+        }
+    }
+
+    fn take_challenge_if_version(tx: oath.Tx, token_hash: str, expected_version: i64) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let taken = exec_query(sql"DELETE FROM oath_challenges WHERE token_hash = $token_hash AND credential_version = $expected_version")?
+            taken != 0
+        }
+    }
+
+    fn take_github_flow(handle_hash: str, state_hash: str, now: i64) -> Option<oath.FlowRow> fails { oath.StoreError } {
+        let row = returning_opt<FlowRowSql>(sql"DELETE FROM oath_challenges WHERE token_hash = $handle_hash AND state_hash = $state_hash AND kind = 'github' AND expires_at > $now RETURNING user_id, verifier, redirect_to, callback")?
+        match row {
+            .Some(r) => .Some(oath.FlowRow { user_id: r.user_id, verifier: r.verifier, redirect_to: r.redirect_to, callback: r.callback }),
+            .None => .None,
+        }
+    }
+
+    fn read_step(handle_hash: str, now: i64, max_attempts: i64) -> Option<oath.StepRow> fails { oath.StoreError } {
+        let row = row_opt<StepRowSql>(sql"SELECT c.user_id, c.provider, c.redirect_to FROM oath_challenges c JOIN oath_users u ON u.id = c.user_id AND u.credential_version = c.credential_version WHERE c.token_hash = $handle_hash AND c.kind = 'step' AND c.expires_at > $now AND c.attempts < $max_attempts")?
+        match row {
+            .Some(r) => .Some(oath.StepRow { user_id: r.user_id, provider: r.provider, redirect_to: r.redirect_to }),
+            .None => .None,
+        }
+    }
+
+    fn read_reset_challenge(token_hash: str, now: i64) -> Option<oath.ResetRow> fails { oath.StoreError } {
+        let row = row_opt<ResetRowSql>(sql"SELECT c.user_id, c.credential_version FROM oath_challenges c JOIN oath_users u ON u.id = c.user_id WHERE c.token_hash = $token_hash AND c.kind = 'reset' AND c.expires_at > $now AND u.blocked_until <= $now")?
+        match row {
+            .Some(r) => .Some(oath.ResetRow { user_id: r.user_id, credential_version: r.credential_version }),
+            .None => .None,
+        }
+    }
+
+    fn read_new_email_challenge(token_hash: str, user_id: str, now: i64) -> Option<str> fails { oath.StoreError } {
+        let email = scalar_opt_str(sql"SELECT email FROM oath_challenges WHERE token_hash = $token_hash AND kind = 'new_email' AND user_id = $user_id AND expires_at > $now")?
+        email
+    }
+
+    fn advance_step_challenge(tx: oath.Tx, token_hash: str, now: i64, max_attempts: i64, user_id: str) -> Option<oath.TryRow> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let row = returning_opt<TryRowSql>(sql"UPDATE oath_challenges SET attempts = attempts + 1 WHERE token_hash = $token_hash AND kind = 'step' AND expires_at > $now AND attempts < $max_attempts AND credential_version = (SELECT credential_version FROM oath_users WHERE id = $user_id) RETURNING attempts, credential_version")?
+            match row {
+                .Some(r) => .Some(oath.TryRow { attempts: r.attempts, credential_version: r.credential_version }),
+                .None => .None,
+            }
+        }
+    }
+
+    fn delete_step_challenge(tx: oath.Tx, token_hash: str) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"DELETE FROM oath_challenges WHERE token_hash = $token_hash")?
+        }
+    }
+
+    fn delete_challenges_by_user(tx: oath.Tx, user_id: str) -> u64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let gone = exec_query(sql"DELETE FROM oath_challenges WHERE user_id = $user_id")?
+            gone.to_u64()
+        }
+    }
+
+    fn delete_challenges_by_email(tx: oath.Tx, email: str) -> u64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let gone = exec_query(sql"DELETE FROM oath_challenges WHERE email = $email")?
+            gone.to_u64()
+        }
+    }
+
+    fn clean_up(now: i64, step: i64) -> bool fails { oath.StoreError } {
+        // Up to the time of the last row in the step, because Blood's SQLite reads the whole table for
+        // `DELETE ... WHERE key IN (SELECT ... LIMIT ...)`.
+        let challenges = scalar_opt_i64(sql"SELECT expires_at FROM oath_challenges WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET $step")?
+        let _ = exec_query(sql"DELETE FROM oath_challenges WHERE expires_at <= ${challenges ?? now}")?
+        let limits = scalar_opt_i64(sql"SELECT expires_at FROM oath_limits WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET $step")?
+        let _ = exec_query(sql"DELETE FROM oath_limits WHERE expires_at <= ${limits ?? now}")?
+        // The idle time never ends after the session itself.
+        let sessions = scalar_opt_i64(sql"SELECT idle_expires_at FROM oath_sessions WHERE idle_expires_at <= $now ORDER BY idle_expires_at LIMIT 1 OFFSET $step")?
+        let _ = exec_query(sql"DELETE FROM oath_sessions WHERE idle_expires_at <= ${sessions ?? now}")?
+        let browsers = scalar_opt_i64(sql"SELECT expires_at FROM oath_browsers WHERE expires_at <= $now ORDER BY expires_at LIMIT 1 OFFSET $step")?
+        let _ = exec_query(sql"DELETE FROM oath_browsers WHERE expires_at <= ${browsers ?? now}")?
+        challenges.is_some() || limits.is_some() || sessions.is_some() || browsers.is_some()
+    }
+
+    // Browsers and limits.
+    fn known_browser(token_hash: str, email: str, now: i64) -> bool fails { oath.StoreError } {
+        let found = scalar_i64(sql"SELECT count(*) FROM oath_browsers b JOIN oath_users u ON u.id = b.user_id WHERE b.token_hash = $token_hash AND b.expires_at > $now AND u.email = $email")?
+        found == 1
+    }
+
+    fn step_browser(token_hash: str, user_id: str, now: i64) -> Option<Option<i64>> fails { oath.StoreError } {
+        let found = row_opt<BrowserRowSql>(sql"SELECT second_step_at FROM oath_browsers WHERE token_hash = $token_hash AND user_id = $user_id AND expires_at > $now")?
+        match found {
+            .Some(r) => .Some(r.second_step_at),
+            .None => .None,
+        }
+    }
+
+    fn upsert_browser(tx: oath.Tx, token_hash: str, user_id: str, until: i64, second_step_at: Option<i64>) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"INSERT INTO oath_browsers(token_hash, user_id, expires_at, second_step_at) VALUES($token_hash, $user_id, $until, $second_step_at) ON CONFLICT(token_hash) DO UPDATE SET expires_at = excluded.expires_at, second_step_at = COALESCE(excluded.second_step_at, oath_browsers.second_step_at)")?
+        }
+    }
+
+    fn trim_browsers(user_id: str, keep_hash: str) -> () fails { oath.StoreError } {
+        let old = rows_as<IdRowSql>(sql"SELECT token_hash AS id FROM oath_browsers WHERE user_id = $user_id AND token_hash <> $keep_hash ORDER BY expires_at DESC, token_hash LIMIT 100 OFFSET ${MOST_PER_USER - 1}")?
+        for o in old { let _ = exec_query(sql"DELETE FROM oath_browsers WHERE token_hash = ${o.id}")? }
+    }
+
+    fn delete_browsers_by_user(tx: oath.Tx, user_id: str) -> u64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let gone = exec_query(sql"DELETE FROM oath_browsers WHERE user_id = $user_id")?
+            gone.to_u64()
+        }
+    }
+
+    fn bump_limit(tx: oath.Tx, key: str, now: i64, forget_ms: i64) -> Option<i64> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let row = returning_opt<LimitRowSql>(sql"INSERT INTO oath_limits(key, count, blocked_until, expires_at) VALUES($key, 1, 0, ${now + forget_ms}) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN oath_limits.expires_at <= $now THEN 1 ELSE oath_limits.count + 1 END WHERE oath_limits.blocked_until <= $now RETURNING count")?
+            match row { .Some(r) => .Some(r.count), .None => .None }
+        }
+    }
+
+    fn set_limit_block(tx: oath.Tx, key: str, until: i64, expires_at: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let _ = exec_query(sql"UPDATE oath_limits SET blocked_until = $until, expires_at = $expires_at WHERE key = $key")?
+        }
+    }
+
+    fn limit_blocked_until(tx: oath.Tx, key: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let until = scalar_i64(sql"SELECT blocked_until FROM oath_limits WHERE key = $key")?
+            until
+        }
+    }
+
+    fn limit_count(key: str) -> Option<i64> fails { oath.StoreError } {
+        let count = scalar_opt_i64(sql"SELECT count FROM oath_limits WHERE key = $key")?
+        count
+    }
+
+    fn delete_limit(key: str) -> () fails { oath.StoreError } {
+        let _ = exec_query(sql"DELETE FROM oath_limits WHERE key = $key")?
+    }
+}

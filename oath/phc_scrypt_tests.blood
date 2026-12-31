@@ -80,6 +80,7 @@ fn scrypt_build(ln: str, r: str, p: str, salt: str, hash: str) -> str {
 }
 
 test "Better Auth known answers convert and verify" {
+    provide { crypto.Unaudited } {
     assert from_better_auth(SC_B1)? == SC_S1
     assert from_better_auth(SC_B2)? == SC_S2
     assert from_better_auth(SC_B3)? == SC_S3
@@ -95,6 +96,8 @@ test "Better Auth known answers convert and verify" {
     // Typed with whole letters, as nearly every keyboard does, and with separate accents.
     assert verify(SC_P4, SC_S4)?
     assert !verify("pa\u{308}sswo\u{308}rd123", SC_S4)?
+
+    }
 }
 
 test "from_better_auth refuses every other shape" {
@@ -127,6 +130,7 @@ test "from_better_auth refuses every other shape" {
 }
 
 test "scrypt parse is strict about shape and base64" {
+    provide { crypto.Unaudited } {
     let salt: str = SC_SALT_B64
     let key: str = SC_KEY_B64
     let valid: str = scrypt_raw("ln=14,r=16,p=1", salt, key)
@@ -171,9 +175,12 @@ test "scrypt parse is strict about shape and base64" {
         assert (try verify(SC_P1, bad.clone())) is .Err(.InvalidHash)
     }
     assert verify(SC_P1, valid)?
+
+    }
 }
 
 test "scrypt refuses other parameters, key lengths and salt lengths" {
+    provide { crypto.Unaudited } {
     let salt: str = SC_SALT_B64
     let key: str = SC_KEY_B64
     let key32: str = sb64(srepeat("k", 32u64))
@@ -204,9 +211,12 @@ test "scrypt refuses other parameters, key lengths and salt lengths" {
         assert (try verify(SC_P1, bad.clone())) is .Err(.InvalidHash)
     }
     assert verify(SC_P1, scrypt_build("14", "16", "1", salt, key))?
+
+    }
 }
 
 test "scrypt rejects a wrong password or a changed bit" {
+    provide { crypto.Unaudited } {
     assert verify(SC_P1, SC_S1)?
     assert !verify("wrong password", SC_S1)?
     assert !verify("", SC_S1)?
@@ -227,9 +237,12 @@ test "scrypt rejects a wrong password or a changed bit" {
     let phc_salt: str = replace_at(SC_S1, 23u64, "N")
     assert phc_salt != SC_S1
     assert !verify(SC_P1, phc_salt)?
+
+    }
 }
 
 test "every scrypt hash is outdated and parse stays Argon2id only" {
+    provide { crypto.Unaudited } {
     let cheap: Params = Params { memory_kib: 64u32, iterations: 1u32, parallelism: 1u32, hash_len: 32u64 }
     let other: Params = Params { memory_kib: 128u32, iterations: 2u32, parallelism: 1u32, hash_len: 32u64 }
     for s in [SC_S1.clone(), SC_S2.clone(), SC_S3.clone(), SC_S4.clone()] {
@@ -243,4 +256,6 @@ test "every scrypt hash is outdated and parse stays Argon2id only" {
     assert verify("abcdefgh", made)?
     assert !outdated("not a hash", cheap)
     assert !outdated("$$scrypt$$not a hash", cheap)
+
+    }
 }

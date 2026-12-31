@@ -24,8 +24,11 @@ const build = async (name: string, manifest: string, main: string) => {
   await $`blood pkg lock && blood build ${name}.main -o server`.cwd(folder).env({ ...process.env, BLOOD_PKG_ALLOW_LOCAL: "1" })
   return folder
 }
-await build("guide", await Bun.file(join(repo, "docs/src/snippets/package.blood.txt")).text(), await Bun.file(join(repo, "docs/guide/guide.blood")).text())
-const app = await build("app", block("Package {"), block("namespace app"))
+// The two apps are independent: build them side by side.
+const [, app] = await Promise.all([
+  build("guide", await Bun.file(join(repo, "docs/src/snippets/package.blood.txt")).text(), await Bun.file(join(repo, "docs/guide/guide.blood")).text()),
+  build("app", block("Package {"), block("namespace app")),
+])
 
 const origin = "http://localhost:3000"
 const start = () => Bun.spawn(["./server"], { cwd: app, stderr: Bun.file(join(app, "log")), stdout: "ignore" })

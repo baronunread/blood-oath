@@ -1,0 +1,186 @@
+/// The two DNS lookups behind `mongodb+srv://`. No I/O.
+///
+/// DNS answers can be forged, and the hosts in them receive the login. So names are only accepted
+/// in plain form and only inside the domain the user wrote, and TLS stays on by default.
+namespace mongo.internal.dns
+
+@derive(Copy, Eq)
+pub enum RecordType { Srv, Txt }
+
+pub enum Answer {
+    Srv(Vec<mongo.Address>),
+    /// Each record's text.
+    Txt(Vec<str>),
+}
+
+/// The largest UDP answer asked for. Bigger ones get lost on some networks.
+pub const MAX_UDP: u64 = 1232
+
+priv fn RecordType.code(t: RecordType) -> u16 { if t is .Srv { 33 } else { 16 } }
+
+priv fn bad(why: str) -> mongo.Error { .Config("the DNS lookup for mongodb+srv:// failed: ${why}") }
+
+/// True for one label of a host name: letters, digits, `-` and `_`.
+priv fn is_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 { return false }
+    let bytes: [u8] = label
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false } }
+    true
+}
+
+priv fn is_host(name: str) -> bool {
+    if name.len() > 253 { return false }
+    for label in name.split(".") { if !is_label(label) { return false } }
+    true
+}
+
+/// A question for the records of `name`.
+pub fn question(id: u16, name: str, kind: RecordType) -> Vec<u8> fails { mongo.Error } {
+    if !is_host(name) { fail bad("the name isn't a valid host name") }
+    let out: Vec<u8> = []
+    // Recursion wanted, one question, and one extra record that says how big an answer may be.
+    for n in [id, 0x0100u16, 1, 0, 0, 1] { out.push_u16_be(n) }
+    for label in name.split(".") {
+        out.push(label.len().to_u8())
+        out.push_bytes(label)
+    }
+    out.push(0u8)
+    out.push_u16_be(kind.code())
+    out.push_u16_be(1)
+    out.push(0u8)
+    for n in [41u16, MAX_UDP.to_u16(), 0, 0, 0] { out.push_u16_be(n) }
+    out
+}
+
+/// True if the answer was cut to fit and has to be asked for over TCP.
+pub fn is_truncated(bytes: [u8]) -> bool { bytes.len() > 2 && bytes[2] & 0x02 != 0 }
+
+/// Reads the answer to question `id`.
+pub fn answer(id: u16, name: str, kind: RecordType, bytes: [u8]) -> Answer from {} fails { mongo.Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let (.Some(got_id), .Some(flags), .Some(questions), .Some(answers), .Some(_)) = (r.u16_be(), r.u16_be(), r.u16_be(), r.u16_be(), r.u32_be()) else { fail bad("the answer is cut short") }
+    if got_id != id || flags & 0xfa00 != 0x8000 || questions != 1 { fail bad("the answer is for another question") }
+    let query = std.text.lower(name)
+    let echoed = take_name(bytes, mut r)?
+    let (.Some(asked), .Some(class)) = (r.u16_be(), r.u16_be()) else { fail bad("the question is cut short") }
+    if echoed != query || asked != kind.code() || class != 1 { fail bad("the answer is for another question") }
+    match flags & 0x0f {
+        0 => (),
+        3 => fail bad("there is no such name"),
+        code => fail bad("the name server answered with error ${code}"),
+    }
+    // A CNAME may follow the record it explains. Resolve the chain after reading all owners.
+    let aliases: Vec<(str, str)> = []
+    let records: Vec<(str, u64, u64)> = []
+    for _ in 0..answers {
+        let owner = take_name(bytes, mut r)?
+        let (.Some(record), .Some(class), .Some(_), .Some(size)) = (r.u16_be(), r.u16_be(), r.u32_be(), r.u16_be()) else { fail bad("the answer is cut short") }
+        let start = r.pos()
+        if r.take(size.to_u64()) is .None { fail bad("the answer is cut short") }
+        if class != 1 { continue }
+        if record == 5 {
+            if aliases.len() >= 16 { fail bad("too many aliases") }
+            let pos = start
+            let target = std.text.lower(read_name(bytes, mut pos)?)
+            if pos != r.pos() || !is_host(target) { fail bad("malformed alias") }
+            for (existing, _) in aliases { if existing == owner { fail bad("duplicate alias") } }
+            aliases.push((owner, target))
+        } else if record == kind.code() {
+            records.push((owner, start, r.pos()))
+        }
+    }
+    let terminal = query
+    for _ in 0..=aliases.len() {
+        let next: Option<str> = for (from, to) in aliases { if from == terminal { break .Some(to.clone()) } } else { .None }
+        let .Some(target) = next else { break }
+        terminal = target
+    }
+    for (from, _) in aliases { if from == terminal { fail bad("alias cycle") } }
+    let hosts: Vec<mongo.Address> = []
+    let texts: Vec<str> = []
+    for (owner, start, end) in records {
+        if owner != terminal { fail bad("unexpected record owner") }
+        match kind {
+            .Srv => hosts.push(read_srv(bytes, start, end)?),
+            .Txt => texts.push(read_txt(bytes[start..end])?),
+        }
+    }
+    if kind is .Srv { .Srv(hosts) } else { .Txt(texts) }
+}
+
+priv fn read_srv(bytes: [u8], start: u64, end: u64) -> mongo.Address from {} fails { mongo.Error } {
+    if end - start < 7 { fail bad("a record is cut short") }
+    // Priority and weight come first. MongoDB finds the right server by itself, so they don't matter.
+    let port = std.bytes.load_u16_be(bytes, start + 4)
+    let pos = start + 6
+    let host = read_name(bytes, mut pos)?
+    if pos != end { fail bad("a record has the wrong length") }
+    mongo.Address { host, port }
+}
+
+priv fn read_txt(data: [u8]) -> str from {} fails { mongo.Error } {
+    let out: Vec<u8> = []
+    let r = std.bytes.Reader.new(data)
+    while r.u8() is .Some(size) {
+        let .Some(part) = r.take(size.to_u64()) else { fail bad("a record is cut short") }
+        out.push_bytes(part)
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => fail bad("a record isn't text") }
+}
+
+/// Reads the name at `pos` and moves `pos` past it. A name may continue at an earlier place in the
+/// message.
+priv fn read_name(bytes: [u8], mut pos: u64) -> str from {} fails { mongo.Error } {
+    let out: Vec<u8> = []
+    let at = pos
+    let jumped = false
+    // Every jump must go back past all earlier ones, so it can't go round in circles.
+    let lowest = pos
+    loop {
+        if at >= bytes.len() { fail bad("a name is cut short") }
+        let size = bytes[at].to_u64()
+        if size >= 0xc0 {
+            if at + 1 >= bytes.len() { fail bad("a name is cut short") }
+            let target = (size & 0x3f) * 256 + bytes[at + 1].to_u64()
+            if target >= lowest { fail bad("a name points forward") }
+            if !jumped { pos = at + 2 }
+            jumped = true
+            lowest = target
+            at = target
+            continue
+        }
+        at += 1
+        if size == 0 { break }
+        if size > 63 || out.len() + size > 253 { fail bad("a name is too long") }
+        if size > bytes.len() - at { fail bad("a name is cut short") }
+        if !out.is_empty() { out.push('.') }
+        for b in bytes[at..at + size] {
+            // A dot inside a label would read as two labels later.
+            if b == '.' || b == 0 || b >= 0x80 { fail bad("a name has a character that isn't allowed") }
+            out.push(b)
+        }
+        at += size
+    }
+    if !jumped { pos = at }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Reads a case-insensitive owner or question name.
+priv fn take_name(bytes: [u8], mut r: std.bytes.Reader) -> str from {} fails { mongo.Error } {
+    let pos = r.pos()
+    let name = read_name(bytes, mut pos)?
+    let _ = r.seek(pos)
+    std.text.lower(name)
+}
+
+/// `host` in lowercase, if it is a plain host name in the same domain as `name`.
+///
+/// The domain is everything after the first dot of `name`, or all of it if it has just one.
+pub fn trusted_host(name: str, host: str) -> Option<str> from {} {
+    let own = std.text.lower(name)
+    let clean = std.text.lower(if host.ends_with(".") { host[0..host.len() - 1] } else { host[0..] })
+    if !is_host(clean) { return .None }
+    let dot = std.text.find_byte_in(own, 0, own.len(), '.')
+    let domain: str = if own.split(".").len() >= 3 { own[dot + 1..] } else { own[0..] }
+    if clean.ends_with(".".concat(domain)) { .Some(clean) } else { .None }
+}

@@ -1,0 +1,13 @@
+/// SQLite and PostgreSQL provider for the passkey rules.
+Package {
+    name: "oath.passkeys.sql"
+    version: "0.3.0"
+    caps: [.Clock, .Fs, .Random]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "oath.passkeys", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "oath.sql", caps: [.Clock, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "passkey", source: .Git { url: "https://github.com/ericfode/blood-passkey.git", rev: "eb1194db63c35273033510c5f1fd85fe0213f97f", path: "pkg/passkey" }, caps: [.Fs] }
+    ]
+}

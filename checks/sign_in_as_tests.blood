@@ -1,21 +1,21 @@
 namespace checks
 
 test "SQLite: signing in as somebody another package recognized" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
         app_tables()?
-        provide { Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { signing_in_as()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, Strict, oath.SecondStep.None, oath.Auth.With(config()) } { signing_in_as()? }
     }
 }
 
 test "PostgreSQL: signing in as somebody another package recognized" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_as")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_as CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_as".exec()?
             fresh_tables()?
@@ -33,10 +33,10 @@ test "PostgreSQL: signing in as somebody another package recognized" {
 }
 
 test "SQLite: one proof opens one session under twelve threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-as")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql } {
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { sign_in_as_races()? }
         }

@@ -7,6 +7,167 @@ fn settings() -> Settings {
 
 fn forward_ms(ms: i64) -> () needs { std.sys.Clock.TestControl } { std.sys.Clock.TestControl.advance(std.time.millis(ms)) }
 
+
+/// GitHub is not part of these checks; layers that need an `oath.Github` get this quiet one.
+pub layer NoGithub: oath.Github {
+    fn address(_state: str, _code_challenge: str, _callback: str) -> Option<str> { .None }
+    fn user(_code: str, _verifier: std.Redacted<str>, _callback: str) -> oath.GithubUser fails { oath.GithubError } { fail .Failed }
+}
+
+/// A failure of a test helper, carrying why it could not run.
+pub struct Failed { pub why: str }
+
+priv fn failed(why: str) -> Failed { Failed { why: why.clone() } }
+
+/// What the tests need from the database beyond the rules: counts, seeding old rows, and the made-up
+/// second step's table. Implemented over SQLite/PostgreSQL SQL and over MongoDB collections.
+pub service Bench {
+    fn reset() -> () fails { sql.Error, oath.StoreError }
+    fn requests() -> i64 fails { sql.Error, oath.StoreError }
+    fn has_pair(user_hash: str, device_hash: str) -> bool fails { sql.Error, oath.StoreError }
+    fn has_approved(user_id: str, data: str) -> bool fails { sql.Error, oath.StoreError }
+    fn seed_expired(count: i64) -> () fails { sql.Error, oath.StoreError }
+    fn clear_requests() -> () fails { sql.Error, oath.StoreError }
+    fn clear_limits() -> () fails { sql.Error, oath.StoreError }
+    fn limit_rows() -> i64 fails { sql.Error, oath.StoreError }
+    fn mark_code(user_id: str) -> () fails { sql.Error, oath.StoreError }
+    fn block_user_until(user_id: str, until: i64) -> () fails { sql.Error, oath.StoreError }
+}
+
+pub layer SqlBench: Bench needs { sql.Db, oath.Store, Store } {
+    fn reset() -> () fails { sql.Error, oath.StoreError } {
+        let _ = sql.exec_script("DROP TABLE IF EXISTS oath_device_requests; DROP TABLE IF EXISTS oath_device_migrations")?
+        checks.fresh_tables()?
+        assert migrate()? == 1
+        assert migrate()? == 0
+    }
+    fn requests() -> i64 fails { sql.Error, oath.StoreError } { checks.rows("oath_device_requests")? }
+    fn has_pair(user_hash: str, device_hash: str) -> bool fails { sql.Error, oath.StoreError } {
+        sql"SELECT count(*) FROM oath_device_requests WHERE user_code_hash = $user_hash AND device_code_hash = $device_hash".scalar<i64>()? == 1
+    }
+    fn has_approved(user_id: str, data: str) -> bool fails { sql.Error, oath.StoreError } {
+        sql"SELECT count(*) FROM oath_device_requests WHERE user_id = $user_id AND app_data = $data".scalar<i64>()? == 1
+    }
+    fn seed_expired(count: i64) -> () fails { sql.Error, oath.StoreError } {
+        for i in 0..count {
+            let hash = "old$i"
+            let _ = sql"INSERT INTO oath_device_requests(device_code_hash, user_code_hash, client_id, status, interval_ms, created_at, expires_at) VALUES($hash, $hash, 'cli', 'pending', 5000, 0, $i)".exec()?
+        }
+    }
+    fn clear_requests() -> () fails { sql.Error, oath.StoreError } { let _ = sql"DELETE FROM oath_device_requests".exec()? }
+    fn clear_limits() -> () fails { sql.Error, oath.StoreError } { let _ = sql"DELETE FROM oath_limits".exec()? }
+    fn limit_rows() -> i64 fails { sql.Error, oath.StoreError } { checks.rows("oath_limits")? }
+    fn mark_code(user_id: str) -> () fails { sql.Error, oath.StoreError } {
+        let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($user_id, 'code', '100001')".exec()?
+    }
+    fn block_user_until(user_id: str, until: i64) -> () fails { sql.Error, oath.StoreError } {
+        let _ = sql"UPDATE oath_users SET blocked_until = $until WHERE id = $user_id".exec()?
+    }
+}
+
+priv fn mongo_clear(coll: str) -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+        let _ = (try oath.mongo.TxContext.run(tx, coll.clone(), oath.mongo.DocAction.DeleteMany { filter: bson.Document.new() }))?
+        Result.Ok(())
+    })?
+}
+
+priv fn mongo_insert(coll: str, doc: bson.Document) -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+        match (try oath.mongo.TxContext.run(tx, coll.clone(), oath.mongo.DocAction.InsertOne { doc: doc.clone() })) {
+            .Ok(_) => Result.Ok(()),
+            .Err(.Conflict) => Result.Err(oath.StoreError.Retry),
+            .Err(e) => Result.Err(e),
+        }
+    })?
+}
+
+priv fn mongo_count(coll: str, filter: bson.Document) -> u64 needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    oath.with_write<u64, oath.StoreError>(|mut tx: oath.Tx| -> Result<u64, oath.StoreError> {
+        match (try oath.mongo.TxContext.run(tx, coll.clone(), oath.mongo.DocAction.Count { filter: filter.clone() })) {
+            .Ok(.Count(n)) => Result.Ok(n),
+            .Ok(_) => Result.Err(oath.StoreError.Internal),
+            .Err(e) => Result.Err(e),
+        }
+    })?
+}
+
+priv fn mongo_update(coll: str, filter: bson.Document, update: bson.Document) -> () needs { oath.Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+        let _ = (try oath.mongo.TxContext.run(tx, coll.clone(), oath.mongo.DocAction.UpdateOne { filter: filter.clone(), update: update.clone(), upsert: false }))?
+        Result.Ok(())
+    })?
+}
+
+pub layer MongoBench: Bench needs { oath.Store, oath.mongo.TxContext, Store } {
+    fn reset() -> () fails { sql.Error, oath.StoreError } {
+        for coll in ["oath_device_requests", "oath_users", "oath_accounts", "oath_sessions", "oath_browsers", "oath_challenges", "oath_limits", "oath_locks"] {
+            mongo_clear(coll)?
+        }
+        // The first call counts the three missing indexes; every later call reports none, like SQL.
+        let existed = !oath.mongo.list_indexes("oath_device_requests")?.is_empty()
+        let added = migrate()?
+        if existed {
+            assert added == 0
+        } else {
+            assert added == 3
+        }
+    }
+    fn requests() -> i64 fails { sql.Error, oath.StoreError } {
+        mongo_count("oath_device_requests", bson.Document.new())?.to_i64()
+    }
+    fn has_pair(user_hash: str, device_hash: str) -> bool fails { sql.Error, oath.StoreError } {
+        let filter = bson.doc().with("user_code_hash", user_hash).with("_id", device_hash)
+        mongo_count("oath_device_requests", filter)? == 1
+    }
+    fn has_approved(user_id: str, data: str) -> bool fails { sql.Error, oath.StoreError } {
+        let filter = bson.doc().with("user_id", user_id).with("app_data", data)
+        mongo_count("oath_device_requests", filter)? == 1
+    }
+    fn seed_expired(count: i64) -> () fails { sql.Error, oath.StoreError } {
+        oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+            for i in 0..count {
+                let hash = "old$i"
+                let doc = bson.doc().with("_id", hash.clone()).with("user_code_hash", hash).with("client_id", "cli").with("status", "pending").with("interval_ms", 5000i64).with("created_at", 0i64).with("expires_at", i)
+                match (try oath.mongo.TxContext.run(tx, "oath_device_requests", oath.mongo.DocAction.InsertOne { doc: doc.clone() })) {
+                    .Ok(_) => (),
+                    .Err(.Conflict) => return Result.Err(oath.StoreError.Retry),
+                    .Err(e) => return Result.Err(e),
+                }
+            }
+            Result.Ok(())
+        })?
+    }
+    fn clear_requests() -> () fails { sql.Error, oath.StoreError } { mongo_clear("oath_device_requests")? }
+    fn clear_limits() -> () fails { sql.Error, oath.StoreError } { mongo_clear("oath_limits")? }
+    fn limit_rows() -> i64 fails { sql.Error, oath.StoreError } { mongo_count("oath_limits", bson.Document.new())?.to_i64() }
+    fn mark_code(user_id: str) -> () fails { sql.Error, oath.StoreError } {
+        let doc = bson.doc().with("user_id", user_id).with("kind", "code").with("code", "100001")
+        mongo_insert("check_codes", doc)?
+    }
+    fn block_user_until(user_id: str, until: i64) -> () fails { sql.Error, oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("blocked_until", until))
+        mongo_update("oath_users", bson.doc().with("_id", user_id), update)?
+    }
+}
+
+/// The made-up second step over MongoDB, for the tests whose real second step is `checks.Codes` on SQL.
+pub layer MongoCodes: oath.SecondStep needs { oath.Store, oath.mongo.TxContext } {
+    fn kinds(user_id: str) -> Vec<oath.StepKind> fails { oath.StoreError } {
+        let n = mongo_count("check_codes", bson.doc().with("user_id", user_id))?
+        if n > 0 { [oath.StepKind.Code] } else { [] }
+    }
+    fn check(mut tx: oath.Tx, user_id: str, answer: oath.Answer) -> bool fails { oath.StepError, oath.StoreError } {
+        if answer.text == "lasting" { return true }
+        let filter = bson.doc().with("user_id", user_id).with("kind", "code").with("code", answer.text.clone())
+        match (try oath.mongo.TxContext.run(tx, "check_codes", oath.mongo.DocAction.DeleteOne { filter: filter })) {
+            .Ok(.Deleted(n)) => n == 1,
+            .Ok(_) => false,
+            .Err(e) => fail e,
+        }
+    }
+}
+
 /// What a device is told, in one line.
 fn told(p: Poll) -> str {
     match p {
@@ -20,11 +181,11 @@ fn told(p: Poll) -> str {
     }
 }
 
-fn poll(client: str, code: str) -> str needs { Devices } fails { sql.Error } { told(Devices.poll(client, code)?) }
+fn poll(client: str, code: str) -> str needs { Devices } fails { oath.StoreError } { told(Devices.poll(client, code)?) }
 
-fn polled(s: Started) -> str needs { Devices } fails { sql.Error } { poll("cli", s.device_code.expose().to_owned())? }
+fn polled(s: Started) -> str needs { Devices } fails { oath.StoreError } { poll("cli", s.device_code.expose().to_owned())? }
 
-fn start() -> Started needs { Devices } fails { Error, sql.Error } { Devices.ask("cli", .Some("laptop"))? }
+fn start() -> Started needs { Devices } fails { Error, oath.StoreError } { Devices.ask("cli", .Some("laptop"))? }
 
 /// What a person does with a user code.
 enum Act {
@@ -33,7 +194,7 @@ enum Act {
     Deny,
 }
 
-fn run(session: str, code: str, act: Act) -> () needs { Devices } fails { oath.Error, Error, sql.Error } {
+fn run(session: str, code: str, act: Act) -> () needs { Devices } fails { oath.Error, Error, oath.StoreError } {
     match act {
         .Look => { let _ = Devices.look(session, code)? },
         .Approve { data } => Devices.approve(session, code, data.clone())?,
@@ -61,15 +222,18 @@ fn asked(client: str) -> str needs { Devices } {
     try { let _ = Devices.ask(client, .None)?; "ok" } catch {
         Error.InvalidClient => "InvalidClient"
         Error.TooMany => "TooMany"
+        Error.UnknownCode => "UnknownCode"
+        Error.InvalidData => "InvalidData"
+        Error.Internal => "Internal"
         _ => "other"
     }
 }
 
-fn open_requests() -> i64 needs { sql.Db } fails { sql.Error } { checks.rows("oath_device_requests")? }
+fn open_requests() -> i64 needs { Bench } fails { sql.Error, oath.StoreError } { Bench.requests()? }
 
 fn flows() -> ()
-    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Devices, checks.Outbox, Bench, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     forward_ms(60_000_000)
     let ada = checks.account("ada@example.com")?
@@ -89,7 +253,7 @@ fn flows() -> ()
     let plain: str = "${code[0..4]}${code[5..9]}"
     let user_hash = oath.token.hash_hex(plain)
     let device_hash = oath.token.hash_hex(device)
-    assert sql"SELECT count(*) FROM oath_device_requests WHERE user_code_hash = $user_hash AND device_code_hash = $device_hash".scalar<i64>()? == 1
+    assert Bench.has_pair(user_hash.clone(), device_hash.clone())?
 
     let seen = Devices.look(me, code)?
     assert seen.client_id == "cli" && seen.client_name == "The command line"
@@ -122,7 +286,7 @@ fn flows() -> ()
     assert tried(me, sloppy, .Approve { data: .Some("team-7") }) == "ok"
     // Who approved is kept until the approval is taken.
     let user = ada.current.user.id.clone()
-    assert sql"SELECT count(*) FROM oath_device_requests WHERE user_id = $user AND app_data = 'team-7'".scalar<i64>()? == 1
+    assert Bench.has_approved(user.clone(), "team-7".clone())?
     // Decided once: nothing changes it.
     assert tried(me, code, approving()) == "UnknownCode"
     assert tried(me, code, .Deny) == "UnknownCode"
@@ -153,8 +317,8 @@ fn flows() -> ()
 
 /// The lifetime, to the millisecond.
 fn lifetime() -> ()
-    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Devices, checks.Outbox, Bench, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     forward_ms(60_000_000)
     let me = checks.key(checks.account("ada@example.com")?)
@@ -187,10 +351,7 @@ fn lifetime() -> ()
     assert open_requests()? == 0 && polled(fourth)? == "unknown"
 
     // In steps of 201, by `clean_up` and by `ask`.
-    for i in 0..450 {
-        let hash = "old$i"
-        let _ = sql"INSERT INTO oath_device_requests(device_code_hash, user_code_hash, client_id, status, interval_ms, created_at, expires_at) VALUES($hash, $hash, 'cli', 'pending', 5000, 0, ${i.to_i64()})".exec()?
-    }
+    Bench.seed_expired(450)?
     assert Devices.clean_up()?
     assert open_requests()? == 249
     let _ = start()?
@@ -200,8 +361,8 @@ fn lifetime() -> ()
 }
 
 fn refusals() -> ()
-    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, ConfigError, Error, sql.Error }
+    needs { oath.Auth, Devices, checks.Outbox, Bench, oath.Store, Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, ConfigError, Error, sql.Error, oath.StoreError }
 {
     forward_ms(60_000_000)
     let ada = checks.account("ada@example.com")?
@@ -279,8 +440,8 @@ fn refusals() -> ()
 
 /// Wrong codes are counted for the person who types them.
 fn guessing() -> ()
-    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Devices, checks.Outbox, Bench, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     forward_ms(60_000_000)
     let me = checks.key(checks.account("ada@example.com")?)
@@ -309,8 +470,8 @@ fn guessing() -> ()
 }
 
 fn bounded() -> ()
-    needs { oath.Auth, Devices, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { ConfigError, Error, sql.Error }
+    needs { Bench, oath.Auth, Devices, oath.Store, Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { ConfigError, Error, sql.Error, oath.StoreError }
 {
     forward_ms(60_000_000)
     provide { Devices.With(Settings { clients: settings().clients, most_open: 3 }) } {
@@ -327,23 +488,23 @@ fn bounded() -> ()
 
 /// Approving is risky, so somebody with a second step has to have passed it lately. Denying isn't.
 fn second_step() -> ()
-    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Auth, Devices, checks.Outbox, Bench, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     forward_ms(60_000_000)
     let ada = checks.account("ada@example.com")?
     let me = checks.key(ada)
     let user = ada.current.user.id.clone()
-    let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES($user, 'code', '100001')".exec()?
+    Bench.mark_code(user.clone())?
 
     let first = start()?
-    checks.no_limits()?
+    Bench.clear_limits()?
     // Neither the right code, a wrong one nor bad data is looked at, and no try is counted.
     for code in [first.user_code.clone(), "BBBB-BBBB"] {
         assert tried(me, code, approving()) == "SecondStepRequired"
         assert tried(me, code, .Approve { data: .Some("a\u{0}b") }) == "SecondStepRequired"
     }
-    assert checks.rows("oath_limits")? == 0
+    assert Bench.limit_rows()? == 0
     assert polled(first)? == "pending 5"
 
     // Refusing needs none.
@@ -361,44 +522,46 @@ fn second_step() -> ()
     assert tried(me, later.user_code, approving()) == "FreshSignInRequired"
 }
 
-/// Everything above, each on empty tables.
+/// The flows and refusals above, each on empty tables.
 fn every_check() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error }
+    needs { Bench, oath.Store, Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error, oath.StoreError }
 {
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { flows()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { lifetime()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { refusals()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { guessing()? }
     }
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { bounded()? }
     }
+}
+
+/// Approving with a second step, using the `oath.SecondStep` service provided by the caller.
+fn second_step_check() -> ()
+    needs { Bench, oath.Store, Store, oath.SecondStep, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error, oath.StoreError }
+{
     fresh()?
-    checks.step_tables()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { second_step()? }
     }
 }
 
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DROP TABLE IF EXISTS oath_device_requests".exec()?
-    let _ = sql"DROP TABLE IF EXISTS oath_device_migrations".exec()?
-    checks.fresh_tables()?
-    assert migrate()? == 1
-    assert migrate()? == 0
+fn fresh() -> () needs { Bench } fails { sql.Error, oath.StoreError } {
+    Bench.reset()?
 }
 
 const THREADS: u64 = 12
@@ -410,7 +573,7 @@ enum Job {
     Poll { device: str },
 }
 
-fn done(job: Job) -> str needs { Devices } fails { sql.Error } {
+fn done(job: Job) -> str needs { Devices } fails { oath.StoreError } {
     match job {
         .Ask { .. } => asked("cli"),
         .Decide { session, code, act } => tried(session, code, act),
@@ -418,18 +581,18 @@ fn done(job: Job) -> str needs { Devices } fails { sql.Error } {
     }
 }
 
-fn alone(job: Job) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn alone(job: Job) -> str needs { oath.Store, Store, std.sys.Clock, std.sys.Random } {
     let settings = settings()
     if job is .Ask { most_open } { settings.most_open = most_open }
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { Devices.With(settings) } { done(job)? }
         }
     } catch { _ => "setup" }
 }
 
 /// What all of them were told.
-fn crowd(jobs: Vec<Job>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn crowd(jobs: Vec<Job>) -> Vec<str> needs { oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let said: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -448,14 +611,14 @@ fn how_many(said: [str], what: str) -> u64 {
 }
 
 fn races() -> ()
-    needs { oath.Auth, Devices, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { Bench, oath.Auth, Devices, checks.Outbox, oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     let ada = checks.key(checks.account("ada@example.com")?)
     let bob = checks.key(checks.account("bob@example.com")?)
     for round in 0..5 {
-        checks.no_limits()?
-        let _ = sql"DELETE FROM oath_device_requests".exec()?
+        Bench.clear_limits()?
+        Bench.clear_requests()?
 
         // Twelve ask for five places.
         let asks: Vec<Job> = []
@@ -507,40 +670,48 @@ fn races() -> ()
 }
 
 fn with_races() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error }
+    needs { Bench, oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, ConfigError, Error, sql.Error, oath.StoreError }
 {
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, NoGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { Devices.With(settings()) } { races()? }
     }
 }
 
 test "SQLite: device login" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { every_check()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.device.sql.Sql, SqlBench, checks.Codes } {
+        every_check()?
+        checks.step_tables()?
+        second_step_check()?
+    }
 }
 
 test "SQLite: device login under twelve threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-device")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { with_races()? }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.device.sql.Sql, SqlBench } { with_races()? }
     }
 }
 
 test "PostgreSQL: device login" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_device")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.device.sql.Sql, SqlBench, checks.Codes } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_device CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_device".exec()?
             with_races()?
-            provide { std.sys.Clock.Test } { every_check()? }
+            provide { std.sys.Clock.Test } {
+                every_check()?
+                checks.step_tables()?
+                second_step_check()?
+            }
         }
     }
 }
@@ -669,4 +840,181 @@ test "outcomes have the RFC's names" {
     assert Poll.Unknown.error_name() == .Some("invalid_grant")
     assert Poll.UnknownClient.error_name() == .Some("invalid_client")
     assert Poll.Approved { user, data: .None }.error_name() == .None
+}
+
+priv fn mongo_checks() -> Result<(), Failed>
+    needs { Bench, oath.Store, Store, oath.SecondStep, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+{
+    try {
+        let _ = oath.migrate()?
+        every_check()?
+        second_step_check()?
+        Result.Ok(())
+    } catch {
+        oath.Error.InvalidRequest => Result.Err(failed("oath.Error.InvalidRequest"))
+        oath.Error.WeakPassword => Result.Err(failed("oath.Error.WeakPassword"))
+        oath.Error.InvalidToken => Result.Err(failed("oath.Error.InvalidToken"))
+        oath.Error.InvalidCredentials => Result.Err(failed("oath.Error.InvalidCredentials"))
+        oath.Error.Unauthorized => Result.Err(failed("oath.Error.Unauthorized"))
+        oath.Error.FreshSignInRequired => Result.Err(failed("oath.Error.FreshSignInRequired"))
+        oath.Error.SecondStepRequired => Result.Err(failed("oath.Error.SecondStepRequired"))
+        oath.Error.InvalidAnswer => Result.Err(failed("oath.Error.InvalidAnswer"))
+        oath.Error.Blocked => Result.Err(failed("oath.Error.Blocked"))
+        oath.Error.NotAllowed => Result.Err(failed("oath.Error.NotAllowed"))
+        oath.Error.SessionNotFound => Result.Err(failed("oath.Error.SessionNotFound"))
+        oath.Error.AccountNotFound => Result.Err(failed("oath.Error.AccountNotFound"))
+        oath.Error.EmailTaken => Result.Err(failed("oath.Error.EmailTaken"))
+        oath.Error.LastSignInMethod => Result.Err(failed("oath.Error.LastSignInMethod"))
+        oath.Error.NoPassword => Result.Err(failed("oath.Error.NoPassword"))
+        oath.Error.InvalidState => Result.Err(failed("oath.Error.InvalidState"))
+        oath.Error.AccountTaken => Result.Err(failed("oath.Error.AccountTaken"))
+        oath.Error.GithubEmailUnverified => Result.Err(failed("oath.Error.GithubEmailUnverified"))
+        oath.Error.GithubEmailMismatch => Result.Err(failed("oath.Error.GithubEmailMismatch"))
+        oath.Error.GithubError => Result.Err(failed("oath.Error.GithubError"))
+        oath.Error.GithubNotConfigured => Result.Err(failed("oath.Error.GithubNotConfigured"))
+        oath.Error.RateLimited { .. } => Result.Err(failed("oath.Error.RateLimited"))
+        oath.Error.Internal => Result.Err(failed("oath.Error.Internal"))
+        oath.ConfigError.Origin => Result.Err(failed("oath.ConfigError.Origin"))
+        oath.ConfigError.Schemes => Result.Err(failed("oath.ConfigError.Schemes"))
+        oath.ConfigError.Path => Result.Err(failed("oath.ConfigError.Path"))
+        oath.ConfigError.Hash => Result.Err(failed("oath.ConfigError.Hash"))
+        oath.ConfigError.ShortestPassword => Result.Err(failed("oath.ConfigError.ShortestPassword"))
+        oath.ConfigError.Lasting => Result.Err(failed("oath.ConfigError.Lasting"))
+        oath.device.Error.InvalidClient => Result.Err(failed("oath.device.Error.InvalidClient"))
+        oath.device.Error.TooMany => Result.Err(failed("oath.device.Error.TooMany"))
+        oath.device.Error.UnknownCode => Result.Err(failed("oath.device.Error.UnknownCode"))
+        oath.device.Error.InvalidData => Result.Err(failed("oath.device.Error.InvalidData"))
+        oath.device.Error.Internal => Result.Err(failed("oath.device.Error.Internal"))
+        oath.device.ConfigError.Clients => Result.Err(failed("oath.device.ConfigError.Clients"))
+        oath.device.ConfigError.Lifetime => Result.Err(failed("oath.device.ConfigError.Lifetime"))
+        oath.device.ConfigError.Interval => Result.Err(failed("oath.device.ConfigError.Interval"))
+        oath.device.ConfigError.PagePath => Result.Err(failed("oath.device.ConfigError.PagePath"))
+        oath.device.ConfigError.MostOpen => Result.Err(failed("oath.device.ConfigError.MostOpen"))
+        oath.StoreError.Unavailable => Result.Err(failed("oath.StoreError.Unavailable"))
+        oath.StoreError.Conflict => Result.Err(failed("oath.StoreError.Conflict"))
+        oath.StoreError.Retry => Result.Err(failed("oath.StoreError.Retry"))
+        oath.StoreError.UnknownOutcome => Result.Err(failed("oath.StoreError.UnknownOutcome"))
+        oath.StoreError.Internal => Result.Err(failed("oath.StoreError.Internal"))
+        sql.Error.Busy => Result.Err(failed("sql.Error.Busy"))
+        sql.Error.Timeout => Result.Err(failed("sql.Error.Timeout"))
+        sql.Error.Connection => Result.Err(failed("sql.Error.Connection"))
+        sql.Error.UniqueViolation => Result.Err(failed("sql.Error.UniqueViolation"))
+        sql.Error.ForeignKeyViolation => Result.Err(failed("sql.Error.ForeignKeyViolation"))
+        sql.Error.Constraint => Result.Err(failed("sql.Error.Constraint"))
+        sql.Error.Transaction => Result.Err(failed("sql.Error.Transaction"))
+        sql.Error.Syntax { .. } => Result.Err(failed("sql.Error.Syntax"))
+        sql.Error.NotFound => Result.Err(failed("sql.Error.NotFound"))
+        sql.Error.Decode => Result.Err(failed("sql.Error.Decode"))
+        sql.Error.MigrationMismatch { .. } => Result.Err(failed("sql.Error.MigrationMismatch"))
+        sql.Error.Usage => Result.Err(failed("sql.Error.Usage"))
+        sql.Error.Internal => Result.Err(failed("sql.Error.Internal"))
+    }
+}
+
+priv fn mongo_races() -> Result<(), Failed>
+    needs { Bench, oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+{
+    try {
+        let _ = oath.migrate()?
+        with_races()?
+        Result.Ok(())
+    } catch {
+        oath.Error.InvalidRequest => Result.Err(failed("oath.Error.InvalidRequest"))
+        oath.Error.WeakPassword => Result.Err(failed("oath.Error.WeakPassword"))
+        oath.Error.InvalidToken => Result.Err(failed("oath.Error.InvalidToken"))
+        oath.Error.InvalidCredentials => Result.Err(failed("oath.Error.InvalidCredentials"))
+        oath.Error.Unauthorized => Result.Err(failed("oath.Error.Unauthorized"))
+        oath.Error.FreshSignInRequired => Result.Err(failed("oath.Error.FreshSignInRequired"))
+        oath.Error.SecondStepRequired => Result.Err(failed("oath.Error.SecondStepRequired"))
+        oath.Error.InvalidAnswer => Result.Err(failed("oath.Error.InvalidAnswer"))
+        oath.Error.Blocked => Result.Err(failed("oath.Error.Blocked"))
+        oath.Error.NotAllowed => Result.Err(failed("oath.Error.NotAllowed"))
+        oath.Error.SessionNotFound => Result.Err(failed("oath.Error.SessionNotFound"))
+        oath.Error.AccountNotFound => Result.Err(failed("oath.Error.AccountNotFound"))
+        oath.Error.EmailTaken => Result.Err(failed("oath.Error.EmailTaken"))
+        oath.Error.LastSignInMethod => Result.Err(failed("oath.Error.LastSignInMethod"))
+        oath.Error.NoPassword => Result.Err(failed("oath.Error.NoPassword"))
+        oath.Error.InvalidState => Result.Err(failed("oath.Error.InvalidState"))
+        oath.Error.AccountTaken => Result.Err(failed("oath.Error.AccountTaken"))
+        oath.Error.GithubEmailUnverified => Result.Err(failed("oath.Error.GithubEmailUnverified"))
+        oath.Error.GithubEmailMismatch => Result.Err(failed("oath.Error.GithubEmailMismatch"))
+        oath.Error.GithubError => Result.Err(failed("oath.Error.GithubError"))
+        oath.Error.GithubNotConfigured => Result.Err(failed("oath.Error.GithubNotConfigured"))
+        oath.Error.RateLimited { .. } => Result.Err(failed("oath.Error.RateLimited"))
+        oath.Error.Internal => Result.Err(failed("oath.Error.Internal"))
+        oath.ConfigError.Origin => Result.Err(failed("oath.ConfigError.Origin"))
+        oath.ConfigError.Schemes => Result.Err(failed("oath.ConfigError.Schemes"))
+        oath.ConfigError.Path => Result.Err(failed("oath.ConfigError.Path"))
+        oath.ConfigError.Hash => Result.Err(failed("oath.ConfigError.Hash"))
+        oath.ConfigError.ShortestPassword => Result.Err(failed("oath.ConfigError.ShortestPassword"))
+        oath.ConfigError.Lasting => Result.Err(failed("oath.ConfigError.Lasting"))
+        oath.device.Error.InvalidClient => Result.Err(failed("oath.device.Error.InvalidClient"))
+        oath.device.Error.TooMany => Result.Err(failed("oath.device.Error.TooMany"))
+        oath.device.Error.UnknownCode => Result.Err(failed("oath.device.Error.UnknownCode"))
+        oath.device.Error.InvalidData => Result.Err(failed("oath.device.Error.InvalidData"))
+        oath.device.Error.Internal => Result.Err(failed("oath.device.Error.Internal"))
+        oath.device.ConfigError.Clients => Result.Err(failed("oath.device.ConfigError.Clients"))
+        oath.device.ConfigError.Lifetime => Result.Err(failed("oath.device.ConfigError.Lifetime"))
+        oath.device.ConfigError.Interval => Result.Err(failed("oath.device.ConfigError.Interval"))
+        oath.device.ConfigError.PagePath => Result.Err(failed("oath.device.ConfigError.PagePath"))
+        oath.device.ConfigError.MostOpen => Result.Err(failed("oath.device.ConfigError.MostOpen"))
+        oath.StoreError.Unavailable => Result.Err(failed("oath.StoreError.Unavailable"))
+        oath.StoreError.Conflict => Result.Err(failed("oath.StoreError.Conflict"))
+        oath.StoreError.Retry => Result.Err(failed("oath.StoreError.Retry"))
+        oath.StoreError.UnknownOutcome => Result.Err(failed("oath.StoreError.UnknownOutcome"))
+        oath.StoreError.Internal => Result.Err(failed("oath.StoreError.Internal"))
+        sql.Error.Busy => Result.Err(failed("sql.Error.Busy"))
+        sql.Error.Timeout => Result.Err(failed("sql.Error.Timeout"))
+        sql.Error.Connection => Result.Err(failed("sql.Error.Connection"))
+        sql.Error.UniqueViolation => Result.Err(failed("sql.Error.UniqueViolation"))
+        sql.Error.ForeignKeyViolation => Result.Err(failed("sql.Error.ForeignKeyViolation"))
+        sql.Error.Constraint => Result.Err(failed("sql.Error.Constraint"))
+        sql.Error.Transaction => Result.Err(failed("sql.Error.Transaction"))
+        sql.Error.Syntax { .. } => Result.Err(failed("sql.Error.Syntax"))
+        sql.Error.NotFound => Result.Err(failed("sql.Error.NotFound"))
+        sql.Error.Decode => Result.Err(failed("sql.Error.Decode"))
+        sql.Error.MigrationMismatch { .. } => Result.Err(failed("sql.Error.MigrationMismatch"))
+        sql.Error.Usage => Result.Err(failed("sql.Error.Usage"))
+        sql.Error.Internal => Result.Err(failed("sql.Error.Internal"))
+    }
+}
+
+@tag("mongo")
+test "MongoDB: device login" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_device_mongo"
+        let _ = client.database(db).drop()?
+        provide { std.sys.Clock.Test } {
+            let out = oath.mongo.with_client<(), Failed>(client, db, { jobs =>
+                provide { oath.mongo.Mongo(jobs), oath.device.mongo.Mongo, MongoBench, MongoCodes } {
+                    mongo_checks()
+                }
+            })
+            let _ = out?
+        }
+        let _ = client.database(db).drop()?
+    }
+}
+
+@tag("mongo")
+test "MongoDB: device login under twelve threads" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_device_mongo_races"
+        let _ = client.database(db).drop()?
+        let out = oath.mongo.with_client<(), Failed>(client, db, { jobs =>
+            provide { oath.mongo.Mongo(jobs), oath.device.mongo.Mongo, MongoBench } {
+                mongo_races()
+            }
+        })
+        let _ = out?
+        let _ = client.database(db).drop()?
+    }
 }

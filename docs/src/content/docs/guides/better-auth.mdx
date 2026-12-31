@@ -18,7 +18,7 @@ export const part = (name, file = move) =>
 Blood is early pre-alpha, and its cryptography and TLS are unaudited. So is this library. Try the move on a copy, and keep your app on Better Auth until [that changes](/before/).
 :::
 
-It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL. We ran it on real databases of 1.7.32 and 1.8.0-beta.13. The beta's tables are the same, but [its new passkeys may not move](#read-the-report).
+It reads the tables that Better Auth 1.7 makes, on SQLite and PostgreSQL. **It is SQLite and PostgreSQL only in 0.3 and does not work on MongoDB.** We ran it on real databases of 1.7.32 and 1.8.0-beta.13. The beta's tables are the same, but [its new passkeys may not move](#read-the-report).
 
 ## Passkeys: check your site first
 
@@ -82,17 +82,24 @@ Two users whose addresses become one once written our way (capitals, for example
 1. Add these to `deps` in `package.blood`, also the ones you have no use for: the move is made of all of them.
 
    ```blood
-   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.2.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
    ```
+
+   The move writes through the SQL provider packages, so it needs the five `.sql` providers as well.
 
    This line goes in `grants`, because Blood's cryptography asks for files. Then run `blood pkg lock`.
 
    ```blood
-   Grant { via: ["oath.passkeys", "passkey"], caps: [.Fs] }
+   Grant { via: ["oath.passkeys", "passkey"], source: .Git { url: "https://github.com/ericfode/blood-passkey.git", path: "pkg/passkey" }, caps: [.Fs] }
    ```
 
 2. Say where your old tables are, in a new file in the namespace of your server. In these guides that is `app`, so `move.blood` starts with `namespace app`. The names are Better Auth's own, so change only those you changed. Leave out the plugins you don't use: a column or table that isn't there is an error, before anything is written. So is a `banned`, `twoFactorEnabled` or `verified` column you didn't name. For passkeys, name `passkeys: .Some(oath.better_auth.PasskeyTable {})`, and [check your site](#passkeys-check-your-site-first).
@@ -107,7 +114,7 @@ Two users whose addresses become one once written our way (capitals, for example
 
    <Code code={part("program")} lang="blood" />
 
-   `two_factor()` is what your new server has too, from [two-factor sign-in](/guides/two-factor/):
+   `better_auth_run` needs `oath.Store`, the feature stores from the SQL provider layers and `crypto.Crypto`; the `main` below provides all of them, with the real `crypto.awslc` providers for the last. `two_factor()` is what your new server has too, from [two-factor sign-in](/guides/two-factor/):
 
    <Code code={part("key", twoFactor)} lang="blood" />
 

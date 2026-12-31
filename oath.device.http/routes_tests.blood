@@ -22,12 +22,12 @@ layer Pages: http.Exchange {
 /// not allowed, `break` breaks the database after the token is made, `bad` fails in another way and
 /// `plain` answers a token without an end or a scope.
 layer Tokens: Grants needs { sql.Db, std.sys.Random } {
-    fn grant(client_id: str, user: oath.User, data: Option<str>) -> Granted fails { oath.Error, sql.Error } {
+    fn grant(client_id: str, user: oath.User, data: Option<str>) -> Granted fails { oath.Error, oath.StoreError } {
         let token = try { oath.token.generate()? } catch { _ => fail oath.Error.Internal }
         let what = data ?? "-"
-        let _ = sql"INSERT INTO check_tokens(token, client_id, email, data) VALUES($token, $client_id, ${user.email}, $what)".exec()?
+        try { let _ = sql"INSERT INTO check_tokens(token, client_id, email, data) VALUES($token, $client_id, ${user.email}, $what)".exec()? } catch { e => fail oath.sql.store_error(e) }
         if what == "refuse" { fail oath.Error.NotAllowed }
-        if what == "break" { let _ = sql"SELECT * FROM check_nothing WHERE token = $token".exec()? }
+        if what == "break" { try { let _ = sql"SELECT * FROM check_nothing WHERE token = $token".exec()? } catch { e => fail oath.sql.store_error(e) } }
         if what == "bad" { fail oath.Error.Internal }
         if what == "plain" { return Granted { access_token: std.Redacted.new(token) } }
         Granted { access_token: std.Redacted.new(token), token_type: "Key", expires_in: .Some(3_600), scope: .Some("read write") }
@@ -51,7 +51,7 @@ layer Lines(lines: std.sync.Channel<str>): std.Log {
     fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
 }
 
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh() -> () needs { sql.Db, oath.Store, oath.device.Store } fails { sql.Error, oath.StoreError } {
     sql.exec_script("DROP TABLE IF EXISTS oath_device_requests; DROP TABLE IF EXISTS oath_device_migrations; DROP TABLE IF EXISTS check_tokens")?
     checks.fresh_tables()?
     let _ = oath.device.migrate()?
@@ -121,16 +121,16 @@ fn look(user_code: str, cookie: str, origin: str = checks.HOME) -> http.TestReq 
     page_post("/device/look", "{\"userCode\":\"$user_code\"}", cookie, origin)
 }
 
-fn sign_in() -> str needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+fn sign_in() -> str needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error, oath.StoreError } {
     "__Host-blood_oath_session=${checks.key(checks.account("ada@example.com")?)}"
 }
 
-fn tokens() -> i64 needs { sql.Db } fails { sql.Error } { checks.rows("check_tokens")? }
+fn tokens() -> i64 needs { sql.Db } fails { sql.Error, oath.StoreError } { checks.rows("check_tokens")? }
 
 /// The way there and back, with both sorts of body.
 fn main_path() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let cookie = sign_in()?
@@ -184,7 +184,7 @@ fn main_path() -> ()
 /// What the two routes for programs say no to.
 fn tool_refusals() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     let cookie = sign_in()?
     let a = new_codes()
@@ -230,7 +230,7 @@ fn full() -> () needs { http.Exchange, std.test.Asserts } {
 /// What the page's routes say no to.
 fn page_refusals() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     let cookie = sign_in()?
@@ -281,7 +281,7 @@ fn page_refusals() -> ()
 /// What `Grants` does when it can't.
 fn failing_grants(logged: std.sync.Channel<str>) -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     let cookie = sign_in()?
     let said: Vec<str> = []
@@ -324,7 +324,7 @@ fn from(address: str, body: str = "client_id=cli") -> u16 needs { http.Exchange 
 
 fn address_limit() -> ()
     needs { http.Exchange, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { sql.Error }
+    fails { sql.Error, oath.StoreError }
 {
     checks.forward(1_000)
     // Thirty free, and the one that starts the first wait. What isn't a request counts too.
@@ -343,17 +343,17 @@ fn address_limit() -> ()
 }
 
 /// Without a header nothing counts.
-fn no_address_limit() -> () needs { http.Exchange, sql.Db, std.test.Asserts } fails { sql.Error } {
+fn no_address_limit() -> () needs { http.Exchange, sql.Db, std.test.Asserts } fails { sql.Error, oath.StoreError } {
     for _ in 0..40 { assert from("10.0.0.1") == 200 }
     assert checks.rows("oath_limits")? == 0
 }
 
 fn every_check() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, oath.ConfigError, oath.device.ConfigError, sql.Error }
+    needs { sql.Db, oath.Store, oath.device.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, oath.device.ConfigError, sql.Error, oath.StoreError }
 {
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { oath.device.Devices.With(settings()), Tokens } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
                 provide { oath.http.Mount.At(BASE) } { main_path()? }
@@ -363,15 +363,15 @@ fn every_check() -> ()
 }
 
 test "SQLite: device login over HTTP" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } { every_check()? }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.device.sql.Sql } { every_check()? }
 }
 
 test "device login over HTTP: refusals" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.device.sql.Sql } {
         let logged = std.sync.Channel.new<str>(64)
         defer logged.release()
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { oath.device.Devices.With(settings()), Tokens } {
                 provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
                     provide { oath.http.Mount.At(BASE) } { tool_refusals()? }
@@ -379,7 +379,7 @@ test "device login over HTTP: refusals" {
             }
         }
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { oath.device.Devices.With(oath.device.Settings { clients: settings().clients, most_open: 1 }), Tokens } {
                 provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
                     provide { oath.http.Mount.At(BASE) } { full() }
@@ -387,7 +387,7 @@ test "device login over HTTP: refusals" {
             }
         }
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { oath.device.Devices.With(settings()), Tokens } {
                 provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
                     provide { oath.http.Mount.At(BASE) } { page_refusals()? }
@@ -395,7 +395,7 @@ test "device login over HTTP: refusals" {
             }
         }
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { oath.device.Devices.With(settings()), Tokens } {
                 provide { Pages, Lines(logged), oath.http.Routes.None, Routes.With(Options {}) } {
                     provide { oath.http.Mount.At(BASE) } { failing_grants(logged)? }
@@ -406,10 +406,10 @@ test "device login over HTTP: refusals" {
 }
 
 test "device login over HTTP: a second step before approving" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.device.sql.Sql } {
         fresh()?
         checks.step_tables()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, checks.Codes, oath.Auth.With(checks.config()) } {
             provide { oath.device.Devices.With(settings()), Tokens } {
                 provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
                     provide { oath.http.Mount.At(BASE) } {
@@ -426,9 +426,9 @@ test "device login over HTTP: a second step before approving" {
 }
 
 test "device login over HTTP: codes for each client address" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.device.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { oath.device.Devices.With(settings()), Tokens } {
                 provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options { client_header: .Some("X-Client") }) } {
                     provide { oath.http.Mount.At(BASE) } { address_limit()? }
@@ -456,9 +456,9 @@ test "every error of device login has a refusal" {
 const THREADS: u64 = 12
 
 /// One poll from a thread with services of its own, as separate servers on one database would have.
-fn alone(body: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn alone(body: str) -> str needs { sql.Db, oath.Store, oath.device.Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
             provide { oath.device.Devices.With(settings()), Tokens } {
                 provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
                     provide { oath.http.Mount.At(BASE) } { answered(tool("/device/token", body)) }
@@ -469,11 +469,11 @@ fn alone(body: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
 }
 
 fn together() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, oath.ConfigError, oath.device.ConfigError, sql.Error }
+    needs { sql.Db, oath.Store, oath.device.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, oath.ConfigError, oath.device.ConfigError, sql.Error, oath.StoreError }
 {
     fresh()?
-    provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
+    provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()) } {
         provide { oath.device.Devices.With(settings()), Tokens } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes.With(Options {}) } {
                 provide { oath.http.Mount.At(BASE) } {
@@ -503,22 +503,22 @@ fn together() -> ()
 }
 
 test "SQLite: one approval gives one token when polls arrive together" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-device-http")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } { together()? }
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.device.sql.Sql } { together()? }
     }
 }
 
 test "PostgreSQL: device login over HTTP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_device_http")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.device.sql.Sql } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_device_http CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_device_http".exec()?
             together()?

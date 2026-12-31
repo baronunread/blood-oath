@@ -176,7 +176,7 @@ pub fn Settings.check(s: Settings) fails { SettingsError } {
 
 /// Why a call was refused. Those that `oath` has a name for are `oath.Error`: `Unauthorized`,
 /// `FreshSignInRequired`, `InvalidRequest`, `NotAllowed`, `RateLimited` and `Internal`. A database
-/// failure is a separate `sql.Error`.
+/// failure is a separate `oath.StoreError`.
 @derive(Copy, Eq, Show)
 pub enum Error {
     /// There is none, or the user isn't one of its members.
@@ -194,7 +194,7 @@ pub enum Error {
     TooManyInvitations,
 }
 
-@derive(sql.Row, std.Json) @std.Json(rename_all: "camelCase")
+@derive(std.Json) @std.Json(rename_all: "camelCase")
 pub struct Organization {
     pub id: str
     /// The URL name: 3 to 48 of `a` to `z`, digits and `-`, not at either end. Unique, never changed.
@@ -219,7 +219,7 @@ pub struct Access {
     pub may: Vec<str>
 }
 
-@derive(sql.Row, std.Json) @std.Json(rename_all: "camelCase")
+@derive(std.Json) @std.Json(rename_all: "camelCase")
 pub struct Member {
     pub user_id: str
     pub email: str
@@ -230,7 +230,7 @@ pub struct Member {
 }
 
 /// An open invitation, as the organization sees it.
-@derive(sql.Row, std.Json) @std.Json(rename_all: "camelCase")
+@derive(std.Json) @std.Json(rename_all: "camelCase")
 pub struct Invitation {
     pub id: str
     pub organization_id: str
@@ -264,67 +264,67 @@ pub service Orgs {
     fn settings() -> Settings
 
     /// With a session token. The caller becomes the owner.
-    fn create(token: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error }
+    fn create(token: str, name: str, slug: str) -> Organization fails { oath.Error, Error, oath.StoreError }
     /// With a session token. For members.
-    fn get(token: str, organization: str) -> Organization fails { oath.Error, Error, sql.Error }
+    fn get(token: str, organization: str) -> Organization fails { oath.Error, Error, oath.StoreError }
     /// With a session token. For members.
-    fn by_slug(token: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error }
+    fn by_slug(token: str, slug: str) -> Organization fails { oath.Error, Error, oath.StoreError }
     /// With a session token. The caller's organizations, the one joined first first.
-    fn mine(token: str) -> Vec<Membership> fails { oath.Error, sql.Error }
+    fn mine(token: str) -> Vec<Membership> fails { oath.Error, oath.StoreError }
     /// With a session token. Needs [[RENAME]]. The URL name stays.
-    fn rename(token: str, organization: str, name: str) -> Organization fails { oath.Error, Error, sql.Error }
+    fn rename(token: str, organization: str, name: str) -> Organization fails { oath.Error, Error, oath.StoreError }
     /// With a session token. Needs [[DELETE]] and a sign-in from the last 15 minutes, and a second
     /// step as recent from whoever has one.
-    fn delete(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error }
+    fn delete(token: str, organization: str) -> () fails { oath.Error, Error, oath.StoreError }
 
     /// With a session token. For members, who see each other's addresses.
-    fn members(token: str, organization: str) -> Vec<Member> fails { oath.Error, Error, sql.Error }
+    fn members(token: str, organization: str) -> Vec<Member> fails { oath.Error, Error, oath.StoreError }
     /// With a session token. Needs [[CHANGE_ROLE]]. To the owner's role or away from it, also a
     /// sign-in from the last 15 minutes, and a second step as recent from whoever has one.
-    fn change_role(token: str, organization: str, user: str, role: str) -> () fails { oath.Error, Error, sql.Error }
+    fn change_role(token: str, organization: str, user: str, role: str) -> () fails { oath.Error, Error, oath.StoreError }
     /// With a session token. Needs [[REMOVE]]. To remove an owner, also a sign-in from the last 15
     /// minutes, and a second step as recent from whoever has one.
-    fn remove(token: str, organization: str, user: str) -> () fails { oath.Error, Error, sql.Error }
+    fn remove(token: str, organization: str, user: str) -> () fails { oath.Error, Error, oath.StoreError }
     /// With a session token.
-    fn leave(token: str, organization: str) -> () fails { oath.Error, Error, sql.Error }
+    fn leave(token: str, organization: str) -> () fails { oath.Error, Error, oath.StoreError }
 
     /// With a session token. Needs [[INVITE]]. Sends the letter. Inviting an address that is invited
     /// already replaces that invitation, so this also sends it again. When the mailer refuses, this
     /// fails with `Internal` and the invitation stays. With the owner's role it also needs a sign-in
     /// from the last 15 minutes, and a second step as recent from whoever has one.
-    fn invite(token: str, organization: str, email: str, role: str) -> Invitation fails { oath.Error, Error, sql.Error }
+    fn invite(token: str, organization: str, email: str, role: str) -> Invitation fails { oath.Error, Error, oath.StoreError }
     /// With a session token. Needs [[INVITE]]. The open ones, the latest first.
-    fn invitations(token: str, organization: str) -> Vec<Invitation> fails { oath.Error, Error, sql.Error }
+    fn invitations(token: str, organization: str) -> Vec<Invitation> fails { oath.Error, Error, oath.StoreError }
     /// With a session token. Needs [[CANCEL]].
-    fn cancel_invitation(token: str, organization: str, invitation: str) -> () fails { oath.Error, Error, sql.Error }
+    fn cancel_invitation(token: str, organization: str, invitation: str) -> () fails { oath.Error, Error, oath.StoreError }
 
     /// With the invited person's session token. The latest hundred invitations to their address.
-    fn received(token: str) -> Vec<Received> fails { oath.Error, sql.Error }
+    fn received(token: str) -> Vec<Received> fails { oath.Error, oath.StoreError }
     /// With the invited person's session token.
-    fn invitation(token: str, invitation: str) -> Received fails { oath.Error, Error, sql.Error }
+    fn invitation(token: str, invitation: str) -> Received fails { oath.Error, Error, oath.StoreError }
     /// With the invited person's session token.
-    fn accept(token: str, invitation: str) -> Membership fails { oath.Error, Error, sql.Error }
+    fn accept(token: str, invitation: str) -> Membership fails { oath.Error, Error, oath.StoreError }
     /// With the invited person's session token.
-    fn reject(token: str, invitation: str) -> () fails { oath.Error, Error, sql.Error }
+    fn reject(token: str, invitation: str) -> () fails { oath.Error, Error, oath.StoreError }
 
     /// With a session token. For members. Only this session changes.
-    fn set_active(token: str, organization: str) -> Membership fails { oath.Error, Error, sql.Error }
+    fn set_active(token: str, organization: str) -> Membership fails { oath.Error, Error, oath.StoreError }
     /// With a session token. `None` when none is set, or the user is no longer a member of it.
-    fn active(token: str) -> Option<Membership> fails { oath.Error, sql.Error }
+    fn active(token: str) -> Option<Membership> fails { oath.Error, oath.StoreError }
     /// With a session token.
-    fn clear_active(token: str) -> () fails { oath.Error, sql.Error }
+    fn clear_active(token: str) -> () fails { oath.Error, oath.StoreError }
 
     /// With a session token. The caller's role and permissions, in one read.
-    fn access(token: str, organization: str) -> Access fails { oath.Error, Error, sql.Error }
+    fn access(token: str, organization: str) -> Access fails { oath.Error, Error, oath.StoreError }
 
     /// For server code. Whether the user's role there includes `permission`, as `resource:action`.
     /// False for someone who isn't a member.
-    fn may(user: str, organization: str, permission: str) -> bool fails { sql.Error }
+    fn may(user: str, organization: str, permission: str) -> bool fails { oath.StoreError }
     /// For server code. `None` for someone who isn't a member.
-    fn access_of(user: str, organization: str) -> Option<Access> fails { sql.Error }
+    fn access_of(user: str, organization: str) -> Option<Access> fails { oath.StoreError }
     /// For server code.
-    fn mine_of(user: str) -> Vec<Membership> fails { sql.Error }
+    fn mine_of(user: str) -> Vec<Membership> fails { oath.StoreError }
     /// For server code. Like `create`, with the same limits and hooks, and `Unauthorized` when there
     /// is no such user. It doesn't slow down when called often.
-    fn create_for(user: str, name: str, slug: str) -> Organization fails { oath.Error, Error, sql.Error }
+    fn create_for(user: str, name: str, slug: str) -> Organization fails { oath.Error, Error, oath.StoreError }
 }

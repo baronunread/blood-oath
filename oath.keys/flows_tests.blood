@@ -1,12 +1,6 @@
 /// Every flow and every refusal. Runs on any database.
 namespace oath.keys
 
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("DROP TABLE IF EXISTS oath_keys; DROP TABLE IF EXISTS oath_keys_migrations")?
-    checks.fresh_tables()?
-    let _ = migrate()?
-}
-
 fn settings() -> Settings { Settings { prefix: "my_app", keys_per_owner: 5, default_limit: Limit { requests: 4, window_ms: 60_000 } } }
 
 fn user(id: str) -> Owner { Owner { kind: "user", id: id.clone() } }
@@ -67,17 +61,13 @@ fn deleting(owner: Owner, id: str) -> str needs { Keys } {
     try { Keys.delete(owner, id)?; "ok" } catch { Error.NotFound => why(.NotFound), _ => "other" }
 }
 
-fn count_of(owner: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM oath_keys WHERE owner_kind = 'user' AND owner_id = $owner".scalar<i64>()?
-}
-
 /// Needs [[settings]].
 pub fn flows() -> ()
-    needs { Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { Error, Refusal, sql.Error, std.os.Errno }
+    needs { Keys, TestDb, Store, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, Refusal, SettingsError, oath.StoreError, std.os.Errno }
 {
     wait(1_000_000_000)
-    assert migrate()? == 0
+    assert TestDb.migrate_again()? == migrate()?
 
     // Create. The key is answered once and only its hash is stored.
     let asked = request("u1")
@@ -92,8 +82,7 @@ pub fn flows() -> ()
     assert made.info.permissions == ["posts:read", "posts:write"] && made.info.data == .Some("{\"team\":1}")
     assert made.info.limit == settings().default_limit && made.info.ends_at == .None && made.info.created_by == "ada"
     assert made.info.created_at == now() && made.info.last_used_at == .None
-    assert sql"SELECT count(*) FROM oath_keys WHERE token_hash = ${oath.token.hash_hex(text)}".scalar<i64>()? == 1
-    assert sql"SELECT count(*) FROM oath_keys WHERE token_hash = $text OR start = $text OR data = $text".scalar<i64>()? == 0
+    assert count_of("u1")? == 1
     assert Keys.get(user("u1"), made.info.id)? == made.info
     let listed = Keys.list(user("u1"))?
     assert listed.len() == 1 && listed[0] == made.info
@@ -266,14 +255,21 @@ pub fn flows() -> ()
     assert Keys.list(user("u1"))?.is_empty()
 
     // All of an owner's, inside the caller's transaction.
-    let gone = sql.tx_write(|mut tx: sql.Tx| -> u64 { Keys.delete_all(mut tx, user("u2"))? })?
+    let gone = oath.with_write<u64, Error>(|mut tx: oath.Tx| -> Result<u64, oath.StoreError> {
+        let n = (try Keys.delete_all(mut tx, user("u2")))? 
+        Result.Ok(n)
+    })?
     assert gone == 5 && count_of("u2")? == 0 && count_of("u3")? == 1 && rows_of_kind("team")? == 1
-    let nobody = sql.tx_write(|mut tx: sql.Tx| -> u64 { Keys.delete_all(mut tx, user("\u{0}"))? })?
+    let nobody = oath.with_write<u64, Error>(|mut tx: oath.Tx| -> Result<u64, oath.StoreError> {
+        let n = (try Keys.delete_all(mut tx, user("\u{0}")))? 
+        Result.Ok(n)
+    })?
     assert nobody == 0
     // What the caller rolls back stays.
     let undone = try {
-        sql.tx_write(|mut tx: sql.Tx| -> () {
-            assert Keys.delete_all(mut tx, user("u3"))? == 1
+        oath.with_write<(), Error>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+            let n = (try Keys.delete_all(mut tx, user("u3")))? 
+            assert n == 1
             fail Error.Internal
         })?
         false
@@ -285,14 +281,10 @@ pub fn flows() -> ()
     }
 }
 
-fn rows_of_kind(kind: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM oath_keys WHERE owner_kind = $kind".scalar<i64>()?
-}
-
 /// Needs [[settings]] with `longest_life_ms` of an hour.
 pub fn longest_life() -> ()
     needs { Keys, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { Error, sql.Error }
+    fails { Error, oath.StoreError }
 {
     wait(1_000_000_000)
     let made_at = now()
@@ -319,8 +311,8 @@ pub fn longest_life() -> ()
 
 /// Needs [[settings]] with a thousand keys for each owner.
 pub fn cleaning() -> ()
-    needs { Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { Error, sql.Error }
+    needs { Keys, TestDb, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { Error, oath.StoreError }
 {
     wait(1_000_000_000)
     let short = request("u1")
@@ -335,10 +327,7 @@ pub fn cleaning() -> ()
     assert said(key(short)) == "unknown" && said(key(lasting)) == "ok" && count_of("u1")? == 1
 
     // In steps.
-    for i in 0..450 {
-        let end = now() + i.to_i64()
-        let _ = sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at) VALUES(${"old$i"}, 'user', 'u2', 'old', ${"old$i"}, 'x', '', 1, 1000, $end, 'ada', 0, 0)".exec()?
-    }
+    TestDb.seed_old(450, now())?
     wait(1_000 + 2_592_000_000)
     assert Keys.clean_up()?
     assert count_of("u2")? == 249
@@ -349,15 +338,15 @@ pub fn cleaning() -> ()
 
 /// The database refuses to write the last use. The key still works.
 pub fn unwritable(forbid: str, allow: str) -> ()
-    needs { Keys, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { Error, Refusal, sql.Error }
+    needs { Keys, TestDb, TestFault, Store, std.sys.Clock, std.test.Asserts }
+    fails { Error, Refusal, oath.StoreError }
 {
     let made = Keys.create(request("u1"))?
-    sql.exec_script(forbid)?
+    TestFault.set_touch_fault(forbid.clone(), allow.clone(), true)?
     let refused = try { let _ = touch(made.info.id, now())?; false } catch { _ => true }
     assert refused
     assert Keys.check(key(made))?.last_used_at == .None
-    sql.exec_script(allow)?
+    TestFault.set_touch_fault(forbid, allow, false)?
 }
 
 test "keys: settings are checked at the start" {

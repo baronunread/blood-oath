@@ -1,41 +1,69 @@
 /// Keys of a user the app has blocked with `oath.block_user`.
 namespace oath.keys
 
-fn add_user(id: str) -> () needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO oath_users(id, email, credential_version, created_at, updated_at) VALUES($id, ${"$id@example.com"}, 1, 0, 0)".exec()?
+fn add_user(id: str) -> () needs { oath.Store } fails { oath.StoreError } {
+    let user = oath.User { id: id.clone(), email: "${id}@example.com", name: .None, image: .None, created_at: 0, updated_at: 0 }
+    let tx = oath.Store.begin_write()?
+    let added = oath.Store.insert_user(tx, user)?
+    if added { oath.Store.commit(tx)? } else { let _ = oath.Store.rollback(tx)? }
 }
 
-fn block(id: str, until: Option<i64>) -> bool needs { sql.Db, std.sys.Clock } fails { oath.Error, sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> bool { oath.block_user(mut tx, id, .None, until)? })?
+fn block(id: str, until: Option<i64>) -> bool needs { oath.Store, std.sys.Clock } fails { oath.Error, oath.StoreError } {
+    oath.with_write<bool, oath.Error>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+        let blocked = try {
+            oath.block_user(mut tx, id, .None, until)?
+        } catch {
+            oath.StoreError.Unavailable => return Result.Err(oath.StoreError.Unavailable),
+            oath.StoreError.Conflict => return Result.Err(oath.StoreError.Conflict),
+            oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
+            oath.StoreError.UnknownOutcome => return Result.Err(oath.StoreError.UnknownOutcome),
+            oath.StoreError.Internal => return Result.Err(oath.StoreError.Internal),
+            _ => ?,
+        }
+        Result.Ok(blocked)
+    })?
+}
+
+fn unblock(id: str) -> bool needs { oath.Store, std.sys.Clock } fails { oath.StoreError } {
+    oath.with_write<bool, Error>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+        let opened = (try oath.unblock_user(mut tx, id))?
+        Result.Ok(opened)
+    })?
+}
+
+pub fn blocked_flow() -> ()
+    needs { TestDb, Store, oath.Store, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { Error, Refusal, SettingsError, oath.Error, oath.StoreError, std.os.Errno }
+{
+    fresh()?
+    provide { Keys.With(settings()) } {
+        wait(1_000_000_000)
+        add_user("ada")?
+        add_user("ben")?
+        let hers = key(Keys.create(request("ada"))?)
+        let his = key(Keys.create(request("ben"))?)
+        // An organization with the same id, whose key she made.
+        let team = request("ada")
+        team.owner = Owner { kind: "organization", id: "ada" }
+        let teams = key(Keys.create(team)?)
+        assert said(hers) == "ok" && said(his) == "ok" && said(teams) == "ok"
+
+        assert block("ada", .None)?
+        assert said(hers) == "unknown" && said(his) == "ok" && said(teams) == "ok"
+        assert Keys.list(user("ada"))?.len() == 1
+        assert unblock("ada")?
+        assert said(hers) == "ok"
+
+        assert block("ada", .Some(now() + 5_000))?
+        wait(4_999)
+        assert said(hers) == "unknown"
+        wait(1)
+        assert said(hers) == "ok"
+    }
 }
 
 test "keys: a blocked user's keys stop, and an organization's go on" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
-        let _ = oath.migrate()?
-        let _ = migrate()?
-        provide { Keys.With(settings()) } {
-            wait(1_000_000_000)
-            add_user("ada")?
-            add_user("ben")?
-            let hers = key(Keys.create(request("ada"))?)
-            let his = key(Keys.create(request("ben"))?)
-            // An organization with the same id, whose key she made.
-            let team = request("ada")
-            team.owner = Owner { kind: "organization", id: "ada" }
-            let teams = key(Keys.create(team)?)
-            assert said(hers) == "ok" && said(his) == "ok" && said(teams) == "ok"
-
-            assert block("ada", .None)?
-            assert said(hers) == "unknown" && said(his) == "ok" && said(teams) == "ok"
-            assert Keys.list(user("ada"))?.len() == 1
-            assert sql.tx_write(|mut tx: sql.Tx| -> bool { oath.unblock_user(mut tx, "ada")? })?
-            assert said(hers) == "ok"
-
-            assert block("ada", .Some(now() + 5_000))?
-            wait(4_999)
-            assert said(hers) == "unknown"
-            wait(1)
-            assert said(hers) == "ok"
-        }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.keys.sql.Sql, TestSql } {
+        blocked_flow()?
     }
 }

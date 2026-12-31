@@ -24,7 +24,7 @@ pub enum Error {
     SaltLength,
     /// Tag is outside `MIN_HASH_BYTES..=MAX_HASH_BYTES` bytes.
     HashLength,
-    /// `std.crypto.argon2id` or `std.crypto.scrypt` failed.
+    /// The `crypto.Crypto` Argon2id provider or `std.crypto.scrypt` failed.
     HashFailed,
 }
 
@@ -206,30 +206,44 @@ pub fn outdated(encoded: str, params: Params) -> bool {
     match (try parse(encoded)) { .Ok(p) => p.params != params, .Err(_) => false }
 }
 
+/// Argon2id over the `crypto.Crypto` provider, with empty secret and associated data.
+priv fn derive(password: str, salt: [u8], params: Params, len: u64) -> Vec<u8> needs { crypto.Crypto } fails { Error } {
+    let key: crypto.argon2.Params = crypto.argon2.Params {
+        mem_kib: params.memory_kib,
+        iterations: params.iterations,
+        parallelism: params.parallelism,
+        variant: .Argon2id,
+    }
+    let bytes = std.bytes.of_str(password)
+    let tag: Vec<u8> = std.Vec.zeroed_u8(len)
+    {
+        let dst: [u8] = Vec.slice_mut<u8>(mut tag, 0, len)
+        match try crypto.Crypto.argon2_hash_into(bytes.view_of(), salt, key, mut dst) {
+            .Ok(()) => {},
+            .Err(_) => fail .HashFailed,
+        }
+    }
+    tag
+}
+
 /// Hashes `password` with `salt` and `params`, returning the PHC string.
 /// Rejects passwords outside 8..=128 characters before calling Argon2.
-pub fn hash(password: str, salt: [u8], params: Params) -> str fails { Error } {
+pub fn hash(password: str, salt: [u8], params: Params) -> str needs { crypto.Crypto } fails { Error } {
     if !password_ok(password) { fail .PasswordLength }
     validate_params(params)?
     if salt.len() < MIN_SALT_BYTES || salt.len() > MAX_SALT_BYTES { fail .SaltLength }
-    let tag: Vec<u8> = match (try std.crypto.argon2id(password, salt, params.memory_kib, params.iterations, params.parallelism, params.hash_len)) {
-        .Ok(v) => v,
-        .Err(_) => fail .HashFailed,
-    }
+    let tag: Vec<u8> = derive(password, salt, params, params.hash_len)?
     encode(params, salt, tag.view_of())?
 }
 
 /// Parses `encoded`, then checks the password and compares with `std.crypto.ct_eq`.
 /// Returns `false` for a wrong password and for a password outside 8..=128 characters (without
 /// hashing the latter). Fails only when the stored hash string is invalid or hashing fails.
-pub fn verify(password: str, encoded: str) -> bool fails { Error } {
+pub fn verify(password: str, encoded: str) -> bool needs { crypto.Crypto } fails { Error } {
     if encoded.starts_with(SCRYPT) { return verify_scrypt(password, encoded)? }
     let parsed: Parsed = parse(encoded)?
     if !password_ok(password) { return false }
-    let tag: Vec<u8> = match (try std.crypto.argon2id(password, parsed.salt.view_of(), parsed.params.memory_kib, parsed.params.iterations, parsed.params.parallelism, parsed.hash.len())) {
-        .Ok(v) => v,
-        .Err(_) => fail .HashFailed,
-    }
+    let tag: Vec<u8> = derive(password, parsed.salt.view_of(), parsed.params, parsed.hash.len())?
     std.crypto.ct_eq(tag.view_of(), parsed.hash.view_of())
 }
 

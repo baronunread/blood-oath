@@ -1,0 +1,74 @@
+/// The storage contract for API keys. No SQL or document-database type appears here.
+namespace oath.keys
+
+/// A key as the store keeps it, including the token hash that is never shown.
+pub struct KeyRow {
+    pub id: str
+    pub owner_kind: str
+    pub owner_id: str
+    pub name: str
+    pub token_hash: str
+    pub start: str
+    /// The permissions joined with spaces, as the store keeps them.
+    pub permissions: str
+    pub data: Option<str>
+    pub limit_requests: i64
+    pub limit_window_ms: i64
+    pub ends_at: Option<i64>
+    pub created_by: str
+    pub created_at: i64
+    pub updated_at: i64
+    pub last_used_at: Option<i64>
+}
+
+/// What [[Store.lock_key_ends_at]] read while it held the key's row.
+pub struct HeldKey {
+    pub ends_at: Option<i64>
+}
+
+/// What [[Store.update_key]] changes. `None` leaves a field as it is; `.Some(.None)` clears it.
+pub struct KeyPatch {
+    pub name: Option<str> = .None
+    pub permissions: Option<str> = .None
+    pub limit: Option<Limit> = .None
+    pub ends_at: Option<Option<i64>> = .None
+    pub data: Option<Option<str>> = .None
+}
+
+/// The storage operations the key rules need. Each provider implements the same domain operations
+/// with its own atomic primitives and locks.
+pub service Store {
+    /// Creates or updates the key schema and answers how many steps that took.
+    fn migrate() -> u64 fails { oath.StoreError }
+
+    /// Holds back others that make keys for this owner, or delete all, until the transaction ends.
+    fn lock_owner(tx: oath.Tx, owner: Owner) -> () fails { oath.StoreError }
+    fn count_owner_keys(tx: oath.Tx, owner: Owner) -> i64 fails { oath.StoreError }
+    fn insert_key(tx: oath.Tx, key: KeyRow) -> () fails { oath.StoreError }
+
+    /// The key, if it is this owner's.
+    fn key_of_owner(owner: Owner, id: str) -> Option<KeyRow> fails { oath.StoreError }
+    /// The key by token hash, unless its owner is a blocked user at `now`.
+    fn key_by_token_with_owner_block(token_hash: str, now: i64) -> Option<KeyRow> fails { oath.StoreError }
+    /// Newest first, expired ones included.
+    fn list_keys(owner: Owner) -> Vec<KeyRow> fails { oath.StoreError }
+
+    /// Locks the key's row until the transaction ends and answers its `ends_at`, or `None` when the
+    /// key is gone. The end is checked again by the caller after this returns.
+    fn lock_key_ends_at(tx: oath.Tx, id: str) -> Option<HeldKey> fails { oath.StoreError }
+    fn update_key(tx: oath.Tx, id: str, patch: KeyPatch, now: i64) -> () fails { oath.StoreError }
+
+    /// Deletes the key when it is this owner's; answers how many were deleted.
+    fn delete_key(owner: Owner, id: str) -> i64 fails { oath.StoreError }
+    fn delete_all_keys(tx: oath.Tx, owner: Owner) -> i64 fails { oath.StoreError }
+
+    /// Writes the last use, unless that was done less than a minute ago by another request. Answers
+    /// whether it wrote.
+    fn touch_key(id: str, now: i64) -> bool fails { oath.StoreError }
+    /// Counts a request of the key `id` and answers 0, or refuses it and answers how many
+    /// milliseconds to wait, at most `window_ms`. `None` when there is no such key.
+    fn charge_key_window(id: str, window_ms: i64, now: i64) -> Option<i64> fails { oath.StoreError }
+    /// Deletes keys that ended at `older_than` or before, in steps, and answers whether there may be
+    /// more.
+    fn clean_up_keys(older_than: i64) -> bool fails { oath.StoreError }
+}

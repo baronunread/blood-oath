@@ -7,8 +7,6 @@ namespace oath.keys
 priv const TOUCH_MS: i64 = 60_000
 /// How long an expired key stays in its owner's list, so people can see why something stopped.
 priv const KEEP_EXPIRED_MS: i64 = 2_592_000_000
-/// Rows deleted at a time by [[Keys.clean_up]].
-priv const STEP: i64 = 200
 priv const MOST_LIFE_MS: i64 = 3_153_600_000_000
 
 /// So many requests in so long.
@@ -152,39 +150,21 @@ pub service Keys {
     /// The owner may be deleted while this runs. So look afterwards whether they still exist, and
     /// [[delete]] the key if they don't; `NotFound` then means it is gone already. With
     /// [[delete_all]] in the transaction that deletes them, no key is left behind in any order.
-    fn create(new: New) -> Made fails { Error, sql.Error }
+    fn create(new: New) -> Made fails { Error, oath.StoreError }
     /// Counts against the key's limit. The app decides what the key's permissions open.
-    fn check(key: str) -> Key fails { Refusal, sql.Error }
+    fn check(key: str) -> Key fails { Refusal, oath.StoreError }
     /// Newest first, expired ones included.
-    fn list(owner: Owner) -> Vec<Key> fails { Error, sql.Error }
-    fn get(owner: Owner, id: str) -> Key fails { Error, sql.Error }
-    fn update(owner: Owner, id: str, changes: Changes) -> Key fails { Error, sql.Error }
-    fn delete(owner: Owner, id: str) -> () fails { Error, sql.Error }
+    fn list(owner: Owner) -> Vec<Key> fails { Error, oath.StoreError }
+    fn get(owner: Owner, id: str) -> Key fails { Error, oath.StoreError }
+    fn update(owner: Owner, id: str, changes: Changes) -> Key fails { Error, oath.StoreError }
+    fn delete(owner: Owner, id: str) -> () fails { Error, oath.StoreError }
     /// Deletes every key of an owner inside the caller's transaction, for `oath.Hooks.user_deleted`
     /// and the like. Answers how many. It holds back [[create]] for this owner until the
     /// transaction ends.
-    fn delete_all(mut tx: sql.Tx, owner: Owner) -> u64 fails { sql.Error }
+    fn delete_all(mut tx: oath.Tx, owner: Owner) -> u64 fails { oath.StoreError }
     /// Deletes some keys that ended 30 days ago or more and answers whether there may be more.
     /// Expired keys are refused without it; this only frees space.
-    fn clean_up() -> bool fails { sql.Error }
-}
-
-@derive(sql.Row)
-priv struct KeyRow {
-    id: str
-    owner_kind: str
-    owner_id: str
-    name: str
-    start: str
-    permissions: str
-    data: Option<str>
-    limit_requests: i64
-    limit_window_ms: i64
-    ends_at: Option<i64>
-    created_by: str
-    created_at: i64
-    updated_at: i64
-    last_used_at: Option<i64>
+    fn clean_up() -> bool fails { oath.StoreError }
 }
 
 priv fn KeyRow.key(r: KeyRow) -> Key {
@@ -220,30 +200,25 @@ priv fn end_for(asked: Option<i64>, longest: Option<i64>, created_at: i64, now: 
     end
 }
 
-/// What [[Keys.update]] reads once it holds the key's row.
-@derive(sql.Row)
-priv struct EndRow { ends_at: Option<i64> }
-
 /// The row, if the key is this owner's. A zero would be a broken query on PostgreSQL.
-priv fn owned(owner: Owner, id: str) -> KeyRow needs { sql.Db } fails { Error, sql.Error } {
+priv fn owned(owner: Owner, id: str) -> KeyRow needs { Store } fails { Error, oath.StoreError } {
     if !owner_ok(owner) || !plain(id, MOST_ID) { fail Error.NotFound }
-    let found = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE id = $id AND owner_kind = ${owner.kind} AND owner_id = ${owner.id}".query_opt<KeyRow>()?
+    let found = Store.key_of_owner(owner, id)?
     let .Some(found) = found else { fail Error.NotFound }
     found
 }
 
-/// Holds back others that make keys for this owner, or delete all, until the transaction ends. There is no
-/// row of the owner's to lock. tx_write already holds SQLite's only write lock.
-priv fn lock_owner(mut tx: sql.Tx, owner: Owner, postgres: bool) -> () needs { sql.Db } fails { sql.Error } {
-    if !postgres { return }
-    let name = "oath_keys ${owner.kind.len()}:${owner.kind}${owner.id}"
-    let _ = tx.exec(sql"SELECT pg_advisory_xact_lock(hashtextextended($name, 0))")?
-}
-
 /// Writes the last use, unless that was done less than a minute ago by another request. Answers
 /// whether it wrote.
-priv fn touch(id: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE oath_keys SET last_used_at = $now WHERE id = $id AND (last_used_at IS NULL OR last_used_at <= ${now - TOUCH_MS})".exec()? == 1
+priv fn touch(id: str, now: i64) -> bool needs { Store } fails { oath.StoreError } {
+    Store.touch_key(id, now)?
+}
+
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
+priv fn write_keys<T>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body }) -> T
+    needs { Store, oath.Store } fails { oath.StoreError }
+{
+    oath.with_write<T, oath.StoreError>(body)?
 }
 
 priv fn new_counts(settings: Settings) -> std.sync.Shared<std.sync.Mutex<Counts>>
@@ -255,12 +230,12 @@ priv fn new_counts(settings: Settings) -> std.sync.Shared<std.sync.Mutex<Counts>
 }
 
 pub layer Keys.With(settings: Settings): Keys
-    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    needs { Store, oath.Store, std.sys.Clock, std.sys.Random }
     fails { SettingsError, Error }
 {
     let counts: std.sync.Shared<std.sync.Mutex<Counts>> = new_counts(settings)?
 
-    fn create(new: New) -> Made fails { Error, sql.Error } {
+    fn create(new: New) -> Made fails { Error, oath.StoreError } {
         let now = now_ms()
         if !owner_ok(new.owner) || !name_ok(new.name) || !data_ok(new.data) || !plain(new.created_by, MOST_ID) { fail Error.InvalidRequest }
         let limit = new.limit ?? settings.default_limit
@@ -278,32 +253,37 @@ pub layer Keys.With(settings: Settings): Keys
         let hashed = oath.token.hash_hex(text)
         let joined = stored(info.permissions)
         let most = settings.keys_per_owner.to_i64()
-        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         // A full owner can be asked again and again, so that leaves without a rollback: see
         // `refuse` in `oath/auth.blood`.
-        let added = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let added = write_keys<bool>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
             // Without the lock, two of these could each count one key too few.
-            lock_owner(mut tx, info.owner, postgres)?
-            let have = tx.scalar<i64>(sql"SELECT count(*) FROM oath_keys WHERE owner_kind = ${info.owner.kind} AND owner_id = ${info.owner.id}")?
-            if have >= most { return false }
-            let _ = tx.exec(sql"INSERT INTO oath_keys(id, owner_kind, owner_id, name, token_hash, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at) VALUES(${info.id}, ${info.owner.kind}, ${info.owner.id}, ${info.name}, $hashed, ${info.start}, $joined, ${info.data}, ${info.limit.requests}, ${info.limit.window_ms}, ${info.ends_at}, ${info.created_by}, $now, $now)")?
-            true
+            let _ = (try Store.lock_owner(tx, info.owner.clone()))?
+            let have = (try Store.count_owner_keys(tx, info.owner.clone()))?
+            if have >= most { return Result.Ok(false) }
+            let row = KeyRow {
+                id: info.id.clone(), owner_kind: info.owner.kind.clone(), owner_id: info.owner.id.clone()
+                name: info.name.clone(), token_hash: hashed.clone(), start: info.start.clone(), permissions: joined.clone()
+                data: info.data.clone(), limit_requests: info.limit.requests, limit_window_ms: info.limit.window_ms
+                ends_at: info.ends_at, created_by: info.created_by.clone(), created_at: now, updated_at: now, last_used_at: .None
+            }
+            let _ = (try Store.insert_key(tx, row))?
+            Result.Ok(true)
         })?
         if !added { fail Error.TooManyKeys }
         Made { key: std.Redacted.new(text), info }
     }
 
-    fn check(key: str) -> Key fails { Refusal, sql.Error } {
+    fn check(key: str) -> Key fails { Refusal, oath.StoreError } {
         // Nothing else reaches the database.
         if !shaped(key, settings.prefix) && !moved_shaped(key, settings.moved) { fail Refusal.Unknown }
         let now = now_ms()
-        let found = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys k WHERE token_hash = ${oath.token.hash_hex(key)} AND NOT (owner_kind = 'user' AND EXISTS (SELECT 1 FROM oath_users u WHERE u.id = k.owner_id AND u.blocked_until > $now))".query_opt<KeyRow>()?
+        let found = Store.key_by_token_with_owner_block(oath.token.hash_hex(key), now)?
         let .Some(found) = found else { fail Refusal.Unknown }
         if ended(found.ends_at, now) { fail Refusal.Expired }
         let info = found.key()
         // A database that can't count lets nobody through.
         let wait = if settings.count_in_database {
-            let .Some(wait) = charge_row(info.id, info.limit.window_ms)? else { fail Refusal.Unknown }
+            let .Some(wait) = Store.charge_key_window(info.id, info.limit.window_ms, now)? else { fail Refusal.Unknown }
             wait
         } else {
             std.sync.Shared.with_mutex(counts, { mut c => charge(mut c, info.id, info.limit, now) })
@@ -320,19 +300,19 @@ pub layer Keys.With(settings: Settings): Keys
         info
     }
 
-    fn list(owner: Owner) -> Vec<Key> fails { Error, sql.Error } {
+    fn list(owner: Owner) -> Vec<Key> fails { Error, oath.StoreError } {
         if !owner_ok(owner) { fail Error.InvalidRequest }
-        let rows = sql"SELECT id, owner_kind, owner_id, name, start, permissions, data, limit_requests, limit_window_ms, ends_at, created_by, created_at, updated_at, last_used_at FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id} ORDER BY created_at DESC, id DESC".query_as<KeyRow>()?
+        let rows = Store.list_keys(owner)?
         let out: Vec<Key> = []
         for r in rows { out.push(r.key()) }
         out
     }
 
-    fn get(owner: Owner, id: str) -> Key fails { Error, sql.Error } {
+    fn get(owner: Owner, id: str) -> Key fails { Error, oath.StoreError } {
         owned(owner, id)?.key()
     }
 
-    fn update(owner: Owner, id: str, changes: Changes) -> Key fails { Error, sql.Error } {
+    fn update(owner: Owner, id: str, changes: Changes) -> Key fails { Error, oath.StoreError } {
         if changes.name is .Some(name) {
             if !name_ok(name) { fail Error.InvalidRequest }
         }
@@ -347,56 +327,53 @@ pub layer Keys.With(settings: Settings): Keys
             .None => .None,
         }
         let found = owned(owner, id)?
-        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         // An expired key is asked about again and again, so that leaves without a rollback: see
         // `refuse` in `oath/auth.blood`.
-        let refused = sql.tx_write(|mut tx: sql.Tx| -> Option<Error> {
+        let refused = write_keys<Option<Error>>(|mut tx: oath.Tx| -> Result<Option<Error>, oath.StoreError> {
             // The row's lock first, then the clock and the end: waiting for the lock can take past
-            // the end, and a key that has ended must not come back. tx_write already holds SQLite's
-            // only write lock.
-            let query = if postgres { sql"SELECT ends_at FROM oath_keys WHERE id = $id FOR UPDATE" } else { sql"SELECT ends_at FROM oath_keys WHERE id = $id" }
-            let .Some(held) = tx.query_opt<EndRow>(query)? else { return .Some(.NotFound) }
+            // the end, and a key that has ended must not come back. `lock_key_ends_at` holds the
+            // row on PostgreSQL and Mongo; on SQLite the write transaction already holds the only
+            // write lock.
+            let held = (try Store.lock_key_ends_at(tx, id.clone()))?
+            let .Some(held) = held else { return Result.Ok(.Some(.NotFound)) }
             let now = now_ms()
-            if ended(held.ends_at, now) { return .Some(.Expired) }
+            if ended(held.ends_at, now) { return Result.Ok(.Some(.Expired)) }
             // `created_at` never changes, so the read before the lock will do.
             let new_end: Option<Option<i64>> = match changes.ends_at {
                 .Some(asked) => match (try end_for(asked, settings.longest_life_ms, found.created_at, now)) {
-                    .Ok(end) => .Some(end)
-                    .Err(_) => return .Some(.InvalidRequest)
+                    .Ok(end) => .Some(end),
+                    .Err(_) => return Result.Ok(.Some(.InvalidRequest)),
                 }
                 .None => .None
             }
-            let _ = tx.exec(sql"UPDATE oath_keys SET updated_at = $now WHERE id = $id")?
-            if changes.name is .Some(name) { let _ = tx.exec(sql"UPDATE oath_keys SET name = $name WHERE id = $id")? }
-            if permissions is .Some(joined) { let _ = tx.exec(sql"UPDATE oath_keys SET permissions = $joined WHERE id = $id")? }
-            if changes.limit is .Some(limit) { let _ = tx.exec(sql"UPDATE oath_keys SET limit_requests = ${limit.requests}, limit_window_ms = ${limit.window_ms} WHERE id = $id")? }
-            if new_end is .Some(end) { let _ = tx.exec(sql"UPDATE oath_keys SET ends_at = $end WHERE id = $id")? }
-            if changes.data is .Some(data) { let _ = tx.exec(sql"UPDATE oath_keys SET data = $data WHERE id = $id")? }
-            .None
+            let patch = KeyPatch {
+                name: changes.name.clone(), permissions: permissions.clone(), limit: changes.limit
+                ends_at: new_end, data: changes.data.clone()
+            }
+            let _ = (try Store.update_key(tx, id.clone(), patch, now))?
+            Result.Ok(.None)
         })?
         if refused is .Some(why) { fail why }
         // Answers `NotFound` if it was deleted meanwhile.
         owned(owner, id)?.key()
     }
 
-    fn delete(owner: Owner, id: str) -> () fails { Error, sql.Error } {
+    fn delete(owner: Owner, id: str) -> () fails { Error, oath.StoreError } {
         if !owner_ok(owner) || !plain(id, MOST_ID) { fail Error.NotFound }
-        let gone = sql"DELETE FROM oath_keys WHERE id = $id AND owner_kind = ${owner.kind} AND owner_id = ${owner.id}".exec()?
+        let gone = Store.delete_key(owner, id)?
         if gone == 0 { fail Error.NotFound }
     }
 
-    fn delete_all(mut tx: sql.Tx, owner: Owner) -> u64 fails { sql.Error } {
+    fn delete_all(mut tx: oath.Tx, owner: Owner) -> u64 fails { oath.StoreError } {
         // Nothing else can have keys, and a zero would break the query on PostgreSQL.
         if !owner_ok(owner) { return 0 }
-        lock_owner(mut tx, owner, sql.Db.dialect() == sql.Dialect.Postgres)?
-        tx.exec(sql"DELETE FROM oath_keys WHERE owner_kind = ${owner.kind} AND owner_id = ${owner.id}")?.to_u64()
+        Store.lock_owner(tx, owner.clone())?
+        Store.delete_all_keys(tx, owner)?.to_u64()
     }
 
-    fn clean_up() -> bool fails { sql.Error } {
+    fn clean_up() -> bool fails { oath.StoreError } {
         let long_ago = now_ms() - KEEP_EXPIRED_MS
         // Up to the end of the last row in the step, as `clean_up` in `oath/auth.blood` does.
-        let step = sql"SELECT ends_at FROM oath_keys WHERE ends_at <= $long_ago ORDER BY ends_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
-        let _ = sql"DELETE FROM oath_keys WHERE ends_at <= ${step ?? long_ago}".exec()?
-        step.is_some()
+        Store.clean_up_keys(long_ago)?
     }
 }

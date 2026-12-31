@@ -5,15 +5,15 @@ const THREADS: u64 = 12
 const ROUNDS: u64 = 3
 
 /// Each thread gets services of its own, as separate servers on one database would have.
-fn alone(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn alone(act: Act) -> str needs { oath.Store, Store, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
 }
 
-fn run_all(acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn run_all(acts: Vec<Act>) -> Vec<str> needs { oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answers: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -39,16 +39,33 @@ fn trouble(answers: Vec<str>) -> str {
 
 /// The answer to a second step inside a transaction of its own, with no lock of the core around it.
 fn check_in_tx(user_id: str, answer: str, hold_ms: i64) -> bool
-    needs { oath.SecondStep, sql.Db, std.sys.Clock, std.tasks.Tasks } fails { oath.StepError, sql.Error }
+    needs { oath.SecondStep, oath.Store, Store, std.sys.Clock, std.tasks.Tasks } fails { oath.StepError, oath.StoreError }
 {
-    sql.tx_write(|mut tx: sql.Tx| -> bool {
-        let right = oath.SecondStep.check(mut tx, user_id, passkey_answer(answer))?
-        if hold_ms > 0 { std.tasks.sleep(std.time.millis(hold_ms)) ?? () }
-        right
-    })?
+    let tries: u64 = 0
+    loop {
+        let right = try {
+            oath.with_write<bool, oath.StepError>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+                let right = try {
+                    oath.SecondStep.check(mut tx, user_id.clone(), passkey_answer(answer.clone()))?
+                } catch {
+                    oath.StepError.Failed => fail oath.StepError.Failed,
+                    _ => ?,
+                }
+                if hold_ms > 0 { std.tasks.sleep(std.time.millis(hold_ms)) ?? () }
+                Result.Ok(right)
+            })?
+        } catch {
+            oath.StoreError.Retry => {
+                if tries < 32 { tries += 1; continue }
+                fail .Retry
+            },
+            _ => ?,
+        }
+        return right
+    }
 }
 
-fn check_alone(user_id: str, answer: str, wait_ms: i64, hold_ms: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn check_alone(user_id: str, answer: str, wait_ms: i64, hold_ms: i64) -> str needs { oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if wait_ms > 0 { std.tasks.sleep(std.time.millis(wait_ms)) ?? () }
     try {
         provide { oath.SecondStep.None, Step(plain(), checks.config()) } {
@@ -58,13 +75,13 @@ fn check_alone(user_id: str, answer: str, wait_ms: i64, hold_ms: i64) -> str nee
 }
 
 /// Options for a second step, as `start_second_step` gives them to somebody who has one.
-fn options_to_step(user_id: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, SettingsError, sql.Error } {
+fn options_to_step(user_id: str) -> str needs { Store, std.sys.Clock, std.sys.Random } fails { oath.Error, SettingsError, oath.StoreError } {
     step_options(checked_site(plain(), checks.config())?, user_id, [.Passkey])?
 }
 
 fn once_races() -> ()
-    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, SettingsError, Error, sql.Error }
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, SettingsError, Error, oath.StoreError, sql.Error }
 {
     for round in 0..ROUNDS {
         let base = (round * 70).to_u8()
@@ -75,10 +92,10 @@ fn once_races() -> ()
         let answer = checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {})
         let acts: Vec<Act> = []
         for _ in 0..THREADS { acts.push(.SignIn { answer: answer.clone() }) }
-        let sessions = checks.rows("oath_sessions")?
+        let sessions = Probe.sessions()?
         let answers = run_all(acts)
         assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "Refused") == THREADS - 1
-        assert checks.rows("oath_sessions")? == sessions + 1
+        assert Probe.sessions()? == sessions + 1
 
         // Twelve with one registration: one passkey.
         let other = checks.passkey_device(base + 2)
@@ -129,11 +146,11 @@ fn once_races() -> ()
                 acts.push(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) })
             }
         }
-        let sessions = checks.rows("oath_sessions")?
+        let sessions = Probe.sessions()?
         let answers = run_all(acts)
         assert trouble(answers) == "" && answers[4] == "ok"
         assert how_many(answers, "ok") + how_many(answers, "Refused") == THREADS
-        assert checks.rows("oath_sessions")? == sessions + how_many(answers, "ok").to_i64() - 1
+        assert Probe.sessions()? == sessions + how_many(answers, "ok").to_i64() - 1
         assert listed_id(device)? == ""
         assert said(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) }) == "Refused"
     }
@@ -141,7 +158,7 @@ fn once_races() -> ()
 
 /// Does `first` in a transaction and holds it open while `act` runs. PostgreSQL only: SQLite lets one
 /// write at a time, whatever we do.
-fn during(first: Vec<str>, user_id: str, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn during(first: Vec<str>, user_id: str, act: Act) -> str needs { sql.Db, oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answer = ""
     scope {
         let holding = fork { hold_open(first, user_id) }
@@ -162,7 +179,7 @@ fn hold_open(statements: Vec<str>, user_id: str) -> str needs { sql.Db, std.sys.
     } catch { _ => "failed" }
 }
 
-fn later(act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn later(act: Act) -> str needs { sql.Db, oath.Store, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     std.tasks.sleep(std.time.millis(300)) ?? ()
     alone(act)
 }
@@ -175,8 +192,8 @@ fn locked(change: str) -> Vec<str> {
 fn password_change() -> Vec<str> { locked("UPDATE oath_users SET credential_version = credential_version + 1 WHERE id = 'USER'") }
 
 fn overlaps() -> ()
-    needs { oath.Auth, Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, SettingsError, Error, sql.Error }
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, Store, oath.Store, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, SettingsError, Error, oath.StoreError, sql.Error }
 {
     let other = person("other@example.com")?
 
@@ -191,9 +208,9 @@ fn overlaps() -> ()
         let who = person("in$i@example.com")?
         let device = add(who.token, i.to_u8() + 1, checks.Shape { count: 5 })?
         let answer = checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape { count: 6 })
-        let sessions = checks.rows("oath_sessions")?
+        let sessions = Probe.sessions()?
         assert during(locked(changes[i]), who.id, .SignIn { answer }) == "Refused"
-        assert checks.rows("oath_sessions")? == sessions
+        assert Probe.sessions()? == sessions
     }
 
     // Two answers to a second step with one counter, as a copy of the authenticator would give. The
@@ -228,7 +245,7 @@ fn overlaps() -> ()
     assert listed_id(hers)? != ""
 
     let dan = person("dan@example.com")?
-    checks.no_limits()?
+    Probe.no_limits()?
     let waiting = challenges("add")?
     assert during(password_change(), dan.id, .StartAdding { token: dan.token.clone(), password: .Some(checks.PASSWORD) }) == "Unauthorized"
     assert challenges("add")? == waiting
@@ -244,12 +261,12 @@ fn overlaps() -> ()
 }
 
 test "SQLite: passkeys, twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("oath-passkeys")?
         defer { dir.close() ?? () }
-        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }) } {
+        provide { sql.sqlite.Open("${dir.path()}/app.db", sql.sqlite.OpenOptions { busy_ms: 20_000 }), oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
             fresh()?
-            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+            provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
                 once_races()?
             }
         }
@@ -257,19 +274,19 @@ test "SQLite: passkeys, twelve at once" {
 }
 
 test "PostgreSQL: passkeys, twelve at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys_races")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys_races CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_passkeys_races".exec()?
             fresh()?
-            provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
+            provide { checks.Memory, oath.Github.None, oath.Hooks.None, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } {
                 once_races()?
-                checks.no_limits()?
+                Probe.no_limits()?
                 let _ = sql"DELETE FROM oath_users".exec()?
                 overlaps()?
             }

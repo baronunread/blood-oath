@@ -30,8 +30,6 @@ priv const GUESSES: oath.limits.Limit = oath.limits.Limit { free: 20, first_wait
 priv const DATA_BYTES: u64 = 1_000
 /// Added to the interval of a device that polls too early (RFC 8628 section 3.5).
 priv const SLOWER_MS: i64 = 5_000
-/// Rows deleted at a time.
-priv const STEP: i64 = 200
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -100,93 +98,84 @@ pub fn Poll.error_name(p: Poll) -> Option<str> {
 pub service Devices {
     /// For a device. It needs no sign-in, so the app should put a limit for each client address in
     /// front of it: see [[Devices.With]].
-    fn ask(client_id: str, device_name: Option<str>) -> Started fails { Error, sql.Error }
+    fn ask(client_id: str, device_name: Option<str>) -> Started fails { Error, oath.StoreError }
     /// Who is asking with this user code. Counts as a try, see `GUESSES`.
-    fn look(session: str, user_code: str) -> Asking fails { oath.Error, Error, sql.Error }
+    fn look(session: str, user_code: str) -> Asking fails { oath.Error, Error, oath.StoreError }
     /// Needs a sign-in from the last 15 minutes, and a second step from then too when the person has
     /// one. `data` is the app's own, such as the team the person chose. It comes back with the
     /// approval.
-    fn approve(session: str, user_code: str, data: Option<str>) -> () fails { oath.Error, Error, sql.Error }
+    fn approve(session: str, user_code: str, data: Option<str>) -> () fails { oath.Error, Error, oath.StoreError }
     /// Needs a sign-in from the last 15 minutes. No second step: refusing has to stay easy.
-    fn deny(session: str, user_code: str) -> () fails { oath.Error, Error, sql.Error }
+    fn deny(session: str, user_code: str) -> () fails { oath.Error, Error, oath.StoreError }
     /// For a device.
-    fn poll(client_id: str, device_code: str) -> Poll fails { sql.Error }
+    fn poll(client_id: str, device_code: str) -> Poll fails { oath.StoreError }
     /// Deletes some of what expired a lifetime ago and answers whether there may be more. Until then a
     /// late poll hears that its code expired. Call it every minute, as `oath.Auth.clean_up`.
-    fn clean_up() -> bool fails { sql.Error }
+    fn clean_up() -> bool fails { oath.StoreError }
 }
-
-@derive(sql.Row)
-priv struct AskingRow { client_id: str, device_name: Option<str>, created_at: i64, expires_at: i64 }
-
-@derive(sql.Row)
-priv struct RequestRow { status: str, expires_at: i64 }
-
-@derive(sql.Row)
-priv struct ApprovedRow { user_id: str, credential_version: i64, app_data: Option<str> }
-
-@derive(Copy, sql.Row)
-priv struct IntervalRow { interval_ms: i64 }
-
-@derive(sql.Row)
-priv struct UserRow { id: str, email: str, name: Option<str>, image: Option<str>, created_at: i64, updated_at: i64 }
 
 @derive(Copy)
 priv enum Added { Yes, Full, CodeTaken }
 
+
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
+priv fn retry_poll(body: |mut oath.Tx| -> Result<Poll, oath.StoreError> from { body }) -> Poll needs { oath.Store } fails { oath.StoreError } {
+    oath.with_write<Poll, oath.StoreError>(body)?
+}
+
+/// Delegates to `oath.with_write`, keeping this name for existing call sites.
+priv fn retry_added(body: |mut oath.Tx| -> Result<Added, oath.StoreError> from { body }) -> Added needs { oath.Store } fails { oath.StoreError } {
+    oath.with_write<Added, oath.StoreError>(body)?
+}
+
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
-priv fn delete_expired(before: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    // Up to the time of the last row in the step, as `oath.Auth.clean_up` does and for its reason.
-    let last = sql"SELECT expires_at FROM oath_device_requests WHERE expires_at <= $before ORDER BY expires_at LIMIT 1 OFFSET $STEP".scalar_opt<i64>()?
-    let _ = sql"DELETE FROM oath_device_requests WHERE expires_at <= ${last ?? before}".exec()?
-    last.is_some()
+priv fn delete_expired(before: i64) -> bool needs { Store } fails { oath.StoreError } {
+    Store.delete_expired(before)?
 }
 
 /// Before the code is read, so tries made at the same time can't slip past.
-priv fn count_try(user_id: str, now: i64) -> () needs { sql.Db } fails { oath.Error, sql.Error } {
+priv fn count_try(user_id: str, now: i64) -> () needs { oath.Store } fails { oath.Error, oath.StoreError } {
     oath.limits.count(GUESSES, "device code", user_id, now)?
 }
 
 /// Approves or denies. Only a request that is still open can change, so it changes once.
-priv fn decide(code: str, status: str, user_id: str, version: Option<i64>, data: Option<str>, now: i64) -> () needs { sql.Db } fails { Error, sql.Error } {
-    let decided = sql"UPDATE oath_device_requests SET status = $status, user_id = $user_id, credential_version = $version, app_data = $data WHERE user_code_hash = ${oath.token.hash_hex(code)} AND status = 'pending' AND expires_at > $now".exec()?
-    if decided == 0 { fail Error.UnknownCode }
+priv fn decide(code: str, status: str, user_id: str, version: Option<i64>, data: Option<str>, now: i64) -> () needs { Store } fails { Error, oath.StoreError } {
+    let decided = Store.decide_request(oath.token.hash_hex(code), status, user_id, version, data, now)?
+    if !decided { fail Error.UnknownCode }
 }
 
 /// The version of the password, read together with the session. A change of password ends the old
 /// token in the same transaction, so this is never a version newer than the one the person was
 /// signed in with. See [[take]].
-priv fn session_version(token: str) -> i64 needs { sql.Db } fails { oath.Error, sql.Error } {
-    let version = sql"SELECT u.credential_version FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.token_hash = ${oath.token.hash_hex(token)}".scalar_opt<i64>()?
+priv fn session_version(token: str) -> i64 needs { Store } fails { oath.Error, oath.StoreError } {
+    let version = Store.session_version(oath.token.hash_hex(token))?
     let .Some(version) = version else { fail oath.Error.Unauthorized }
     version
 }
 
 /// Takes an approval. Only the poll whose delete removed the row gets it. See proofs/device.blood.
-priv fn take(hashed: str, client_id: str, now: i64) -> Poll needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> Poll {
-        let row = tx.returning_opt<ApprovedRow>(sql"DELETE FROM oath_device_requests WHERE device_code_hash = $hashed AND client_id = $client_id AND status = 'approved' AND expires_at > $now RETURNING user_id, credential_version, app_data")?
-        let .Some(row) = row else { return .Unknown }
+priv fn take(hashed: str, client_id: str, now: i64) -> Poll needs { Store, oath.Store } fails { oath.StoreError } {
+    retry_poll(|mut tx: oath.Tx| -> Result<Poll, oath.StoreError> {
+        let row = (try Store.take_approved(tx, hashed, client_id, now))?
+        let .Some(row) = row else { return Result.Ok(.Unknown) }
         // The password has changed since, or the user is blocked: the approval is used up and gives nothing.
-        let user = tx.query_opt<UserRow>(sql"SELECT id, email, name, image, created_at, updated_at FROM oath_users WHERE id = ${row.user_id} AND credential_version = ${row.credential_version} AND blocked_until <= $now")?
-        let .Some(u) = user else { return .Unknown }
-        .Approved {
-            user: oath.User { id: u.id.clone(), email: u.email.clone(), name: u.name.clone(), image: u.image.clone(), created_at: u.created_at, updated_at: u.updated_at }
-            data: row.app_data.clone()
-        }
+        let user = (try Store.user_if_version_unblocked(tx, row.user_id.clone(), row.credential_version, now))?
+        let .Some(u) = user else { return Result.Ok(.Unknown) }
+        Result.Ok(.Approved { user: u, data: row.app_data.clone() })
     })?
 }
 
 /// A poll of a request that nobody has decided. Each of the two writes checks and changes in one
 /// statement, so two polls at once can't both be on time.
-priv fn still_waiting(hashed: str, now: i64) -> Poll needs { sql.Db } fails { sql.Error } {
-    let on_time = sql"UPDATE oath_device_requests SET polled_at = $now WHERE device_code_hash = $hashed AND status = 'pending' AND (polled_at IS NULL OR polled_at + interval_ms <= $now) RETURNING interval_ms".returning_opt<IntervalRow>()?
-    if on_time is .Some(row) { return .Pending { interval: row.interval_ms / 1_000 } }
-    let slower = sql"UPDATE oath_device_requests SET polled_at = $now, interval_ms = interval_ms + $SLOWER_MS WHERE device_code_hash = $hashed AND status = 'pending' RETURNING interval_ms".returning_opt<IntervalRow>()?
-    if slower is .Some(row) { return .SlowDown { interval: row.interval_ms / 1_000 } }
-    // Decided since we looked. The next poll says how.
-    .Pending { interval: SLOWER_MS / 1_000 }
+priv fn still_waiting(hashed: str, now: i64) -> Poll needs { Store } fails { oath.StoreError } {
+    let outcome = Store.poll_waiting(hashed, now)?
+    match outcome {
+        .OnTime { interval_ms } => .Pending { interval: interval_ms / 1_000 }
+        .Slower { interval_ms } => .SlowDown { interval: interval_ms / 1_000 }
+        // Decided since we looked. The next poll says how.
+        .Decided => .Pending { interval: SLOWER_MS / 1_000 }
+    }
 }
 
 /// Asking needs no sign-in, so anybody who knows a client id can ask. A flood fills the `most_open`
@@ -194,12 +183,12 @@ priv fn still_waiting(hashed: str, now: i64) -> Poll needs { sql.Db } fails { sq
 /// device login, but those already waiting go on, and the table stays small. We don't know who sends
 /// a request, so the app should put a limit for each client address in front of `ask`.
 pub layer Devices.With(settings: Settings): Devices
-    needs { sql.Db, std.sys.Clock, std.sys.Random, oath.Auth }
+    needs { oath.Store, Store, std.sys.Clock, std.sys.Random, oath.Auth }
     fails { ConfigError }
 {
     let checked: Settings = checked_settings(settings)?
 
-    fn ask(client_id: str, device_name: Option<str>) -> Started fails { Error, sql.Error } {
+    fn ask(client_id: str, device_name: Option<str>) -> Started fails { Error, oath.StoreError } {
         if client_name(checked, client_id) is .None { fail Error.InvalidClient }
         let now = now_ms()
         // Also here, so the table stays small in an app that never calls `clean_up`.
@@ -210,19 +199,27 @@ pub layer Devices.With(settings: Settings): Devices
         let interval_ms = checked.interval_seconds * 1_000
         let expires_at = now + checked.lifetime_seconds * 1_000
         let most = checked.most_open
-        let postgres = sql.Db.dialect() == sql.Dialect.Postgres
         // A user code that is taken is one chance in millions. Three in a row don't happen.
         for _ in 0..3 {
             let user_code = new_user_code()?
             let user_hash = oath.token.hash_hex(user_code)
-            let added = sql.tx_write(|mut tx: sql.Tx| -> Added {
+            let added = retry_added(|mut tx: oath.Tx| -> Result<Added, oath.StoreError> {
                 // Asks take turns, or many at once would all see the last free place. On SQLite a
                 // write transaction already sees to that.
-                if postgres { let _ = tx.exec(sql"SELECT pg_advisory_xact_lock(1329681481)")? }
-                let open = tx.scalar<i64>(sql"SELECT count(*) FROM oath_device_requests WHERE expires_at > $now")?
-                if open >= most { return .Full }
-                let rows = tx.exec(sql"INSERT INTO oath_device_requests(device_code_hash, user_code_hash, client_id, device_name, status, interval_ms, created_at, expires_at) VALUES($device_hash, $user_hash, $client_id, $name, 'pending', $interval_ms, $now, $expires_at) ON CONFLICT(user_code_hash) DO NOTHING")?
-                if rows == 0 { .CodeTaken } else { .Yes }
+                let _ = (try Store.lock_asks(tx))?
+                let open = (try Store.count_open(tx, now))?
+                if open >= most { return Result.Ok(.Full) }
+                let request = RequestInsert {
+                    device_code_hash: device_hash.clone()
+                    user_code_hash: user_hash.clone()
+                    client_id: client_id.clone()
+                    device_name: name.clone()
+                    interval_ms: interval_ms
+                    created_at: now
+                    expires_at: expires_at
+                }
+                let rows = (try Store.insert_request(tx, request))?
+                Result.Ok(if rows { .Yes } else { .CodeTaken })
             })?
             match added {
                 .Full => fail Error.TooMany,
@@ -242,19 +239,19 @@ pub layer Devices.With(settings: Settings): Devices
         fail Error.Internal
     }
 
-    fn look(session: str, user_code: str) -> Asking fails { oath.Error, Error, sql.Error } {
+    fn look(session: str, user_code: str) -> Asking fails { oath.Error, Error, oath.StoreError } {
         let me = oath.Auth.signed_in(session)?
         let now = now_ms()
         count_try(me.user.id, now)?
         let .Some(code) = typed(user_code) else { fail Error.UnknownCode }
-        let row = sql"SELECT client_id, device_name, created_at, expires_at FROM oath_device_requests WHERE user_code_hash = ${oath.token.hash_hex(code)} AND status = 'pending' AND expires_at > $now".query_opt<AskingRow>()?
+        let row = Store.look_request(oath.token.hash_hex(code), now)?
         let .Some(row) = row else { fail Error.UnknownCode }
         // A client that the app has removed since it asked can't be approved.
         let .Some(name) = client_name(checked, row.client_id) else { fail Error.UnknownCode }
         Asking { client_id: row.client_id.clone(), client_name: name, device_name: row.device_name.clone(), asked_at: row.created_at, expires_at: row.expires_at }
     }
 
-    fn approve(session: str, user_code: str, data: Option<str>) -> () fails { oath.Error, Error, sql.Error } {
+    fn approve(session: str, user_code: str, data: Option<str>) -> () fails { oath.Error, Error, oath.StoreError } {
         let me = oath.Auth.signed_in_recently(session)?
         // Before the code is looked at or counted: a stolen session learns nothing here.
         let _ = oath.Auth.signed_in_with_second_step(session)?
@@ -266,33 +263,33 @@ pub layer Devices.With(settings: Settings): Devices
         let now = now_ms()
         count_try(me.user.id, now)?
         let .Some(code) = typed(user_code) else { fail Error.UnknownCode }
-        decide(code, "approved", me.user.id, .Some(version), data, now)?
+        decide(code, "approved", me.user.id.clone(), .Some(version), data, now)?
     }
 
-    fn deny(session: str, user_code: str) -> () fails { oath.Error, Error, sql.Error } {
+    fn deny(session: str, user_code: str) -> () fails { oath.Error, Error, oath.StoreError } {
         let me = oath.Auth.signed_in_recently(session)?
         let now = now_ms()
         count_try(me.user.id, now)?
         let .Some(code) = typed(user_code) else { fail Error.UnknownCode }
-        decide(code, "denied", me.user.id, .None, .None, now)?
+        decide(code, "denied", me.user.id.clone(), .None, .None, now)?
     }
 
-    fn poll(client_id: str, device_code: str) -> Poll fails { sql.Error } {
+    fn poll(client_id: str, device_code: str) -> Poll fails { oath.StoreError } {
         if client_name(checked, client_id) is .None { return .UnknownClient }
         if oath.token.parse(device_code) is .None { return .Unknown }
         let now = now_ms()
         let hashed = oath.token.hash_hex(device_code)
-        let row = sql"SELECT status, expires_at FROM oath_device_requests WHERE device_code_hash = $hashed AND client_id = $client_id".query_opt<RequestRow>()?
+        let row = Store.request_status(hashed.clone(), client_id.clone())?
         let .Some(row) = row else { return .Unknown }
         if row.expires_at <= now { return .Expired }
         match row.status {
-            "approved" => take(hashed, client_id, now)?,
+            "approved" => take(hashed, client_id.clone(), now)?
             "denied" => .Denied,
-            _ => still_waiting(hashed, now)?,
+            _ => still_waiting(hashed, now)?
         }
     }
 
-    fn clean_up() -> bool fails { sql.Error } {
+    fn clean_up() -> bool fails { oath.StoreError } {
         delete_expired(now_ms() - checked.lifetime_seconds * 1_000)?
     }
 }

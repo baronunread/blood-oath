@@ -8,7 +8,7 @@ fn asked(token: str, email: str, password: str = PASSWORD) -> str needs { oath.A
 fn taking(token: str, link: str) -> str needs { oath.Auth } { attempt(.ConfirmEmail { token: token.clone(), link: link.clone() }) }
 
 /// Asks, and answers the token that went to the new address.
-fn link_of(token: str, email: str, password: str = PASSWORD) -> str needs { oath.Auth, Outbox } fails { oath.Error, sql.Error } {
+fn link_of(token: str, email: str, password: str = PASSWORD) -> str needs { oath.Auth, Outbox } fails { oath.Error, sql.Error, oath.StoreError } {
     oath.Auth.change_email(token, email, password, HOME)?
     token_in(Outbox.last_for(email))
 }
@@ -20,7 +20,7 @@ fn token_in(text: str) -> str {
 
 pub fn new_email() -> ()
     needs { oath.Auth, Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     forward(1_000)
     let ada = account("ada@example.com")?

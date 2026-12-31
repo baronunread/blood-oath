@@ -42,8 +42,8 @@ pub fn lasting_limits() -> () needs { std.test.Asserts } {
 
 /// Needs [[hurried]].
 pub fn lasting() -> ()
-    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.Store, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     proof_table()?
     forward(1_000)
@@ -68,7 +68,7 @@ pub fn lasting() -> ()
 
     // Used all the time, it ends after an hour. So does one that a passkey opened.
     give_proof(id, "in")?
-    let busy = oath.sign_in_as(id, .Passkey, spend("in"), "", .None)?
+    let busy = sign_in_with(id, "in", "", .None)?
     for _ in 0..11 {
         forward(5)
         assert opens(key(busy))?
@@ -105,14 +105,14 @@ pub fn lasting() -> ()
 
 /// A second step is recent for as long as a sign-in. Needs [[hurried]], and `Codes`.
 pub fn lasting_step() -> ()
-    needs { oath.Auth, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.Store, oath.Hooks, Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     proof_table()?
     forward(1_000)
     let ada = account("ada@example.com")?
     give_proof(ada.current.user.id, "in")?
-    let me = oath.sign_in_as(ada.current.user.id, .Passkey, spend("in"), "", .None)?
+    let me = sign_in_with(ada.current.user.id, "in", "", .None)?
     give(ada.current.user.id, "100001")?
     forward(5)
     assert risky(key(me)) == "ok"

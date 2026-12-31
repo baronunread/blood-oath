@@ -179,7 +179,7 @@ pub struct Account {
     pub updated_at: i64
 }
 
-/// Why a request was refused. A database failure is a separate `sql.Error`.
+/// Why a request was refused. A storage failure is a separate `oath.StoreError`.
 @derive(Copy, Eq, Show)
 pub enum Error {
     InvalidRequest,
@@ -320,78 +320,78 @@ pub service Auth {
     ///
     /// `address` is the one of the app that the person is using, and the link in the letter goes
     /// there. It is `Config.origin` or one of `Config.also`, or this fails with `InvalidRequest`.
-    fn sign_up(email: str, password: str, name: Option<str>, address: str) -> () fails { Error, sql.Error }
+    fn sign_up(email: str, password: str, name: Option<str>, address: str) -> () fails { Error, StoreError }
     /// Takes the mailed token and the password chosen at sign-up.
-    fn confirm(token: str, password: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error }
+    fn confirm(token: str, password: str, user_agent: Option<str>) -> NewSession fails { Error, StoreError }
     /// A session, or a second step that is still open when the user has one.
-    fn sign_in(email: str, password: str, browser: str, user_agent: Option<str>) -> SignIn fails { Error, sql.Error }
+    fn sign_in(email: str, password: str, browser: str, user_agent: Option<str>) -> SignIn fails { Error, StoreError }
     /// What the open step behind `handle` asks for. Fails with `InvalidState` when there is none.
-    fn open_step(handle: str) -> PendingStep fails { Error, sql.Error }
+    fn open_step(handle: str) -> PendingStep fails { Error, StoreError }
     /// Answers the open step and opens its session. It takes 5 wrong answers, lasts 5 minutes and
     /// works once. A change or reset of the password ends it. `browser` is as for [[sign_in]].
-    fn finish_sign_in(handle: str, answer: Answer, browser: str, user_agent: Option<str>) -> NewSession fails { Error, sql.Error }
+    fn finish_sign_in(handle: str, answer: Answer, browser: str, user_agent: Option<str>) -> NewSession fails { Error, StoreError }
     /// Passes the second step again, for a session that is open already.
-    fn pass_second_step(token: str, answer: Answer) -> Current fails { Error, sql.Error }
-    fn sign_out(token: str) -> () fails { sql.Error }
-    fn current(token: str) -> Option<Current> fails { sql.Error }
+    fn pass_second_step(token: str, answer: Answer) -> Current fails { Error, StoreError }
+    fn sign_out(token: str) -> () fails { StoreError }
+    fn current(token: str) -> Option<Current> fails { StoreError }
     /// Who is signed in, for other packages and server code. Fails with `Unauthorized` when nobody
     /// is. Unlike [[current]] it doesn't count as a use of the session.
-    fn signed_in(token: str) -> Current fails { Error, sql.Error }
+    fn signed_in(token: str) -> Current fails { Error, StoreError }
     /// [[signed_in]] for what needs a recent sign-in, by `Config.recent_ms`: fails with
     /// `FreshSignInRequired`.
-    fn signed_in_recently(token: str) -> Current fails { Error, sql.Error }
+    fn signed_in_recently(token: str) -> Current fails { Error, StoreError }
     /// [[signed_in]] for something risky: fails with `SecondStepRequired` when the user has a second
     /// step and this session hasn't passed it as recently as that. It doesn't ask for a recent
     /// sign-in.
-    fn signed_in_with_second_step(token: str) -> Current fails { Error, sql.Error }
+    fn signed_in_with_second_step(token: str) -> Current fails { Error, StoreError }
     /// [[signed_in_recently]] for what a stolen cookie must not be enough for: whoever has a password
     /// also gives it here, and a missing or wrong one fails with `InvalidCredentials`. Somebody who
     /// signs in only with GitHub has none to give and passes. Wrong ones are counted together with
     /// those at [[change_password]].
-    fn signed_in_with_password(token: str, password: Option<str>) -> Current fails { Error, sql.Error }
+    fn signed_in_with_password(token: str, password: Option<str>) -> Current fails { Error, StoreError }
 
     /// The same answer whether or not the address has an account. `address` is as in [[sign_up]].
-    fn forgot_password(email: str, browser: str, address: str) -> () fails { Error, sql.Error }
+    fn forgot_password(email: str, browser: str, address: str) -> () fails { Error, StoreError }
     /// Ends every session of the user and forgets the browsers. GitHub sign-in stays. Answers a `browser` for [[NewSession]].
-    fn reset_password(token: str, password: str) -> std.Redacted<str> fails { Error, sql.Error }
+    fn reset_password(token: str, password: str) -> std.Redacted<str> fails { Error, StoreError }
     /// Ends every other session, forgets the browsers, and gives this session a new token. Needs a
     /// sign-in as recent as `Config.recent_ms`, and a second step as recent from whoever has one.
-    fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, sql.Error }
+    fn change_password(token: str, old: str, new: str) -> NewSession fails { Error, StoreError }
 
     /// Sends a link to the new address, and a letter to the old one. Needs what [[change_password]]
     /// needs, and the password itself: whoever holds the address can reset the password. Fails with
     /// `NoPassword` for somebody who only has GitHub. The same answer whether or not the new address
     /// has an account. `address` is as in [[sign_up]].
-    fn change_email(token: str, email: str, password: str, address: str) -> () fails { Error, sql.Error }
+    fn change_email(token: str, email: str, password: str, address: str) -> () fails { Error, StoreError }
     /// Takes the token from that link, in a session of the same user. Ends every other session, and
     /// links on their way to the old address, and gives this session a new token.
-    fn confirm_email(token: str, link: str) -> NewSession fails { Error, sql.Error }
+    fn confirm_email(token: str, link: str) -> NewSession fails { Error, StoreError }
 
     /// The latest hundred. A user can't have more: a new one ends the one unused for longest.
-    fn sessions(token: str) -> Vec<Session> fails { Error, sql.Error }
+    fn sessions(token: str) -> Vec<Session> fails { Error, StoreError }
     /// Answers whether it was the session that asked.
-    fn end_session(token: str, id: str) -> bool fails { Error, sql.Error }
-    fn end_other_sessions(token: str) -> u64 fails { Error, sql.Error }
+    fn end_session(token: str, id: str) -> bool fails { Error, StoreError }
+    fn end_other_sessions(token: str) -> u64 fails { Error, StoreError }
 
-    fn accounts(token: str) -> Vec<Account> fails { Error, sql.Error }
+    fn accounts(token: str) -> Vec<Account> fails { Error, StoreError }
     /// Needs what [[change_password]] needs. The last way to sign in stays, and so do open sessions.
     /// Removing the password takes the password, like [[signed_in_with_password]]: without it nothing
     /// would tell the owner from somebody with their cookie.
-    fn unlink(token: str, provider: Provider, password: Option<str>) -> () fails { Error, sql.Error }
+    fn unlink(token: str, provider: Provider, password: Option<str>) -> () fails { Error, StoreError }
 
     /// Removes the user and all we keep about them, runs [[Hooks]]'s `user_deleted` in the same
     /// transaction and sends a last letter. Needs what [[change_password]] needs.
-    fn delete_account(token: str) -> () fails { Error, sql.Error }
+    fn delete_account(token: str) -> () fails { Error, StoreError }
 
     /// Starts a sign-in with GitHub. `callback` is our own address GitHub returns to. It has to be
     /// on `Config.origin` or one of `Config.also`, and is kept until the person is back.
-    fn github_sign_in(redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error }
+    fn github_sign_in(redirect_to: Option<str>, callback: str) -> Departure fails { Error, StoreError }
     /// Starts adding GitHub to the account signed in. Needs what [[change_password]] needs.
-    fn github_link(token: str, redirect_to: Option<str>, callback: str) -> Departure fails { Error, sql.Error }
+    fn github_link(token: str, redirect_to: Option<str>, callback: str) -> Departure fails { Error, StoreError }
     /// Finishes either. `handle` comes from the cookie, `state` and `code` from the address.
-    fn github_return(handle: str, state: str, code: str, token: str, user_agent: Option<str>) -> Arrival fails { Error, sql.Error }
+    fn github_return(handle: str, state: str, code: str, token: str, user_agent: Option<str>) -> Arrival fails { Error, StoreError }
 
     /// Deletes some of what has expired and answers whether there may be more. In small steps, so it
     /// never holds the database for long. Expired rows are never accepted; this only frees space.
-    fn clean_up() -> bool fails { sql.Error }
+    fn clean_up() -> bool fails { StoreError }
 }

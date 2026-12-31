@@ -5,7 +5,7 @@ namespace example
 
 struct Person { token: str, user: oath.User }
 
-fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error, oath.StoreError } {
     let session = checks.account(email)?
     Person { token: checks.key(session), user: session.current.user.clone() }
 }
@@ -14,7 +14,7 @@ fn owned_by(who: Person) -> oath.keys.Owner { oath.keys.Owner { kind: "user", id
 fn organization_owner(id: str) -> oath.keys.Owner { oath.keys.Owner { kind: "organization", id: id.clone() } }
 
 fn key_of(move owner: oath.keys.Owner, by: Person, permissions: Vec<str>, ends_at: Option<i64> = .None, limit: Option<oath.keys.Limit> = .None) -> str
-    needs { oath.keys.Keys } fails { oath.keys.Error, sql.Error }
+    needs { oath.keys.Keys } fails { oath.keys.Error, sql.Error, oath.StoreError }
 {
     let made = oath.keys.Keys.create(oath.keys.New {
         owner: owner, name: "program", permissions: permissions.clone(), most_allowed: permissions.clone()
@@ -33,7 +33,7 @@ fn with_key(key: str) -> http.TestReq { http.TestReq.get("/api/hello").header("A
 
 fn goes_together() -> ()
     needs { oath.Auth, oath.orgs.Orgs, oath.keys.Keys, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { oath.Error, oath.orgs.Error, oath.keys.Error, sql.Error }
+    fails { oath.Error, oath.orgs.Error, oath.keys.Error, sql.Error, oath.StoreError }
 {
     checks.no_limits()?
     let ada = person("ada@example.com")?
@@ -65,21 +65,21 @@ fn goes_together() -> ()
 }
 
 fn may_of(who: Person, move owner: oath.keys.Owner, deed: oath.keys.http.Deed) -> Option<Vec<str>>
-    needs { oath.Auth, oath.keys.http.Managers } fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.keys.http.Managers } fails { oath.Error, sql.Error, oath.StoreError }
 {
     let .Some(current) = oath.Auth.current(who.token)? else { fail oath.Error.Unauthorized }
     oath.keys.http.Managers.may(current, owner, deed)?
 }
 
 fn gives_hello(who: Person, organization: str, deed: oath.keys.http.Deed) -> bool
-    needs { oath.Auth, oath.keys.http.Managers } fails { oath.Error, sql.Error }
+    needs { oath.Auth, oath.keys.http.Managers } fails { oath.Error, sql.Error, oath.StoreError }
 {
     let .Some(most) = may_of(who, organization_owner(organization), deed)? else { return false }
     most.contains(HELLO)
 }
 
 fn join(owner: Person, organization: str, who: Person, role: str) -> ()
-    needs { oath.orgs.Orgs, sql.Db } fails { oath.Error, oath.orgs.Error, sql.Error }
+    needs { oath.orgs.Orgs, sql.Db } fails { oath.Error, oath.orgs.Error, sql.Error, oath.StoreError }
 {
     checks.no_limits()?
     let invitation = oath.orgs.Orgs.invite(owner.token, organization, who.user.email, role)?
@@ -88,7 +88,7 @@ fn join(owner: Person, organization: str, who: Person, role: str) -> ()
 
 fn who_manages() -> ()
     needs { oath.Auth, oath.orgs.Orgs, oath.keys.http.Managers, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { oath.Error, oath.orgs.Error, sql.Error }
+    fails { oath.Error, oath.orgs.Error, sql.Error, oath.StoreError }
 {
     checks.no_limits()?
     let olga = person("olga@example.com")?
@@ -118,7 +118,7 @@ fn who_manages() -> ()
 
 fn programs_ask() -> ()
     needs { oath.Auth, oath.keys.Keys, http.Exchange, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, oath.keys.Error, sql.Error }
+    fails { oath.Error, oath.keys.Error, sql.Error, oath.StoreError }
 {
     checks.no_limits()?
     let pia = person("pia@example.com")?
@@ -159,7 +159,7 @@ fn granted(user: oath.User) -> str needs { oath.device.http.Grants } {
 
 fn devices() -> ()
     needs { oath.Auth, oath.keys.Keys, oath.device.http.Grants, checks.Outbox, sql.Db, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, sql.Error, oath.StoreError }
 {
     checks.no_limits()?
     let dev = person("dev@example.com")?
@@ -173,10 +173,10 @@ fn devices() -> ()
 }
 
 test "features: keys, organizations, /api/hello and devices" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         let _ = oath.migrate()?
         migrate_features()?
-        provide {
+        provide { crypto.Unaudited,
             checks.Memory, checks.FakeGithub, oath.keys.Keys.With(key_settings()), OrganizationHooks, AccountHooks
             oath.SecondStep.None, oath.Auth.With(checks.config()), oath.orgs.Orgs.With(org_settings()), KeyManagers, DeviceKeys
         } {
@@ -189,10 +189,10 @@ test "features: keys, organizations, /api/hello and devices" {
 }
 
 test "features: a person with all the keys they may have gets none for a device" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         let _ = oath.migrate()?
         migrate_features()?
-        provide {
+        provide { crypto.Unaudited,
             checks.Memory, checks.FakeGithub, oath.keys.Keys.With(oath.keys.Settings { prefix: KEY_PREFIX, keys_per_owner: 1 })
             oath.orgs.Hooks.None, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), DeviceKeys
         } {

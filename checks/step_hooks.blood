@@ -17,20 +17,30 @@ pub layer Watched: oath.Hooks, StepLog needs { sql.Db } {
 
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
     // It writes before it refuses, so that a rollback has something of the app's to undo.
-    fn second_step_changed(mut tx: sql.Tx, user: oath.User, change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {
+    fn second_step_changed(mut tx: oath.Tx, user: oath.User, change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {
         let what = change_name(change)
         let n = std.sync.Shared.with_mutex(answer, { mut stored =>
             stored.notes += 1
             stored.notes
         })
-        let _ = tx.exec(sql"INSERT INTO app_steps(n, user_id, email, what) VALUES($n, ${user.id}, ${user.email}, $what)")?
+        try {
+            provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                let _ = sql"INSERT INTO app_steps(n, user_id, email, what) VALUES($n, ${user.id}, ${user.email}, $what)".exec()?
+            }
+        } catch { e => fail oath.sql.store_error(e) }
         let now = std.sync.Shared.with_mutex(answer, { stored => stored.what.clone() })
         if now == "refuse" { fail oath.HookError.Refused }
-        if now == "break" { let _ = tx.exec(sql"INSERT INTO app_missing(n) VALUES(1)")? }
+        if now == "break" {
+            try {
+                provide { sql.InTx(oath.sql.in_tx(tx)) } {
+                    let _ = sql"INSERT INTO app_missing(n) VALUES(1)".exec()?
+                }
+            } catch { e => fail oath.sql.store_error(e) }
+        }
     }
     fn signed_in(_current: oath.Current, _how: oath.Provider) -> () {}
 }
@@ -45,7 +55,7 @@ fn change_name(change: oath.StepChange) -> str {
     }
 }
 
-pub fn step_log_table() -> () needs { sql.Db } fails { sql.Error } {
+pub fn step_log_table() -> () needs { sql.Db } fails { sql.Error, oath.StoreError } {
     sql.exec_script("DROP TABLE IF EXISTS app_steps; CREATE TABLE app_steps(n BIGINT NOT NULL, user_id TEXT NOT NULL, email TEXT NOT NULL, what TEXT NOT NULL)")?
 }
 
@@ -53,7 +63,7 @@ pub fn step_log_table() -> () needs { sql.Db } fails { sql.Error } {
 priv struct StepRow { user_id: str, email: str, what: str }
 
 /// The changes that were kept since the last time, one line each.
-pub fn steps_heard() -> str needs { sql.Db } fails { sql.Error } {
+pub fn steps_heard() -> str needs { sql.Db } fails { sql.Error, oath.StoreError } {
     let rows = sql"SELECT user_id, email, what FROM app_steps ORDER BY n".query_as<StepRow>()?
     let out = ""
     for row in rows { out.push("${row.user_id} ${row.email} ${row.what}\n") }

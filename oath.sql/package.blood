@@ -1,0 +1,11 @@
+/// The SQLite and PostgreSQL provider for the core `oath` rules.
+Package {
+    name: "oath.sql"
+    version: "0.3.0"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "oath", caps: [.Clock, .Random] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

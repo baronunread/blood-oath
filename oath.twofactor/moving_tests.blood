@@ -9,8 +9,8 @@ fn moved_of(bytes: u64, codes: Vec<str>) -> MovedSecret {
     MovedSecret { secret: std.Redacted.new(secret), recovery_codes: all }
 }
 
-fn adding(user_id: str, moved: MovedSecret, write: bool = true) -> SecretMoved needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> SecretMoved { add_moved_secret(mut tx, plain(), user_id, moved, write)? })?
+fn adding(user_id: str, moved: MovedSecret, write: bool = true) -> SecretMoved needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { oath.Error, sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> SecretMoved { oath.twofactor.sql.add_moved_secret(mut tx, plain(), user_id, moved, write)? })?
 }
 
 test "which recovery codes can be moved" {
@@ -27,9 +27,9 @@ test "which recovery codes can be moved" {
 }
 
 test "a moved authenticator" {
-    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, checks.Memory, checks.FakeGithub, oath.Hooks.None } {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql, checks.Memory, checks.FakeGithub, oath.Hooks.None } {
         fresh()?
-        provide { oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+        provide { crypto.Unaudited, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
             let ada = person("ada@x.example")?
             for bytes in [0u64, 9, 129] {
                 assert adding(ada.id, moved_of(bytes, []))? == SecretMoved { secret: .Refused(.BadSecret), codes_refused: 0 }

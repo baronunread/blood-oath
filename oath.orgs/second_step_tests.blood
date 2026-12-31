@@ -2,10 +2,10 @@
 namespace oath.orgs
 
 test "SQLite: deleting an organization needs the second step" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         checks.step_tables()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } {
             checks.forward(1_000)
             let ada = person("ada@example.com")?
             let acme = Orgs.create(ada.token, "Acme", "acme")?

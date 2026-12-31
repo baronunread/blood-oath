@@ -130,6 +130,26 @@ const follow = Effect.gen(function*() {
 })
 ```
 
+## Upgrade an app
+
+The npm package also ships `blood-oath upgrade`, a command for [issue #26](https://github.com/baronunread/blood-oath/issues/26). Run the version you are moving to, so the recipe matches that release:
+
+```sh
+bunx blood-oath@0.3.0 upgrade            # dry run: prints a diff, snippets and manual steps
+bunx blood-oath@0.3.0 upgrade --write    # applies the safe edits, then blood pkg lock and blood check
+bunx blood-oath@0.3.0 upgrade --write --install
+```
+
+- Dry run is the default. `--write` shows the same diff first and applies only after printing it.
+- `--dir DIR` scans that folder; without it the command scans the current folder, including nested `package.blood` and `package.json` files under it (skipping `node_modules`, `.git`, `.blood`, `dist`, `target` and `.astro`).
+- The recipe is chosen by target version: the CLI's own version by default, or `--to VERSION`. A prerelease uses the recipe for its stable version. Git tags are bumped to `v<target>`; `--tag TAG` overrides the tag. Recipes cover 0.1 to 0.2 and 0.2 to 0.3 (an app coming straight from 0.1 also lands on 0.3).
+- Automated, safe edits: bump `oath*` git tags in `package.blood`; bump exact, `^` or `~` `blood-oath` versions in `package.json` (skipping `file:`, `link:`, `workspace:` and URL specs with a note); for 0.2, add the four empty hook stubs; for 0.3, add matching `oath*.sql` provider deps when the app's `package.blood` shows which feature packages it uses, add the Blood 0.0.28 `tls`, `crypto`, `crypto.awslc` and `tls.awslc` deps, add `source: .Blood` to one-line grants and `.Random` to `sql.sqlite`/`bsqlite` caps, remove obsolete `http -> tls`/`oath -> sql` one-line grants while keeping `http -> tls.io` with a source, add missing hook stubs with 0.3 types, and rewrite only simple single-line hook signatures from `sql.Tx`/`sql.Error` to `oath.Tx`/`oath.StoreError`.
+- Never automatic: hook bodies, `match` arms, `provide` blocks, provider layers, migrations, database access, secrets or existing hook logic. A 0.3 hook body that writes its own SQL is printed with an exact snippet and needs `provide { sql.InTx(oath.sql.in_tx(tx)) } { ... }` and `oath.sql.store_error(e)` by hand; a hook signature this command cannot rewrite is printed too. The manual 0.3 gates are printed every time: SQL and Mongo provider layers, `oath.mongo.with_client` and `Mongo(jobs)` on a replica set, `oath.better_auth` staying SQLite/PostgreSQL only, migrations before serving and `blood check`.
+- `--write` runs `blood pkg lock` in each folder whose `package.blood` changed (skip with `--no-lock`) and `blood check --json --all-errors` in the app folder (skip with `--no-check`). It does not run `bun install` unless you pass `--install` (`--no-install` keeps it off); changed `package.json` folders are listed for you to install in. Running `bun install` may update `bun.lock` and fetch packages; Bun blocks untrusted lifecycle scripts.
+- Exit codes: `0` clean dry run or clean write; `1` write finished but `blood pkg lock` or `blood check` still reports problems, or compile errors remain for you to fix; `2` bad arguments, no `package.blood`, or no recipe for the target version.
+
+The binary is named `blood-oath` (`blood-oath upgrade`); it does not conflict with Blood package names. The CLI has no Effect or browser dependencies; it is built from `cli/upgrade.ts` to `dist/cli.js`.
+
 ## What is in it
 
 - `Auth.layer({ basePath })` for a web page. `basePath` defaults to `/api/auth`.

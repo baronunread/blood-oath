@@ -24,12 +24,12 @@ test "two-factor: on, a sign-in with a code, and off by support" {
     provide { std.sys.Env.Fixed(keys) } {
         two_factor()?.check()?
         rotated_two_factor()?.check()?
-        provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql, std.Log.Null } {
             migrate_with_two_factor()?
             std.sys.Clock.TestControl.advance(std.time.millis(1_000_000))
             let settings = two_factor()?
             provide { Queue, oath.Github.None, oath.Hooks.None } {
-                provide { oath.SecondStep.None, oath.twofactor.Step(settings.clone()), oath.Auth.With(oath.Config { origin: HOME }), oath.twofactor.TwoFactor.With(settings) } {
+                provide { crypto.Unaudited, oath.SecondStep.None, oath.twofactor.Step(settings.clone()), oath.Auth.With(oath.Config { origin: HOME }), oath.twofactor.TwoFactor.With(settings) } {
                     provide { Pages, oath.http.Routes.None, oath.twofactor.http.Routes } { provide { oath.http.Mount.At("/api/auth") } {
                         assert ask(http.TestReq.post("/api/auth/sign-up/email").body_text("{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}"), "").status == 204
                         let letter = sql"SELECT body FROM letters".scalar<str>()?

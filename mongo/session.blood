@@ -1,0 +1,316 @@
+/// Sessions and transactions.
+namespace mongo
+
+/// A session as the server knows it. Ones that are no longer used are kept for the next operation.
+@derive(Copy)
+priv struct ServerSession {
+    priv id: std.Uuid,
+    /// Numbers retryable writes and transactions.
+    priv number: i64,
+    priv used_ns: u64,
+    /// Set after a network error: the server may still be busy with it.
+    priv dirty: bool,
+}
+
+/// Takes an unused server session, or makes one.
+priv fn take_session(c: Client) -> ServerSession needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let now = std.sys.Clock.now()
+    let kept = std.sync.Shared.with_mutex(c.state) { mut s =>
+        let minutes = s.topology.session_minutes() ?? 0
+        let found: Option<ServerSession> = .None
+        while found is .None && !s.sessions.is_empty() {
+            let last = s.sessions[s.sessions.len() - 1]
+            s.sessions.truncate(s.sessions.len() - 1)
+            if is_alive(last, minutes, now) { found = .Some(last) }
+        }
+        found
+    }
+    if kept is .Some(s) { return s }
+    let id = try { std.Uuid.v4()? } catch { _e => fail .Config("the system has no randomness to offer") }
+    ServerSession { id, number: 0, used_ns: now, dirty: false }
+}
+
+/// False in the last minute before the server forgets the session.
+priv fn is_alive(s: ServerSession, minutes: i64, now: u64) -> bool {
+    minutes > 1 && since(s.used_ns, now) < std.u64.saturating_mul((minutes - 1).to_u64(), 60_000 * MS)
+}
+
+priv fn return_session(c: Client, s: Option<ServerSession>) {
+    if s is .Some(session) && !session.dirty {
+        std.sync.Shared.with_mutex(c.state) { mut state => if state.sessions.len() < 1_000 { state.sessions.push(session) } }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// No transaction.
+    Idle,
+    /// Begun, but no command was sent yet, so the server doesn't know.
+    Begun,
+    Running,
+    /// Keep the transaction number available for an explicit repeat commit.
+    Committed,
+    CommittedEmpty,
+}
+
+priv fn active(stage: Stage) -> bool { stage == .Begun || stage == .Running }
+
+@derive(Copy)
+priv struct SessionState {
+    priv server: ServerSession,
+    priv stage: Stage,
+    priv deadline: u64 = NO_DEADLINE,
+    priv operation_time: Option<bson.Timestamp>,
+}
+
+/// Operations that see each other's effects, and that can form a transaction.
+///
+/// Use the collections that [[Session.collection]] returns: operations on other collections
+/// aren't part of the session. A session serves one task at a time.
+pub struct Session {
+    priv client: view Client,
+    priv state: std.sync.Shared<std.sync.Mutex<SessionState>>,
+}
+
+/// Starts a session. Fails with [[Error.Unsupported]] if the servers have none.
+pub fn Client.start_session(c: Client) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let supported = std.sync.Shared.with_mutex(c.state) { mut s => s.topology.session_minutes() is .Some(_) }
+    if !supported { fail .Unsupported("sessions on this server") }
+    let state = SessionState { server: take_session(c)?, stage: .Idle, operation_time: .None }
+    Session { client: c, state: std.sync.Shared.new_mutex(state) }
+}
+
+/// A database whose operations are part of this session.
+pub fn Session.database(s: Session, name: view str) -> Database from { s } { Database { client: s.client, session: .Some(s), name: name.to_owned() } }
+
+/// A collection whose operations are part of this session.
+pub fn Session.collection(s: Session, database: view str, name: view str) -> Collection from { s } {
+    Collection { client: s.client, session: .Some(s), database: database.to_owned(), name: name.to_owned() }
+}
+
+/// Begins a transaction. It needs a replica set, and ends with [[Session.commit]] or [[Session.abort]].
+pub fn Session.begin(s: Session) fails { Error } {
+    if s.client.config.write_concern.w == .Some(.Nodes(0)) { fail .Argument("a transaction requires acknowledged writes") }
+    let sharded = std.sync.Shared.with_mutex(s.client.state) { mut state => state.topology.kind() is .Sharded }
+    if sharded { fail .Unsupported("transactions on a sharded cluster") }
+    let open = std.sync.Shared.with_mutex(s.state) { mut state =>
+        let was = active(state.stage)
+        if !was {
+            state.server.number += 1
+            state.stage = .Begun
+        }
+        was
+    }
+    if open { fail .Closed("the session already has an open transaction") }
+}
+
+/// Makes everything in the transaction happen at once.
+///
+/// If the result has the UnknownTransactionCommitResult label, retry commit on this session
+/// before starting another operation. The server recognizes the same transaction number.
+pub fn Session.commit(s: Session) needs { Io } fails { Error } {
+    let stage = std.sync.Shared.with_mutex(s.state) { mut state => state.stage }
+    match stage {
+        .Idle => fail .Closed("the session has no open transaction"),
+        .Begun | .CommittedEmpty => set_stage(s, .CommittedEmpty),
+        .Running | .Committed => {
+            let deadline = operation_deadline(s, call_deadline(s.client.config.timeout_ms))
+            defer set_stage(s, .Committed)
+            let concern = s.client.config.write_concern.clone()
+            let safe = WriteConcern { w: .Some(.Majority), journal: concern.journal, timeout_ms: if concern.timeout_ms == 0 { 10_000 } else { concern.timeout_ms } }
+            let first = if stage == .Committed { safe.clone() } else { concern }
+            if (try end_transaction(s, "commitTransaction", first, deadline)) is .Err(e) {
+                if !(e is .Network { .. } || e.has_label("RetryableWriteError")) || std.sys.Clock.now() >= deadline { fail commit_error(e) }
+                if (try end_transaction(s, "commitTransaction", safe, deadline)) is .Err(again) { fail commit_error(again) }
+            }
+        },
+    }
+}
+
+/// Codes 79 and 100 mean the requested write concern is invalid. Repeating it cannot help.
+priv fn commit_error(move e: Error) -> Error {
+    let label = "UnknownTransactionCommitResult"
+    if e.has_label(label) { return e }
+    if e is .Network { .. } | .Timeout { .. } | .NoServer { .. } { return .UnknownCommit("$e") }
+    let uncertain = e.has_label("RetryableWriteError") || e.code() == .Some(50)
+    match move e {
+        .Server(s) if uncertain => { s.labels.push(label); .Server(s) },
+        .Write(w) if uncertain || (w.concern is .Some(c) && c.code != 79 && c.code != 100) => { w.labels.push(label); .Write(w) },
+        other => other,
+    }
+}
+
+/// Undoes everything in the transaction. Errors don't matter: the server gives up on a
+/// transaction by itself when nothing more is heard of it.
+pub fn Session.abort(s: Session) needs { Io } {
+    let stage = std.sync.Shared.with_mutex(s.state) { mut state => state.stage }
+    if stage is .Running {
+        end_transaction(s, "abortTransaction", s.client.config.write_concern, call_deadline(s.client.config.timeout_ms)) ?? ()
+    }
+    if active(stage) { set_stage(s, .Idle) }
+}
+
+/// Ends the session, aborting a transaction that is still open.
+pub fn Session.close(move s: Session) needs { Io } {
+    s.abort()
+    let Session { client, state } = move s
+    let server = std.sync.Shared.with_mutex(state) { mut kept => kept.server }
+    std.sync.Shared.release_mutex(move state)
+    return_session(client, .Some(server))
+}
+
+/// How long [[Session.with_transaction]] keeps starting over when the client has no time limit.
+priv const TRANSACTION_LIMIT_MS: u64 = 120_000
+
+/// Runs `body` in a transaction: commits if it returns `.Ok`, and undoes everything if not.
+///
+/// When the server asks for it, or a connection breaks, `body` runs again from the start, for up to
+/// two minutes or the client's `timeout_ms`. So it should do nothing outside the database that can't
+/// be repeated. Use `try` on a function that takes the session:
+///
+/// ```blood
+/// let session = client.start_session()?
+/// defer session.close()
+/// let order = session.with_transaction { s => try place_order(s, cart) }?
+/// ```
+///
+/// A failure raised with `?` directly in the block undoes everything too, but isn't tried again.
+@inline
+pub fn Session.with_transaction<T>(s: Session, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E } {
+    let until = transaction_limit(s)
+    let tries: u64 = 0
+    loop {
+        s.begin()?
+        set_deadline(s, until)
+        // Only the invocation that successfully began this attempt owns its cleanup.
+        defer finish_attempt(s)
+        let made: Result<T, Error> = body(s)?
+        match move made {
+            .Ok(value) => {
+                match (try commit_block(s, until)) {
+                    .Ok(_) => break value,
+                    .Err(e) => start_over(s, e, true, tries, until)?,
+                }
+            },
+            .Err(e) => start_over(s, e, false, tries, until)?,
+        }
+        tries += 1
+    }
+}
+
+priv fn set_deadline(s: Session, until: u64) { std.sync.Shared.with_mutex(s.state) { mut state => state.deadline = until } }
+
+priv fn operation_deadline(s: Session, deadline: u64) -> u64 {
+    std.sync.Shared.with_mutex(s.state) { mut state => std.num.min(deadline, state.deadline) }
+}
+
+priv fn finish_attempt(s: Session) needs { Io } {
+    s.abort()
+    set_deadline(s, NO_DEADLINE)
+}
+
+/// An uncertain commit can only retry the commit itself. A callback can also end its own transaction.
+priv fn commit_block(s: Session, until: u64) needs { Io } fails { Error } {
+    if !in_transaction(.Some(s)) { return }
+    loop {
+        match (try s.commit()) {
+            .Ok(_) => break,
+            .Err(e) => {
+                if !e.has_label("UnknownTransactionCommitResult") || e.code() == .Some(50) || std.sys.Clock.now() >= until { fail e }
+                pause_until(until, 5)
+                if std.sys.Clock.now() >= until { fail e }
+            },
+        }
+    }
+}
+
+priv fn transaction_limit(s: Session) -> u64 needs { std.sys.Clock } {
+    let config = s.client.config
+    deadline_after(if config.timeout_ms == 0 { TRANSACTION_LIMIT_MS } else { config.timeout_ms })
+}
+
+/// Gets ready to run a transaction again after `e`, or fails with it if that wouldn't help.
+priv fn start_over(s: Session, e: Error, committing: bool, tries: u64, until: u64) needs { Io } fails { Error } {
+    // When a commit's answer is lost, it may have happened. Starting over could do it all twice.
+    if !committing && !in_transaction(.Some(s)) { fail e.clone() }
+    let lost = !committing && e is .Network { .. } | .NoServer { .. }
+    let now = std.sys.Clock.now()
+    if e.has_label("UnknownTransactionCommitResult") || !(lost || e.has_label("TransientTransactionError")) || now >= until { fail e.clone() }
+    s.abort()
+    // Clients that clash wait for different times, so they don't clash again.
+    let most = 5u64 << std.num.min(tries, 6)
+    pause_until(until, now / 1_000 % most + 1)
+    if std.sys.Clock.now() >= until { fail e.clone() }
+}
+
+priv fn set_stage(s: Session, stage: Stage) { std.sync.Shared.with_mutex(s.state) { mut state => state.stage = stage } }
+
+priv fn end_transaction(s: Session, name: str, concern: WriteConcern, deadline: u64) needs { Io } fails { Error } {
+    let body = bson.doc().with(name, 1i32)
+    let wanted = internal.command.write_concern(concern)
+    if !wanted.is_empty() { body.insert("writeConcern", wanted) }
+    let call = Call { database: "admin", body, kind: .End, need: .Write, deadline }
+    let reply = run_once(s.client, .Some(s), call)?
+    internal.command.check_concern(reply)?
+}
+
+priv fn in_transaction(session: Option<view Session>) -> bool {
+    let .Some(s) = session else { return false }
+    std.sync.Shared.with_mutex(s.state) { mut state => active(state.stage) }
+}
+
+/// The server has seen the first command of a transaction, or may have.
+priv fn note_sent(session: Option<view Session>) {
+    let .Some(s) = session else { return }
+    std.sync.Shared.with_mutex(s.state) { mut state => if state.stage == .Begun { state.stage = .Running } }
+}
+
+priv fn mark_dirty(session: Option<view Session>, mut own: Option<ServerSession>) {
+    if session is .Some(s) { std.sync.Shared.with_mutex(s.state) { mut state => state.server.dirty = true } }
+    if own is .Some(mine) { own = .Some(ServerSession { dirty: true, ..mine }) }
+}
+
+priv fn note_operation(s: Session, at: bson.Timestamp) {
+    std.sync.Shared.with_mutex(s.state) { mut state =>
+        if at > (state.operation_time ?? bson.Timestamp { time: 0, increment: 0 }) { state.operation_time = .Some(at) }
+    }
+}
+
+/// Adds the session's id, transaction and read concern to a command.
+priv fn dress_for_session(s: Session, call: Call, about: internal.topology.Server, numbered: bool, mut number: Option<i64>, mut body: bson.Document)
+    needs { std.sys.Clock } fails { Error } {
+    if call.quiet { fail .Argument("writes in a session must be acknowledged (w=0 can't be used)") }
+    if about.session_minutes is .None { fail .Unsupported("sessions on this server") }
+    let now = std.sys.Clock.now()
+    let (state, bump) = std.sync.Shared.with_mutex(s.state) { mut kept =>
+        if !(call.kind is .End) && !active(kept.stage) { kept.stage = .Idle }
+        let before = kept
+        kept.server.used_ns = now
+        let bump = numbered && number is .None && kept.stage == .Idle
+        if bump { kept.server.number += 1 }
+        (before, bump)
+    }
+    body.insert("lsid", bson.doc().with("id", state.server.id))
+    if state.stage != .Idle {
+        body.insert("txnNumber", state.server.number)
+        body.insert("autocommit", false)
+        if !(call.kind is .End) { let _ = body.remove("writeConcern") }
+        let level = body.remove("readConcern")
+        if state.stage == .Begun {
+            body.insert("startTransaction", true)
+            add_read_concern(mut body, level, state.operation_time)
+        }
+        return
+    }
+    if bump { number = .Some(state.server.number + 1) }
+    if numbered { body.insert("txnNumber", number) }
+    if call.kind is .Read { add_read_concern(mut body, body.remove("readConcern"), state.operation_time) }
+}
+
+/// Asks for data at least as new as the session's last operation, so reads see earlier writes
+/// even on another server.
+priv fn add_read_concern(mut body: bson.Document, level: Option<bson.Value>, after: Option<bson.Timestamp>) {
+    let concern = if level is .Some(.Document(d)) { d.clone() } else { bson.doc() }
+    if after is .Some(at) { concern.insert("afterClusterTime", at) }
+    if !concern.is_empty() { body.insert("readConcern", concern) }
+}

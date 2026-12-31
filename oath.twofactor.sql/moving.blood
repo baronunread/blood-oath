@@ -1,0 +1,45 @@
+/// The SQL moving API for an authenticator another system set up. `oath.better_auth` uses it.
+namespace oath.twofactor.sql
+
+@derive(sql.Row)
+priv struct MovedRow { turned_on_at: Option<i64> }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Turns two-factor on for a user who is there already, or does so in this transaction. `There` is
+/// somebody who has it on, and nothing about it is changed. With `write` false it only looks.
+///
+/// Check `settings` first: this doesn't.
+pub fn add_moved_secret(mut tx: sql.Tx, settings: oath.twofactor.Settings, user_id: str, moved: oath.twofactor.MovedSecret, write: bool = true) -> oath.twofactor.SecretMoved
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { oath.Error, sql.Error }
+{
+    if !oath.twofactor.moved_secret_length_ok(moved.secret.expose().len()) {
+        return oath.twofactor.SecretMoved { secret: .Refused(.BadSecret), codes_refused: 0 }
+    }
+    let existing = tx.query_opt<MovedRow>(sql"SELECT turned_on_at FROM oath_twofactor_secrets WHERE user_id = $user_id")?
+    if existing is .Some(row) {
+        if row.turned_on_at is .Some(_) { return oath.twofactor.SecretMoved { secret: .There, codes_refused: 0 } }
+    }
+    let hashes: Vec<str> = []
+    let refused: u64 = 0
+    for code in moved.recovery_codes {
+        if oath.twofactor.moved_code_hash(code.expose(), user_id) is .Some(hash) {
+            if hashes.len() < oath.twofactor.MOST_MOVED_CODES {
+                hashes.push(hash)
+                continue
+            }
+        }
+        refused += 1
+    }
+    if write {
+        let what = try { oath.twofactor.seal_moved(settings, user_id, moved.secret.expose().view_of())? } catch { oath.StepError.Failed => fail oath.Error.Internal }
+        let now = now_ms()
+        // One that was started here and never turned on gives way.
+        let _ = tx.exec(sql"DELETE FROM oath_twofactor_secrets WHERE user_id = $user_id")?
+        let _ = tx.exec(sql"INSERT INTO oath_twofactor_secrets(user_id, key_id, nonce, sealed, turned_on_at, expires_at) VALUES($user_id, ${what.key_id}, ${what.nonce}, ${what.sealed}, $now, $now)")?
+        for hash in hashes {
+            let _ = tx.exec(sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES($user_id, $hash) ON CONFLICT DO NOTHING")?
+        }
+    }
+    oath.twofactor.SecretMoved { secret: .Added, codes_refused: refused }
+}

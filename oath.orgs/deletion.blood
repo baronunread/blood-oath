@@ -1,13 +1,10 @@
 /// What happens to organizations when a user deletes their account, is blocked or is signed out.
 namespace oath.orgs
 
-@derive(sql.Row)
-priv struct OrganizationIdRow { organization_id: str }
-
 /// Call it in your `oath.Hooks.user_deleted`, with the settings you gave `oath.orgs.Orgs.With`:
 ///
 /// ```
-/// fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+/// fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
 ///     oath.orgs.user_deleted(mut tx, user, settings)?
 /// }
 /// ```
@@ -18,30 +15,26 @@ priv struct OrganizationIdRow { organization_id: str }
 /// [[Hooks]]'s `left`, and so do the invitations the user sent and those sent to their address.
 ///
 /// Without it, deleting an account that is in an organization fails.
-pub fn user_deleted(mut tx: sql.Tx, user: oath.User, settings: Settings) -> ()
-    needs { sql.Db, Hooks } fails { oath.HookError, sql.Error }
+pub fn user_deleted(mut tx: oath.Tx, user: oath.User, settings: Settings) -> ()
+    needs { Store, Hooks } fails { oath.HookError, oath.StoreError }
 {
     // `oath` holds the user's row by now, so no new membership can appear. The organizations are
     // locked in the order of their ids, so two people leaving the same ones can't deadlock.
-    let postgres = sql.Db.dialect() == sql.Dialect.Postgres
-    let theirs = tx.query_as<OrganizationIdRow>(sql"SELECT organization_id FROM oath_orgs_members WHERE user_id = ${user.id} ORDER BY organization_id LIMIT $MOST")?
-    for row in move theirs {
-        let .Some(organization) = lock_organization(mut tx, row.organization_id, postgres)? else { continue }
-        let .Some(role) = role_in(mut tx, organization.id, user.id)? else { continue }
-        if role == settings.owner && owners_in(mut tx, organization.id, settings.owner)? <= 1 {
-            if members_in(mut tx, organization.id)? > 1 { fail oath.HookError.Refused }
+    let theirs = Store.lock_user_org_ids(tx, user.id)?
+    for organization_id in move theirs {
+        let .Some(organization) = Store.lock_organization(tx, organization_id)? else { continue }
+        let .Some(role) = Store.role_in(tx, organization.id, user.id)? else { continue }
+        if role == settings.owner && Store.owners_in(tx, organization.id, settings.owner)? <= 1 {
+            if Store.members_in(tx, organization.id)? > 1 { fail oath.HookError.Refused }
             Hooks.deleted(mut tx, organization)?
-            let _ = tx.exec(sql"DELETE FROM oath_orgs WHERE id = ${organization.id}")?
+            Store.delete_organization(tx, organization.id)?
         } else {
-            drop_member(mut tx, organization.id, user.id)?
+            Store.drop_member(tx, organization.id, user.id)?
             Hooks.left(mut tx, organization, user.id, .AccountDeleted)?
         }
     }
     // In one order, so two accounts that invited each other can go at once.
-    if postgres {
-        let _ = tx.query_as<OrganizationIdRow>(sql"SELECT organization_id FROM oath_orgs_invitations WHERE inviter_id = ${user.id} OR email = ${user.email} ORDER BY id FOR UPDATE")?
-    }
-    let _ = tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = ${user.id} OR email = ${user.email}")?
+    let _ = Store.delete_invitations_for_user(tx, user.id, user.email)?
 }
 
 /// Cancels every open invitation the user sent, and answers how many. Call it in the transaction of
@@ -50,11 +43,7 @@ pub fn user_deleted(mut tx: sql.Tx, user: oath.User, settings: Settings) -> ()
 /// more can be sent in between.
 ///
 /// Without it, those of a blocked user don't count while the block lasts, and do again afterwards.
-pub fn cancel_invitations_of(mut tx: sql.Tx, user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn cancel_invitations_of(mut tx: oath.Tx, user_id: str) -> i64 needs { Store } fails { oath.StoreError } {
     if !plain(user_id) { return 0 }
-    // In the order of [[user_deleted]].
-    if sql.Db.dialect() == sql.Dialect.Postgres {
-        let _ = tx.query_as<OrganizationIdRow>(sql"SELECT organization_id FROM oath_orgs_invitations WHERE inviter_id = $user_id ORDER BY id FOR UPDATE")?
-    }
-    tx.exec(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = $user_id")?
+    Store.cancel_invitations_of(tx, user_id)?
 }

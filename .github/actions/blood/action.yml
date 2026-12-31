@@ -1,19 +1,49 @@
 name: Blood
 description: Installs the Blood release this repository is written for, and the packages it needs.
+inputs:
+  version:
+    description: Blood release tag, without the leading v.
+    required: false
+    default: "0.0.28"
+  sha256:
+    description: SHA-256 of the linux-x86_64 release archive.
+    required: false
+    default: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
 runs:
   using: composite
   steps:
-    - shell: bash
+    # Exact key: changing the version or the archive checksum misses the cache and downloads again.
+    - name: Cache the Blood toolchain
+      id: toolchain
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/blood
+        key: blood-toolchain-${{ runner.os }}-x86_64-${{ inputs.version }}-${{ inputs.sha256 }}
+    - name: Install Blood
+      if: steps.toolchain.outputs.cache-hit != 'true'
+      shell: bash
       env:
-        VERSION: "0.0.25"
-        SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
       run: |
         archive="blood-${VERSION}-linux-x86_64.tar.gz"
         cd "${RUNNER_TEMP}"
         curl -fsSL --retry 3 -o "${archive}" "https://github.com/anomalyco/blood/releases/download/v${VERSION}/${archive}"
         echo "${SHA256}  ${archive}" | sha256sum -c
+        rm -rf blood
         mkdir blood
         tar xzf "${archive}" -C blood
-        echo "${RUNNER_TEMP}/blood" >> "${GITHUB_PATH}"
-    - shell: bash
+    - name: Add Blood to PATH
+      shell: bash
+      run: echo "${RUNNER_TEMP}/blood" >> "${GITHUB_PATH}"
+    # Exact key on the workspace lock files and the Blood version, with no fallback key:
+    # a stale package store can never hide a lockfile or fetch problem. On a miss the next
+    # step fetches, and the cache saves the store at the end of a successful job.
+    - name: Cache the Blood package store
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/blood/v1/pkgs
+        key: blood-store-${{ runner.os }}-${{ inputs.version }}-${{ hashFiles('package.lock', 'workspace.blood', 'proofs/package.lock') }}
+    - name: Fetch Blood packages
+      shell: bash
       run: blood pkg fetch

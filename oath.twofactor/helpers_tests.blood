@@ -13,7 +13,7 @@ fn plain() -> Settings { Settings { issuer: "Notes", key: test_key("k1", 1) } }
 /// `k2` has taken over, and `k1` still opens.
 fn rotated() -> Settings { Settings { issuer: "Notes", key: test_key("k2", 2), old_keys: [test_key("k1", 1)] } }
 
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh() -> () needs { sql.Db, oath.Store, Store } fails { sql.Error, oath.StoreError } {
     // Ours first: PostgreSQL won't drop a table that another refers to.
     sql.exec_script("DROP TABLE IF EXISTS oath_twofactor_codes; DROP TABLE IF EXISTS oath_twofactor_secrets; DROP TABLE IF EXISTS oath_twofactor_migrations")?
     checks.fresh_tables()?
@@ -22,7 +22,7 @@ fn fresh() -> () needs { sql.Db } fails { sql.Error } {
 
 struct Person { token: str, id: str, email: str }
 
-fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error } {
+fn person(email: str) -> Person needs { oath.Auth, checks.Outbox } fails { oath.Error, sql.Error, oath.StoreError } {
     let session = checks.account(email)?
     Person { token: checks.key(session), id: session.current.user.id.clone(), email: email.clone() }
 }
@@ -61,7 +61,7 @@ fn shown(codes: Vec<std.Redacted<str>>) -> Vec<str> {
 }
 
 /// Starts and turns on, as a person does.
-fn enrol(who: Person) -> Enrolled needs { TwoFactor, std.sys.Clock } fails { oath.Error, Error, sql.Error } {
+fn enrol(who: Person) -> Enrolled needs { TwoFactor, std.sys.Clock } fails { oath.Error, Error, oath.StoreError } {
     let started = TwoFactor.start(who.token, .Some(checks.PASSWORD))?
     let secret = bytes_of(started.secret.expose())
     let codes = shown(TwoFactor.turn_on(who.token, code_in(secret, 0))?)
@@ -72,7 +72,7 @@ fn app(text: str) -> oath.Answer { oath.Answer { kind: .Code, text: text.clone()
 fn spare(text: str) -> oath.Answer { oath.Answer { kind: .Recovery, text: text.clone() } }
 
 /// The handle of the step a sign-in left open, or an empty string if it gave a session.
-fn left_open(email: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn left_open(email: str) -> str needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error, oath.StoreError } {
     checks.no_limits()?
     match oath.Auth.sign_in(email, checks.PASSWORD, "", .None)? {
         .Session(_) => ""
@@ -94,7 +94,7 @@ enum Act {
     Risky { token: str },
 }
 
-fn run(act: Act) -> () needs { oath.Auth, TwoFactor } fails { oath.Error, Error, sql.Error } {
+fn run(act: Act) -> () needs { oath.Auth, TwoFactor } fails { oath.Error, Error, sql.Error, oath.StoreError } {
     match act {
         .Status { token } => { let _ = TwoFactor.status(token)? },
         .Start { token } => { let _ = TwoFactor.start(token, .Some(checks.PASSWORD))? },
@@ -110,11 +110,20 @@ fn run(act: Act) -> () needs { oath.Auth, TwoFactor } fails { oath.Error, Error,
 
 /// `ok`, the name of the refusal, or `database`.
 fn said(act: Act) -> str needs { oath.Auth, TwoFactor } {
-    try { refusal_or_ok(act)? } catch { e => "database: $e" }
+    try {
+        try { refusal_or_ok(act)? } catch {
+            oath.StoreError.Unavailable => "database",
+            oath.StoreError.Conflict => "database",
+            oath.StoreError.Retry => "database",
+            oath.StoreError.UnknownOutcome => "database",
+            oath.StoreError.Internal => "database",
+            _ => ?,
+        }
+    } catch { _ => "database" }
 }
 
 // Apart from `said`: one catch-all arm can print only one type of error.
-fn refusal_or_ok(act: Act) -> str needs { oath.Auth, TwoFactor } fails { sql.Error } {
+fn refusal_or_ok(act: Act) -> str needs { oath.Auth, TwoFactor } fails { sql.Error, oath.StoreError } {
     try { run(act)?; "ok" } catch {
         Error.AlreadyOn => "AlreadyOn"
         Error.NotOn => "NotOn"

@@ -1,22 +1,22 @@
 namespace checks
 
 test "SQLite: blocking a user" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql } {
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { blocking()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { blocking()? }
         fresh_tables()?
-        provide { Memory, FakeGithub, oath.Hooks.None, BlockedMeanwhile, oath.Auth.With(config()) } { blocked_on_the_way()? }
+        provide { crypto.Unaudited, Memory, FakeGithub, oath.Hooks.None, BlockedMeanwhile, oath.Auth.With(config()) } { blocked_on_the_way()? }
     }
 }
 
 test "PostgreSQL: blocking a user" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_block")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, std.sys.Clock.Test } {
             let _ = sql"CREATE SCHEMA IF NOT EXISTS oath_block".exec()?
             fresh_tables()?
             provide { Memory, FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(config()) } { blocking()? }

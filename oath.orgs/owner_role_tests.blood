@@ -3,7 +3,7 @@ namespace oath.orgs
 
 /// A new session that has not passed the second step. Signing in would leave it open, so the code is
 /// away for that long.
-fn without_step(who: Person) -> Person needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn without_step(who: Person) -> Person needs { oath.Store, Store, oath.Auth, sql.Db } fails { oath.Error, oath.StoreError, sql.Error  } {
     let _ = sql"DELETE FROM check_codes WHERE user_id = ${who.id}".exec()?
     let token = again(who)?
     let _ = sql"INSERT INTO check_codes(user_id, kind, code) VALUES(${who.id}, 'code', '123456')".exec()?
@@ -11,7 +11,7 @@ fn without_step(who: Person) -> Person needs { oath.Auth, sql.Db } fails { oath.
 }
 
 /// Passes the second step the test layer knows about.
-fn stepped(who: Person) -> () needs { oath.Auth, sql.Db } fails { oath.Error, sql.Error } {
+fn stepped(who: Person) -> () needs { oath.Store, Store, oath.Auth, sql.Db } fails { oath.Error, oath.StoreError, sql.Error  } {
     checks.no_limits()?
     let _ = oath.Auth.pass_second_step(who.token, oath.Answer { kind: .Code, text: "lasting".clone() })?
 }
@@ -27,8 +27,8 @@ fn gives_and_takes(ada: Person, acme: str, bob: Person, max: Person) -> Vec<Act>
 }
 
 fn owners_role() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -80,21 +80,21 @@ fn owners_role() -> ()
 }
 
 test "SQLite: the owner's role takes a fresh sign-in and second step" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql } {
         fresh()?
         checks.step_tables()?
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } { owners_role()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(small()), checks.Codes, oath.Auth.With(checks.config()), Orgs.With(small()) } { owners_role()? }
     }
 }
 
 test "PostgreSQL: the owner's role takes a fresh sign-in and second step" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_orgs_owner_role")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.orgs.sql.Sql, std.sys.Clock.Test } {
             sql.exec_script("DROP SCHEMA IF EXISTS oath_orgs_owner_role CASCADE; CREATE SCHEMA oath_orgs_owner_role")?
             fresh()?
             checks.step_tables()?

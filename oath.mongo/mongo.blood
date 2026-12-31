@@ -1,0 +1,1628 @@
+/// The MongoDB implementation of [[oath.Store]], plus a transaction-document helper for hooks.
+///
+/// `mongo.Session` borrows its `mongo.Client` and owns a linear `Shared<Mutex<SessionState>>`; it is
+/// neither `Portable` nor `Storable`, so it cannot live in provider state keyed by `oath.Tx`. Instead
+/// [[with_client]] runs one actor task in a `scope` that owns the client and every open session on its
+/// own stack. Provider operations are plain messages to that actor over a `std.sync.Sink`.
+namespace oath.mongo
+
+/// A document operation on a collection. App hooks call the helpers below instead of building these.
+pub enum DocAction {
+    InsertOne { doc: bson.Document }
+    FindOne { filter: bson.Document }
+    FindMany { filter: bson.Document, sort: bson.Document, skip: u64, limit: u64 }
+    UpdateOne { filter: bson.Document, update: bson.Document, upsert: bool }
+    UpdateMany { filter: bson.Document, update: bson.Document }
+    DeleteOne { filter: bson.Document }
+    DeleteMany { filter: bson.Document }
+    Count { filter: bson.Document }
+    FindOneAndUpdate { filter: bson.Document, update: bson.Document, upsert: bool, return_new: bool, sort: bson.Document }
+    FindOneAndDelete { filter: bson.Document, sort: bson.Document }
+    EnsureIndex { keys: bson.Document, name: str, unique: bool }
+    ListIndexes
+}
+
+pub enum DocReply {
+    Created
+    One(Option<bson.Document>)
+    Many(Vec<bson.Document>)
+    Updated { matched: u64, modified: u64, upserted: bool }
+    Deleted(u64)
+    Count(u64)
+    Indexes(Vec<bson.Document>)
+}
+
+/// What the server behind a client is: only a replica set member (one node is enough) supports the
+/// multi-document transactions this store needs. Standalone servers and sharded clusters are
+/// refused. `oath.mongo.with_client` fails every operation with `StoreError.Internal` on either, so
+/// an app can call [[topology]] first to tell a configuration refusal from a store failure.
+@derive(Copy, Eq, Show)
+pub enum Topology {
+    ReplicaSet
+    Standalone
+    Sharded
+    Unknown
+}
+
+/// Asks the server what deployment it is. `Unknown` means the `hello` command itself failed.
+pub fn topology(client: view mongo.Client) -> Topology needs { mongo.Io } {
+    match (try client.database("admin").run_command(bson.doc().with("hello", 1i32))) {
+        .Ok(reply) => {
+            let sharded = match (reply.get<Option<str>>("msg") ?? .None) {
+                .Some(msg) => msg == "isdbgrid",
+                .None => false,
+            }
+            if sharded { return .Sharded }
+            match (reply.get<Option<str>>("setName") ?? .None) {
+                .Some(name) => if name.is_empty() { .Standalone } else { .ReplicaSet },
+                .None => .Standalone,
+            }
+        },
+        .Err(_) => .Unknown,
+    }
+}
+
+/// The result of an update from the document helpers.
+@derive(Copy, Eq, Show)
+pub struct UpdateResult {
+    pub matched: u64
+    pub modified: u64
+    pub upserted: bool
+}
+
+/// Runs document operations through the store's actor. `run` binds the caller's transaction session;
+/// `run_unbound` runs one operation outside any transaction, for reads and index creation where a
+/// transaction would add nothing (and where `createIndexes` on an existing collection is refused).
+/// An unbound write must not run while another task may hold an open transaction on the same
+/// document: the server waits for that transaction, and the single actor cannot finish it until the
+/// write returns. Use the transactional helpers for writes in hooks.
+pub service TxContext {
+    fn run(tx: oath.Tx, collection: str, action: DocAction) -> DocReply fails { oath.StoreError }
+    fn run_unbound(collection: str, action: DocAction) -> DocReply fails { oath.StoreError }
+}
+
+/// Inserts a document in the hook's transaction. A duplicate key fails `Conflict`.
+pub fn insert_doc(tx: oath.Tx, collection: str, doc: bson.Document) -> () needs { TxContext } fails { oath.StoreError } {
+    let _ = TxContext.run(tx, collection, DocAction.InsertOne { doc: doc.clone() })? 
+}
+
+/// Finds one document in the hook's transaction.
+pub fn find_doc(tx: oath.Tx, collection: str, filter: bson.Document) -> Option<bson.Document> needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run(tx, collection, DocAction.FindOne { filter: filter.clone() })) {
+        .Ok(.One(row)) => row,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Finds documents in the hook's transaction.
+pub fn find_docs(tx: oath.Tx, collection: str, filter: bson.Document, sort: bson.Document = bson.Document.new(), skip: u64 = 0, limit: u64 = 0) -> Vec<bson.Document> needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run(tx, collection, DocAction.FindMany { filter: filter.clone(), sort: sort.clone(), skip, limit })) {
+        .Ok(.Many(rows)) => rows,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Updates one document in the hook's transaction.
+pub fn update_doc(tx: oath.Tx, collection: str, filter: bson.Document, update: bson.Document, upsert: bool = false) -> UpdateResult needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run(tx, collection, DocAction.UpdateOne { filter: filter.clone(), update: update.clone(), upsert })) {
+        .Ok(.Updated { matched, modified, upserted }) => UpdateResult { matched, modified, upserted },
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Updates many documents in the hook's transaction.
+pub fn update_docs(tx: oath.Tx, collection: str, filter: bson.Document, update: bson.Document) -> UpdateResult needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run(tx, collection, DocAction.UpdateMany { filter: filter.clone(), update: update.clone() })) {
+        .Ok(.Updated { matched, modified, upserted }) => UpdateResult { matched, modified, upserted },
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Deletes one document in the hook's transaction.
+pub fn delete_doc(tx: oath.Tx, collection: str, filter: bson.Document) -> u64 needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run(tx, collection, DocAction.DeleteOne { filter: filter.clone() })) {
+        .Ok(.Deleted(n)) => n,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Deletes many documents in the hook's transaction.
+pub fn delete_docs(tx: oath.Tx, collection: str, filter: bson.Document) -> u64 needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run(tx, collection, DocAction.DeleteMany { filter: filter.clone() })) {
+        .Ok(.Deleted(n)) => n,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Counts documents in the hook's transaction.
+pub fn count_docs(tx: oath.Tx, collection: str, filter: bson.Document = bson.Document.new()) -> u64 needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run(tx, collection, DocAction.Count { filter: filter.clone() })) {
+        .Ok(.Count(n)) => n,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+// Non-transactional document helpers. Each performs one operation outside every transaction, so it
+// can be used for reads in provider layer methods that own no `oath.Tx`. Writes here are for callers
+// that are sure no concurrent transaction on this actor can hold the same document; a provider
+// method that may race another transaction must use `oath.with_write` and the `tx` helpers above.
+
+/// Inserts a document outside any transaction. A duplicate key fails `Conflict`.
+pub fn insert_doc_unbound(collection: str, doc: bson.Document) -> () needs { TxContext } fails { oath.StoreError } {
+    let _ = TxContext.run_unbound(collection, DocAction.InsertOne { doc: doc.clone() })?
+}
+
+/// Finds one document outside any transaction.
+pub fn find_doc_unbound(collection: str, filter: bson.Document) -> Option<bson.Document> needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.FindOne { filter: filter.clone() })) {
+        .Ok(.One(row)) => row,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Finds documents outside any transaction.
+pub fn find_docs_unbound(collection: str, filter: bson.Document, sort: bson.Document = bson.Document.new(), skip: u64 = 0, limit: u64 = 0) -> Vec<bson.Document> needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.FindMany { filter: filter.clone(), sort: sort.clone(), skip, limit })) {
+        .Ok(.Many(rows)) => rows,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Updates one document outside any transaction.
+pub fn update_doc_unbound(collection: str, filter: bson.Document, update: bson.Document, upsert: bool = false) -> UpdateResult needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.UpdateOne { filter: filter.clone(), update: update.clone(), upsert })) {
+        .Ok(.Updated { matched, modified, upserted }) => UpdateResult { matched, modified, upserted },
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Updates many documents outside any transaction.
+pub fn update_docs_unbound(collection: str, filter: bson.Document, update: bson.Document) -> UpdateResult needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.UpdateMany { filter: filter.clone(), update: update.clone() })) {
+        .Ok(.Updated { matched, modified, upserted }) => UpdateResult { matched, modified, upserted },
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Deletes one document outside any transaction.
+pub fn delete_doc_unbound(collection: str, filter: bson.Document) -> u64 needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.DeleteOne { filter: filter.clone() })) {
+        .Ok(.Deleted(n)) => n,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Deletes many documents outside any transaction.
+pub fn delete_docs_unbound(collection: str, filter: bson.Document) -> u64 needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.DeleteMany { filter: filter.clone() })) {
+        .Ok(.Deleted(n)) => n,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Counts documents outside any transaction.
+pub fn count_docs_unbound(collection: str, filter: bson.Document = bson.Document.new()) -> u64 needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.Count { filter: filter.clone() })) {
+        .Ok(.Count(n)) => n,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Finds one document and updates it in one atomic operation outside any transaction.
+pub fn find_one_and_update_unbound(collection: str, filter: bson.Document, update: bson.Document, upsert: bool = false, return_new: bool = true, sort: bson.Document = bson.Document.new()) -> Option<bson.Document> needs { TxContext } fails { oath.StoreError } {
+    let action = DocAction.FindOneAndUpdate { filter: filter.clone(), update: update.clone(), upsert, return_new, sort: sort.clone() }
+    match (try TxContext.run_unbound(collection, action)) {
+        .Ok(.One(row)) => row,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Finds one document and deletes it in one atomic operation outside any transaction.
+pub fn find_one_and_delete_unbound(collection: str, filter: bson.Document, sort: bson.Document = bson.Document.new()) -> Option<bson.Document> needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.FindOneAndDelete { filter: filter.clone(), sort: sort.clone() })) {
+        .Ok(.One(row)) => row,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Creates an index outside any transaction. Idempotent for the same keys, name and uniqueness, and
+/// works on a collection that already exists. An index with the same name but another definition is
+/// an `Internal` failure from the server.
+pub fn ensure_index(collection: str, keys: bson.Document, name: str, unique: bool) -> () needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.EnsureIndex { keys: keys.clone(), name: name.clone(), unique })) {
+        .Ok(.Created) => (),
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Lists a collection's indexes outside any transaction as the server describes them. A collection
+/// that does not exist yet has no indexes: an empty vector, not an error.
+pub fn list_indexes(collection: str) -> Vec<bson.Document> needs { TxContext } fails { oath.StoreError } {
+    match (try TxContext.run_unbound(collection, DocAction.ListIndexes)) {
+        .Ok(.Indexes(rows)) => rows,
+        .Ok(_) => fail .Internal,
+        .Err(e) => fail e,
+    }
+}
+
+/// Creates an index outside any transaction and answers whether it was missing before. It still
+/// calls `ensure_index` on every call, so a different definition under the same name fails the same
+/// way; a repeat on the same definition answers false. `migrate()` implementations sum these to
+/// answer how many indexes were newly created, like SQL returns how many steps were applied.
+pub fn ensure_index_new(collection: str, keys: bson.Document, name: str, unique: bool) -> bool needs { TxContext } fails { oath.StoreError } {
+    let existing = list_indexes(collection)?
+    let had = false
+    for d in existing {
+        if (d.get<str>("name") ?? "") == name { had = true }
+    }
+    ensure_index(collection, keys, name, unique)?
+    !had
+}
+
+/// Reads an integer field that must be present with the BSON integer type. A missing field or one
+/// with another type fails `Internal` instead of becoming zero. Callers use it for security-
+/// sensitive values such as `blocked_until`, so a document written by an older version, a migration
+/// script or another service fails closed. Every document this store creates carries the field.
+pub fn required_i64(d: bson.Document, key: str) -> i64 fails { oath.StoreError } {
+    match (try d.get<i64>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+// The actor protocol.
+
+priv enum Kind {
+    Begin
+    Commit { tx: u64 }
+    Rollback { tx: u64 }
+    Doc { tx: Option<u64>, coll: str, action: DocAction }
+}
+
+priv enum Reply {
+    Started(u64)
+    Done
+    Failed(oath.StoreError)
+    Doc(DocReply)
+}
+
+pub struct Envelope {
+    priv kind: Kind
+    priv reply: std.sync.Sink<Reply>
+}
+
+priv struct Slot {
+    id: u64
+    session: mongo.Session
+}
+
+priv fn drop_envelope(move e: Envelope) {
+    e.reply.release()
+}
+
+/// Maps a mongo driver error to the neutral store error. `commit` is true for an unbound operation
+/// and for a transaction commit, where the outcome can be unknown; false for Begin and body
+/// statements, which cannot have committed, so a dropped connection or an interrupted server there
+/// aborts the transaction and the whole unit is retried.
+priv fn map_tx_err(e: mongo.Error, commit: bool) -> oath.StoreError {
+    if e.is_duplicate_key() { return .Conflict }
+    if e.has_label("TransientTransactionError") || e.code() == .Some(112) || e.code() == .Some(251) { return .Retry }
+    if e.has_label("UnknownTransactionCommitResult") || e.is_outcome_unknown() {
+        if commit { return .UnknownOutcome }
+        return .Retry
+    }
+    if e.code() == .Some(24) { return .Retry }
+    if !commit {
+        match e {
+            .Network { .. } | .Timeout { .. } | .NoServer { .. } => return .Retry,
+            .UnknownCommit(_) | .WriteDecode(_) => return .Retry,
+            _ => (),
+        }
+    }
+    match e {
+        .Network { .. } | .Timeout { .. } | .NoServer { .. } => .Unavailable,
+        .UnknownCommit(_) | .WriteDecode(_) => .UnknownOutcome,
+        .Tls { .. } | .Auth(_) | .Config(_) | .Unsupported(_) | .Argument(_) | .Protocol(_) | .Bson(_) | .Closed(_) | .Server(_) | .Write(_) => .Internal,
+    }
+}
+
+priv fn answer(move reply: std.sync.Sink<Reply>, move r: Reply) {
+    let _ = reply.try_send(move r)
+    reply.release()
+}
+
+priv fn call(jobs: view std.sync.Sink<Envelope>, move kind: Kind) -> Reply {
+    let back = std.sync.Channel.new<Reply>(1)
+    defer back.release()
+    let env = Envelope { kind: move kind, reply: back.sink() }
+    match jobs.send(move env) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => { drop_envelope(move item); return .Failed(.Unavailable) },
+        .Err(.Closed { item }) => { drop_envelope(move item); return .Failed(.Unavailable) },
+    }
+    try { back.recv()? } catch { _ => Reply.Failed(.Internal) }
+}
+
+priv fn begin_raw(jobs: view std.sync.Sink<Envelope>) -> Result<u64, oath.StoreError> {
+    match (call(jobs, Kind.Begin)) {
+        .Started(id) => .Ok(id),
+        .Failed(e) => .Err(e),
+        _ => .Err(.Internal),
+    }
+}
+
+priv fn commit_raw(jobs: view std.sync.Sink<Envelope>, tx: u64) -> Result<(), oath.StoreError> {
+    match (call(jobs, Kind.Commit { tx })) {
+        .Done => .Ok(()),
+        .Failed(e) => .Err(e),
+        _ => .Err(.Internal),
+    }
+}
+
+priv fn rollback_raw(jobs: view std.sync.Sink<Envelope>, tx: u64) -> Result<(), oath.StoreError> {
+    match (call(jobs, Kind.Rollback { tx })) {
+        .Done => .Ok(()),
+        .Failed(e) => .Err(e),
+        _ => .Err(.Internal),
+    }
+}
+
+priv fn send_doc(jobs: view std.sync.Sink<Envelope>, tx: Option<u64>, coll: str, move action: DocAction) -> Result<DocReply, oath.StoreError> {
+    match (call(jobs, Kind.Doc { tx, coll: coll.clone(), action: move action })) {
+        .Doc(d) => .Ok(d),
+        .Failed(e) => .Err(e),
+        _ => .Err(.Internal),
+    }
+}
+
+priv fn as_one(move d: DocReply) -> Option<bson.Document> fails { oath.StoreError } {
+    match move d {
+        .One(row) => row,
+        _ => fail .Internal,
+    }
+}
+
+priv fn as_many(move d: DocReply) -> Vec<bson.Document> fails { oath.StoreError } {
+    match move d {
+        .Many(rows) => rows,
+        _ => fail .Internal,
+    }
+}
+
+priv fn as_count(move d: DocReply) -> u64 fails { oath.StoreError } {
+    match move d {
+        .Count(n) => n,
+        _ => fail .Internal,
+    }
+}
+
+priv fn as_deleted(move d: DocReply) -> u64 fails { oath.StoreError } {
+    match move d {
+        .Deleted(n) => n,
+        _ => fail .Internal,
+    }
+}
+
+priv fn as_updated(move d: DocReply) -> (u64, u64, bool) fails { oath.StoreError } {
+    match move d {
+        .Updated { matched, modified, upserted } => (matched, modified, upserted),
+        _ => fail .Internal,
+    }
+}
+
+// Document field decoding helpers. Lenient: a missing field or one with another type becomes the
+// empty or zero value. Security-sensitive fields use `required_i64` or the strict helpers.
+
+/// Reads a string field, answering `""` when it is missing or has another type.
+pub fn doc_str(d: bson.Document, key: str) -> str { d.get<str>(key) ?? "" }
+/// Reads an integer field, answering `0` when it is missing or has another type.
+pub fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
+/// Reads an optional string field, answering `None` when it is missing or has another type.
+pub fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
+/// Reads an optional integer field, answering `None` when it is missing or has another type.
+pub fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
+
+priv fn user_row_of(d: bson.Document, password_hash: Option<str>) -> oath.UserRow fails { oath.StoreError } {
+    oath.UserRow {
+        id: doc_str(d, "_id")
+        email: doc_str(d, "email")
+        name: doc_opt_str(d, "name")
+        image: doc_opt_str(d, "image")
+        credential_version: doc_i64(d, "credential_version")
+        created_at: doc_i64(d, "created_at")
+        updated_at: doc_i64(d, "updated_at")
+        blocked_until: required_i64(d, "blocked_until")?
+        password_hash: password_hash.clone()
+    }
+}
+
+priv fn session_of(d: bson.Document) -> oath.Session {
+    oath.Session {
+        id: doc_str(d, "_id")
+        user_id: doc_str(d, "user_id")
+        user_agent: doc_opt_str(d, "user_agent")
+        created_at: doc_i64(d, "created_at")
+        signed_in_at: doc_i64(d, "signed_in_at")
+        last_seen_at: doc_i64(d, "last_seen_at")
+        idle_expires_at: doc_i64(d, "idle_expires_at")
+        expires_at: doc_i64(d, "expires_at")
+        second_step_at: doc_opt_i64(d, "second_step_at")
+    }
+}
+
+// Actor task: owns the client view and all open mongo.Session values.
+
+priv fn topology_ok(client: view mongo.Client) -> bool needs { mongo.Io } {
+    topology(client) is .ReplicaSet
+}
+
+priv fn commit_with_retry(s: mongo.Session) -> Result<(), mongo.Error> needs { mongo.Io } {
+    let tries: u64 = 0
+    loop {
+        match (try s.commit()) {
+            .Ok(_) => return .Ok(()),
+            .Err(e) => {
+                if !e.has_label("UnknownTransactionCommitResult") || tries >= 8 { return .Err(e) }
+                tries += 1
+            },
+        }
+    }
+}
+
+priv fn commit_session(move slots: Vec<Slot>, id: u64) -> (Vec<Slot>, Reply) needs { mongo.Io } {
+    let kept = Vec.new_linear<Slot>()
+    let left = slots
+    let result: Reply = .Failed(.Internal)
+    while left.len() > 0 {
+        let slot = try { left.pop_linear()? } catch { _ => break }
+        if slot.id == id {
+            let outcome = commit_with_retry(slot.session)
+            result = match outcome {
+                .Ok(_) => Reply.Done,
+                .Err(e) => Reply.Failed(map_tx_err(e, true)),
+            }
+            slot.session.close()
+        } else {
+            kept.push_linear(move slot)
+        }
+    }
+    std.Vec.drain_with(move left, { move s => s.session.close() })
+    (kept, result)
+}
+
+priv fn rollback_session(move slots: Vec<Slot>, id: u64) -> (Vec<Slot>, bool) needs { mongo.Io } {
+    let kept = Vec.new_linear<Slot>()
+    let left = slots
+    let found = false
+    while left.len() > 0 {
+        let slot = try { left.pop_linear()? } catch { _ => break }
+        if slot.id == id {
+            found = true
+            slot.session.abort()
+            slot.session.close()
+        } else {
+            kept.push_linear(move slot)
+        }
+    }
+    std.Vec.drain_with(move left, { move s => s.session.close() })
+    (kept, found)
+}
+
+priv fn run_action(c: mongo.Collection, move action: DocAction) -> Result<DocReply, mongo.Error> needs { mongo.Io } {
+    match move action {
+        .InsertOne { doc } => match (try c.insert_one(doc)) {
+            .Ok(_) => .Ok(DocReply.Created),
+            .Err(e) => .Err(e),
+        },
+        .FindOne { filter } => match (try c.find_one<bson.Document>(filter)) {
+            .Ok(row) => .Ok(DocReply.One(row)),
+            .Err(e) => .Err(e),
+        },
+        .FindMany { filter, sort, skip, limit } => {
+            match (try c.find(filter, mongo.FindOptions { sort: sort, skip: skip, limit: limit })) {
+                .Ok(cursor) => match (try cursor.all<bson.Document>()) {
+                    .Ok(rows) => .Ok(DocReply.Many(rows)),
+                    .Err(e) => .Err(e),
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .UpdateOne { filter, update, upsert } => match (try c.update_one(filter, update, mongo.UpdateOptions { upsert: upsert })) {
+            .Ok(r) => .Ok(DocReply.Updated { matched: r.matched, modified: r.modified, upserted: r.upserted_id.is_some() }),
+            .Err(e) => .Err(e),
+        },
+        .UpdateMany { filter, update } => match (try c.update_many(filter, update)) {
+            .Ok(r) => .Ok(DocReply.Updated { matched: r.matched, modified: r.modified, upserted: r.upserted_id.is_some() }),
+            .Err(e) => .Err(e),
+        },
+        .DeleteOne { filter } => match (try c.delete_one(filter)) {
+            .Ok(n) => .Ok(DocReply.Deleted(n)),
+            .Err(e) => .Err(e),
+        },
+        .DeleteMany { filter } => match (try c.delete_many(filter)) {
+            .Ok(n) => .Ok(DocReply.Deleted(n)),
+            .Err(e) => .Err(e),
+        },
+        .Count { filter } => match (try c.count_documents(filter)) {
+            .Ok(n) => .Ok(DocReply.Count(n)),
+            .Err(e) => .Err(e),
+        },
+        .FindOneAndUpdate { filter, update, upsert, return_new, sort } => {
+            match (try c.find_one_and_update<bson.Document, bson.Document>(filter, update, mongo.FindAndModifyOptions { upsert: upsert, return_new: return_new, sort: sort })) {
+                .Ok(row) => .Ok(DocReply.One(row)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .FindOneAndDelete { filter, sort } => {
+            match (try c.find_one_and_delete<bson.Document>(filter, mongo.FindAndModifyOptions { sort: sort })) {
+                .Ok(row) => .Ok(DocReply.One(row)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .EnsureIndex { keys, name, unique } => {
+            match (try c.create_index(keys, mongo.IndexOptions { name: name, unique: unique })) {
+                .Ok(_) => .Ok(DocReply.Created),
+                .Err(e) => .Err(e),
+            }
+        },
+        .ListIndexes => match (try c.list_indexes()) {
+            .Ok(rows) => .Ok(DocReply.Indexes(rows)),
+            // A collection that has not been created yet lists no indexes.
+            .Err(e) => if e.code() == .Some(26) {
+                .Ok(DocReply.Indexes(Vec.new<bson.Document>()))
+            } else {
+                .Err(e)
+            },
+        },
+    }
+}
+
+priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Channel<Envelope>) needs { mongo.Io } {
+    let usable = topology_ok(client)
+    let slots = Vec.new_linear<Slot>()
+    loop {
+        let request = try { inbox.recv()? } catch { _ => break }
+        let Envelope { kind, reply } = request
+        if !usable {
+            answer(move reply, .Failed(.Internal))
+        } else {
+            match move kind {
+                .Begin => {
+                    match (try client.start_session()) {
+                        .Ok(sess) => match (try sess.begin()) {
+                            .Ok(_) => {
+                                let id = std.sync.next_unique_id()
+                                slots.push_linear(Slot { id: id, session: sess })
+                                answer(move reply, .Started(id))
+                            },
+                            .Err(e) => {
+                                let mapped = map_tx_err(e, false)
+                                sess.close()
+                                answer(move reply, .Failed(mapped))
+                            },
+                        },
+                        .Err(e) => answer(move reply, .Failed(map_tx_err(e, false))),
+                    }
+                },
+                .Commit { tx } => {
+                    let (kept, result) = commit_session(move slots, tx)
+                    slots = kept
+                    answer(move reply, move result)
+                },
+                .Rollback { tx } => {
+                    let (kept, found) = rollback_session(move slots, tx)
+                    slots = kept
+                    if found {
+                        answer(move reply, .Done)
+                    } else {
+                        answer(move reply, .Failed(.Internal))
+                    }
+                },
+                .Doc { tx, coll, action } => {
+                    match tx {
+                        .Some(id) => {
+                            let i: u64 = 0
+                            let n = slots.len()
+                            while i < n && slots[i].id != id { i += 1 }
+                            if i < n {
+                                let c = slots[i].session.collection(database, coll)
+                                match (run_action(c, move action)) {
+                                    .Ok(d) => answer(move reply, .Doc(d)),
+                                    .Err(e) => answer(move reply, .Failed(map_tx_err(e, false))),
+                                }
+                            } else {
+                                answer(move reply, .Failed(.Internal))
+                            }
+                        },
+                        .None => {
+                            let c = client.collection(database, coll)
+                            match (run_action(c, move action)) {
+                                .Ok(d) => answer(move reply, .Doc(d)),
+                                .Err(e) => answer(move reply, .Failed(map_tx_err(e, true))),
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+    std.Vec.drain_with(move slots, { move s => s.session.close() })
+}
+
+/// Opens a MongoDB store over `client` and `database`, runs `body` with the `oath.Store` and
+/// `oath.mongo.TxContext` services provided, and returns what `body` returns.
+///
+/// This owns a scoped actor task because `mongo.Session` cannot be stored in provider state. Apps
+/// therefore nest their service layers inside `body` rather than next to a `Mongo(...)` layer.
+@inline
+pub fn with_client<T, E>(client: view mongo.Client, database: str, body: |std.sync.Sink<Envelope>| -> Result<T, E> from { body }) -> Result<T, E> needs { mongo.Io, std.tasks.Tasks } {
+    let inbox = std.sync.Channel.new<Envelope>(16)
+    let outcome = scope {
+        let worker = fork { actor(client, database, inbox) }
+        let jobs = inbox.sink()
+        defer jobs.release()
+        let made = body(jobs)
+        jobs.close()
+        inbox.close()
+        worker.join_ok()
+        made
+    }
+    inbox.close_drain(|move e: Envelope| { drop_envelope(move e) })
+    outcome
+}
+
+// Internal helpers used by the Store implementation.
+
+priv const MOST_TX_TRIES: u64 = 8
+
+/// Runs `body` in a raw transaction owned by the actor, retrying the whole body on
+/// `StoreError.Retry` up to `MOST_TX_TRIES`. The actor closes the session on commit success and
+/// failure, so a commit error leaves nothing to roll back here.
+priv fn with_tx<T>(jobs: view std.sync.Sink<Envelope>, body: |u64| -> Result<T, oath.StoreError> from { body }) -> T fails { oath.StoreError } {
+    let tries: u64 = 0
+    loop {
+        let tx = begin_raw(jobs)?
+        let made = body(tx)
+        match move made {
+            .Ok(value) => match (commit_raw(jobs, tx)) {
+                .Ok(_) => return value,
+                .Err(e) => {
+                    if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                    fail e
+                },
+            },
+            .Err(e) => {
+                let _ = rollback_raw(jobs, tx)
+                if e is .Retry && tries < MOST_TX_TRIES { tries += 1; continue }
+                fail e
+            },
+        }
+    }
+}
+
+priv fn migrate_index(jobs: view std.sync.Sink<Envelope>, coll: str, keys: bson.Document, name: str, unique: bool) -> bool fails { oath.StoreError } {
+    let existing = match (send_doc(jobs, .None, coll, DocAction.ListIndexes)?) {
+        .Indexes(rows) => rows,
+        _ => fail .Internal,
+    }
+    let had = false
+    for d in existing {
+        if (d.get<str>("name") ?? "") == name { had = true }
+    }
+    let _ = send_doc(jobs, .None, coll, DocAction.EnsureIndex { keys: keys.clone(), name: name.clone(), unique })? 
+    !had
+}
+
+priv fn delete_sessions_with_ids(jobs: view std.sync.Sink<Envelope>, tx: Option<u64>, ids: Vec<str>) -> u64 fails { oath.StoreError } {
+    if ids.is_empty() { return 0u64 }
+    let _ = send_doc(jobs, tx, "oath_orgs_active", DocAction.DeleteMany { filter: bson.doc().with("session_id", bson.doc().with(r"$in", ids)) })? 
+    let _ = send_doc(jobs, tx, "oath_passkeys_challenges", DocAction.DeleteMany { filter: bson.doc().with("session_id", bson.doc().with(r"$in", ids)) })? 
+    as_deleted(send_doc(jobs, tx, "oath_sessions", DocAction.DeleteMany { filter: bson.doc().with("_id", bson.doc().with(r"$in", ids)) })?)?
+}
+
+priv fn find_session_ids(jobs: view std.sync.Sink<Envelope>, tx: Option<u64>, filter: bson.Document, sort: bson.Document, skip: u64, limit: u64) -> Vec<str> fails { oath.StoreError } {
+    let docs = as_many(send_doc(jobs, tx, "oath_sessions", DocAction.FindMany { filter: filter.clone(), sort: sort.clone(), skip, limit })?)?
+    let ids: Vec<str> = []
+    for d in docs { ids.push(doc_str(d, "_id")) }
+    ids
+}
+
+priv fn expired_boundary(jobs: view std.sync.Sink<Envelope>, tx: u64, coll: str, field: str, now: i64, step: i64) -> Option<i64> fails { oath.StoreError } {
+    let docs = as_many(send_doc(jobs, .Some(tx), coll, DocAction.FindMany {
+        filter: bson.doc().with(field, bson.doc().with(r"$lte", now))
+        sort: bson.doc().with(field, 1i32)
+        skip: step.to_u64()
+        limit: 1
+    })?)?
+    if docs.len() == 0 { return .None }
+    .Some(doc_i64(docs[0], field))
+}
+
+priv fn password_hash_of(jobs: view std.sync.Sink<Envelope>, user_id: str) -> Option<str> fails { oath.StoreError } {
+    let acc = as_one(send_doc(jobs, .None, "oath_accounts", DocAction.FindOne { filter: bson.doc().with("user_id", user_id).with("provider", "password") })?)?
+    match acc {
+        .Some(d) => doc_opt_str(d, "password_hash"),
+        .None => .None,
+    }
+}
+
+priv fn delete_session_by_token_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, token_hash: str) -> u64 fails { oath.StoreError } {
+    let found = as_one(send_doc(jobs, .Some(tx), "oath_sessions", DocAction.FindOne { filter: bson.doc().with("token_hash", token_hash) })?)?
+    let .Some(s) = found else { return 0u64 }
+    delete_sessions_with_ids(jobs, .Some(tx), [doc_str(s, "_id")])?
+}
+
+priv fn delete_session_for_user_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, session_id: str, user_id: str) -> u64 fails { oath.StoreError } {
+    let found = as_one(send_doc(jobs, .Some(tx), "oath_sessions", DocAction.FindOne { filter: bson.doc().with("_id", session_id).with("user_id", user_id) })?)?
+    let .Some(s) = found else { return 0u64 }
+    delete_sessions_with_ids(jobs, .Some(tx), [doc_str(s, "_id")])?
+}
+
+priv fn delete_other_sessions_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, user_id: str, keep_id: str) -> u64 fails { oath.StoreError } {
+    let filter = bson.doc().with("user_id", user_id).with("_id", bson.doc().with(r"$ne", keep_id))
+    let ids = find_session_ids(jobs, .Some(tx), filter, bson.Document.new(), 0, 0)?
+    delete_sessions_with_ids(jobs, .Some(tx), ids)?
+}
+
+priv fn trim_sessions_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, user_id: str, keep_id: str) -> () fails { oath.StoreError } {
+    let filter = bson.doc().with("user_id", user_id).with("_id", bson.doc().with(r"$ne", keep_id))
+    let ids = find_session_ids(jobs, .Some(tx), filter, bson.doc().with("last_seen_at", -1i32).with("_id", 1i32), 99, 100)?
+    let _ = delete_sessions_with_ids(jobs, .Some(tx), ids)?
+}
+
+priv fn clean_up_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, now: i64, step: i64) -> bool fails { oath.StoreError } {
+    let ch = expired_boundary(jobs, tx, "oath_challenges", "expires_at", now, step)?
+    let bound_ch = ch ?? now
+    let _ = send_doc(jobs, .Some(tx), "oath_challenges", DocAction.DeleteMany { filter: bson.doc().with("expires_at", bson.doc().with(r"$lte", bound_ch)) })?
+    let lm = expired_boundary(jobs, tx, "oath_limits", "expires_at", now, step)?
+    let bound_lm = lm ?? now
+    let _ = send_doc(jobs, .Some(tx), "oath_limits", DocAction.DeleteMany { filter: bson.doc().with("expires_at", bson.doc().with(r"$lte", bound_lm)) })?
+    let ss = expired_boundary(jobs, tx, "oath_sessions", "idle_expires_at", now, step)?
+    let bound_ss = ss ?? now
+    let sids = find_session_ids(jobs, .Some(tx), bson.doc().with("idle_expires_at", bson.doc().with(r"$lte", bound_ss)), bson.Document.new(), 0, 0)?
+    let _ = delete_sessions_with_ids(jobs, .Some(tx), sids)?
+    let br = expired_boundary(jobs, tx, "oath_browsers", "expires_at", now, step)?
+    let bound_br = br ?? now
+    let _ = send_doc(jobs, .Some(tx), "oath_browsers", DocAction.DeleteMany { filter: bson.doc().with("expires_at", bson.doc().with(r"$lte", bound_br)) })?
+    ch.is_some() || lm.is_some() || ss.is_some() || br.is_some()
+}
+
+priv fn update_session_seen_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, session_id: str, now: i64, idle_expires_at: i64) -> () fails { oath.StoreError } {
+    let update = bson.doc().with(r"$set", bson.doc().with("last_seen_at", now).with("idle_expires_at", idle_expires_at))
+    let _ = send_doc(jobs, .Some(tx), "oath_sessions", DocAction.UpdateOne {
+        filter: bson.doc().with("_id", session_id)
+        update: update
+        upsert: false
+    })?
+}
+
+priv fn update_password_hash_if_old_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, user_id: str, old: str, new_hash: str) -> bool fails { oath.StoreError } {
+    let update = bson.doc().with(r"$set", bson.doc().with("password_hash", new_hash))
+    let out = as_updated(send_doc(jobs, .Some(tx), "oath_accounts", DocAction.UpdateOne {
+        filter: bson.doc().with("user_id", user_id).with("provider", "password").with("password_hash", old)
+        update: update
+        upsert: false
+    })?)?
+    out.0 > 0
+}
+
+priv fn trim_browsers_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, user_id: str, keep_hash: str) -> () fails { oath.StoreError } {
+    let filter = bson.doc().with("user_id", user_id).with("_id", bson.doc().with(r"$ne", keep_hash))
+    let docs = as_many(send_doc(jobs, .Some(tx), "oath_browsers", DocAction.FindMany {
+        filter: filter
+        sort: bson.doc().with("expires_at", -1i32).with("_id", 1i32)
+        skip: 99
+        limit: 100
+    })?)?
+    let ids: Vec<str> = []
+    for d in docs { ids.push(doc_str(d, "_id")) }
+    if !ids.is_empty() {
+        let _ = send_doc(jobs, .Some(tx), "oath_browsers", DocAction.DeleteMany { filter: bson.doc().with("_id", bson.doc().with(r"$in", ids)) })?
+    }
+}
+
+priv fn insert_challenge_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, c: oath.ChallengeInsert) -> () fails { oath.StoreError } {
+    let doc = bson.doc()
+        .with("_id", c.token_hash)
+        .with("kind", c.kind)
+        .with("user_id", c.user_id)
+        .with("credential_version", c.credential_version)
+        .with("email", c.email)
+        .with("name", c.name)
+        .with("password_hash", c.password_hash)
+        .with("state_hash", c.state_hash)
+        .with("verifier", c.verifier)
+        .with("redirect_to", c.redirect_to)
+        .with("callback", c.callback)
+        .with("provider", c.provider)
+        .with("attempts", c.attempts)
+        .with("created_at", c.created_at)
+        .with("expires_at", c.expires_at)
+    let _ = send_doc(jobs, .Some(tx), "oath_challenges", DocAction.InsertOne { doc: doc.clone() })?
+}
+
+priv fn delete_limit_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, key: str) -> () fails { oath.StoreError } {
+    let _ = send_doc(jobs, .Some(tx), "oath_limits", DocAction.DeleteOne { filter: bson.doc().with("_id", key) })?
+}
+
+priv fn consume_sign_up_challenge_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, token_hash: str, now: i64, max_attempts: i64) -> Option<oath.SignUpRow> fails { oath.StoreError } {
+    let filter = bson.doc()
+        .with("_id", token_hash)
+        .with("kind", "sign_up")
+        .with("expires_at", bson.doc().with(r"$gt", now))
+        .with("attempts", bson.doc().with(r"$lt", max_attempts))
+    let update = bson.doc().with(r"$inc", bson.doc().with("attempts", 1i64))
+    let row = as_one(send_doc(jobs, .Some(tx), "oath_challenges", DocAction.FindOneAndUpdate {
+        filter: filter
+        update: update
+        upsert: false
+        return_new: true
+        sort: bson.Document.new()
+    })?)?
+    match row {
+        .Some(d) => .Some(oath.SignUpRow { email: doc_str(d, "email"), name: doc_opt_str(d, "name"), password_hash: doc_str(d, "password_hash"), attempts: doc_i64(d, "attempts") }),
+        .None => .None,
+    }
+}
+
+priv fn take_github_flow_tx(jobs: view std.sync.Sink<Envelope>, tx: u64, handle_hash: str, state_hash: str, now: i64) -> Option<oath.FlowRow> fails { oath.StoreError } {
+    let filter = bson.doc()
+        .with("_id", handle_hash)
+        .with("state_hash", state_hash)
+        .with("kind", "github")
+        .with("expires_at", bson.doc().with(r"$gt", now))
+    let row = as_one(send_doc(jobs, .Some(tx), "oath_challenges", DocAction.FindOneAndDelete { filter: filter, sort: bson.Document.new() })?)?
+    match row {
+        .Some(d) => .Some(oath.FlowRow {
+            user_id: doc_opt_str(d, "user_id")
+            verifier: doc_str(d, "verifier")
+            redirect_to: doc_str(d, "redirect_to")
+            callback: doc_opt_str(d, "callback")
+        }),
+        .None => .None,
+    }
+}
+
+pub layer Mongo(jobs: std.sync.Sink<Envelope>): oath.Store, TxContext {
+    fn run(tx: oath.Tx, collection: str, action: DocAction) -> DocReply fails { oath.StoreError } {
+        send_doc(jobs, .Some(oath.Tx.handle(tx)), collection, action.clone())?
+    }
+
+    fn run_unbound(collection: str, action: DocAction) -> DocReply fails { oath.StoreError } {
+        send_doc(jobs, .None, collection, action.clone())?
+    }
+
+    fn begin_write() -> oath.Tx fails { oath.StoreError } {
+        match (begin_raw(jobs)) {
+            .Ok(id) => oath.Tx.from_provider(id),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn commit(tx: oath.Tx) -> () fails { oath.StoreError } {
+        match (commit_raw(jobs, oath.Tx.handle(tx))) {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn rollback(tx: oath.Tx) -> () fails { oath.StoreError } {
+        match (rollback_raw(jobs, oath.Tx.handle(tx))) {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn migrate() -> u64 fails { oath.StoreError } {
+        let done: u64 = 0
+        if migrate_index(jobs, "oath_users", bson.doc().with("email", 1i32), "oath_users_email_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_accounts", bson.doc().with("provider", 1i32).with("subject", 1i32), "oath_accounts_provider_subject_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_accounts", bson.doc().with("user_id", 1i32).with("provider", 1i32), "oath_accounts_user_provider_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_sessions", bson.doc().with("token_hash", 1i32), "oath_sessions_token_unique", true)? { done += 1 }
+        if migrate_index(jobs, "oath_sessions", bson.doc().with("user_id", 1i32), "oath_sessions_user", false)? { done += 1 }
+        if migrate_index(jobs, "oath_browsers", bson.doc().with("user_id", 1i32), "oath_browsers_user", false)? { done += 1 }
+        if migrate_index(jobs, "oath_browsers", bson.doc().with("expires_at", 1i32), "oath_browsers_expires_at", false)? { done += 1 }
+        if migrate_index(jobs, "oath_challenges", bson.doc().with("user_id", 1i32), "oath_challenges_user", false)? { done += 1 }
+        if migrate_index(jobs, "oath_challenges", bson.doc().with("expires_at", 1i32), "oath_challenges_expires_at", false)? { done += 1 }
+        if migrate_index(jobs, "oath_limits", bson.doc().with("expires_at", 1i32), "oath_limits_expires_at", false)? { done += 1 }
+        done
+    }
+
+    // Users and accounts.
+
+    fn user_by_id(id: str) -> Option<oath.UserRow> fails { oath.StoreError } {
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", id) })?)?
+        let .Some(u) = user else { return .None }
+        let hash = password_hash_of(jobs, doc_str(u, "_id"))?
+        .Some(user_row_of(u, hash)?)
+    }
+
+    fn user_with_password(email: str) -> Option<oath.UserRow> fails { oath.StoreError } {
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("email", email) })?)?
+        let .Some(u) = user else { return .None }
+        let hash = password_hash_of(jobs, doc_str(u, "_id"))?
+        .Some(user_row_of(u, hash)?)
+    }
+
+    fn github_owner(subject: str) -> Option<oath.UserRow> fails { oath.StoreError } {
+        let acc = as_one(send_doc(jobs, .None, "oath_accounts", DocAction.FindOne { filter: bson.doc().with("provider", "github").with("subject", subject) })?)?
+        let .Some(a) = acc else { return .None }
+        let uid = doc_str(a, "user_id")
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", uid) })?)?
+        let .Some(u) = user else { return .None }
+        let hash = password_hash_of(jobs, uid)?
+        .Some(user_row_of(u, hash)?)
+    }
+
+    fn has_moved_passwords() -> bool fails { oath.StoreError } {
+        let filter = bson.doc().with("password_hash", bson.doc().with(r"$regex", r"^\$scrypt\$"))
+        let n = as_count(send_doc(jobs, .None, "oath_accounts", DocAction.Count { filter: filter.clone() })?)?
+        n > 0
+    }
+
+    fn lock_user(tx: oath.Tx, user_id: str) -> bool fails { oath.StoreError } {
+        let update = bson.doc().with(r"$inc", bson.doc().with("_lock", 1i64))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", user_id)
+            update: update
+            upsert: false
+        })?)?
+        out.0 > 0
+    }
+
+    fn user_credential_version(tx: oath.Tx, user_id: str) -> Option<i64> fails { oath.StoreError } {
+        let user = as_one(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", user_id) })?)?
+        match user {
+            .Some(u) => .Some(doc_i64(u, "credential_version")),
+            .None => .None,
+        }
+    }
+
+    fn insert_user(tx: oath.Tx, user: oath.User) -> bool fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let exists = as_count(send_doc(jobs, .Some(raw), "oath_users", DocAction.Count { filter: bson.doc().with("email", user.email) })?)?
+        if exists > 0 { return false }
+        let doc = bson.doc()
+            .with("_id", user.id)
+            .with("email", user.email)
+            .with("name", user.name)
+            .with("image", user.image)
+            .with("credential_version", 1i64)
+            .with("created_at", user.created_at)
+            .with("updated_at", user.updated_at)
+            .with("blocked_until", 0i64)
+            .with("_lock", 0i64)
+        match (send_doc(jobs, .Some(raw), "oath_users", DocAction.InsertOne { doc: doc.clone() })) {
+            .Ok(_) => true,
+            .Err(.Conflict) => fail .Retry,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn insert_account(tx: oath.Tx, account_id: str, user_id: str, provider: str, subject: str, password_hash: Option<str>, created_at: i64, updated_at: i64) -> () fails { oath.StoreError } {
+        let doc = bson.doc()
+            .with("_id", account_id)
+            .with("user_id", user_id)
+            .with("provider", provider)
+            .with("subject", subject)
+            .with("password_hash", password_hash)
+            .with("created_at", created_at)
+            .with("updated_at", updated_at)
+        let _ = send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_accounts", DocAction.InsertOne { doc: doc.clone() })? 
+    }
+
+    fn insert_account_if_free(tx: oath.Tx, account_id: str, user_id: str, provider: str, subject: str, password_hash: Option<str>, created_at: i64, updated_at: i64) -> bool fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let ors: Vec<bson.Document> = [
+            bson.doc().with("provider", provider).with("subject", subject),
+            bson.doc().with("user_id", user_id).with("provider", provider),
+        ]
+        let exists = as_count(send_doc(jobs, .Some(raw), "oath_accounts", DocAction.Count { filter: bson.doc().with(r"$or", ors) })?)?
+        if exists > 0 { return false }
+        let doc = bson.doc()
+            .with("_id", account_id)
+            .with("user_id", user_id)
+            .with("provider", provider)
+            .with("subject", subject)
+            .with("password_hash", password_hash)
+            .with("created_at", created_at)
+            .with("updated_at", updated_at)
+        match (send_doc(jobs, .Some(raw), "oath_accounts", DocAction.InsertOne { doc: doc.clone() })) {
+            .Ok(_) => true,
+            .Err(.Conflict) => fail .Retry,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn upsert_password_account(tx: oath.Tx, account_id: str, user_id: str, password_hash: str, now: i64) -> () fails { oath.StoreError } {
+        let update = bson.doc()
+            .with(r"$set", bson.doc().with("password_hash", password_hash).with("updated_at", now))
+            .with(r"$setOnInsert", bson.doc().with("_id", account_id).with("user_id", user_id).with("provider", "password").with("subject", user_id).with("created_at", now))
+        let _ = send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_accounts", DocAction.UpdateOne {
+            filter: bson.doc().with("provider", "password").with("subject", user_id)
+            update: update
+            upsert: true
+        })? 
+    }
+
+    fn update_password_hash_if_old(user_id: str, old: str, new_hash: str) -> bool fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<bool, oath.StoreError> {
+            try { update_password_hash_if_old_tx(jobs, tx, user_id, old, new_hash)? }
+        })?
+    }
+
+    fn set_password_hash(tx: oath.Tx, user_id: str, hash: str, now: i64) -> i64 fails { oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("password_hash", hash).with("updated_at", now))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_accounts", DocAction.UpdateOne {
+            filter: bson.doc().with("user_id", user_id).with("provider", "password")
+            update: update
+            upsert: false
+        })?)?
+        out.0.to_i64()
+    }
+
+    fn delete_account_by_provider(tx: oath.Tx, user_id: str, provider: str) -> i64 fails { oath.StoreError } {
+        let n = as_deleted(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_accounts", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id).with("provider", provider) })?)?
+        n.to_i64()
+    }
+
+    fn count_accounts(tx: oath.Tx, user_id: str) -> i64 fails { oath.StoreError } {
+        let n = as_count(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_accounts", DocAction.Count { filter: bson.doc().with("user_id", user_id) })?)?
+        n.to_i64()
+    }
+
+    fn count_accounts_provider(tx: oath.Tx, user_id: str, provider: str) -> i64 fails { oath.StoreError } {
+        let n = as_count(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_accounts", DocAction.Count { filter: bson.doc().with("user_id", user_id).with("provider", provider) })?)?
+        n.to_i64()
+    }
+
+    fn list_accounts(user_id: str) -> Vec<oath.AccountRow> fails { oath.StoreError } {
+        let docs = as_many(send_doc(jobs, .None, "oath_accounts", DocAction.FindMany {
+            filter: bson.doc().with("user_id", user_id)
+            sort: bson.doc().with("created_at", 1i32).with("_id", 1i32)
+            skip: 0
+            limit: 0
+        })?)?
+        let out: Vec<oath.AccountRow> = []
+        for d in docs {
+            out.push(oath.AccountRow { id: doc_str(d, "_id"), provider: doc_str(d, "provider"), created_at: doc_i64(d, "created_at"), updated_at: doc_i64(d, "updated_at") })
+        }
+        out
+    }
+
+    fn account_owner(subject: str, provider: str) -> Option<str> fails { oath.StoreError } {
+        let acc = as_one(send_doc(jobs, .None, "oath_accounts", DocAction.FindOne { filter: bson.doc().with("provider", provider).with("subject", subject) })?)?
+        match acc {
+            .Some(a) => .Some(doc_str(a, "user_id")),
+            .None => .None,
+        }
+    }
+
+    fn count_users_by_email(tx: oath.Tx, email: str) -> i64 fails { oath.StoreError } {
+        let n = as_count(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.Count { filter: bson.doc().with("email", email) })?)?
+        n.to_i64()
+    }
+
+    fn update_user_email_if_version(tx: oath.Tx, user_id: str, expected_version: i64, email: str, now: i64) -> bool fails { oath.StoreError } {
+        let update = bson.doc()
+            .with(r"$set", bson.doc().with("email", email).with("updated_at", now))
+            .with(r"$inc", bson.doc().with("credential_version", 1i64))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", user_id).with("credential_version", expected_version)
+            update: update
+            upsert: false
+        })?)?
+        out.0 > 0
+    }
+
+    fn delete_user(tx: oath.Tx, user_id: str) -> bool fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let user = as_one(send_doc(jobs, .Some(raw), "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", user_id) })?)?
+        let .Some(u) = user else { return false }
+        let email = doc_str(u, "email")
+        let members = as_count(send_doc(jobs, .Some(raw), "oath_orgs_members", DocAction.Count { filter: bson.doc().with("user_id", user_id) })?)?
+        if members > 0 { fail .Conflict }
+        let invited = as_count(send_doc(jobs, .Some(raw), "oath_orgs_invitations", DocAction.Count { filter: bson.doc().with("inviter_id", user_id) })?)?
+        if invited > 0 { fail .Conflict }
+        let sids = find_session_ids(jobs, .Some(raw), bson.doc().with("user_id", user_id), bson.Document.new(), 0, 0)?
+        let _ = delete_sessions_with_ids(jobs, .Some(raw), sids)? 
+        let _ = send_doc(jobs, .Some(raw), "oath_passkeys_challenges", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })? 
+        let _ = send_doc(jobs, .Some(raw), "oath_passkeys", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })? 
+        let _ = send_doc(jobs, .Some(raw), "oath_twofactor_codes", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })? 
+        let _ = send_doc(jobs, .Some(raw), "oath_twofactor_secrets", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })? 
+        let _ = send_doc(jobs, .Some(raw), "oath_device_requests", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })? 
+        let _ = send_doc(jobs, .Some(raw), "oath_accounts", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })? 
+        let _ = send_doc(jobs, .Some(raw), "oath_browsers", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })? 
+        let ors: Vec<bson.Document> = [
+            bson.doc().with("user_id", user_id),
+            bson.doc().with("email", email),
+        ]
+        let _ = send_doc(jobs, .Some(raw), "oath_challenges", DocAction.DeleteMany { filter: bson.doc().with(r"$or", ors) })? 
+        let n = as_deleted(send_doc(jobs, .Some(raw), "oath_users", DocAction.DeleteOne { filter: bson.doc().with("_id", user_id) })?)?
+        n > 0
+    }
+
+    fn read_block(user_id: str, now: i64) -> Option<oath.BlockRow> fails { oath.StoreError } {
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", user_id) })?)?
+        match user {
+            .Some(u) => {
+                let until = required_i64(u, "blocked_until")?
+                if until > now {
+                    .Some(oath.BlockRow { blocked_reason: doc_opt_str(u, "blocked_reason"), blocked_at: doc_i64(u, "blocked_at"), blocked_until: until })
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    }
+
+    fn set_block(tx: oath.Tx, user_id: str, until: i64, at: i64, reason: Option<str>) -> bool fails { oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("blocked_until", until).with("blocked_at", at).with("blocked_reason", reason))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", user_id)
+            update: update
+            upsert: false
+        })?)?
+        out.0 == 1
+    }
+
+    fn clear_block(tx: oath.Tx, user_id: str, now: i64) -> bool fails { oath.StoreError } {
+        let no_time: Option<i64> = .None
+        let no_reason: Option<str> = .None
+        let update = bson.doc().with(r"$set", bson.doc().with("blocked_until", 0i64).with("blocked_at", no_time).with("blocked_reason", no_reason))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", user_id).with("blocked_until", bson.doc().with(r"$gt", now))
+            update: update
+            upsert: false
+        })?)?
+        out.0 == 1
+    }
+
+    fn bump_credential_version(tx: oath.Tx, user_id: str) -> bool fails { oath.StoreError } {
+        let update = bson.doc().with(r"$inc", bson.doc().with("credential_version", 1i64))
+        let row = as_one(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.FindOneAndUpdate {
+            filter: bson.doc().with("_id", user_id)
+            update: update
+            upsert: false
+            return_new: true
+            sort: bson.Document.new()
+        })?)?
+        row.is_some()
+    }
+
+    fn change_credential_version_if(tx: oath.Tx, user_id: str, expected_version: i64, now: i64) -> Option<str> fails { oath.StoreError } {
+        let update = bson.doc()
+            .with(r"$inc", bson.doc().with("credential_version", 1i64))
+            .with(r"$set", bson.doc().with("updated_at", now))
+        let row = as_one(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_users", DocAction.FindOneAndUpdate {
+            filter: bson.doc().with("_id", user_id).with("credential_version", expected_version)
+            update: update
+            upsert: false
+            return_new: true
+            sort: bson.Document.new()
+        })?)?
+        match row {
+            .Some(u) => .Some(doc_str(u, "email")),
+            .None => .None,
+        }
+    }
+
+    // Sessions.
+
+    fn read_session_by_token(token_hash: str, now: i64) -> Option<oath.SessionUser> fails { oath.StoreError } {
+        let session = as_one(send_doc(jobs, .None, "oath_sessions", DocAction.FindOne { filter: bson.doc().with("token_hash", token_hash) })?)?
+        let .Some(s) = session else { return .None }
+        if doc_i64(s, "idle_expires_at") <= now || doc_i64(s, "expires_at") <= now { return .None }
+        let uid = doc_str(s, "user_id")
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", uid) })?)?
+        let .Some(u) = user else { return .None }
+        let version = doc_i64(s, "credential_version")
+        if doc_i64(u, "credential_version") != version { return .None }
+        if required_i64(u, "blocked_until")? > now { return .None }
+        .Some(oath.SessionUser {
+            id: doc_str(s, "_id")
+            user_id: doc_str(s, "user_id")
+            user_agent: doc_opt_str(s, "user_agent")
+            created_at: doc_i64(s, "created_at")
+            signed_in_at: doc_i64(s, "signed_in_at")
+            last_seen_at: doc_i64(s, "last_seen_at")
+            idle_expires_at: doc_i64(s, "idle_expires_at")
+            expires_at: doc_i64(s, "expires_at")
+            second_step_at: doc_opt_i64(s, "second_step_at")
+            email: doc_str(u, "email")
+            name: doc_opt_str(u, "name")
+            image: doc_opt_str(u, "image")
+            user_created_at: doc_i64(u, "created_at")
+            user_updated_at: doc_i64(u, "updated_at")
+            credential_version: doc_i64(u, "credential_version")
+        })
+    }
+
+    fn insert_session(tx: oath.Tx, session: oath.Session, token_hash: str, credential_version: i64) -> () fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        // Match the SQL foreign key: the user must exist, and touching the user document serializes
+        // this insert with delete_user and the password locks so no orphan session survives.
+        let lock_update = bson.doc().with(r"$inc", bson.doc().with("_lock", 1i64))
+        let locked = as_updated(send_doc(jobs, .Some(raw), "oath_users", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", session.user_id)
+            update: lock_update
+            upsert: false
+        })?)?
+        if locked.0 == 0 { fail .Conflict }
+        let doc = bson.doc()
+            .with("_id", session.id)
+            .with("user_id", session.user_id)
+            .with("token_hash", token_hash)
+            .with("credential_version", credential_version)
+            .with("user_agent", session.user_agent)
+            .with("created_at", session.created_at)
+            .with("signed_in_at", session.signed_in_at)
+            .with("last_seen_at", session.last_seen_at)
+            .with("idle_expires_at", session.idle_expires_at)
+            .with("expires_at", session.expires_at)
+            .with("second_step_at", session.second_step_at)
+            .with("_lock", 0i64)
+        let _ = send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_sessions", DocAction.InsertOne { doc: doc.clone() })? 
+    }
+
+    fn delete_session_by_token(token_hash: str) -> u64 fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<u64, oath.StoreError> {
+            try { delete_session_by_token_tx(jobs, tx, token_hash)? }
+        })?
+    }
+
+    fn update_session_seen(session_id: str, now: i64, idle_expires_at: i64) -> () fails { oath.StoreError } {
+        // Best effort: a busy session yields after the same bounded retries and is touched next time.
+        match (try {
+            with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+                try { update_session_seen_tx(jobs, tx, session_id, now, idle_expires_at)? }
+            })?
+        }) {
+            .Ok(_) => (),
+            .Err(.Retry) => (),
+            .Err(e) => fail e,
+        }
+    }
+
+    fn session_is_open(tx: oath.Tx, session_id: str, version: i64) -> bool fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let session = as_one(send_doc(jobs, .Some(raw), "oath_sessions", DocAction.FindOne { filter: bson.doc().with("_id", session_id) })?)?
+        let .Some(s) = session else { return false }
+        if doc_i64(s, "credential_version") != version { return false }
+        let user = as_one(send_doc(jobs, .Some(raw), "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", doc_str(s, "user_id")) })?)?
+        let .Some(u) = user else { return false }
+        doc_i64(u, "credential_version") == doc_i64(s, "credential_version")
+    }
+
+    fn lock_session(tx: oath.Tx, session_id: str) -> bool fails { oath.StoreError } {
+        let update = bson.doc().with(r"$inc", bson.doc().with("_lock", 1i64))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_sessions", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", session_id)
+            update: update
+            upsert: false
+        })?)?
+        out.0 > 0
+    }
+
+    fn list_sessions(user_id: str, credential_version: i64, now: i64) -> Vec<oath.Session> fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("user_id", user_id)
+            .with("credential_version", credential_version)
+            .with("idle_expires_at", bson.doc().with(r"$gt", now))
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let docs = as_many(send_doc(jobs, .None, "oath_sessions", DocAction.FindMany {
+            filter: filter
+            sort: bson.doc().with("last_seen_at", -1i32).with("_id", 1i32)
+            skip: 0
+            limit: 100
+        })?)?
+        let out: Vec<oath.Session> = []
+        for d in docs { out.push(session_of(d)) }
+        out
+    }
+
+    fn delete_session_for_user(session_id: str, user_id: str) -> u64 fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<u64, oath.StoreError> {
+            try { delete_session_for_user_tx(jobs, tx, session_id, user_id)? }
+        })?
+    }
+
+    fn delete_other_sessions(user_id: str, keep_id: str) -> u64 fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<u64, oath.StoreError> {
+            try { delete_other_sessions_tx(jobs, tx, user_id, keep_id)? }
+        })?
+    }
+
+    fn delete_sessions_except(tx: oath.Tx, user_id: str, keep_id: str) -> u64 fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let filter = bson.doc().with("user_id", user_id).with("_id", bson.doc().with(r"$ne", keep_id))
+        let ids = find_session_ids(jobs, .Some(raw), filter, bson.Document.new(), 0, 0)?
+        delete_sessions_with_ids(jobs, .Some(raw), ids)?
+    }
+
+    fn delete_sessions_of_user(tx: oath.Tx, user_id: str) -> u64 fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let ids = find_session_ids(jobs, .Some(raw), bson.doc().with("user_id", user_id), bson.Document.new(), 0, 0)?
+        delete_sessions_with_ids(jobs, .Some(raw), ids)?
+    }
+
+    fn update_kept_session(tx: oath.Tx, session_id: str, new_version: i64, new_token_hash: str) -> bool fails { oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("credential_version", new_version).with("token_hash", new_token_hash))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_sessions", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", session_id)
+            update: update
+            upsert: false
+        })?)?
+        out.0 > 0
+    }
+
+    fn update_session_second_step(tx: oath.Tx, session_id: str, now: i64) -> bool fails { oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("second_step_at", now))
+        let out = as_updated(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_sessions", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", session_id)
+            update: update
+            upsert: false
+        })?)?
+        out.0 > 0
+    }
+
+    fn trim_sessions(user_id: str, keep_id: str) -> () fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { trim_sessions_tx(jobs, tx, user_id, keep_id)? }
+        })?
+    }
+
+    // Challenges.
+
+    fn insert_challenge(c: oath.ChallengeInsert) -> () fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { insert_challenge_tx(jobs, tx, c.clone())? }
+        })?
+    }
+
+    fn consume_sign_up_challenge(token_hash: str, now: i64, max_attempts: i64) -> Option<oath.SignUpRow> fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<Option<oath.SignUpRow>, oath.StoreError> {
+            try { consume_sign_up_challenge_tx(jobs, tx, token_hash, now, max_attempts)? }
+        })?
+    }
+
+    fn take_challenge(tx: oath.Tx, token_hash: str) -> bool fails { oath.StoreError } {
+        let row = as_one(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_challenges", DocAction.FindOneAndDelete {
+            filter: bson.doc().with("_id", token_hash)
+            sort: bson.Document.new()
+        })?)?
+        row.is_some()
+    }
+
+    fn take_challenge_if_version(tx: oath.Tx, token_hash: str, expected_version: i64) -> bool fails { oath.StoreError } {
+        let row = as_one(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_challenges", DocAction.FindOneAndDelete {
+            filter: bson.doc().with("_id", token_hash).with("credential_version", expected_version)
+            sort: bson.Document.new()
+        })?)?
+        row.is_some()
+    }
+
+    fn take_github_flow(handle_hash: str, state_hash: str, now: i64) -> Option<oath.FlowRow> fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<Option<oath.FlowRow>, oath.StoreError> {
+            try { take_github_flow_tx(jobs, tx, handle_hash, state_hash, now)? }
+        })?
+    }
+
+    fn read_step(handle_hash: str, now: i64, max_attempts: i64) -> Option<oath.StepRow> fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", handle_hash)
+            .with("kind", "step")
+            .with("expires_at", bson.doc().with(r"$gt", now))
+            .with("attempts", bson.doc().with(r"$lt", max_attempts))
+        let ch = as_one(send_doc(jobs, .None, "oath_challenges", DocAction.FindOne { filter: filter })?)?
+        let .Some(c) = ch else { return .None }
+        let uid_opt = doc_opt_str(c, "user_id")
+        let .Some(uid) = uid_opt else { return .None }
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", uid) })?)?
+        let .Some(u) = user else { return .None }
+        if doc_opt_i64(c, "credential_version") != .Some(doc_i64(u, "credential_version")) { return .None }
+        .Some(oath.StepRow {
+            user_id: uid
+            provider: doc_opt_str(c, "provider") ?? ""
+            redirect_to: doc_opt_str(c, "redirect_to")
+        })
+    }
+
+    fn read_reset_challenge(token_hash: str, now: i64) -> Option<oath.ResetRow> fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", token_hash)
+            .with("kind", "reset")
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let ch = as_one(send_doc(jobs, .None, "oath_challenges", DocAction.FindOne { filter: filter })?)?
+        let .Some(c) = ch else { return .None }
+        let uid_opt = doc_opt_str(c, "user_id")
+        let .Some(uid) = uid_opt else { return .None }
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", uid) })?)?
+        let .Some(u) = user else { return .None }
+        if required_i64(u, "blocked_until")? > now { return .None }
+        .Some(oath.ResetRow { user_id: uid, credential_version: doc_opt_i64(c, "credential_version") ?? 0i64 })
+    }
+
+    fn read_new_email_challenge(token_hash: str, user_id: str, now: i64) -> Option<str> fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", token_hash)
+            .with("kind", "new_email")
+            .with("user_id", user_id)
+            .with("expires_at", bson.doc().with(r"$gt", now))
+        let ch = as_one(send_doc(jobs, .None, "oath_challenges", DocAction.FindOne { filter: filter })?)?
+        match ch {
+            .Some(c) => doc_opt_str(c, "email"),
+            .None => .None,
+        }
+    }
+
+    fn advance_step_challenge(tx: oath.Tx, token_hash: str, now: i64, max_attempts: i64, user_id: str) -> Option<oath.TryRow> fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let user = as_one(send_doc(jobs, .Some(raw), "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", user_id) })?)?
+        let .Some(u) = user else { return .None }
+        let version = doc_i64(u, "credential_version")
+        let filter = bson.doc()
+            .with("_id", token_hash)
+            .with("kind", "step")
+            .with("expires_at", bson.doc().with(r"$gt", now))
+            .with("attempts", bson.doc().with(r"$lt", max_attempts))
+            .with("credential_version", version)
+        let update = bson.doc().with(r"$inc", bson.doc().with("attempts", 1i64))
+        let row = as_one(send_doc(jobs, .Some(raw), "oath_challenges", DocAction.FindOneAndUpdate {
+            filter: filter
+            update: update
+            upsert: false
+            return_new: true
+            sort: bson.Document.new()
+        })?)?
+        match row {
+            .Some(d) => .Some(oath.TryRow { attempts: doc_i64(d, "attempts"), credential_version: doc_i64(d, "credential_version") }),
+            .None => .None,
+        }
+    }
+
+    fn delete_step_challenge(tx: oath.Tx, token_hash: str) -> () fails { oath.StoreError } {
+        let _ = send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_challenges", DocAction.DeleteOne { filter: bson.doc().with("_id", token_hash) })? 
+    }
+
+    fn delete_challenges_by_user(tx: oath.Tx, user_id: str) -> u64 fails { oath.StoreError } {
+        as_deleted(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_challenges", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })?)?
+    }
+
+    fn delete_challenges_by_email(tx: oath.Tx, email: str) -> u64 fails { oath.StoreError } {
+        as_deleted(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_challenges", DocAction.DeleteMany { filter: bson.doc().with("email", email) })?)?
+    }
+
+    fn clean_up(now: i64, step: i64) -> bool fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<bool, oath.StoreError> {
+            try { clean_up_tx(jobs, tx, now, step)? }
+        })?
+    }
+
+    // Browsers and limits.
+
+    fn known_browser(token_hash: str, email: str, now: i64) -> bool fails { oath.StoreError } {
+        let browser = as_one(send_doc(jobs, .None, "oath_browsers", DocAction.FindOne { filter: bson.doc().with("_id", token_hash).with("expires_at", bson.doc().with(r"$gt", now)) })?)?
+        let .Some(b) = browser else { return false }
+        let user = as_one(send_doc(jobs, .None, "oath_users", DocAction.FindOne { filter: bson.doc().with("_id", doc_str(b, "user_id")) })?)?
+        let .Some(u) = user else { return false }
+        doc_str(u, "email") == email
+    }
+
+    fn step_browser(token_hash: str, user_id: str, now: i64) -> Option<Option<i64>> fails { oath.StoreError } {
+        let filter = bson.doc().with("_id", token_hash).with("user_id", user_id).with("expires_at", bson.doc().with(r"$gt", now))
+        let browser = as_one(send_doc(jobs, .None, "oath_browsers", DocAction.FindOne { filter: filter })?)?
+        match browser {
+            .Some(b) => .Some(doc_opt_i64(b, "second_step_at")),
+            .None => .None,
+        }
+    }
+
+    fn upsert_browser(tx: oath.Tx, token_hash: str, user_id: str, until: i64, second_step_at: Option<i64>) -> () fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let existing = as_one(send_doc(jobs, .Some(raw), "oath_browsers", DocAction.FindOne { filter: bson.doc().with("_id", token_hash) })?)?
+        match existing {
+            .Some(_) => {
+                let fields = match second_step_at {
+                    .Some(at) => bson.doc().with("expires_at", until).with("second_step_at", at),
+                    .None => bson.doc().with("expires_at", until),
+                }
+                let update = bson.doc().with(r"$set", fields)
+                let _ = send_doc(jobs, .Some(raw), "oath_browsers", DocAction.UpdateOne { filter: bson.doc().with("_id", token_hash), update: update, upsert: false })? 
+            },
+            .None => {
+                let doc = bson.doc().with("_id", token_hash).with("user_id", user_id).with("expires_at", until).with("second_step_at", second_step_at)
+                match (send_doc(jobs, .Some(raw), "oath_browsers", DocAction.InsertOne { doc: doc.clone() })) {
+                    .Ok(_) => (),
+                    .Err(.Conflict) => fail .Retry,
+                    .Err(e) => fail e,
+                }
+            },
+        }
+    }
+
+    fn trim_browsers(user_id: str, keep_hash: str) -> () fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { trim_browsers_tx(jobs, tx, user_id, keep_hash)? }
+        })?
+    }
+
+    fn delete_browsers_by_user(tx: oath.Tx, user_id: str) -> u64 fails { oath.StoreError } {
+        as_deleted(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_browsers", DocAction.DeleteMany { filter: bson.doc().with("user_id", user_id) })?)?
+    }
+
+    fn bump_limit(tx: oath.Tx, key: str, now: i64, forget_ms: i64) -> Option<i64> fails { oath.StoreError } {
+        let raw = oath.Tx.handle(tx)
+        let current = as_one(send_doc(jobs, .Some(raw), "oath_limits", DocAction.FindOne { filter: bson.doc().with("_id", key) })?)?
+        match current {
+            .None => {
+                let doc = bson.doc().with("_id", key).with("count", 1i64).with("blocked_until", 0i64).with("expires_at", now + forget_ms)
+                match (send_doc(jobs, .Some(raw), "oath_limits", DocAction.InsertOne { doc: doc.clone() })) {
+                    .Ok(_) => .Some(1i64),
+                    .Err(.Conflict) => fail .Retry,
+                    .Err(e) => fail e,
+                }
+            },
+            .Some(d) => {
+                if required_i64(d, "blocked_until")? > now { return .None }
+                let expires = doc_i64(d, "expires_at")
+                let count = doc_i64(d, "count")
+                let next = if expires <= now { 1i64 } else { count + 1i64 }
+                let filter = bson.doc().with("_id", key).with("blocked_until", bson.doc().with(r"$lte", now))
+                let update = bson.doc().with(r"$set", bson.doc().with("count", next))
+                let out = as_updated(send_doc(jobs, .Some(raw), "oath_limits", DocAction.UpdateOne { filter: filter, update: update, upsert: false })?)?
+                if out.0 == 0 { fail .Retry }
+                .Some(next)
+            },
+        }
+    }
+
+    fn set_limit_block(tx: oath.Tx, key: str, until: i64, expires_at: i64) -> () fails { oath.StoreError } {
+        let update = bson.doc().with(r"$set", bson.doc().with("blocked_until", until).with("expires_at", expires_at))
+        let _ = send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_limits", DocAction.UpdateOne {
+            filter: bson.doc().with("_id", key)
+            update: update
+            upsert: false
+        })? 
+    }
+
+    fn limit_blocked_until(tx: oath.Tx, key: str) -> i64 fails { oath.StoreError } {
+        let row = as_one(send_doc(jobs, .Some(oath.Tx.handle(tx)), "oath_limits", DocAction.FindOne { filter: bson.doc().with("_id", key) })?)?
+        match row {
+            .Some(d) => required_i64(d, "blocked_until")?,
+            .None => 0i64,
+        }
+    }
+
+    fn limit_count(key: str) -> Option<i64> fails { oath.StoreError } {
+        let row = as_one(send_doc(jobs, .None, "oath_limits", DocAction.FindOne { filter: bson.doc().with("_id", key) })?)?
+        match row {
+            .Some(d) => .Some(doc_i64(d, "count")),
+            .None => .None,
+        }
+    }
+
+    fn delete_limit(key: str) -> () fails { oath.StoreError } {
+        with_tx(jobs, |tx: u64| -> Result<(), oath.StoreError> {
+            try { delete_limit_tx(jobs, tx, key)? }
+        })?
+    }
+}

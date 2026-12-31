@@ -1,0 +1,43 @@
+/// Argon2id through the native AWS-LC backend, on the known answer the pure Blood tests use.
+namespace checks
+
+// The same known answer as `oath/phc_tests.blood` V1, made with Ubuntu 24.04's `argon2` package:
+//   printf "correct horse" | argon2 0123456789abcdef -id -t 2 -m 12 -p 1 -l 32 -e
+const AWS_V1: str = "$$argon2id$$v=19$$m=4096,t=2,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$L6c7kPn0Q0+pwt7HHxzhhB+QGg1khTPaRz9eiHBu/eM"
+const AWS_V1_PARAMS: oath.phc.Params = oath.phc.Params { memory_kib: 4096u32, iterations: 2u32, parallelism: 1u32, hash_len: 32u64 }
+
+test "AWS-LC Argon2id matches the known answer and round-trips" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        assert oath.phc.verify("correct horse", AWS_V1)?
+        assert !oath.phc.verify("correct horsf", AWS_V1)?
+        assert oath.phc.hash("correct horse", "0123456789abcdef", AWS_V1_PARAMS)? == AWS_V1
+        let made: str = oath.phc.hash("correct horse", "0123456789abcdef", AWS_V1_PARAMS)?
+        assert oath.phc.verify("correct horse", made)?
+        assert !oath.phc.verify("wrong password", made)?
+    }
+}
+
+test "AWS-LC AES-256-GCM round-trips and rejects tampering" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let key: [u8; 32] = [3u8; 32]
+        let nonce: [u8; 12] = [5u8; 12]
+        let plain: [u8] = b"authenticator secret"
+        let aad: [u8] = b"oath.twofactor"
+        let sealed: Vec<u8> = []
+        crypto.Crypto.aes_gcm_seal_into(key, nonce, aad, plain, mut sealed)?
+        assert sealed.len() == plain.len() + 16u64
+        let opened: Vec<u8> = []
+        crypto.Crypto.aes_gcm_open_into(key, nonce, aad, sealed.view_of(), mut opened)?
+        assert opened.len() == plain.len()
+        for i in 0..plain.len() { assert opened[i] == plain[i] }
+        let bad: Vec<u8> = []
+        for i in 0..sealed.len() { bad.push(sealed[i]) }
+        let first = bad[0]
+        bad[0] = first ^ 1u8
+        let rejected = match (try crypto.Crypto.aes_gcm_open_into(key, nonce, aad, bad.view_of(), mut opened)) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        assert rejected
+    }
+}

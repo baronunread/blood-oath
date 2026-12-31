@@ -40,7 +40,7 @@ const OLD_APP_SECRET: str = "an old secret of at least 32 letters"
 const OLD_CLIENT_KEY: str = "notes_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl"
 
 test "move from Better Auth: check, move, and an old client's key" {
-    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Host, crypto.Unaudited } { provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.orgs.sql.Sql, oath.keys.sql.Sql, oath.device.sql.Sql, oath.twofactor.sql.Sql, oath.passkeys.sql.Sql } {
         better_auth_tables()?
         let digest = std.crypto.sha256(OLD_CLIENT_KEY)
         let hash = std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)

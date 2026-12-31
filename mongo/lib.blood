@@ -1,0 +1,32 @@
+/// A MongoDB client.
+///
+/// Blood is pre-alpha, and its cryptography and TLS are unaudited, so this package isn't for
+/// production yet.
+///
+/// - [[Client]] connects, finds the right server and pools connections.
+/// - [[Collection]] reads and writes documents.
+/// - [[Cursor]] walks results that don't fit in one reply.
+/// - [[ChangeStream]] reports changes as they happen.
+/// - [[Fake]] stands in for a server, to test code that uses this package.
+/// - [[Session]] ties operations together, and runs transactions.
+///
+/// The parts that understand MongoDB (connection strings, messages, login, server discovery and
+/// commands) do no I/O, so they can be tested without a server.
+namespace mongo
+
+/// Everything a call to a server may use. Write `needs { mongo.Io }` on functions that make calls.
+///
+/// `std.sys.Host` provides all of it.
+pub bundle Io = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    std.sys.Fs,
+}
+
+/// This package's version, as servers see it in their logs.
+priv const VERSION: str = "0.2.3"

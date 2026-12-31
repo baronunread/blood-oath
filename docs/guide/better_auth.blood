@@ -50,8 +50,8 @@ fn better_auth_source(two_factor: oath.twofactor.Settings, secret: str) -> oath.
 // #region move
 /// Says what the move would do, or does it with `write`.
 fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { sql.Error, oath.Error, oath.better_auth.Error }
+    needs { sql.Db, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store, std.sys.Clock, std.sys.Random, crypto.Crypto, std.sys.Stdio }
+    fails { sql.Error, oath.Error, oath.StoreError, oath.better_auth.Error }
 {
     // Our tables, next to Better Auth's. Theirs stay as they are.
     let _ = oath.migrate()?
@@ -77,8 +77,8 @@ fn better_auth_run(from: oath.better_auth.Source, write: bool) -> ()
 // #region program
 /// It moves only when `MOVE` is `yes`.
 fn better_auth_program() -> ()
-    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio }
-    fails { sql.Error, std.Malformed, oath.Error, oath.better_auth.Error }
+    needs { sql.Db, oath.Store, oath.orgs.Store, oath.keys.Store, oath.twofactor.Store, oath.passkeys.Store, std.sys.Clock, std.sys.Env, std.sys.Random, crypto.Crypto, std.sys.Stdio }
+    fails { sql.Error, std.Malformed, oath.Error, oath.StoreError, oath.better_auth.Error }
 {
     let from = better_auth_source(two_factor()?, std.sys.Env.var("BETTER_AUTH_SECRET") ?? "")
     if oath.better_auth.problem(from)? is .Some(what) { std.sys.Stdio.eprintln("nothing moves: $what") }
@@ -99,7 +99,7 @@ fn better_auth_secrets() -> Vec<oath.better_auth.OldSecret> needs { std.sys.Env 
 // #region api_key_header
 /// Better Auth's clients send a key in `x-api-key`. Ours is `Authorization: Bearer`, so read the old
 /// header for as long as they use it.
-fn moved_client_key(req: http.Request) -> http.Response needs { oath.keys.Keys } fails { sql.Error } {
+fn moved_client_key(req: http.Request) -> http.Response needs { oath.keys.Keys } fails { oath.StoreError } {
     let key = req.header("x-api-key") ?? ""
     let info = try { oath.keys.Keys.check(key)? } catch {
         oath.keys.Refusal.RateLimited { retry_after_seconds } => return http.Response.status(429).with_header("Retry-After", "$retry_after_seconds"),

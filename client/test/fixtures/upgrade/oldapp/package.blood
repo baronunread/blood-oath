@@ -1,0 +1,9 @@
+Package {
+    name: "oldapp"
+    entry: "oldapp.main"
+    deps: [
+        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.1.0", path: "oath.orgs" }, caps: [.Clock, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

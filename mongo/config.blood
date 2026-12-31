@@ -1,0 +1,169 @@
+/// Client settings, and the connection strings they are read from.
+namespace mongo
+
+/// One server.
+@derive(Eq, Hash)
+pub struct Address {
+    /// A host name, or an IPv4 or IPv6 address without brackets.
+    pub host: str,
+    pub port: u16 = 27017,
+}
+
+/// `host:port`, with brackets around IPv6.
+impl std.Show for Address {
+    fn show(a: Self, mut out: str) { out.push(if a.host.contains(":") { "[${a.host}]:${a.port}" } else { "${a.host}:${a.port}" }) }
+}
+
+/// Reads `host`, `host:port` or `[::1]:port`.
+pub fn Address.parse(text: str) -> Address from {} fails { Error } {
+    let bad = Error.Config("a host must look like `name`, `name:port` or `[ipv6]:port`")
+    // Where the host starts and ends, and where the port begins.
+    let bracketed = text.starts_with("[")
+    let from: u64 = if bracketed { 1 } else { 0 }
+    let to = std.text.find_byte_in(text, 0, text.len(), if bracketed { ']' } else { ':' })
+    if bracketed && (to == text.len() || (try std.sys.Ipv6Addr.parse(text[1..to])) is .Err(_)) { fail bad }
+    let host: str = text[from..to]
+    let rest: str = text[(if bracketed { to + 1 } else { to })..]
+    if host.is_empty() { fail bad }
+    if rest.is_empty() { return Address { host: std.text.lower(host) } }
+    let port: Option<u64> = if rest.starts_with(":") { parse_count(rest[1..]) } else { .None }
+    let .Some(n) = port else { fail .Config("a port must be a number") }
+    if n == 0 || n > 65_535 { fail .Config("a port must be between 1 and 65535") }
+    Address { host: std.text.lower(host), port: n.to_u16() }
+}
+
+/// How to prove the password.
+@derive(Copy, Eq, Show)
+pub enum Mechanism {
+    ScramSha256,
+    ScramSha1,
+}
+
+/// A name and password. Printing one hides both.
+@derive(Eq)
+pub struct Credentials {
+    pub username: str,
+    pub password: str,
+    /// The database that holds the account. `""` takes it from DNS, for `mongodb+srv://` names.
+    pub source: str = "admin",
+    /// `.None` asks the server, and prefers SHA-256.
+    pub mechanism: Option<Mechanism> = .None,
+}
+
+impl std.Show for Credentials {
+    fn show(_c: Self, mut out: str) { out.push("<redacted>") }
+}
+
+/// A way to compress messages. Snappy is the fastest, and zstd usually makes the smallest.
+@derive(Copy, Eq, Show)
+pub enum Compressor { Snappy, Zlib, Zstd }
+
+/// Its name in connection strings and in the handshake.
+priv fn compressor_name(c: Compressor) -> str {
+    match c {
+        .Snappy => "snappy",
+        .Zlib => "zlib",
+        .Zstd => "zstd",
+    }
+}
+
+/// Which servers of a replica set may answer reads.
+@derive(Copy, Eq, Show)
+pub enum ReadMode {
+    Primary,
+    PrimaryPreferred,
+    Secondary,
+    SecondaryPreferred,
+    Nearest,
+}
+
+@derive(Eq, Show)
+pub struct ReadPreference {
+    pub mode: ReadMode = .Primary,
+    /// Sets of tags to look for, most wanted first. An empty document matches every server.
+    pub tag_sets: Vec<bson.Document> = [],
+}
+
+/// How many servers must confirm a write.
+@derive(Eq, Show)
+pub enum Acknowledge {
+    /// This many. 0 means the server doesn't answer at all, so errors go unseen.
+    Nodes(u32),
+    /// More than half of the replica set.
+    Majority,
+    /// A custom write concern defined on the server.
+    Tag(str),
+}
+
+/// How safely a write must be stored before it counts as done.
+@derive(Eq, Show)
+pub struct WriteConcern {
+    /// `.None` leaves it to the server, which waits for the majority since MongoDB 5.0.
+    pub w: Option<Acknowledge> = .None,
+    /// Wait for the on-disk journal.
+    pub journal: Option<bool> = .None,
+    /// Give up waiting for the other servers after this long. 0 waits forever.
+    pub timeout_ms: u64 = 0,
+}
+
+/// Everything a [[Client]] can be told. Every field but `hosts` has a default.
+pub struct Config {
+    /// Servers to start from. The rest of a replica set is found through them.
+    pub hosts: Vec<Address>,
+    /// The name in a `mongodb+srv://` string. Its DNS records supply `hosts`.
+    pub srv_name: str = "",
+    /// Account to log in with.
+    pub credentials: Option<Credentials> = .None,
+    /// Database named in the connection string, or `""`.
+    pub database: str = "",
+    /// Name the replica set must have. Setting it turns on discovery from a single host.
+    pub replica_set: str = "",
+    /// Talk to exactly one server and don't look for others.
+    pub direct: bool = false,
+    pub tls: bool = false,
+    /// PEM file with the certificate authorities to trust instead of the system's.
+    pub tls_ca_file: str = "",
+    /// Ways to compress messages, best first. The first one the server knows is used. Empty turns
+    /// compression off.
+    pub compressors: Vec<Compressor> = [],
+    /// How hard zlib tries, from 0 to 9.
+    pub zlib_level: u8 = 6,
+    /// Shown in the server's logs.
+    pub app_name: str = "",
+    /// Limit for opening one connection, with TLS and login.
+    pub connect_timeout_ms: u64 = 10_000,
+    /// Limit for finding a server that can take an operation.
+    pub server_selection_timeout_ms: u64 = 30_000,
+    /// Limit for each whole operation. 0 means none.
+    pub timeout_ms: u64 = 0,
+    /// Most connections to one server. 0 means no limit.
+    pub max_pool_size: u64 = 100,
+    /// Close a connection that was idle this long. 0 keeps them.
+    pub max_idle_time_ms: u64 = 0,
+    /// Look at the servers again when the last look is older than this, and check on a server that
+    /// takes longer than this to reply.
+    pub heartbeat_ms: u64 = 10_000,
+    /// Servers this much slower than the fastest still share the reads.
+    pub local_threshold_ms: u64 = 15,
+    pub read_preference: ReadPreference = ReadPreference {},
+    /// Read concern level, such as `majority`. `""` leaves it to the server.
+    pub read_concern: str = "",
+    pub write_concern: WriteConcern = WriteConcern {},
+    /// Try a write once more after a network error, when the servers can tell it's the same write.
+    pub retry_writes: bool = true,
+    /// Try a read once more after a network error.
+    pub retry_reads: bool = true,
+    /// Problems in the connection string that didn't stop it from working.
+    pub warnings: Vec<str> = [],
+}
+
+/// Names, hosts and settings, with the login hidden.
+impl std.Show for Config {
+    fn show(c: Self, mut out: str) {
+        out.push("Config { hosts: ")
+        std.Show.show(c.hosts, mut out)
+        if !c.srv_name.is_empty() { out.push(", srv_name: ${c.srv_name}") }
+        if c.credentials is .Some(_) { out.push(", credentials: <redacted>") }
+        out.push(", database: \"${c.database}\", replica_set: \"${c.replica_set}\", direct: ${c.direct}, tls: ${c.tls} }")
+    }
+}

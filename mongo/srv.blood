@@ -1,0 +1,115 @@
+/// Looking up the servers behind a `mongodb+srv://` name.
+namespace mongo
+
+/// How long one name server gets before the next is asked.
+priv const DNS_WAIT_MS: u64 = 2_000
+
+/// Fills in `hosts`, and the options the name's TXT record may set, from DNS.
+priv fn resolve_srv(mut c: Config) needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let servers = name_servers()?
+    let .Srv(found) = lookup(servers, "_mongodb._tcp.${c.srv_name}", .Srv)? else { return }
+    if found.is_empty() { fail .Config("DNS has no servers for this mongodb+srv:// name") }
+    let hosts: Vec<Address> = []
+    for a in found {
+        let .Some(host) = internal.dns.trusted_host(c.srv_name, a.host) else { fail .Config("DNS names a server outside the domain of the mongodb+srv:// name") }
+        if a.port == 0 { fail .Config("DNS names a server with port 0") }
+        hosts.push(Address { host, port: a.port })
+    }
+    c.hosts = hosts
+    let .Txt(texts) = lookup(servers, c.srv_name, .Txt)? else { return }
+    if texts.len() > 1 { fail .Config("DNS has more than one TXT record for this mongodb+srv:// name") }
+    if !texts.is_empty() { apply_txt(mut c, texts[0])? }
+}
+
+/// The options a TXT record may set. The connection string wins where both set one.
+priv fn apply_txt(mut c: Config, text: str) fails { Error } {
+    for pair in text.split("&") {
+        let eq = std.text.find_byte_in(pair, 0, pair.len(), '=')
+        if eq == pair.len() || eq + 1 == pair.len() { fail .Config("the TXT record of the mongodb+srv:// name is malformed") }
+        let key = std.text.lower(pair[0..eq])
+        let value = decoded(pair[eq + 1..], "the TXT record")?
+        match key {
+            "authsource" => { if c.credentials is .Some(login) && login.source.is_empty() { c.credentials = .Some(Credentials { source: value, ..login.clone() }) } },
+            "replicaset" => { if c.replica_set.is_empty() { c.replica_set = value } },
+            "loadbalanced" => { if value != "false" { fail .Unsupported("load balancers (loadBalanced=true)") } },
+            _ => fail .Config("the TXT record of the mongodb+srv:// name sets an option it may not"),
+        }
+    }
+}
+
+/// The system's name servers. Per-network settings, such as those of a VPN on macOS, aren't in
+/// this file and aren't used.
+priv fn name_servers() -> Vec<Address> needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text("/etc/resolv.conf")? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail .Config("mongodb+srv:// needs the name servers in /etc/resolv.conf, which can't be read"),
+    }
+    let out: Vec<Address> = []
+    for line in text.lines() {
+        let words = std.text.words_views(line)
+        if words.len() >= 2 && words[0] == "nameserver" && (try std.sys.IpAddr.parse(words[1])) is .Ok(_) { out.push(Address { host: words[1].to_owned(), port: 53 }) }
+    }
+    if out.is_empty() { fail .Config("mongodb+srv:// needs a name server, and /etc/resolv.conf has none") }
+    out
+}
+
+/// Asks each name server in turn, twice, until one answers.
+priv fn lookup(servers: Vec<Address>, name: str, kind: internal.dns.RecordType) -> internal.dns.Answer from {} needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let last: Error = .Config("no name server answered")
+    for _ in 0u64..2 {
+        for server in servers {
+            let random: [u8; 2] = [0u8; 2]
+            fill_random(mut random)?
+            let id = std.bytes.load_u16_be(random, 0)
+            let question = internal.dns.question(id, name, kind)?
+            let got: Result<Vec<u8>, Error> = try { .Ok(ask(server, question)?) } catch { e => .Err(e) }
+            match move got {
+                .Ok(bytes) => return internal.dns.answer(id, name, kind, bytes)?,
+                .Err(e) => last = e,
+            }
+        }
+    }
+    fail last
+}
+
+/// Sends the question over UDP, and again over TCP if the answer didn't fit.
+priv fn ask(server: Address, question: Vec<u8>) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = deadline_after(DNS_WAIT_MS)
+    let ip = try { std.sys.IpAddr.parse(server.host)? } catch { std.Malformed { .. } => fail network(server, "bad address") }
+    // The socket is connected, so the system drops answers from anyone else, and it picks a random
+    // port, which a forger would have to guess along with the id.
+    let fd = try { std.sys.dial_udp(std.sys.SocketAddr.from_ip(ip, server.port))? } catch { e => fail io_error(server, e) }
+    let link = link_from_fd(server, move fd, .None, deadline)?
+    let got: Result<Vec<u8>, Error> = try { .Ok(ask_once(mut link, question, deadline)?) } catch { e => .Err(e) }
+    close_link(move link)
+    match move got {
+        .Err(e) => fail e,
+        .Ok(bytes) => if internal.dns.is_truncated(bytes) { ask_tcp(server, question)? } else { bytes },
+    }
+}
+
+priv fn ask_once(mut link: Link, question: Vec<u8>, deadline: u64) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    link_write(mut link, question, deadline)?
+    let out = std.bytes.Bytes.new()
+    link_read(mut link, mut out, internal.dns.MAX_UDP, deadline)?
+    out.into_vec()
+}
+
+priv fn ask_tcp(server: Address, question: Vec<u8>) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = deadline_after(DNS_WAIT_MS)
+    let link = open_link(server, .None, deadline)?
+    let framed: Vec<u8> = []
+    framed.push_u16_be(question.len().to_u16())
+    framed.push_bytes(question)
+    let got: Result<Vec<u8>, Error> = try {
+        link_write(mut link, framed, deadline)?
+        let out = std.bytes.Bytes.new()
+        while out.len() < 2 || out.len() - 2 < std.bytes.load_u16_be(out, 0).to_u64() { link_read(mut link, mut out, READ_SIZE, deadline)? }
+        out.consume(2)
+        .Ok(out.into_vec())
+    } catch { e => .Err(e) }
+    close_link(move link)
+    match move got {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail e,
+    }
+}

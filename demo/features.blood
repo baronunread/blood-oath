@@ -24,7 +24,10 @@ fn org_settings() -> oath.orgs.Settings {
 
 fn key_settings() -> oath.keys.Settings { oath.keys.Settings { prefix: KEY_PREFIX } }
 
-fn migrate() -> () needs { sql.Db } fails { sql.Error } {
+fn migrate() -> ()
+    needs { oath.Store, oath.twofactor.Store, oath.passkeys.Store, oath.orgs.Store, oath.keys.Store }
+    fails { oath.StoreError }
+{
     let _ = oath.migrate()?
     let _ = oath.twofactor.migrate()?
     let _ = oath.passkeys.migrate()?
@@ -34,22 +37,22 @@ fn migrate() -> () needs { sql.Db } fails { sql.Error } {
 
 /// Only the addresses that the demo made up get an account. A person's keys and organizations go with
 /// their account.
-layer OnlyInvented: oath.Hooks needs { Visitors, sql.Db, oath.orgs.Hooks, oath.keys.Keys } {
+layer OnlyInvented: oath.Hooks needs { Visitors, oath.orgs.Hooks, oath.orgs.Store, oath.keys.Keys } {
     fn may_sign_up(who: oath.Newcomer) -> () fails { oath.HookError } { if !Visitors.made(who.email) { fail .Refused } }
     fn may_change_email(_user: oath.User, email: str) -> () fails { oath.HookError } { if !Visitors.made(email) { fail .Refused } }
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
         let _ = oath.keys.Keys.delete_all(mut tx, oath.keys.Owner { kind: "user", id: user.id.clone() })?
         oath.orgs.user_deleted(mut tx, user, org_settings())?
     }
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) {}
 }
 
 /// People manage their own keys. The demo has none for organizations.
 layer OwnKeys: oath.keys.http.Managers {
-    fn may(current: oath.Current, owner: oath.keys.Owner, _deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { sql.Error } {
+    fn may(current: oath.Current, owner: oath.keys.Owner, _deed: oath.keys.http.Deed) -> Option<Vec<str>> fails { oath.StoreError } {
         if owner.kind == "user" && owner.id == current.user.id { .Some([HELLO.clone()]) } else { .None }
     }
 }

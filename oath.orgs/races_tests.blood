@@ -12,16 +12,16 @@ fn wide() -> Settings {
 }
 
 /// Each thread gets services of its own, as separate servers on one database would have.
-fn alone(settings: Settings, act: Act) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+fn alone(settings: Settings, act: Act) -> str needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random } {
     try {
-        provide { checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(settings.clone()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(settings.clone()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, Hooks.None, AppHooks(settings.clone()), oath.SecondStep.None, oath.Auth.With(checks.config()), Orgs.With(settings.clone()) } {
             said(act.clone())
         }
     } catch { _ => "setup" }
 }
 
 /// Every act on a thread of its own, and their answers.
-fn crowd(settings: Settings, acts: Vec<Act>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn crowd(settings: Settings, acts: Vec<Act>) -> Vec<str> needs { oath.Store, Store, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let answers: Vec<str> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -45,16 +45,16 @@ fn trouble(answers: Vec<str>) -> str {
     ""
 }
 
-fn owner_count(organization: str) -> i64 needs { sql.Db } fails { sql.Error } {
+fn owner_count(organization: str) -> i64 needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     sql"SELECT count(*) FROM oath_orgs_members WHERE organization_id = $organization AND role = 'owner'".scalar<i64>()?
 }
 
-fn owned_count(user: str) -> i64 needs { sql.Db } fails { sql.Error } {
+fn owned_count(user: str) -> i64 needs { oath.Store, Store, sql.Db } fails { oath.StoreError, sql.Error  } {
     sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = $user AND role = 'owner'".scalar<i64>()?
 }
 
 /// An organization with two owners.
-fn shared(ada: Person, bob: Person, slug: str) -> str needs { Orgs, sql.Db } fails { oath.Error, Error, sql.Error } {
+fn shared(ada: Person, bob: Person, slug: str) -> str needs { oath.Store, Store, Orgs, sql.Db } fails { oath.Error, Error, oath.StoreError, sql.Error  } {
     checks.no_limits()?
     let organization = Orgs.create(ada.token, "Shared", slug)?
     join(ada, organization.id, bob, "owner")?
@@ -62,8 +62,8 @@ fn shared(ada: Person, bob: Person, slug: str) -> str needs { Orgs, sql.Db } fai
 }
 
 fn last_owner_races() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     let ada = person("ada@example.com")?
     let bob = person("bob@example.com")?
@@ -109,8 +109,8 @@ fn last_owner_races() -> ()
 }
 
 fn limit_races() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     let crew: Vec<Person> = []
     for i in 0..12 { crew.push(person("p$i@example.com")?) }
@@ -214,8 +214,8 @@ fn limit_races() -> ()
 
 /// An account going while other things happen to it: the locks must be taken in one order.
 fn deletion_races() -> ()
-    needs { oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    needs { oath.Store, Store, oath.Auth, Orgs, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error  }
 {
     let carol = person("carol@example.com")?
     for round in 0..ROUNDS {

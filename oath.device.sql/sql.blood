@@ -1,0 +1,130 @@
+/// The SQLite/PostgreSQL implementation of [[oath.device.Store]] over `sql.Db`.
+namespace oath.device.sql
+
+priv const STEP: i64 = 200
+
+@derive(sql.Row)
+priv struct AskingRowSql { client_id: str, device_name: Option<str>, created_at: i64, expires_at: i64 }
+
+@derive(sql.Row)
+priv struct RequestRowSql { status: str, expires_at: i64 }
+
+@derive(sql.Row)
+priv struct ApprovedRowSql { user_id: str, credential_version: i64, app_data: Option<str> }
+
+@derive(Copy, sql.Row)
+priv struct IntervalRowSql { interval_ms: i64 }
+
+@derive(sql.Row)
+priv struct UserSql { id: str, email: str, name: Option<str>, image: Option<str>, created_at: i64, updated_at: i64 }
+
+priv fn exec_query(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_i64(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_opt_i64(q: sql.Query) -> Option<i64> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar_opt<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn row_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn returning_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.returning_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+pub layer Sql: oath.device.Store needs { sql.Db } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        migrate_device()?
+    }
+
+    fn delete_expired(before: i64) -> bool fails { oath.StoreError } {
+        // Up to the time of the last row in the step, as `oath.Auth.clean_up` does and for its reason.
+        let last = scalar_opt_i64(sql"SELECT expires_at FROM oath_device_requests WHERE expires_at <= $before ORDER BY expires_at LIMIT 1 OFFSET $STEP")?
+        let _ = exec_query(sql"DELETE FROM oath_device_requests WHERE expires_at <= ${last ?? before}")?
+        last.is_some()
+    }
+
+    fn lock_asks(tx: oath.Tx) -> () fails { oath.StoreError } {
+        if sql.Db.dialect() == sql.Dialect.Postgres {
+            provide { sql.InTx(oath.Tx.handle(tx)) } {
+                let _ = exec_query(sql"SELECT pg_advisory_xact_lock(1329681481)")?
+            }
+        }
+    }
+
+    fn count_open(tx: oath.Tx, now: i64) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let open = scalar_i64(sql"SELECT count(*) FROM oath_device_requests WHERE expires_at > $now")?
+            open
+        }
+    }
+
+    fn insert_request(tx: oath.Tx, request: oath.device.RequestInsert) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let rows = exec_query(sql"INSERT INTO oath_device_requests(device_code_hash, user_code_hash, client_id, device_name, status, interval_ms, created_at, expires_at) VALUES(${request.device_code_hash}, ${request.user_code_hash}, ${request.client_id}, ${request.device_name}, 'pending', ${request.interval_ms}, ${request.created_at}, ${request.expires_at}) ON CONFLICT(user_code_hash) DO NOTHING")?
+            rows > 0
+        }
+    }
+
+    fn decide_request(code_hash: str, status: str, user_id: str, version: Option<i64>, data: Option<str>, now: i64) -> bool fails { oath.StoreError } {
+        let decided = exec_query(sql"UPDATE oath_device_requests SET status = $status, user_id = $user_id, credential_version = $version, app_data = $data WHERE user_code_hash = $code_hash AND status = 'pending' AND expires_at > $now")?
+        decided > 0
+    }
+
+    fn session_version(token_hash: str) -> Option<i64> fails { oath.StoreError } {
+        let version = scalar_opt_i64(sql"SELECT u.credential_version FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.token_hash = $token_hash")?
+        version
+    }
+
+    fn take_approved(tx: oath.Tx, device_hash: str, client_id: str, now: i64) -> Option<oath.device.ApprovedRow> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let row = returning_opt<ApprovedRowSql>(sql"DELETE FROM oath_device_requests WHERE device_code_hash = $device_hash AND client_id = $client_id AND status = 'approved' AND expires_at > $now RETURNING user_id, credential_version, app_data")?
+            match row {
+                .Some(r) => .Some(oath.device.ApprovedRow { user_id: r.user_id, credential_version: r.credential_version, app_data: r.app_data }),
+                .None => .None,
+            }
+        }
+    }
+
+    fn user_if_version_unblocked(tx: oath.Tx, user_id: str, version: i64, now: i64) -> Option<oath.User> fails { oath.StoreError } {
+        provide { sql.InTx(oath.Tx.handle(tx)) } {
+            let user = row_opt<UserSql>(sql"SELECT id, email, name, image, created_at, updated_at FROM oath_users WHERE id = $user_id AND credential_version = $version AND blocked_until <= $now")?
+            match user {
+                .Some(u) => .Some(oath.User { id: u.id, email: u.email, name: u.name, image: u.image, created_at: u.created_at, updated_at: u.updated_at }),
+                .None => .None,
+            }
+        }
+    }
+
+    fn look_request(code_hash: str, now: i64) -> Option<oath.device.AskingRow> fails { oath.StoreError } {
+        let row = row_opt<AskingRowSql>(sql"SELECT client_id, device_name, created_at, expires_at FROM oath_device_requests WHERE user_code_hash = $code_hash AND status = 'pending' AND expires_at > $now")?
+        match row {
+            .Some(r) => .Some(oath.device.AskingRow { client_id: r.client_id, device_name: r.device_name, created_at: r.created_at, expires_at: r.expires_at }),
+            .None => .None,
+        }
+    }
+
+    fn request_status(device_hash: str, client_id: str) -> Option<oath.device.RequestRow> fails { oath.StoreError } {
+        let row = row_opt<RequestRowSql>(sql"SELECT status, expires_at FROM oath_device_requests WHERE device_code_hash = $device_hash AND client_id = $client_id")?
+        match row {
+            .Some(r) => .Some(oath.device.RequestRow { status: r.status, expires_at: r.expires_at }),
+            .None => .None,
+        }
+    }
+
+    fn poll_waiting(hashed: str, now: i64) -> oath.device.Wait fails { oath.StoreError } {
+        let on_time = returning_opt<IntervalRowSql>(sql"UPDATE oath_device_requests SET polled_at = $now WHERE device_code_hash = $hashed AND status = 'pending' AND (polled_at IS NULL OR polled_at + interval_ms <= $now) RETURNING interval_ms")?
+        if on_time is .Some(row) { return .OnTime { interval_ms: row.interval_ms } }
+        let slower = returning_opt<IntervalRowSql>(sql"UPDATE oath_device_requests SET polled_at = $now, interval_ms = interval_ms + $SLOWER_MS WHERE device_code_hash = $hashed AND status = 'pending' RETURNING interval_ms")?
+        if slower is .Some(row) { return .Slower { interval_ms: row.interval_ms } }
+        .Decided
+    }
+}
+
+priv const SLOWER_MS: i64 = 5_000

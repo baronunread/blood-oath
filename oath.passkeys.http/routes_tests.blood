@@ -23,7 +23,7 @@ fn also_config() -> oath.Config {
 }
 
 /// Empty tables, the core's, two-factor's and the passkeys'.
-fn fresh() -> () needs { sql.Db } fails { sql.Error } {
+fn fresh() -> () needs { sql.Db, oath.Store, oath.passkeys.Store, oath.twofactor.Store } fails { sql.Error, oath.StoreError } {
     // Ours first: PostgreSQL won't drop a table that another refers to.
     sql.exec_script("DROP TABLE IF EXISTS oath_passkeys_challenges; DROP TABLE IF EXISTS oath_passkeys; DROP TABLE IF EXISTS oath_passkeys_migrations; DROP TABLE IF EXISTS oath_twofactor_codes; DROP TABLE IF EXISTS oath_twofactor_secrets; DROP TABLE IF EXISTS oath_twofactor_migrations")?
     checks.fresh_tables()?
@@ -126,7 +126,7 @@ fn add_passkey(cookie: str, seed: u8, name: str = "Laptop", shape: checks.Shape 
 
 /// Fills a user with passkeys straight through the service.
 fn fill(token: str, first: u8, count: u64) -> ()
-    needs { oath.passkeys.Passkeys, sql.Db } fails { oath.Error, oath.passkeys.Error, sql.Error }
+    needs { oath.passkeys.Passkeys, sql.Db } fails { oath.Error, oath.passkeys.Error, oath.StoreError, sql.Error }
 {
     for i in 0..count {
         checks.no_limits()?
@@ -142,7 +142,7 @@ fn bytes_of(secret: str) -> Vec<u8> {
 
 /// Turns two-factor on for the owner of `token`, and answers the secret.
 fn turn_on_two_factor(token: str) -> Vec<u8>
-    needs { oath.twofactor.TwoFactor, sql.Db, std.sys.Clock } fails { oath.Error, oath.twofactor.Error, sql.Error }
+    needs { oath.twofactor.TwoFactor, sql.Db, std.sys.Clock } fails { oath.Error, oath.twofactor.Error, oath.StoreError, sql.Error }
 {
     checks.no_limits()?
     let started = oath.twofactor.TwoFactor.start(token, .Some(checks.PASSWORD))?
@@ -154,7 +154,7 @@ fn turn_on_two_factor(token: str) -> Vec<u8>
 /// Every route, the cookies of signing in with a passkey, and the list of passkeys.
 fn main_path() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error, std.json.Bad }
+    fails { oath.Error, oath.StoreError, sql.Error, std.json.Bad }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -243,7 +243,7 @@ fn main_path() -> ()
 /// Passkeys as a second step, with two-factor under them.
 fn second_step_flow() -> ()
     needs { http.Exchange, oath.Auth, oath.twofactor.TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, oath.twofactor.Error, sql.Error, std.json.Bad }
+    fails { oath.Error, oath.twofactor.Error, oath.StoreError, sql.Error, std.json.Bad }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -322,7 +322,7 @@ fn second_step_flow() -> ()
 /// A user who signs in only with GitHub has no password to give again.
 fn passwordless() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error, std.json.Bad }
+    fails { oath.Error, oath.StoreError, sql.Error, std.json.Bad }
 {
     checks.forward(1_000)
     let user = checks.account("github@example.com")?
@@ -338,7 +338,7 @@ fn passwordless() -> ()
 /// Every refusal these routes can give, and the state left behind.
 fn refusals() -> ()
     needs { http.Exchange, oath.Auth, oath.passkeys.Passkeys, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, oath.passkeys.Error, sql.Error, std.json.Bad }
+    fails { oath.Error, oath.passkeys.Error, oath.StoreError, sql.Error, std.json.Bad }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -514,7 +514,7 @@ fn refusals() -> ()
 /// Nobody signed in, another site, and nothing changed by either.
 fn strangers() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -551,7 +551,7 @@ fn strangers() -> ()
 /// An address in `Config.also` works, and one outside it is refused.
 fn also_addresses() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error, std.json.Bad }
+    fails { oath.Error, oath.StoreError, sql.Error, std.json.Bad }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -580,7 +580,7 @@ fn also_addresses() -> ()
 /// A database failure is a 500 that says nothing more.
 fn broken_database() -> ()
     needs { http.Exchange, oath.Auth, checks.Outbox, sql.Db, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, sql.Error }
+    fails { oath.Error, oath.StoreError, sql.Error }
 {
     checks.forward(1_000)
     let ada = checks.account("ada@example.com")?
@@ -592,77 +592,77 @@ fn broken_database() -> ()
 }
 
 test "SQLite: every route, the cookies of signing in, and the list" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { main_path()? } }
         }
     }
 }
 
 test "SQLite: passkeys as a second step and a sign-in in one" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.twofactor.Step(totp()), oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.twofactor.TwoFactor.With(totp()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { second_step_flow()? } }
         }
     }
 }
 
 test "SQLite: adding for a user without a password" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { passwordless()? } }
         }
     }
 }
 
 test "SQLite: every refusal" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { refusals()? } }
         }
     }
 }
 
 test "SQLite: nobody signed in and another site" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { strangers()? } }
         }
     }
 }
 
 test "SQLite: an address in Config.also" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), also_config()), oath.Auth.With(also_config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), also_config()), oath.Auth.With(also_config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { also_addresses()? } }
         }
     }
 }
 
 test "SQLite: a database failure is a 500 without details" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.passkeys.Step(settings(), checks.config()), oath.Auth.With(checks.config()), oath.passkeys.Passkeys.With(settings()) } {
             provide { Pages, std.Log.Null, oath.http.Routes.None, Routes } { provide { oath.http.Mount.At("/api/auth") } { broken_database()? } }
         }
     }
 }
 
 test "PostgreSQL: the main path" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         let url = std.sys.Env.var("PG_URL") ?? ""
         assert url != ""
         // Its own schema, so this test can run beside the other PostgreSQL checks.
         let sep: str = if url.contains("?") { "&" } else { "?" }
         let pool = sql.pg.Pool.open_url("${url}${sep}options=-c%20search_path%3Doath_passkeys_http")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), std.sys.Clock.Test } {
+        provide { sql.pg.Pooled(pool), oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, std.sys.Clock.Test } {
             let _ = sql"DROP SCHEMA IF EXISTS oath_passkeys_http CASCADE".exec()?
             let _ = sql"CREATE SCHEMA oath_passkeys_http".exec()?
             fresh()?

@@ -1,0 +1,345 @@
+/// The SQLite/PostgreSQL implementation of [[oath.orgs.Store]] over `sql.Db`.
+namespace oath.orgs.sql
+
+priv const MOST: i64 = 1_000
+priv const MOST_RECEIVED: i64 = 100
+
+@derive(sql.Row)
+priv struct OrgRow {
+    id: str
+    slug: str
+    name: str
+    created_at: i64
+    updated_at: i64
+}
+
+@derive(sql.Row)
+priv struct MembershipRow {
+    id: str
+    slug: str
+    name: str
+    created_at: i64
+    updated_at: i64
+    role: str
+}
+
+@derive(sql.Row)
+priv struct MemberRow {
+    user_id: str
+    email: str
+    name: Option<str>
+    image: Option<str>
+    role: str
+    joined_at: i64
+}
+
+@derive(sql.Row)
+priv struct InvitationRow {
+    id: str
+    organization_id: str
+    email: str
+    role: str
+    inviter_id: str
+    created_at: i64
+    expires_at: i64
+}
+
+@derive(sql.Row)
+priv struct ReceivedSql {
+    id: str
+    role: str
+    expires_at: i64
+    inviter_email: str
+    inviter_name: Option<str>
+    inviter_role: Option<str>
+    organization_id: str
+    slug: str
+    organization_name: str
+    organization_created_at: i64
+    organization_updated_at: i64
+}
+
+@derive(sql.Row)
+priv struct SentSql { role: str, inviter_id: str }
+
+@derive(sql.Row)
+priv struct OrgIdRow { organization_id: str }
+
+priv fn organization_of(move r: OrgRow) -> oath.orgs.Organization {
+    oath.orgs.Organization {
+        id: r.id, slug: r.slug, name: r.name, created_at: r.created_at, updated_at: r.updated_at
+    }
+}
+
+priv fn membership_of(move s: MembershipRow) -> oath.orgs.Membership {
+    oath.orgs.Membership {
+        organization: oath.orgs.Organization { id: s.id, slug: s.slug, name: s.name, created_at: s.created_at, updated_at: s.updated_at }
+        role: s.role
+    }
+}
+
+priv fn exec_q(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.exec()) { .Ok(n) => n, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_i64(q: sql.Query) -> i64 needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar<i64>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn scalar_opt_str(q: sql.Query) -> Option<str> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.scalar_opt<str>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn row_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_opt<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+priv fn rows_as<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { oath.StoreError } {
+    match (try q.query_as<T>()) { .Ok(v) => v, .Err(e) => fail oath.sql.store_error(e) }
+}
+
+pub layer Sql: oath.orgs.Store needs { sql.Db } {
+    fn migrate() -> u64 fails { oath.StoreError } { migrate()? }
+
+    fn seat(user: str, organization: str) -> Option<oath.orgs.Membership> fails { oath.StoreError } {
+        if !oath.orgs.plain(user) || !oath.orgs.plain(organization) { return .None }
+        let found = row_opt<MembershipRow>(sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs o JOIN oath_orgs_members m ON m.organization_id = o.id AND m.user_id = $user WHERE o.id = $organization")?
+        match found { .Some(r) => .Some(membership_of(move r)), .None => .None }
+    }
+
+    fn seats(user: str) -> Vec<oath.orgs.Membership> fails { oath.StoreError } {
+        if !oath.orgs.plain(user) { return [] }
+        let rows = rows_as<MembershipRow>(sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs_members m JOIN oath_orgs o ON o.id = m.organization_id WHERE m.user_id = $user ORDER BY m.created_at, m.organization_id LIMIT $MOST")?
+        let out: Vec<oath.orgs.Membership> = []
+        for r in move rows { out.push(membership_of(move r)) }
+        out
+    }
+
+    fn by_slug(user: str, slug: str) -> Option<oath.orgs.Organization> fails { oath.StoreError } {
+        if !oath.orgs.plain(user) || !oath.orgs.plain(slug) { return .None }
+        let found = row_opt<MembershipRow>(sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs o JOIN oath_orgs_members m ON m.organization_id = o.id AND m.user_id = $user WHERE o.slug = $slug")?
+        match found {
+            .Some(r) => .Some(oath.orgs.Organization { id: r.id, slug: r.slug, name: r.name, created_at: r.created_at, updated_at: r.updated_at }),
+            .None => .None,
+        }
+    }
+
+    fn members_of(organization: str) -> Vec<oath.orgs.Member> fails { oath.StoreError } {
+        let rows = rows_as<MemberRow>(sql"SELECT m.user_id, u.email, u.name, u.image, m.role, m.created_at AS joined_at FROM oath_orgs_members m JOIN oath_users u ON u.id = m.user_id WHERE m.organization_id = $organization ORDER BY m.created_at, m.user_id LIMIT $MOST")?
+        let out: Vec<oath.orgs.Member> = []
+        for r in move rows {
+            out.push(oath.orgs.Member { user_id: r.user_id, email: r.email, name: r.name, image: r.image, role: r.role, joined_at: r.joined_at })
+        }
+        out
+    }
+
+    fn received_by(email: str, one: str, now: i64) -> Vec<oath.orgs.ReceivedRow> fails { oath.StoreError } {
+        let rows = rows_as<ReceivedSql>(sql"SELECT i.id, i.role, i.expires_at, u.email AS inviter_email, u.name AS inviter_name, m.role AS inviter_role, o.id AS organization_id, o.slug, o.name AS organization_name, o.created_at AS organization_created_at, o.updated_at AS organization_updated_at FROM oath_orgs_invitations i JOIN oath_orgs o ON o.id = i.organization_id JOIN oath_users u ON u.id = i.inviter_id LEFT JOIN oath_orgs_members m ON m.organization_id = i.organization_id AND m.user_id = i.inviter_id WHERE i.email = $email AND i.expires_at > $now AND u.blocked_until <= $now AND (i.id = $one OR $one = '') ORDER BY i.created_at DESC, i.id LIMIT $MOST_RECEIVED")?
+        let out: Vec<oath.orgs.ReceivedRow> = []
+        for r in move rows {
+            out.push(oath.orgs.ReceivedRow {
+                id: r.id
+                organization: oath.orgs.Organization { id: r.organization_id, slug: r.slug, name: r.organization_name, created_at: r.organization_created_at, updated_at: r.organization_updated_at }
+                role: r.role
+                inviter_email: r.inviter_email
+                inviter_name: r.inviter_name
+                inviter_role: r.inviter_role
+                expires_at: r.expires_at
+            })
+        }
+        out
+    }
+
+    fn invitations_of(organization: str, now: i64) -> Vec<oath.orgs.Invitation> fails { oath.StoreError } {
+        let rows = rows_as<InvitationRow>(sql"SELECT id, organization_id, email, role, inviter_id, created_at, expires_at FROM oath_orgs_invitations WHERE organization_id = $organization AND expires_at > $now ORDER BY created_at DESC, id LIMIT $MOST")?
+        let out: Vec<oath.orgs.Invitation> = []
+        for r in move rows {
+            out.push(oath.orgs.Invitation { id: r.id, organization_id: r.organization_id, email: r.email, role: r.role, inviter_id: r.inviter_id, created_at: r.created_at, expires_at: r.expires_at })
+        }
+        out
+    }
+
+    fn active_of(session_id: str, user_id: str) -> Option<oath.orgs.Membership> fails { oath.StoreError } {
+        let found = row_opt<MembershipRow>(sql"SELECT o.id, o.slug, o.name, o.created_at, o.updated_at, m.role FROM oath_orgs_active a JOIN oath_orgs o ON o.id = a.organization_id JOIN oath_orgs_members m ON m.organization_id = a.organization_id AND m.user_id = $user_id WHERE a.session_id = $session_id")?
+        match found { .Some(r) => .Some(membership_of(move r)), .None => .None }
+    }
+
+    fn invitation_org_for_email(invitation: str, email: str) -> Option<str> fails { oath.StoreError } {
+        scalar_opt_str(sql"SELECT organization_id FROM oath_orgs_invitations WHERE id = $invitation AND email = $email")?
+    }
+
+    fn reject_invitation(invitation: str, email: str, now: i64) -> i64 fails { oath.StoreError } {
+        exec_q(sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation AND email = $email AND expires_at > $now")?
+    }
+
+    fn clear_active(session_id: str) -> () fails { oath.StoreError } {
+        let _ = exec_q(sql"DELETE FROM oath_orgs_active WHERE session_id = $session_id")?
+    }
+
+    fn still_open(tx: oath.Tx, session_id: str) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_sessions s JOIN oath_users u ON u.id = s.user_id AND u.credential_version = s.credential_version WHERE s.id = $session_id")? == 1
+        }
+    }
+
+    fn lock_organization(tx: oath.Tx, id: str) -> Option<oath.orgs.Organization> fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let query = if sql.Db.dialect() == sql.Dialect.Postgres {
+                sql"SELECT id, slug, name, created_at, updated_at FROM oath_orgs WHERE id = $id FOR UPDATE"
+            } else {
+                sql"SELECT id, slug, name, created_at, updated_at FROM oath_orgs WHERE id = $id"
+            }
+            let found = row_opt<OrgRow>(query)?
+            match found { .Some(r) => .Some(organization_of(move r)), .None => .None }
+        }
+    }
+
+    fn lock_user_org_ids(tx: oath.Tx, user_id: str) -> Vec<str> fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let rows = rows_as<OrgIdRow>(sql"SELECT organization_id FROM oath_orgs_members WHERE user_id = $user_id ORDER BY organization_id LIMIT $MOST")?
+            let out: Vec<str> = []
+            for r in move rows { out.push(r.organization_id) }
+            out
+        }
+    }
+
+    fn role_in(tx: oath.Tx, organization: str, user: str) -> Option<str> fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_opt_str(sql"SELECT role FROM oath_orgs_members WHERE organization_id = $organization AND user_id = $user")?
+        }
+    }
+
+    fn members_in(tx: oath.Tx, organization: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_orgs_members WHERE organization_id = $organization")?
+        }
+    }
+
+    fn owners_in(tx: oath.Tx, organization: str, owner: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_orgs_members WHERE organization_id = $organization AND role = $owner")?
+        }
+    }
+
+    fn owned_by(tx: oath.Tx, user: str, owner: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = $user AND role = $owner")?
+        }
+    }
+
+    fn joined_by(tx: oath.Tx, user: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_orgs_members WHERE user_id = $user")?
+        }
+    }
+
+    fn insert_organization(tx: oath.Tx, organization: oath.orgs.Organization) -> bool fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let added = exec_q(sql"INSERT INTO oath_orgs(id, slug, name, created_at, updated_at) VALUES(${organization.id}, ${organization.slug}, ${organization.name}, ${organization.created_at}, ${organization.updated_at}) ON CONFLICT(slug) DO NOTHING")?
+            added != 0
+        }
+    }
+
+    fn rename_organization(tx: oath.Tx, organization: str, name: str, now: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_q(sql"UPDATE oath_orgs SET name = $name, updated_at = $now WHERE id = $organization")?
+        }
+    }
+
+    fn delete_organization(tx: oath.Tx, organization: str) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_q(sql"DELETE FROM oath_orgs WHERE id = $organization")?
+        }
+    }
+
+    fn add_member(tx: oath.Tx, organization: str, user: str, role: str, now: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_q(sql"INSERT INTO oath_orgs_members(organization_id, user_id, role, created_at, updated_at) VALUES($organization, $user, $role, $now, $now)")?
+        }
+    }
+
+    fn rename_member(tx: oath.Tx, organization: str, user: str, role: str, now: i64) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_q(sql"UPDATE oath_orgs_members SET role = $role, updated_at = $now WHERE organization_id = $organization AND user_id = $user")?
+        }
+    }
+
+    fn drop_member(tx: oath.Tx, organization: str, user: str) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_q(sql"DELETE FROM oath_orgs_members WHERE organization_id = $organization AND user_id = $user")?
+        }
+    }
+
+    fn set_active(tx: oath.Tx, session_id: str, organization: str) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_q(sql"INSERT INTO oath_orgs_active(session_id, organization_id) VALUES($session_id, $organization) ON CONFLICT(session_id) DO UPDATE SET organization_id = excluded.organization_id")?
+        }
+    }
+
+    fn member_email_in_org(tx: oath.Tx, organization: str, email: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_orgs_members m JOIN oath_users u ON u.id = m.user_id WHERE m.organization_id = $organization AND u.email = $email")?
+        }
+    }
+
+    fn existing_live_invitation_role(tx: oath.Tx, organization: str, email: str, now: i64) -> Option<str> fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_opt_str(sql"SELECT i.role FROM oath_orgs_invitations i JOIN oath_users u ON u.id = i.inviter_id WHERE i.organization_id = $organization AND i.email = $email AND i.expires_at > $now AND u.blocked_until <= $now")?
+        }
+    }
+
+    fn other_live_invitations_count(tx: oath.Tx, organization: str, email: str, now: i64) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_i64(sql"SELECT count(*) FROM oath_orgs_invitations i JOIN oath_users u ON u.id = i.inviter_id WHERE i.organization_id = $organization AND i.email <> $email AND i.expires_at > $now AND u.blocked_until <= $now")?
+        }
+    }
+
+    fn delete_invitation_for_org_email_or_expired(tx: oath.Tx, organization: str, email: str, now: i64) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            exec_q(sql"DELETE FROM oath_orgs_invitations WHERE organization_id = $organization AND (email = $email OR expires_at <= $now)")?
+        }
+    }
+
+    fn insert_invitation(tx: oath.Tx, invitation: oath.orgs.Invitation) -> () fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let _ = exec_q(sql"INSERT INTO oath_orgs_invitations(id, organization_id, email, role, inviter_id, created_at, expires_at) VALUES(${invitation.id}, ${invitation.organization_id}, ${invitation.email}, ${invitation.role}, ${invitation.inviter_id}, ${invitation.created_at}, ${invitation.expires_at})")?
+        }
+    }
+
+    fn invitation_role_in_org(tx: oath.Tx, invitation: str, organization: str, now: i64) -> Option<str> fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            scalar_opt_str(sql"SELECT role FROM oath_orgs_invitations WHERE id = $invitation AND organization_id = $organization AND expires_at > $now")?
+        }
+    }
+
+    fn delete_invitation(tx: oath.Tx, invitation: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            exec_q(sql"DELETE FROM oath_orgs_invitations WHERE id = $invitation")?
+        }
+    }
+
+    fn sent_invitation(tx: oath.Tx, invitation: str, user_id: str, now: i64) -> Option<oath.orgs.SentRow> fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            let sent = row_opt<SentSql>(sql"SELECT i.role, i.inviter_id FROM oath_orgs_invitations i JOIN oath_users u ON u.email = i.email JOIN oath_users inviter ON inviter.id = i.inviter_id WHERE i.id = $invitation AND u.id = $user_id AND i.expires_at > $now AND inviter.blocked_until <= $now")?
+            match sent { .Some(r) => .Some(oath.orgs.SentRow { role: r.role, inviter_id: r.inviter_id }), .None => .None }
+        }
+    }
+
+    fn delete_invitations_for_user(tx: oath.Tx, user_id: str, email: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            if sql.Db.dialect() == sql.Dialect.Postgres {
+                let _ = rows_as<OrgIdRow>(sql"SELECT organization_id FROM oath_orgs_invitations WHERE inviter_id = $user_id OR email = $email ORDER BY id FOR UPDATE")?
+            }
+            exec_q(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = $user_id OR email = $email")?
+        }
+    }
+
+    fn cancel_invitations_of(tx: oath.Tx, user_id: str) -> i64 fails { oath.StoreError } {
+        provide { sql.InTx(oath.sql.in_tx(tx)) } {
+            if sql.Db.dialect() == sql.Dialect.Postgres {
+                let _ = rows_as<OrgIdRow>(sql"SELECT organization_id FROM oath_orgs_invitations WHERE inviter_id = $user_id ORDER BY id FOR UPDATE")?
+            }
+            exec_q(sql"DELETE FROM oath_orgs_invitations WHERE inviter_id = $user_id")?
+        }
+    }
+}

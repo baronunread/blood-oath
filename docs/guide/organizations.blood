@@ -36,7 +36,7 @@ fn org_settings() -> oath.orgs.Settings {
 // #endregion
 
 // #region migrate
-fn org_migrate() -> () needs { sql.Db } fails { sql.Error } {
+fn org_migrate() -> () needs { sql.Db, oath.Store, oath.orgs.Store } fails { sql.Error, oath.StoreError } {
     let _ = oath.migrate()?
     let _ = oath.orgs.migrate()?
     let _ = sql.migrate(org_tables())?
@@ -45,15 +45,15 @@ fn org_migrate() -> () needs { sql.Db } fails { sql.Error } {
 
 // #region hooks
 /// Your own `oath.Hooks` keeps the organizations of a deleted account in order.
-layer OrgHooks: oath.Hooks needs { sql.Db, oath.orgs.Hooks } {
+layer OrgHooks: oath.Hooks needs { oath.orgs.Hooks, oath.orgs.Store } {
     fn may_sign_up(_who: oath.Newcomer) -> () fails { oath.HookError } {}
     fn may_change_email(_user: oath.User, _email: str) -> () fails { oath.HookError } {}
-    fn email_changed(mut _tx: sql.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, sql.Error } {}
-    fn user_created(mut _tx: sql.Tx, _user: oath.User) -> () fails { oath.HookError, sql.Error } {}
-    fn user_deleted(mut tx: sql.Tx, user: oath.User) -> () fails { oath.HookError, sql.Error } {
+    fn email_changed(mut _tx: oath.Tx, _user: oath.User, _old: str) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_created(mut _tx: oath.Tx, _user: oath.User) -> () fails { oath.HookError, oath.StoreError } {}
+    fn user_deleted(mut tx: oath.Tx, user: oath.User) -> () fails { oath.HookError, oath.StoreError } {
         oath.orgs.user_deleted(mut tx, user, org_settings())?
     }
-    fn second_step_changed(mut _tx: sql.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, sql.Error } {}
+    fn second_step_changed(mut _tx: oath.Tx, _user: oath.User, _change: oath.StepChange) -> () fails { oath.HookError, oath.StoreError } {}
     fn signed_in(_current: oath.Current, _how: oath.Provider) {}
 }
 // #endregion
@@ -79,7 +79,7 @@ fn org_save_project(req: http.Request) -> http.Response needs { oath.Auth, oath.
 /// Inside `main`, which has opened the database, migrated it and provided the host. The mailer
 /// and hooks come first, then `oath.Auth`, `oath.orgs`, the route layers, and the app's own pages.
 fn serve_with_orgs(config: oath.Config) -> ()
-    needs { sql.Db, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { sql.Db, oath.Store, oath.orgs.Store, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto }
     fails { std.sys.IoError, oath.Error, oath.ConfigError, oath.orgs.SettingsError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     provide { Queue, http.ClientFetch(http.ClientFetchConfig.default()), oath.github.Live(github()), OrgHooks, oath.orgs.Hooks.None, oath.SecondStep.None, oath.Auth.With(config), oath.orgs.Orgs.With(org_settings()), Pages, oath.http.Routes.None, oath.orgs.http.Routes } {

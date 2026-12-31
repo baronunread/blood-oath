@@ -4,7 +4,7 @@ namespace oath.twofactor
 /// Secrets under `k1`: two on, and one only started.
 fn under_the_first_key() -> ()
     needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     for email in ["ada@example.com", "bob@example.com", "cat@example.com", "dan@example.com"] {
         let who = person(email)?
@@ -32,7 +32,7 @@ fn saved(name: str) -> Saved needs { sql.Db } fails { sql.Error } {
 /// Under `k2`, with `k1` still here: whatever is used moves to `k2`.
 fn moving() -> ()
     needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     next_step()
     let ada = saved("ada")?
@@ -63,7 +63,7 @@ fn moving() -> ()
 /// With `k1` gone: what moved still works, what didn't is an error for that user and nothing else.
 fn after_the_first_key() -> ()
     needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error }
+    fails { oath.Error, Error, sql.Error, oath.StoreError }
 {
     next_step()
     for name in ["ada", "bob", "dan"] {
@@ -92,8 +92,8 @@ fn after_the_first_key() -> ()
 
 /// Every way the secret of a row can be wrong. All are `Internal`, and the person is still asked.
 fn damaged() -> ()
-    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error, oath.StepError }
+    needs { oath.Auth, TwoFactor, oath.SecondStep, checks.Outbox, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, crypto.Crypto, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError, oath.StepError }
 {
     checks.forward(1_000)
     let ada = person("ada@example.com")?
@@ -152,25 +152,25 @@ fn kept_table() -> () needs { sql.Db } fails { sql.Error } {
 }
 
 test "SQLite: changing the key" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         kept_table()?
         checks.forward(1_000)
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } { moving()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } { moving()? }
         let only_the_new = Settings { issuer: "Notes", key: test_key("k2", 2) }
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } { after_the_first_key()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(only_the_new.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_the_new) } { after_the_first_key()? }
     }
 }
 
 test "SQLite: the same key id with another key is an error" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         kept_table()?
         checks.forward(1_000)
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { under_the_first_key()? }
         let wrong = Settings { issuer: "Notes", key: test_key("k1", 9) }
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(wrong.clone()), oath.Auth.With(checks.config()), TwoFactor.With(wrong) } {
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(wrong.clone()), oath.Auth.With(checks.config()), TwoFactor.With(wrong) } {
             next_step()
             let ada = saved("ada")?
             assert said(.Finish { handle: left_open(ada.email)?, answer: app(code_in(bytes_of(ada.secret), 0)) }) == "Internal"
@@ -179,8 +179,8 @@ test "SQLite: the same key id with another key is an error" {
 }
 
 test "SQLite: a damaged row" {
-    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
-        provide { checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { damaged()? }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } { damaged()? }
     }
 }

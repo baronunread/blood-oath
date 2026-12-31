@@ -1,0 +1,166 @@
+/// The MongoDB implementation of [[oath.twofactor.Store]] over the `oath.mongo` transaction context.
+namespace oath.twofactor.mongo
+
+priv const SECRETS: str = "oath_twofactor_secrets"
+priv const CODES: str = "oath_twofactor_codes"
+
+// Document field decoding. A required field that is missing or has the wrong type is a store
+// failure, never "no two-factor".
+priv fn field_str(d: bson.Document, key: str) -> str fails { oath.StoreError } {
+    match (try d.get<str>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+priv fn field_i64(d: bson.Document, key: str) -> i64 fails { oath.StoreError } {
+    match (try d.get<i64>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+priv fn field_opt_i64(d: bson.Document, key: str) -> Option<i64> fails { oath.StoreError } {
+    match (try d.get<Option<i64>>(key)) {
+        .Ok(v) => v,
+        .Err(_) => fail .Internal,
+    }
+}
+
+priv fn no_i64() -> Option<i64> { .None }
+
+priv fn read_secret_tx(tx: oath.Tx, user_id: str) -> Option<oath.twofactor.SecretRow> needs { oath.mongo.TxContext } fails { oath.StoreError } {
+    let found = oath.mongo.find_doc(tx, SECRETS, bson.doc().with("_id", user_id))?
+    match found {
+        .Some(d) => .Some(oath.twofactor.SecretRow {
+            key_id: field_str(d, "key_id")?
+            nonce: field_str(d, "nonce")?
+            sealed: field_str(d, "sealed")?
+            turned_on_at: field_opt_i64(d, "turned_on_at")?
+            last_step: field_opt_i64(d, "last_step")?
+            expires_at: field_i64(d, "expires_at")?
+        }),
+        .None => .None,
+    }
+}
+
+priv fn secret_status_now(user_id: str) -> Option<oath.twofactor.SecretStatus> needs { oath.mongo.TxContext } fails { oath.StoreError } {
+    let found = oath.mongo.find_doc_unbound(SECRETS, bson.doc().with("_id", user_id))?
+    let .Some(d) = found else { return .None }
+    let .Some(on) = field_opt_i64(d, "turned_on_at")? else { return .None }
+    let codes = oath.mongo.count_docs_unbound(CODES, bson.doc().with("user_id", user_id))?
+    .Some(oath.twofactor.SecretStatus { turned_on_at: on, codes: codes.to_i64() })
+}
+
+pub layer Mongo: oath.twofactor.Store needs { oath.Store, oath.mongo.TxContext } {
+    fn migrate() -> u64 fails { oath.StoreError } {
+        // Outside a transaction: `createIndexes` on an existing collection is refused inside one.
+        let done: u64 = 0
+        let added = oath.mongo.ensure_index_new(CODES, bson.doc().with("user_id", 1i32).with("hash", 1i32), "oath_twofactor_codes_user_hash_unique", true)?
+        if added { done += 1 }
+        done
+    }
+
+    fn read_secret(tx: oath.Tx, user_id: str) -> Option<oath.twofactor.SecretRow> fails { oath.StoreError } {
+        read_secret_tx(tx, user_id)?
+    }
+
+    fn secret_status(user_id: str) -> Option<oath.twofactor.SecretStatus> fails { oath.StoreError } {
+        secret_status_now(user_id)?
+    }
+
+    fn start_secret(tx: oath.Tx, user_id: str, key_id: str, nonce: str, sealed: str, expires_at: i64) -> bool fails { oath.StoreError } {
+        let existing = oath.mongo.find_doc(tx, SECRETS, bson.doc().with("_id", user_id))?
+        match existing {
+            .Some(d) => {
+                if field_opt_i64(d, "turned_on_at")? is .Some(_) { return false }
+                let update = bson.doc().with(r"$set", bson.doc()
+                    .with("key_id", key_id)
+                    .with("nonce", nonce)
+                    .with("sealed", sealed)
+                    .with("expires_at", expires_at))
+                let out = oath.mongo.update_doc(tx, SECRETS, bson.doc().with("_id", user_id).with("turned_on_at", no_i64()), update, false)?
+                out.matched == 1
+            },
+            .None => {
+                let doc = bson.doc()
+                    .with("_id", user_id)
+                    .with("user_id", user_id)
+                    .with("key_id", key_id)
+                    .with("nonce", nonce)
+                    .with("sealed", sealed)
+                    .with("turned_on_at", no_i64())
+                    .with("last_step", no_i64())
+                    .with("expires_at", expires_at)
+                match (try oath.mongo.insert_doc(tx, SECRETS, doc)) {
+                    .Ok(_) => true,
+                    .Err(.Conflict) => fail .Retry,
+                    .Err(e) => fail e,
+                }
+            },
+        }
+    }
+
+    fn turn_on_secret(tx: oath.Tx, user_id: str, now: i64, step: i64, key_id: str, nonce: str, sealed: str, old_sealed: str) -> bool fails { oath.StoreError } {
+        let filter = bson.doc()
+            .with("_id", user_id)
+            .with("turned_on_at", no_i64())
+            .with("sealed", old_sealed)
+        let update = bson.doc().with(r"$set", bson.doc()
+            .with("turned_on_at", now)
+            .with("last_step", step)
+            .with("key_id", key_id)
+            .with("nonce", nonce)
+            .with("sealed", sealed))
+        let out = oath.mongo.update_doc(tx, SECRETS, filter, update, false)?
+        out.matched == 1
+    }
+
+    fn delete_secret(tx: oath.Tx, user_id: str) -> () fails { oath.StoreError } {
+        let _ = oath.mongo.delete_docs(tx, CODES, bson.doc().with("user_id", user_id))?
+        let _ = oath.mongo.delete_doc(tx, SECRETS, bson.doc().with("_id", user_id))?
+    }
+
+    fn use_totp_step(tx: oath.Tx, user_id: str, old_sealed: str, step: i64, key_id: str, nonce: str, sealed: str) -> bool fails { oath.StoreError } {
+        let ors: Vec<bson.Document> = [
+            bson.doc().with("last_step", no_i64()),
+            bson.doc().with("last_step", bson.doc().with(r"$lt", step)),
+        ]
+        let filter = bson.doc()
+            .with("_id", user_id)
+            .with("turned_on_at", bson.doc().with(r"$ne", no_i64()))
+            .with("sealed", old_sealed)
+            .with(r"$or", ors)
+        let update = bson.doc().with(r"$set", bson.doc()
+            .with("last_step", step)
+            .with("key_id", key_id)
+            .with("nonce", nonce)
+            .with("sealed", sealed))
+        let out = oath.mongo.update_doc(tx, SECRETS, filter, update, false)?
+        out.matched == 1
+    }
+
+    fn delete_recovery_code(tx: oath.Tx, user_id: str, hash: str) -> bool fails { oath.StoreError } {
+        let n = oath.mongo.delete_doc(tx, CODES, bson.doc().with("user_id", user_id).with("hash", hash))?
+        n == 1
+    }
+
+    fn rekey_secret(tx: oath.Tx, user_id: str, old_sealed: str, key_id: str, nonce: str, sealed: str) -> bool fails { oath.StoreError } {
+        let filter = bson.doc().with("_id", user_id).with("sealed", old_sealed)
+        let update = bson.doc().with(r"$set", bson.doc()
+            .with("key_id", key_id)
+            .with("nonce", nonce)
+            .with("sealed", sealed))
+        let out = oath.mongo.update_doc(tx, SECRETS, filter, update, false)?
+        out.matched == 1
+    }
+
+    fn replace_recovery_codes(tx: oath.Tx, user_id: str, hashes: Vec<str>) -> () fails { oath.StoreError } {
+        let _ = oath.mongo.delete_docs(tx, CODES, bson.doc().with("user_id", user_id))?
+        for hash in hashes {
+            let id = bson.doc().with("user_id", user_id).with("hash", hash)
+            let doc = bson.doc().with("_id", id).with("user_id", user_id).with("hash", hash)
+            let _ = oath.mongo.insert_doc(tx, CODES, doc)?
+        }
+    }
+}

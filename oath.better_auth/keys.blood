@@ -179,7 +179,7 @@ priv fn move_keys(mut run: Run, from: Source, table: ApiKeyTable, settings: oath
         for row in page { keys.push(moved_key(from, row)) }
         let looked = sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> Vec<oath.Move<oath.keys.MoveProblem>> {
             let out: Vec<oath.Move<oath.keys.MoveProblem>> = []
-            for key in keys { out.push(oath.keys.add_moved(mut tx, key, settings, false)?) }
+            for key in keys { out.push(oath.keys.sql.add_moved(mut tx, key, settings, false)?) }
             out
         })?
         // What the page is going to write. The others are done with.
@@ -212,7 +212,7 @@ priv fn move_keys(mut run: Run, from: Source, table: ApiKeyTable, settings: oath
         }
         let moved = sql.tx_write(|mut tx: sql.Tx| -> Vec<oath.Move<oath.keys.MoveProblem>> {
             let out: Vec<oath.Move<oath.keys.MoveProblem>> = []
-            for key in adding { out.push(oath.keys.add_moved(mut tx, key, settings)?) }
+            for key in adding { out.push(oath.keys.sql.add_moved(mut tx, key, settings)?) }
             out
         })?
         for i in 0..adding.len() {
