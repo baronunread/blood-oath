@@ -8,5 +8,6 @@ Package {
         Dep { name: "oath.twofactor", caps: [.Clock, .Random] }
         Dep { name: "oath.sql", caps: [.Clock, .Random] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "crypto", source: .Blood }
     ]
 }

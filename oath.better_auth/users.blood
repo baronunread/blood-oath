@@ -241,7 +241,7 @@ priv struct BothMoved {
 
 /// The second step of a user who is here now, if they had one.
 priv fn add_step(mut tx: sql.Tx, settings: Option<oath.twofactor.Settings>, steps: Vec<Step>, user_id: str, user: oath.UserMoved, write: bool) -> Option<oath.twofactor.SecretMoved>
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { oath.Error, sql.Error }
 {
     let .Some(settings) = settings else { return .None }
     if user.user is .Refused(_) { return .None }

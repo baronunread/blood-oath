@@ -16,3 +16,28 @@ test "AWS-LC Argon2id matches the known answer and round-trips" {
         assert !oath.phc.verify("wrong password", made)?
     }
 }
+
+test "AWS-LC AES-256-GCM round-trips and rejects tampering" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let key: [u8; 32] = [3u8; 32]
+        let nonce: [u8; 12] = [5u8; 12]
+        let plain: [u8] = b"authenticator secret"
+        let aad: [u8] = b"oath.twofactor"
+        let sealed: Vec<u8> = []
+        crypto.Crypto.aes_gcm_seal_into(key, nonce, aad, plain, mut sealed)?
+        assert sealed.len() == plain.len() + 16u64
+        let opened: Vec<u8> = []
+        crypto.Crypto.aes_gcm_open_into(key, nonce, aad, sealed.view_of(), mut opened)?
+        assert opened.len() == plain.len()
+        for i in 0..plain.len() { assert opened[i] == plain[i] }
+        let bad: Vec<u8> = []
+        for i in 0..sealed.len() { bad.push(sealed[i]) }
+        let first = bad[0]
+        bad[0] = first ^ 1u8
+        let rejected = match (try crypto.Crypto.aes_gcm_open_into(key, nonce, aad, bad.view_of(), mut opened)) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        assert rejected
+    }
+}

@@ -71,7 +71,7 @@ priv fn add_kind(mut kinds: Vec<oath.StepKind>, kind: oath.StepKind) {
 /// The second step of sign-in. It adds its kinds to those of the `oath.SecondStep` under it, and
 /// passes on what isn't a code of a user who has two-factor on.
 pub layer Step(settings: Settings): oath.SecondStep
-    needs { oath.SecondStep, Store, oath.Store, std.sys.Clock, std.sys.Random }
+    needs { oath.SecondStep, Store, oath.Store, std.sys.Clock, std.sys.Random, crypto.Crypto }
     fails { SettingsError }
 {
     let rules: Settings = checked(settings)?
@@ -152,7 +152,7 @@ priv fn step_changed(mut tx: oath.Tx, user: oath.User, change: oath.StepChange) 
 
 /// Checks `answer` of a user who has two-factor on, under the locks, and then does `change`.
 priv fn answered(mut tx: oath.Tx, settings: Settings, who: oath.Current, answer: oath.Answer, now: i64) -> Result<(), No>
-    needs { Store, oath.Store, std.sys.Random } fails { oath.Error, oath.StoreError }
+    needs { Store, oath.Store, std.sys.Random, crypto.Crypto } fails { oath.Error, oath.StoreError }
 {
     if !hold(mut tx, who)? { return .Err(.Core(oath.Error.Unauthorized)) }
     let found = read_row(mut tx, who.user.id)?
@@ -164,7 +164,7 @@ priv fn answered(mut tx: oath.Tx, settings: Settings, who: oath.Current, answer:
 }
 
 priv fn turn_on_now(mut tx: oath.Tx, settings: Settings, who: oath.Current, code: str, codes: Vec<str>, now: i64) -> Result<(), No>
-    needs { Store, oath.Store, oath.Hooks, std.sys.Random } fails { oath.Error, oath.StoreError }
+    needs { Store, oath.Store, oath.Hooks, std.sys.Random, crypto.Crypto } fails { oath.Error, oath.StoreError }
 {
     if !hold(mut tx, who)? { return .Err(.Core(oath.Error.Unauthorized)) }
     let user = who.user.id
@@ -186,7 +186,7 @@ priv fn turn_on_now(mut tx: oath.Tx, settings: Settings, who: oath.Current, code
 }
 
 pub layer TwoFactor.With(settings: Settings): TwoFactor
-    needs { oath.Auth, oath.Hooks, oath.Mailer, Store, oath.Store, std.sys.Clock, std.sys.Random }
+    needs { oath.Auth, oath.Hooks, oath.Mailer, Store, oath.Store, std.sys.Clock, std.sys.Random, crypto.Crypto }
     fails { SettingsError }
 {
     let rules: Settings = checked(settings)?

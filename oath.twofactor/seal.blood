@@ -1,7 +1,10 @@
-/// The secret, encrypted under one of the app's keys with ChaCha20-Poly1305.
+/// The secret, encrypted under one of the app's keys with AES-256-GCM through `crypto.Crypto`.
+/// Rows written before 0.3.0-rc.2 use ChaCha20-Poly1305 and still open through `std.crypto`.
 namespace oath.twofactor
 
 priv const NONCE_BYTES: u64 = 12
+/// Marks ciphertext written with AES-256-GCM. Base64 never contains ':', so old rows cannot collide.
+priv const GCM_PREFIX: str = "gcm1:"
 
 /// An encrypted secret, as the row keeps it.
 priv struct Sealed {
@@ -26,40 +29,69 @@ priv fn nonce_bytes(from: [u8]) -> [u8; 12] {
     out
 }
 
-/// Encrypts under the current key, with a new nonce every time.
-priv fn seal(settings: Settings, user_id: str, secret: [u8]) -> Sealed needs { std.sys.Random } fails { oath.StepError } {
+/// Encrypts under the current key with AES-256-GCM and a new nonce every time.
+priv fn seal(settings: Settings, user_id: str, secret: [u8]) -> Sealed needs { std.sys.Random, crypto.Crypto } fails { oath.StepError } {
     let random = try { std.sys.Random.bytes(NONCE_BYTES)? } catch { _ => fail oath.StepError.Failed }
     let key = key_bytes(settings.key)
     defer std.mem.volatile_zero(mut key)
-    let aad = bound_to(user_id)
-    let out = std.bytes.Bytes.new()
-    try { std.crypto.chacha20_poly1305_seal(key, nonce_bytes(random.view_of()), aad, secret, mut out)? } catch { _ => fail oath.StepError.Failed }
+    let aad = std.bytes.of_str(bound_to(user_id))
+    let out: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_seal_into(key, nonce_bytes(random.view_of()), aad.view_of(), secret, mut out) {
+        .Ok(()) => (),
+        .Err(_) => {
+            std.crypto.Wipe.wipe_in_place(mut out)
+            fail oath.StepError.Failed
+        },
+    }
     Sealed {
         key_id: settings.key.id.clone()
         nonce: std.enc.base64_str(random.view_of(), std.enc.Base64.StandardNoPad)
-        sealed: std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)
+        sealed: "$GCM_PREFIX${std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)}"
     }
 }
 
-priv fn open_with(key: Key, user_id: str, what: Sealed) -> Vec<u8> fails { oath.StepError } {
+priv fn open_with(key: Key, user_id: str, what: Sealed) -> Vec<u8> needs { crypto.Crypto } fails { oath.StepError } {
     let nonce = try { std.enc.base64_decode_vec(what.nonce, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
-    let sealed = try { std.enc.base64_decode_vec(what.sealed, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
     if nonce.len() != NONCE_BYTES { fail oath.StepError.Failed }
     let bytes = key_bytes(key)
     defer std.mem.volatile_zero(mut bytes)
-    let aad = bound_to(user_id)
-    let plain = std.bytes.Bytes.new()
-    try { std.crypto.chacha20_poly1305_open(bytes, nonce_bytes(nonce.view_of()), aad, sealed.view_of(), mut plain)? } catch { _ => fail oath.StepError.Failed }
-    if !secret_length_ok(plain.len()) { fail oath.StepError.Failed }
+    let aad = std.bytes.of_str(bound_to(user_id))
     let out: Vec<u8> = []
-    for i in 0..plain.len() { out.push(plain.view_of()[i]) }
-    plain.truncate_zeroize(0)
+    if what.sealed.starts_with(GCM_PREFIX) {
+        let encoded = what.sealed[GCM_PREFIX.len()..]
+        let sealed = try { std.enc.base64_decode_vec(encoded, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
+        let plain: Vec<u8> = []
+        match try crypto.Crypto.aes_gcm_open_into(bytes, nonce_bytes(nonce.view_of()), aad.view_of(), sealed.view_of(), mut plain) {
+            .Ok(()) => (),
+            .Err(_) => {
+                std.crypto.Wipe.wipe_in_place(mut plain)
+                fail oath.StepError.Failed
+            },
+        }
+        if !secret_length_ok(plain.len()) {
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            fail oath.StepError.Failed
+        }
+        for i in 0..plain.len() { out.push(plain[i]) }
+        std.crypto.Wipe.wipe_in_place(mut plain)
+    } else {
+        // Rows written before 0.3.0-rc.2: ChaCha20-Poly1305 under the same key and binding.
+        let sealed = try { std.enc.base64_decode_vec(what.sealed, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
+        let plain = std.bytes.Bytes.new()
+        try { std.crypto.chacha20_poly1305_open(bytes, nonce_bytes(nonce.view_of()), bound_to(user_id), sealed.view_of(), mut plain)? } catch { _ => fail oath.StepError.Failed }
+        if !secret_length_ok(plain.len()) {
+            plain.truncate_zeroize(0)
+            fail oath.StepError.Failed
+        }
+        for i in 0..plain.len() { out.push(plain.view_of()[i]) }
+        plain.truncate_zeroize(0)
+    }
     out
 }
 
 /// The secret. A key we no longer have and a row that was changed both fail with `Internal`: the
 /// caller must never read that as "no two-factor".
-priv fn open(settings: Settings, user_id: str, what: Sealed) -> Vec<u8> fails { oath.StepError } {
+priv fn open(settings: Settings, user_id: str, what: Sealed) -> Vec<u8> needs { crypto.Crypto } fails { oath.StepError } {
     if what.key_id == settings.key.id { return open_with(settings.key, user_id, what)? }
     for old in settings.old_keys {
         if what.key_id == old.id { return open_with(old, user_id, what)? }

@@ -9,7 +9,7 @@ fn moved_of(bytes: u64, codes: Vec<str>) -> MovedSecret {
     MovedSecret { secret: std.Redacted.new(secret), recovery_codes: all }
 }
 
-fn adding(user_id: str, moved: MovedSecret, write: bool = true) -> SecretMoved needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error } {
+fn adding(user_id: str, moved: MovedSecret, write: bool = true) -> SecretMoved needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { oath.Error, sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> SecretMoved { oath.twofactor.sql.add_moved_secret(mut tx, plain(), user_id, moved, write)? })?
 }
 

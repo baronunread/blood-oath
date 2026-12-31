@@ -1,0 +1,36 @@
+/// The two-factor secret format: new AES-256-GCM rows and old ChaCha20-Poly1305 rows.
+namespace oath.twofactor
+
+fn flip_first(text: str) -> str {
+    let first = if text.starts_with("A") { "B" } else { "A" }
+    "$first${text[1..]}"
+}
+
+test "new seals use AES-256-GCM and old ChaCha rows still open" {
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let settings = plain()
+        let user_id = "u-seal"
+        let secret: Vec<u8> = []
+        for _ in 0..20 { secret.push(7u8) }
+
+        let made = seal(settings, user_id, secret.view_of())?
+        assert made.sealed.starts_with("gcm1:")
+        assert open(settings, user_id, made.clone())? == secret
+
+        // A changed tag or ciphertext does not open.
+        let bad = Sealed { key_id: made.key_id.clone(), nonce: made.nonce.clone(), sealed: flip_first(made.sealed.clone()) }
+        assert (try open(settings, user_id, bad)) is .Err(.Failed)
+
+        // Rows written before 0.3.0-rc.2 are bare ChaCha20-Poly1305 base64 without the marker.
+        let nonce: [u8; 12] = [9u8; 12]
+        let out = std.bytes.Bytes.new()
+        try { std.crypto.chacha20_poly1305_seal(key_bytes(settings.key), nonce, bound_to(user_id), secret.view_of(), mut out)? } catch { _ => fail oath.StepError.Failed }
+        let legacy = Sealed {
+            key_id: settings.key.id.clone()
+            nonce: std.enc.base64_str(nonce, std.enc.Base64.StandardNoPad)
+            sealed: std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)
+        }
+        assert !legacy.sealed.starts_with("gcm1:")
+        assert open(settings, user_id, legacy)? == secret
+    }
+}

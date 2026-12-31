@@ -37,7 +37,7 @@ fn check_in_tx(user_id: str, answer: oath.Answer, hold_ms: i64) -> bool
 fn check_alone(user_id: str, kind: oath.StepKind, text: str, wait_ms: i64, hold_ms: i64) -> str needs { sql.Db, Store, oath.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if wait_ms > 0 { std.tasks.sleep(std.time.millis(wait_ms)) ?? () }
     try {
-        provide { oath.SecondStep.None, Step(plain()) } {
+        provide { crypto.Unaudited, oath.SecondStep.None, Step(plain()) } {
             if check_in_tx(user_id, oath.Answer { kind, text: text.clone() }, hold_ms)? { "ok" } else { "no" }
         }
     } catch { _ => "broken" }

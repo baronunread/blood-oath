@@ -48,7 +48,7 @@ provide {
 - Argon2id password hashing now goes through `crypto.Crypto`; `oath.Auth` and the other layers carry that need themselves, so ordinary callers do not add it. Code that calls `oath.better_auth` or the moving helpers directly adds `needs { crypto.Crypto }` and receives it from the root provider.
 - In tests, provide `crypto.Unaudited` and `tls.Disabled` (or the real AWS-LC providers), and give `sql.sqlite.Memory` a `std.sys.Random` provider such as `std.sys.Random.Live`. Add `crypto` and `tls` to `test_deps` when tests use them.
 - `blood-oath upgrade` adds these dependencies and updates simple one-line grants for you; updating the `provide` block is still manual.
-- The crypto service does not expose scrypt, SHA-256, HMAC-SHA-1, ChaCha20-Poly1305, SipKey or constant-time compare, so Better Auth scrypt verification, TOTP, recovery-code hashing, token/PKCE hashing and the existing sealed secret formats stay on `std.crypto` in 0.3.0.
+- The crypto service does not expose scrypt, SHA-256, HMAC-SHA-1, ChaCha20-Poly1305, SipKey or constant-time compare, so Better Auth scrypt verification, TOTP, recovery-code hashing, token/PKCE hashing and old sealed secret rows stay on `std.crypto` in 0.3.0. New two-factor secrets use AES-256-GCM through `crypto.Crypto`.
 
 ### 2. Add the storage providers
 

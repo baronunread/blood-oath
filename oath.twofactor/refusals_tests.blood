@@ -295,7 +295,7 @@ test "settings that are refused stop both layers" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
         fresh()?
         let bad = Settings { issuer: "", key: test_key("k1", 1) }
-        let step = try { provide { oath.SecondStep.None, Step(bad.clone()) } { "started" } } catch { _ => "refused" }
+        let step = try { provide { crypto.Unaudited, oath.SecondStep.None, Step(bad.clone()) } { "started" } } catch { _ => "refused" }
         assert step == "refused"
         let service = try {
             provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, oath.Auth.With(checks.config()), TwoFactor.With(bad) } { "started" }

@@ -11,7 +11,7 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_00
 ///
 /// Check `settings` first: this doesn't.
 pub fn add_moved_secret(mut tx: sql.Tx, settings: oath.twofactor.Settings, user_id: str, moved: oath.twofactor.MovedSecret, write: bool = true) -> oath.twofactor.SecretMoved
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { oath.Error, sql.Error }
+    needs { sql.Db, std.sys.Clock, std.sys.Random, crypto.Crypto } fails { oath.Error, sql.Error }
 {
     if !oath.twofactor.moved_secret_length_ok(moved.secret.expose().len()) {
         return oath.twofactor.SecretMoved { secret: .Refused(.BadSecret), codes_refused: 0 }
