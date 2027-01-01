@@ -13,7 +13,7 @@
       },
       "devDependencies": {
         "@types/node": "^26.6.12",
-        "blood-oath": "0.3.0",
+        "blood-oath": "0.3.1",
         "effect": "^4.2.2",
         "typescript": "6.0.3",
       },
@@ -290,7 +290,7 @@
 
     "bcp-47-match": ["bcp-47-match@2.0.3", "", {}, "sha512-JtTezzbAibu8G0R9op9zb3vcWZd9JF6M0xOYGPn0fNCd7wOpRB1mU2mH9T8gaBGbAAyIIVgB2G7xG0GP98zMAQ=="],
 
-    "blood-oath": ["blood-oath@0.3.0", "", { "peerDependencies": { "effect": "^4.2.2" }, "bin": { "blood-oath": "dist/cli.js" } }, "sha512-PIXvaiOBuGq64fcgrIxNKY0AhVPAAnJqwxR0nPNumg8SaoGzGSOJOPsqJJz4AhV6IhSrJiNxaRXlHO+FB3L/LA=="],
+    "blood-oath": ["blood-oath@0.3.1", "", { "peerDependencies": { "effect": "^4.2.2" }, "bin": { "blood-oath": "dist/cli.js" } }, "sha512-7B6a9/hDEEFqO5tKdmosdFbAG+wlgR2KoV7J0mP4Fhue5a0cLJnrw9WGLIS/4g+CPpTFWS4cJo6dzL9MJaJYFw=="],
 
     "boolbase": ["boolbase@1.0.0", "", {}, "sha512-JZOSA7Mo9sNGB8+UjSgzdLtokWAky1zbztM3WRLCbZ70/3cTANmQmOdR7y2g+J0e2WXywy1yS468tY+IruqEww=="],
 

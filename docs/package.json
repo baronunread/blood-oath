@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "blood-oath": "0.3.0",
+    "blood-oath": "0.3.1",
     "effect": "^4.2.2",
     "typescript": "6.0.3"
   }
