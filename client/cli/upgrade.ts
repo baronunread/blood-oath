@@ -76,8 +76,8 @@ const BLOOD_028_SNIPPET: Snippet = {
 
 // Recipes are data per release line. The recipe is selected by the target version: by default the
 // version of this CLI package (so `bunx blood-oath@0.3.0 upgrade` always matches the tag being
-// installed), or `--to VERSION`. A pre-release like 0.3.0-rc.1 uses the 0.3.0 recipe while the
-// default git tag stays v<target>.
+// installed), or `--to VERSION`. A pre-release or patch like 0.3.0-rc.1 or 0.3.1 uses the 0.3.0
+// recipe while the default git tag stays v<target>.
 export const RECIPES: Record<string, Recipe> = {
   "0.2.0": {
     hooks: [
@@ -259,8 +259,14 @@ export const recipeFor = (version: string): Recipe | undefined => {
   const exact = normalizeVersion(version)
   const direct = RECIPES[exact]
   if (direct) return direct
-  const dash = exact.indexOf("-")
-  return dash > 0 ? RECIPES[exact.slice(0, dash)] : undefined
+  const stable = exact.split("-")[0] ?? exact
+  const prerelease = RECIPES[stable]
+  if (prerelease) return prerelease
+  const match = /^(\d+)\.(\d+)\.\d+$/.exec(stable)
+  if (!match) return undefined
+  const line = `${match[1]}.${match[2]}.`
+  const keys = Object.keys(RECIPES).filter((key) => key.startsWith(line)).sort()
+  return keys.length > 0 ? RECIPES[keys[keys.length - 1]!] : undefined
 }
 
 const cliDir = dirname(fileURLToPath(import.meta.url))

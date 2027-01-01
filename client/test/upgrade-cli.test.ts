@@ -41,6 +41,9 @@ test("recipes cover the release line and use the settled 0.3 API", () => {
   expect(recipeFor("0.3.0")).toBeDefined()
   expect(recipeFor("v0.3.0")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("0.3.0-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.3.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("v0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("9.9.9")).toBeUndefined()
 
   const old = recipeFor("0.2.0")!
@@ -155,6 +158,11 @@ test("version routing defaults to the CLI package version", () => {
   const subDry = cliRun(["upgrade", "--to", "0.2.0"], dir)
   expect(subDry.code).toBe(0)
   expect(subDry.stdout).toContain("Blood Oath upgrade to 0.2.0 (dry run)")
+
+  const defaultDry = cliRun(["upgrade"], dir)
+  expect(defaultDry.code).toBe(0)
+  expect(defaultDry.stdout).toContain(`Blood Oath upgrade to ${version} (dry run)`)
+  expect(defaultDry.stdout).toContain(`tag: "v${version}"`)
 })
 
 test("0.2 recipe dry run bumps tags and client, adds the four hooks, and leaves files alone", () => {
