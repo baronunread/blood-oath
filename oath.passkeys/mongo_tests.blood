@@ -357,6 +357,150 @@ fn m_hooks() -> ()
     provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { told_once()? }
 }
 
+priv const M_CROWD: u64 = 24
+
+priv fn m_line_count(text: str) -> u64 {
+    let n: u64 = 0
+    for line in std.text.split(text, "\n") {
+        if !line.is_empty() { n += 1 }
+    }
+    n
+}
+
+priv fn m_lines_are(text: str, expected: str) -> bool {
+    for line in std.text.split(text, "\n") {
+        if !line.is_empty() && line != expected { return false }
+    }
+    true
+}
+
+/// 24 contenders at once on one user with the hooks that note every passkey change: same-credential
+/// and distinct-credential adds, removes and sign-ins, with exact committed counts and hook lines.
+fn m_big_races() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, Probe, Store, oath.Store, oath.Hooks, checks.StepLog, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { oath.Error, SettingsError, Error, oath.StoreError, sql.Error }
+{
+    let ada = person("crowd@example.com")?
+    let added_line = "${ada.id} ${ada.email} PasskeyAdded"
+    let removed_line = "${ada.id} ${ada.email} PasskeyRemoved"
+
+    // 24 with one registration answer: one passkey, one committed hook line.
+    let shared = checks.passkey_device(1)
+    let answer = checks.passkey_registration(mut shared, options_to_add(ada.token)?, checks.Shape {})
+    let acts: Vec<Act> = []
+    for _ in 0..M_CROWD { acts.push(.Add { token: ada.token.clone(), answer: answer.clone() }) }
+    let answers = noted_crowd(acts)
+    assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "Refused") == M_CROWD - 1
+    assert Passkeys.list(ada.token)?.len() == 1
+    let heard = Probe.steps_heard()?
+    assert m_line_count(heard) == 1 && m_lines_are(heard, added_line)
+
+    // Options taken while one passkey exists stay valid until used; 24 distinct ones aimed past the
+    // cap after the next phase has filled it to 25.
+    let overflow: Vec<Act> = []
+    for i in 0..M_CROWD {
+        let device = checks.passkey_device(30 + i.to_u8())
+        overflow.push(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, options_to_add(ada.token)?, checks.Shape {}) })
+    }
+
+    // 24 distinct authenticators, each its own challenge: all 24 fit, reaching the cap of 25 exactly.
+    let devices: Vec<checks.Device> = []
+    let acts: Vec<Act> = []
+    for i in 0..M_CROWD {
+        let device = checks.passkey_device(2 + i.to_u8())
+        acts.push(.Add { token: ada.token.clone(), answer: checks.passkey_registration(mut device, options_to_add(ada.token)?, checks.Shape {}) })
+        devices.push(device)
+    }
+    let answers = noted_crowd(acts)
+    assert trouble(answers) == "" && how_many(answers, "ok") == M_CROWD
+    assert Passkeys.list(ada.token)?.len() == 25
+    let heard = Probe.steps_heard()?
+    assert m_line_count(heard) == M_CROWD && m_lines_are(heard, added_line)
+
+    // 24 more distinct ones at the cap: none kept, no hook line.
+    let answers = noted_crowd(overflow)
+    assert trouble(answers) == "" && how_many(answers, "TooMany") == M_CROWD
+    assert Passkeys.list(ada.token)?.len() == 25 && Probe.steps_heard()? == ""
+
+    // 24 with one sign-in answer: one session, no passkey change hook.
+    Probe.no_limits()?
+    let one = devices[0]
+    let answer = checks.passkey_assertion(one, Passkeys.start_sign_in()?, checks.Shape {})
+    let acts: Vec<Act> = []
+    for _ in 0..M_CROWD { acts.push(.SignIn { answer: answer.clone() }) }
+    let sessions = Probe.sessions()?
+    let answers = noted_crowd(acts)
+    assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "Refused") == M_CROWD - 1
+    assert Probe.sessions()? == sessions + 1 && Probe.steps_heard()? == ""
+
+    // One distinct passkey each: all 24 open a session, and none writes a passkey change hook.
+    Probe.no_limits()?
+    let acts: Vec<Act> = []
+    for i in 0..M_CROWD {
+        let device = devices[i]
+        acts.push(.SignIn { answer: checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {}) })
+    }
+    let sessions = Probe.sessions()?
+    let answers = noted_crowd(acts)
+    assert trouble(answers) == "" && how_many(answers, "ok") == M_CROWD
+    assert Probe.sessions()? == sessions + M_CROWD.to_i64() && Probe.steps_heard()? == ""
+
+    // 24 remove the same passkey: one gone, one hook line.
+    Probe.no_limits()?
+    let gone_id = listed_id(devices[0])?
+    let acts: Vec<Act> = []
+    for _ in 0..M_CROWD { acts.push(.Remove { token: ada.token.clone(), id: gone_id.clone() }) }
+    let answers = noted_crowd(acts)
+    assert trouble(answers) == "" && how_many(answers, "ok") == 1 && how_many(answers, "NotFound") == M_CROWD - 1
+    assert Passkeys.list(ada.token)?.len() == 24
+    let heard = Probe.steps_heard()?
+    assert m_line_count(heard) == 1 && m_lines_are(heard, removed_line)
+
+    // 24 remove 24 distinct passkeys: all gone, 24 hook lines.
+    Probe.no_limits()?
+    let ids: Vec<str> = []
+    for row in Passkeys.list(ada.token)? { ids.push(row.id.clone()) }
+    assert ids.len() == 24
+    let acts: Vec<Act> = []
+    for i in 0..M_CROWD { acts.push(.Remove { token: ada.token.clone(), id: ids[i].clone() }) }
+    let answers = noted_crowd(acts)
+    assert trouble(answers) == "" && how_many(answers, "ok") == M_CROWD
+    assert Passkeys.list(ada.token)?.is_empty()
+    let heard = Probe.steps_heard()?
+    assert m_line_count(heard) == M_CROWD && m_lines_are(heard, removed_line)
+}
+
+priv fn m_stress_only() -> () needs { oath.Store, Store, Probe, oath.mongo.TxContext, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { oath.StoreError } {
+    try {
+        let _ = oath.migrate()?
+        let _ = migrate()?
+        fresh()?
+        Probe.step_log_table()?
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, MongoWatched, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), Passkeys.With(plain()) } { m_big_races()? }
+    } catch { _ => fail .Internal }
+}
+
+@tag("mongo")
+test "MongoDB: passkeys, 24 at once under hooks" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let addr = std.sys.Env.var("MONGO_URL") ?? ""
+            if addr == "" { return }
+            let client = mongo.Client.connect(addr)?
+            defer client.close()
+            let db = "oath_passkeys_mongo_stress"
+            client.database(db).drop()?
+            let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+                provide { oath.mongo.Mongo(jobs), oath.passkeys.mongo.Mongo, MongoProbe } {
+                    try m_stress_only()
+                }
+            })
+            let _ = out?
+            client.database(db).drop()?
+        }
+    }
+}
+
 @tag("mongo")
 test "MongoDB: every flow and refusal" {
     provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {

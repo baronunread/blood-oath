@@ -41,6 +41,9 @@ test("recipes cover the release line and use the settled 0.3 API", () => {
   expect(recipeFor("0.3.0")).toBeDefined()
   expect(recipeFor("v0.3.0")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("0.3.0-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.3.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("v0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("9.9.9")).toBeUndefined()
 
   const old = recipeFor("0.2.0")!
@@ -155,6 +158,11 @@ test("version routing defaults to the CLI package version", () => {
   const subDry = cliRun(["upgrade", "--to", "0.2.0"], dir)
   expect(subDry.code).toBe(0)
   expect(subDry.stdout).toContain("Blood Oath upgrade to 0.2.0 (dry run)")
+
+  const defaultDry = cliRun(["upgrade"], dir)
+  expect(defaultDry.code).toBe(0)
+  expect(defaultDry.stdout).toContain(`Blood Oath upgrade to ${version} (dry run)`)
+  expect(defaultDry.stdout).toContain(`tag: "v${version}"`)
 })
 
 test("0.2 recipe dry run bumps tags and client, adds the four hooks, and leaves files alone", () => {
@@ -232,7 +240,7 @@ test("0.3 recipe dry run on a 0.2 app: manifests, safe annotation rewrites and m
   expect(out).not.toContain("+        Dep { name: \"oath.passkeys.sql\"")
   expect(out).toContain("+        Dep { name: \"tls\", source: .Blood, caps: [.Fs] }")
   expect(out).toContain("+        Dep { name: \"crypto\", source: .Blood }")
-  expect(out).toContain("+        Dep { name: \"crypto.awslc\", source: .Blood, allow_ffi: true }")
+  expect(out).toContain("+        Dep { name: \"crypto.awslc\", source: .Blood, caps: [.Random], allow_ffi: true }")
   expect(out).toContain("+        Dep { name: \"tls.awslc\", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }")
   expect(out).toContain("Provider dependencies added in package.blood: oath.sql, oath.orgs.sql, tls, crypto, crypto.awslc, tls.awslc")
   expect(out).toContain("Blood 0.0.28: update Blood first")
@@ -287,7 +295,7 @@ test("0.3 recipe --write edits only safe lines and a second write changes nothin
   expect(manifest).toContain("Dep { name: \"oath.sql\", source: .Git { url: \"https://github.com/baronunread/blood-oath.git\", tag: \"v0.3.0\", path: \"oath.sql\" }, caps: [.Clock, .Random] }")
   expect(manifest).toContain("Dep { name: \"oath.orgs.sql\", source: .Git { url: \"https://github.com/baronunread/blood-oath.git\", tag: \"v0.3.0\", path: \"oath.orgs.sql\" }, caps: [.Clock, .Random] }")
   expect(manifest).toContain("Dep { name: \"tls\", source: .Blood, caps: [.Fs] }")
-  expect(manifest).toContain("Dep { name: \"crypto.awslc\", source: .Blood, allow_ffi: true }")
+  expect(manifest).toContain("Dep { name: \"crypto.awslc\", source: .Blood, caps: [.Random], allow_ffi: true }")
   expect(manifest).toContain("Dep { name: \"tls.awslc\", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }")
   expect(manifest).toContain("Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }")
   expect(manifest).toContain("Grant { via: [\"sql.sqlite\", \"bsqlite\"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }")
@@ -472,7 +480,7 @@ test("provider deps follow the app shape, including better_auth, and passkeys ge
   expect(result.after).toContain(`path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }`)
   expect(result.after).toContain('Dep { name: "tls", source: .Blood, caps: [.Fs] }')
   expect(result.after).toContain('Dep { name: "crypto", source: .Blood }')
-  expect(result.after).toContain('Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }')
+  expect(result.after).toContain('Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }')
   expect(result.after).toContain('Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }')
   expect(result.after).not.toContain('via: ["http", "tls"]')
   expect(result.after).toContain('Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }')

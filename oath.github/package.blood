@@ -1,7 +1,7 @@
 /// Separate from `oath` because it needs the network.
 Package {
     name: "oath.github"
-    version: "0.3.0"
+    version: "0.3.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }

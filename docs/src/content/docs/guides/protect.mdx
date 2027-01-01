@@ -42,7 +42,7 @@ With `ON DELETE CASCADE`, as here, a user's note goes when their account is dele
 Your app now uses `sql` itself, and `oath` reaches it through the provider package. In `package.blood`, add `oath.sql` and `sql` to `deps`, and provide `oath.sql.Sql` next to `sql.sqlite.Open` or `sql.pg.Pooled`:
 
 ```blood
-Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.sql" }, caps: [.Clock, .Random] }
 Dep { name: "sql", source: .Blood, caps: [.Clock] }
 ```
 

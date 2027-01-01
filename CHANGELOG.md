@@ -2,6 +2,16 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
+## 0.3.1 (2027-01-02)
+
+Needs **Blood 0.0.28**.
+
+- **Blood 0.0.30 manifests.** Shipped manifests and the `blood-oath upgrade` 0.3 recipe now declare `caps: [.Random]` on `crypto.awslc`, as Blood 0.0.30 requires; Blood 0.0.28 accepts the same line. The floor stays 0.0.28.
+- **One passkey retry budget.** `oath.with_write_tries` and `oath.sign_in_as_with_tries` let passkeys use one 2,145-attempt budget instead of four nested retry loops. `oath.with_write` and `oath.sign_in_as` keep 64 retries by default.
+- **Passkey retry classification.** `oath.UseUp` gains `.Retry`, so a transient `StoreError.Retry` from passkey use-up retries the transaction instead of becoming `oath.Error.Internal`. If you match on every `oath.UseUp`, add a `.Retry` arm. `.Failed` still maps to `Error.Internal`.
+- **Upgrade command.** Patch and prerelease targets now use the recipe for their release line, so `bunx blood-oath@0.3.1 upgrade` runs the 0.3 recipe.
+- **Tests.** Added a 24-contender MongoDB passkey stress test and SQLite retry tests for transient and exhausted `use_passkey` failures. The suite is now 385 tests.
+
 ## 0.3.0 (2026-12-31)
 
 Needs **Blood 0.0.28**.

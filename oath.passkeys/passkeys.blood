@@ -10,6 +10,10 @@
 /// Where two requests can meet, the order of steps follows `proofs/passkey.blood`.
 namespace oath.passkeys
 
+/// Retries after the first attempt for a passkey transaction. 2,144 retries is 2,145 attempts, the
+/// same cap as the 33 outer rounds of 65 attempts this budget replaces, spent in one retry loop.
+priv const PASSKEY_WRITE_RETRIES: u64 = 2_144
+
 /// Why a call was refused.
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -251,11 +255,23 @@ priv fn hold(mut tx: oath.Tx, user_id: str, session_id: str) -> bool needs { oat
     Store.still_open(tx, session_id)?
 }
 
-/// Uses a right answer up in the transaction that opens the session. A store failure is `.Failed`,
-/// never a session without the passkey changed. `UseUp` cannot carry the original `StoreError`
-/// variant, so the caller sees `oath.Error.Internal` and no session opens.
+/// Runs one passkey write transaction with the passkey retry budget. This is the single retry loop
+/// for passkey writes, replacing the 32 extra rounds that 0.3.0 kept around `with_write` calls.
+priv fn passkey_write<T, E>(body: |mut oath.Tx| -> Result<T, oath.StoreError> from { body } fails E) -> T
+    needs { oath.Store } fails { oath.StoreError, E }
+{
+    oath.with_write_tries<T, E>(PASSKEY_WRITE_RETRIES, body)?
+}
+
+/// Uses a right answer up in the transaction that opens the session. A retryable store conflict is
+/// carried as `.Retry` so `sign_in_as` retries the whole transaction; any other store failure is
+/// `.Failed`, never a session without the passkey changed. `UseUp` cannot carry the original
+/// `StoreError` variant, so a caller that sees `.Failed` gets `oath.Error.Internal` and no session.
 priv fn use_in(mut tx: oath.Tx, use_up: PasskeyUse, now: i64) -> oath.UseUp needs { Store } {
-    let changed = try { Store.use_passkey(tx, use_up, now)? } catch { _ => return .Failed }
+    let changed = try { Store.use_passkey(tx, use_up, now)? } catch {
+        oath.StoreError.Retry => return .Retry,
+        _ => return .Failed,
+    }
     if changed { .Changed } else { .Unchanged }
 }
 
@@ -264,94 +280,62 @@ priv fn use_in(mut tx: oath.Tx, use_up: PasskeyUse, now: i64) -> oath.UseUp need
 priv fn add_challenge_tx(user_id: str, session_id: str, asked_hash: str, now: i64) -> Option<No>
     needs { oath.Store, Store } fails { oath.StoreError, oath.Error }
 {
-    let tries: u64 = 0
-    loop {
-        let outcome = try {
-            oath.with_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
-                if !hold(mut tx, user_id.clone(), session_id.clone())? { return Result.Ok(Option.Some(No.Core(oath.Error.Unauthorized))) }
-                Store.insert_add_challenge(tx, asked_hash.clone(), session_id.clone(), now + CHALLENGE_MS)?
-                Result.Ok(Option.None)
-            })?
-        } catch {
-            oath.StoreError.Retry => {
-                if tries < 32 { tries += 1; continue }
-                fail .Retry
-            },
-            _ => ?,
-        }
-        return outcome
-    }
+    passkey_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
+        let held = (try hold(mut tx, user_id.clone(), session_id.clone()))?
+        if !held { return Result.Ok(Option.Some(No.Core(oath.Error.Unauthorized))) }
+        let _ = (try Store.insert_add_challenge(tx, asked_hash.clone(), session_id.clone(), now + CHALLENGE_MS))?
+        Result.Ok(Option.None)
+    })?
 }
 
 /// Keeps the new passkey inside the user lock and tells the app inside the same transaction.
 priv fn keep_tx(user_id: str, session_id: str, actor: oath.User, made: Made, now: i64) -> Option<No>
     needs { oath.Store, Store, oath.Hooks } fails { oath.StoreError, oath.Error }
 {
-    let tries: u64 = 0
-    loop {
-        let outcome = try {
-            oath.with_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
-                match keep(mut tx, user_id.clone(), session_id.clone(), made.clone(), now)? {
-                    .None => (),
-                    .Some(no) => return Result.Ok(Option.Some(no)),
-                }
-                try { step_changed(mut tx, actor.clone(), .PasskeyAdded)? } catch { oath.Error.NotAllowed => fail oath.Error.NotAllowed, _ => ? }
-                Result.Ok(Option.None)
-            })?
+    passkey_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
+        let kept = (try keep(mut tx, user_id.clone(), session_id.clone(), made.clone(), now))?
+        match kept {
+            .None => (),
+            .Some(no) => return Result.Ok(Option.Some(no)),
+        }
+        try {
+            step_changed(mut tx, actor.clone(), .PasskeyAdded)?
         } catch {
-            oath.StoreError.Retry => {
-                if tries < 32 { tries += 1; continue }
-                fail .Retry
-            },
+            oath.Error.NotAllowed => fail oath.Error.NotAllowed,
+            oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
             _ => ?,
         }
-        return outcome
-    }
+        Result.Ok(Option.None)
+    })?
 }
 
 /// Removes one of the user's passkeys inside the user lock and tells the app in the transaction.
 priv fn remove_tx(user_id: str, session_id: str, actor: oath.User, id: str) -> Option<No>
     needs { oath.Store, Store, oath.Hooks } fails { oath.StoreError, oath.Error }
 {
-    let tries: u64 = 0
-    loop {
-        let outcome = try {
-            oath.with_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
-                if !hold(mut tx, user_id.clone(), session_id.clone())? { return Result.Ok(Option.Some(No.Core(oath.Error.Unauthorized))) }
-                let gone = Store.delete_passkey(tx, id.clone(), user_id.clone())?
-                if !gone { return Result.Ok(Option.Some(No.Ours(Error.NotFound))) }
-                try { step_changed(mut tx, actor.clone(), .PasskeyRemoved)? } catch { oath.Error.NotAllowed => fail oath.Error.NotAllowed, _ => ? }
-                Result.Ok(Option.None)
-            })?
+    passkey_write<Option<No>, oath.Error>(|mut tx: oath.Tx| -> Result<Option<No>, oath.StoreError> {
+        let held = (try hold(mut tx, user_id.clone(), session_id.clone()))?
+        if !held { return Result.Ok(Option.Some(No.Core(oath.Error.Unauthorized))) }
+        let gone = (try Store.delete_passkey(tx, id.clone(), user_id.clone()))?
+        if !gone { return Result.Ok(Option.Some(No.Ours(Error.NotFound))) }
+        try {
+            step_changed(mut tx, actor.clone(), .PasskeyRemoved)?
         } catch {
-            oath.StoreError.Retry => {
-                if tries < 32 { tries += 1; continue }
-                fail .Retry
-            },
+            oath.Error.NotAllowed => fail oath.Error.NotAllowed,
+            oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
             _ => ?,
         }
-        return outcome
-    }
+        Result.Ok(Option.None)
+    })?
 }
 
-/// Opens the session for a right passkey answer, using it up in the session's transaction.
+/// Opens the session for a right passkey answer, using it up in the session's transaction with the
+/// passkey retry budget so a transient store conflict is retried instead of becoming `Error.Internal`.
 priv fn passkey_sign_in(user_id: str, use_up: PasskeyUse, now: i64, browser: str, user_agent: Option<str>) -> oath.NewSession
     needs { oath.Auth, oath.Store, Store, oath.Hooks, std.sys.Clock, std.sys.Random }
     fails { oath.Error, oath.StoreError }
 {
-    let tries: u64 = 0
-    loop {
-        let session = try {
-            oath.sign_in_as(user_id.clone(), .Passkey, |mut tx: oath.Tx| -> oath.UseUp { use_in(mut tx, use_up.clone(), now) }, browser.clone(), user_agent.clone())?
-        } catch {
-            oath.StoreError.Retry => {
-                if tries < 32 { tries += 1; continue }
-                fail .Retry
-            },
-            _ => ?,
-        }
-        return session
-    }
+    oath.sign_in_as_with_tries(PASSKEY_WRITE_RETRIES, user_id.clone(), .Passkey, |mut tx: oath.Tx| -> oath.UseUp { use_in(mut tx, use_up.clone(), now) }, browser.clone(), user_agent.clone())?
 }
 
 priv fn shown(row: PasskeyRow) -> Passkey {

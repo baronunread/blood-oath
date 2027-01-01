@@ -1,0 +1,121 @@
+/// A passkey store that injects retryable store conflicts on `use_passkey`, to check that
+/// `use_in` carries `.Retry` through `sign_in_as` and that exhaustion stays `StoreError.Retry`.
+namespace oath.passkeys
+
+struct FlakyBook { remaining: u64, calls: u64 }
+
+service FlakyUse {
+    fn calls() -> u64
+}
+
+priv fn new_flaky_book(failures: u64) -> std.sync.Shared<std.sync.Mutex<FlakyBook>> {
+    std.sync.Shared.new_mutex<FlakyBook>(FlakyBook { remaining: failures, calls: 0 })
+}
+
+/// Delegates every operation of the real passkey store, except that the first `failures` calls of
+/// `use_passkey` fail with `StoreError.Retry` before touching the row.
+layer FalteringUse(failures: u64): Store, FlakyUse needs { Store } {
+    let book: std.sync.Shared<std.sync.Mutex<FlakyBook>> = new_flaky_book(failures)
+
+    fn calls() -> u64 { std.sync.Shared.with_mutex(book, { b => b.calls }) }
+
+    fn migrate() -> u64 fails { oath.StoreError } { Store.migrate()? }
+    fn list_passkeys(user_id: str) -> Vec<PasskeyRow> fails { oath.StoreError } { Store.list_passkeys(user_id)? }
+    fn credential_ids(user_id: str) -> Vec<str> fails { oath.StoreError } { Store.credential_ids(user_id)? }
+    fn any_key_of_credential(credential_id: str) -> Option<KeyRow> fails { oath.StoreError } { Store.any_key_of_credential(credential_id)? }
+    fn take_add_challenge(hash: str, session_id: str, now: i64) -> bool fails { oath.StoreError } { Store.take_add_challenge(hash, session_id, now)? }
+    fn take_sign_in_challenge(hash: str, now: i64) -> bool fails { oath.StoreError } { Store.take_sign_in_challenge(hash, now)? }
+    fn insert_sign_in_challenge(hash: str, expires_at: i64) -> () fails { oath.StoreError } { Store.insert_sign_in_challenge(hash, expires_at)? }
+    fn insert_step_challenge(hash: str, user_id: str, expires_at: i64) -> () fails { oath.StoreError } { Store.insert_step_challenge(hash, user_id, expires_at)? }
+    fn delete_expired_challenges(now: i64) -> bool fails { oath.StoreError } { Store.delete_expired_challenges(now)? }
+    fn rename_passkey(id: str, user_id: str, name: str) -> Option<PasskeyRow> fails { oath.StoreError } { Store.rename_passkey(id, user_id, name)? }
+    fn count_passkeys(tx: oath.Tx, user_id: str) -> i64 fails { oath.StoreError } { Store.count_passkeys(tx, user_id)? }
+    fn still_open(tx: oath.Tx, session_id: str) -> bool fails { oath.StoreError } { Store.still_open(tx, session_id)? }
+    fn key_of_credential(tx: oath.Tx, credential_id: str, user_id: str) -> Option<KeyRow> fails { oath.StoreError } { Store.key_of_credential(tx, credential_id, user_id)? }
+    fn take_step_challenge(tx: oath.Tx, hash: str, user_id: str, now: i64) -> bool fails { oath.StoreError } { Store.take_step_challenge(tx, hash, user_id, now)? }
+    fn insert_add_challenge(tx: oath.Tx, hash: str, session_id: str, expires_at: i64) -> () fails { oath.StoreError } { Store.insert_add_challenge(tx, hash, session_id, expires_at)? }
+    fn insert_passkey_if_new(tx: oath.Tx, passkey: NewPasskey) -> bool fails { oath.StoreError } { Store.insert_passkey_if_new(tx, passkey)? }
+    fn delete_passkey(tx: oath.Tx, id: str, user_id: str) -> bool fails { oath.StoreError } { Store.delete_passkey(tx, id, user_id)? }
+    fn use_passkey(tx: oath.Tx, use: PasskeyUse, now: i64) -> bool fails { oath.StoreError } {
+        let failed = std.sync.Shared.with_mutex(book, { mut b =>
+            b.calls += 1
+            if b.remaining > 0 {
+                b.remaining -= 1
+                true
+            } else {
+                false
+            }
+        })
+        if failed { fail .Retry }
+        Store.use_passkey(tx, use, now)?
+    }
+}
+
+/// Two transient `StoreError.Retry` answers from `use_passkey` are retried, and the session opens.
+fn transient_use_retry() -> ()
+    needs { oath.Auth, Passkeys, checks.Outbox, checks.Rules, Probe, FlakyUse, std.sys.Clock, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
+{
+    let ada = person("retry-ada@example.com")?
+    let device = add(ada.token, 1)?
+    let _ = checks.Rules.heard()
+    let sessions = Probe.sessions()?
+    let answer = checks.passkey_assertion(device, Passkeys.start_sign_in()?, checks.Shape {})
+    let _ = Passkeys.finish_sign_in(answer, "", .Some("Safari"))?
+    assert FlakyUse.calls() == 3
+    assert Probe.sessions()? == sessions + 1
+    assert checks.Rules.heard() == "signed_in passkey ${ada.email}\n"
+    let listed = Passkeys.list(ada.token)?
+    assert listed.len() == 1 && listed[0].last_used_at.is_some()
+}
+
+/// Exhausting the retries of `sign_in_as_with_tries` stays `StoreError.Retry`, with no session,
+/// no passkey change and no `signed_in` hook.
+fn exhausted_use_retry() -> ()
+    needs { oath.Auth, oath.Hooks, oath.Store, Passkeys, checks.Outbox, checks.Rules, Probe, Store, FlakyUse, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { oath.Error, Error, oath.StoreError, sql.Error }
+{
+    let ada = person("exhausted@example.com")?
+    let device = add(ada.token, 1)?
+    let .Some(row) = Store.any_key_of_credential(checks.passkey_id(device))? else { fail oath.Error.Internal }
+    let use_up = PasskeyUse {
+        id: row.id.clone()
+        user_id: row.user_id.clone()
+        old_sign_count: row.sign_count
+        old_backup: row.backup.clone()
+        new_sign_count: row.sign_count + 1
+        new_backup: row.backup.clone()
+    }
+    let _ = checks.Rules.heard()
+    let sessions = Probe.sessions()?
+    let before = state()?
+    let got = try {
+        let _ = oath.sign_in_as_with_tries(2, row.user_id.clone(), .Passkey, |mut tx: oath.Tx| -> oath.UseUp { use_in(mut tx, use_up.clone(), now_ms()) }, "", .None)?
+        "ok"
+    } catch {
+        oath.StoreError.Retry => "Retry",
+        _ => "other"
+    }
+    assert got == "Retry"
+    assert FlakyUse.calls() == 3
+    assert Probe.sessions()? == sessions && state()? == before
+    assert checks.Rules.heard() == ""
+}
+
+test "SQLite: passkey use retries a transient StoreError.Retry" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
+        fresh()?
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, checks.Strict, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), FalteringUse(2), Passkeys.With(plain()) } {
+            transient_use_retry()?
+        }
+    }
+}
+
+test "SQLite: passkey use retry exhaustion stays StoreError.Retry" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.passkeys.sql.Sql, oath.twofactor.sql.Sql, SqlProbe } {
+        fresh()?
+        provide { crypto.Unaudited, checks.Memory, oath.Github.None, checks.Strict, oath.SecondStep.None, Step(plain(), checks.config()), oath.Auth.With(checks.config()), FalteringUse(99), Passkeys.With(plain()) } {
+            exhausted_use_retry()?
+        }
+    }
+}
