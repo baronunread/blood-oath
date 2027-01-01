@@ -24,7 +24,7 @@ The accounts are in your own database: SQLite, [PostgreSQL](https://oath.bloodpk
 
 ## Install
 
-You need Blood 0.0.28. On Linux you also need Clang 16 or newer. These two files are a whole app, on release 0.3.0. `oath.sql.Sql` is the SQLite/PostgreSQL storage provider for the rules package `oath`; every feature package has its own SQL or MongoDB provider.
+You need Blood 0.0.28. On Linux you also need Clang 16 or newer. These two files are a whole app, on release 0.3.1-rc.1. `oath.sql.Sql` is the SQLite/PostgreSQL storage provider for the rules package `oath`; every feature package has its own SQL or MongoDB provider.
 
 `package.blood` says what the app uses and what each package may reach:
 
@@ -33,16 +33,16 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath" }, caps: [.Clock, .Random] }
-        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.sql" }, caps: [.Clock, .Random] }
+        Dep { name: "oath", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "oath.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.sql" }, caps: [.Clock, .Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "crypto", source: .Blood }
-        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
     grants: [

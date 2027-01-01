@@ -1,6 +1,6 @@
 {
   "name": "blood-oath",
-  "version": "0.3.0",
+  "version": "0.3.1-rc.1",
   "type": "module",
   "license": "MIT",
   "description": "Effect client for blood-oath, accounts and sign-in for apps written in Blood",

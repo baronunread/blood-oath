@@ -10,12 +10,24 @@ namespace oath
 /// after the user's row is locked, and has to change exactly one row. Write it so that it changes
 /// none when that has been used, changed or removed since the caller read it. Then there is no
 /// session without it, and never two from one answer. Return `.Changed` only for exactly one row,
-/// `.Unchanged` for none, and `.Failed` when the store failed or more than one changed. `.Failed`
+/// `.Unchanged` for none, `.Retry` for a store conflict that asks for the whole transaction to be
+/// tried again, and `.Failed` when the store failed or more than one changed. `.Failed`
 /// makes this function fail with `oath.Error.Internal`, without opening a session; the original
 /// `StoreError` variant is not carried through `UseUp` (handle or log it inside `use_up` if needed).
 ///
-/// `browser` and `user_agent` are as for [[Auth]].
+/// `browser` and `user_agent` are as for [[Auth]]. This retries a `StoreError.Retry` up to the core
+/// default of 64 times; [[sign_in_as_with_tries]] is the same with a chosen retry budget.
 pub fn sign_in_as(user_id: str, how: Provider, use_up: (mut Tx) -> UseUp from { use_up }, browser: str, user_agent: Option<str>) -> NewSession
+    needs { Auth, Store, std.sys.Clock, std.sys.Random, Hooks } fails { Error, StoreError }
+{
+    sign_in_as_with_tries(MOST_WRITE_TRIES, user_id, how, use_up, browser, user_agent)?
+}
+
+/// [[sign_in_as]] with a chosen retry budget: `retries` is how many times a retryable transaction
+/// is tried again after the first attempt, through [[with_write_tries]]. `.Retry` from `use_up`
+/// retries the whole transaction, including the user lock and `use_up` itself; `.Failed` still
+/// becomes `oath.Error.Internal`. Other callers keep the 64 retries of [[sign_in_as]].
+pub fn sign_in_as_with_tries(retries: u64, user_id: str, how: Provider, use_up: (mut Tx) -> UseUp from { use_up }, browser: str, user_agent: Option<str>) -> NewSession
     needs { Auth, Store, std.sys.Clock, std.sys.Random, Hooks } fails { Error, StoreError }
 {
     let now = now_ms()
@@ -23,7 +35,7 @@ pub fn sign_in_as(user_id: str, how: Provider, use_up: (mut Tx) -> UseUp from { 
     not_blocked(user, now)?
     let made = new_session(Auth.config(), user, user_agent, .Some(now), now)?
     let token_hash = oath.token.hash_hex(made.token.expose())
-    let why = with_write<Option<Error>, Error>(|mut tx: Tx| -> Result<Option<Error>, StoreError> {
+    let why = with_write_tries<Option<Error>, Error>(retries, |mut tx: Tx| -> Result<Option<Error>, StoreError> {
         let _ = (try Store.lock_user(tx, user.id))?
         // A change or reset of the password makes everybody start over, also who was on the way here.
         // The user may be gone too.
@@ -32,6 +44,7 @@ pub fn sign_in_as(user_id: str, how: Provider, use_up: (mut Tx) -> UseUp from { 
         match use_up(mut tx) {
             .Changed => ()
             .Unchanged => return Result.Ok(.Some(Error.InvalidCredentials)),
+            .Retry => return Result.Err(StoreError.Retry),
             .Failed => fail Error.Internal,
         }
         let _ = (try Store.insert_session(tx, made.current.session, token_hash, user.credential_version))?

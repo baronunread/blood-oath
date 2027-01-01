@@ -33,6 +33,10 @@ pub enum UseUp {
     Changed,
     /// It changed nothing, because what it consumes was gone or changed.
     Unchanged,
+    /// A store conflict that asks for the whole transaction to be tried again. `sign_in_as` rolls
+    /// back and retries, up to its retry budget, and opens no session from this attempt. Never
+    /// return this for an answer that is simply wrong or used: return `.Unchanged` instead.
+    Retry,
     /// A store failure or an impossible count; nothing is opened. `sign_in_as` fails with
     /// `oath.Error.Internal`, not the original `StoreError` variant: `UseUp` has no place to carry
     /// it, and the session stays closed. Handle or log the store error inside `use_up` when the app
@@ -240,13 +244,21 @@ priv fn retry_pause(seed: u64, retry: u64) {
 /// failed commit also rolls back before the retry or the failure. A generic domain failure rolls
 /// back and is forwarded. `StoreError.UnknownOutcome` is never retried.
 pub fn with_write<T, E>(body: |mut Tx| -> Result<T, StoreError> from { body } fails E) -> T needs { Store } fails { StoreError, E } {
+    with_write_tries<T, E>(MOST_WRITE_TRIES, body)?
+}
+
+/// [[with_write]] with a chosen retry budget: `retries` is how many times a `StoreError.Retry` is
+/// tried again after the first attempt, so `retries == 64` allows 65 attempts. Backoff, jitter,
+/// rollback before each retry and the treatment of every other `StoreError` are the same as
+/// [[with_write]]. Callers that need no special budget use [[with_write]].
+pub fn with_write_tries<T, E>(retries: u64, body: |mut Tx| -> Result<T, StoreError> from { body } fails E) -> T needs { Store } fails { StoreError, E } {
     let tries: u64 = 0
     loop {
         let tx = match (try Store.begin_write()) {
             .Ok(tx) => tx,
             .Err(e) => {
                 // SQLite reports writer contention when BEGIN IMMEDIATE waits out its busy timeout.
-                if e is .Retry && tries < MOST_WRITE_TRIES {
+                if e is .Retry && tries < retries {
                     tries += 1
                     retry_pause(tries, tries)
                     continue
@@ -269,7 +281,7 @@ pub fn with_write<T, E>(body: |mut Tx| -> Result<T, StoreError> from { body } fa
                         // before retrying or returning, or every failed commit leaks a connection.
                         let _ = (try Store.rollback(tx))
                         done = true
-                        if e is .Retry && tries < MOST_WRITE_TRIES {
+                        if e is .Retry && tries < retries {
                             tries += 1
                             retry_pause(seed, tries)
                             continue
@@ -281,7 +293,7 @@ pub fn with_write<T, E>(body: |mut Tx| -> Result<T, StoreError> from { body } fa
             .Err(e) => {
                 let _ = (try Store.rollback(tx))
                 done = true
-                if e is .Retry && tries < MOST_WRITE_TRIES {
+                if e is .Retry && tries < retries {
                     tries += 1
                     retry_pause(seed, tries)
                     continue

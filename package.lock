@@ -60,6 +60,7 @@ Lock {
       hash: "blake3:522945444fa4dda4330c6cc7ae03d30b7dbd21d214aa90d0427304e9a1f42231"
       path: "pkg/crypto/awslc"
       deps: ["crypto"]
+      caps: [.Random]
       allow_ffi: true
     }
     LockedDep {

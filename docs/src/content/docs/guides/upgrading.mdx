@@ -15,12 +15,12 @@ Blood is early pre-alpha, and this library is unaudited. 0.3 can hash passwords 
 
 ### 1. Move to Blood 0.0.28
 
-Update Blood itself first. Add the crypto and TLS interfaces plus the AWS-LC providers to `deps`, and give every explicit `Package.caps` `.Fs` and `.Random` (plus `.Net` if you use HTTP or PostgreSQL). The AWS-LC packages need `allow_ffi: true`:
+Update Blood itself first. Add the crypto and TLS interfaces plus the AWS-LC providers to `deps`, and give every explicit `Package.caps` `.Fs` and `.Random` (plus `.Net` if you use HTTP or PostgreSQL). The AWS-LC packages need `allow_ffi: true`, and `crypto.awslc` lists `caps: [.Random]` (accepted on Blood 0.0.28 and required from 0.0.30):
 
 ```blood
 Dep { name: "tls", source: .Blood, caps: [.Fs] }
 Dep { name: "crypto", source: .Blood }
-Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
 Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
 ```
 
@@ -48,19 +48,19 @@ provide {
 - Argon2id password hashing now goes through `crypto.Crypto`; `oath.Auth` and the other layers carry that need themselves, so ordinary callers do not add it. Code that calls `oath.better_auth` or the moving helpers directly adds `needs { crypto.Crypto }` and receives it from the root provider.
 - In tests, provide `crypto.Unaudited` and `tls.Disabled` (or the real AWS-LC providers), and give `sql.sqlite.Memory` a `std.sys.Random` provider such as `std.sys.Random.Live`. Add `crypto` and `tls` to `test_deps` when tests use them.
 - `blood-oath upgrade` adds these dependencies and updates simple one-line grants for you; updating the `provide` block is still manual.
-- The crypto service does not expose scrypt, SHA-256, HMAC-SHA-1, ChaCha20-Poly1305, SipKey or constant-time compare, so Better Auth scrypt verification, TOTP, recovery-code hashing, token/PKCE hashing and old sealed secret rows stay on `std.crypto` in 0.3.0. New two-factor secrets use AES-256-GCM through `crypto.Crypto`.
+- The crypto service does not expose scrypt, SHA-256, HMAC-SHA-1, ChaCha20-Poly1305, SipKey or constant-time compare, so Better Auth scrypt verification, TOTP, recovery-code hashing, token/PKCE hashing and old sealed secret rows stay on `std.crypto` in 0.3.1-rc.1. New two-factor secrets use AES-256-GCM through `crypto.Crypto`.
 
 ### 2. Add the storage providers
 
 In `package.blood`, add `oath.sql` and the `.sql` provider of every feature you use to `deps`:
 
 ```blood
-Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
-Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
-Dep { name: "oath.device.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.0", path: "oath.device.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
+Dep { name: "oath.device.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.device.sql" }, caps: [.Clock, .Random] }
 ```
 
 Provide the matching layers where `sql.Db` is already provided, next to `sql.sqlite.Open(...)` or `sql.pg.Pooled(pool)`:

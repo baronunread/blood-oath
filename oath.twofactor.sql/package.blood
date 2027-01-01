@@ -1,7 +1,7 @@
 /// The SQLite and PostgreSQL provider for `oath.twofactor`.
 Package {
     name: "oath.twofactor.sql"
-    version: "0.3.0"
+    version: "0.3.1-rc.1"
     caps: [.Clock, .Random]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
