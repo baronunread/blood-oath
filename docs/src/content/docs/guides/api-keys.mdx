@@ -15,11 +15,11 @@ API keys are for programs. They are not sessions: a key opens what your own hand
 1. Add `oath.keys` and `oath.keys.http` to `deps` in `package.blood`, then run `blood pkg lock`. Add `oath.orgs` too if organizations manage keys.
 
    ```blood
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.keys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-   Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.keys.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
    ```
 
    For MongoDB use `oath.keys.mongo` and `oath.orgs.mongo` (with `oath.mongo`). Provide the matching `.sql` or `.mongo` layers in `main` next to `oath.sql.Sql` (or `oath.mongo.Mongo(jobs)`); `Keys.With` and `oath.orgs.Orgs.With` need their feature stores.

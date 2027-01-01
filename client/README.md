@@ -135,9 +135,9 @@ const follow = Effect.gen(function*() {
 The npm package also ships `blood-oath upgrade`, a command for [issue #26](https://github.com/baronunread/blood-oath/issues/26). Run the version you are moving to, so the recipe matches that release:
 
 ```sh
-bunx blood-oath@0.3.1-rc.1 upgrade            # dry run: prints a diff, snippets and manual steps
-bunx blood-oath@0.3.1-rc.1 upgrade --write    # applies the safe edits, then blood pkg lock and blood check
-bunx blood-oath@0.3.1-rc.1 upgrade --write --install
+bunx blood-oath@0.3.1 upgrade            # dry run: prints a diff, snippets and manual steps
+bunx blood-oath@0.3.1 upgrade --write    # applies the safe edits, then blood pkg lock and blood check
+bunx blood-oath@0.3.1 upgrade --write --install
 ```
 
 - Dry run is the default. `--write` shows the same diff first and applies only after printing it.

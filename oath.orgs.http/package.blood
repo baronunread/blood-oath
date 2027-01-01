@@ -1,7 +1,7 @@
 /// Organizations over HTTP: the routes of `oath.orgs`.
 Package {
     name: "oath.orgs.http"
-    version: "0.3.1-rc.1"
+    version: "0.3.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

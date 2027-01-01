@@ -15,9 +15,9 @@ export const part = (name) =>
 Add both to `deps` in `package.blood`, then run `blood pkg lock`:
 
 ```blood
-Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
-Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1-rc.1", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
+Dep { name: "oath.orgs.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.orgs.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
 ```
 
 For MongoDB, use `oath.orgs.mongo` (with `oath.mongo`) instead of `oath.orgs.sql`.
