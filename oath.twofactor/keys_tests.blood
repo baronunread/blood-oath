@@ -3,8 +3,8 @@ namespace oath.twofactor
 
 /// Secrets under `k1`: two on, and one only started.
 fn under_the_first_key() -> ()
-    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, std.test.Asserts }
-    fails { oath.Error, Error, sql.Error, oath.StoreError }
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, crypto.Crypto, std.test.Asserts }
+    fails { oath.Error, Error, sql.Error, oath.StoreError, oath.StepError }
 {
     for email in ["ada@example.com", "bob@example.com", "cat@example.com", "dan@example.com"] {
         let who = person(email)?
@@ -15,6 +15,14 @@ fn under_the_first_key() -> ()
         if email != "dan@example.com" {
             let codes = shown(TwoFactor.turn_on(who.token, code_in(bytes_of(secret), 0))?)
             let _ = sql"UPDATE check_kept SET code = ${codes[0]} WHERE email = $email".exec()?
+            // Cat represents a user whose recovery code was made before 0.4: it stays a legacy bare
+            // SHA-256 row and still works after k1 is gone. The other nine stay keyed under k1.
+            if email == "cat@example.com" {
+                let plain_code = normalize(codes[0]) ?? ""
+                let old_hash = keyed_hash(plain().key, plain_code.clone(), who.id)?
+                let legacy = hash_hex(plain_code, who.id)
+                let _ = sql"UPDATE oath_twofactor_codes SET hash = $legacy WHERE user_id = ${who.id} AND hash = $old_hash".exec()?
+            }
         }
         assert kept(who.id)?.key_id == "k1"
     }

@@ -50,7 +50,7 @@ test "two-factor: on, a sign-in with a code, and off by support" {
                         assert done.status == 200
 
                         assert not_yet_under("2026-12")? == 0
-                        assert not_yet_under("2027-06")? == 1
+                        assert not_yet_under("2027-06")? == 11
                         turn_off_two_factor_for(" Ada@Example.com ")?
                         assert sql"SELECT count(*) FROM oath_twofactor_secrets".scalar<i64>()? == 0
                         assert sql"SELECT count(*) FROM oath_twofactor_codes".scalar<i64>()? == 0

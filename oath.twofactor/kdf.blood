@@ -1,0 +1,77 @@
+/// HKDF-SHA-256 (RFC 5869) over `crypto.Crypto`, and purpose subkeys derived from the app's root key.
+///
+/// The root key bytes are never used directly for a purpose. Each purpose gets its own 32-byte
+/// subkey from `HKDF-Extract(salt = KDF_SALT, IKM = root secret)` and `HKDF-Expand(PRK, info =
+/// purpose label, L = 32)`. Distinct labels keep recovery-code MACs and sealed secrets independent,
+/// so a weakness or reuse in one purpose cannot be carried to another.
+namespace oath.twofactor
+
+/// Fixed HKDF salt for Oath's two-factor subkeys. This is a domain separator, not a secret.
+priv const KDF_SALT: str = "oath.twofactor hkdf v1"
+/// Purpose label for recovery-code HMAC keys.
+priv const PURPOSE_RECOVERY: str = "oath.twofactor recovery code hmac-sha256 v1"
+/// Purpose label for sealed two-factor secrets (the `gcm2:` format).
+priv const PURPOSE_SECRET: str = "oath.twofactor secret seal aes-256-gcm v2"
+
+/// HMAC-SHA-256 through `crypto.Crypto`, with backend errors mapped to the package's step failure.
+priv fn hmac_tag(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { oath.StepError } {
+    match try crypto.Crypto.hmac_sha256(key, data) {
+        .Ok(tag) => tag,
+        .Err(_) => fail oath.StepError.Failed,
+    }
+}
+
+/// RFC 5869 section 2.2 Extract: `PRK = HMAC-Hash(salt, IKM)`. A missing salt means 32 zero bytes.
+priv fn hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { oath.StepError } {
+    if salt.len() == 0u64 {
+        let zeros: [u8; 32] = [0u8; 32]
+        return hmac_tag(zeros, ikm)?
+    }
+    hmac_tag(salt, ikm)?
+}
+
+/// RFC 5869 section 2.3 Expand for SHA-256: `T(i) = HMAC-Hash(PRK, T(i-1) | info | i)`.
+/// Output length is 1 to 255 * 32 bytes.
+priv fn hkdf_expand(prk: [u8; 32], info: [u8], length: u64) -> Vec<u8> needs { crypto.Crypto } fails { oath.StepError } {
+    if length == 0u64 || length > 255u64 * 32u64 { fail oath.StepError.Failed }
+    let out: Vec<u8> = []
+    let prev: Vec<u8> = []
+    let counter: u64 = 1u64
+    while out.len() < length {
+        let block: Vec<u8> = []
+        for i in 0..prev.len() { block.push(prev[i]) }
+        for i in 0..info.len() { block.push(info[i]) }
+        block.push(counter.to_u8())
+        let tag: [u8; 32] = hmac_tag(prk, block.view_of())?
+        prev.clear()
+        for i in 0..32u64 { prev.push(tag[i]) }
+        for i in 0..32u64 {
+            if out.len() == length { break }
+            out.push(tag[i])
+        }
+        counter += 1u64
+    }
+    out
+}
+
+/// HKDF-SHA-256: Extract then Expand. Tests call the two halves directly against RFC 5869 vectors.
+priv fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], length: u64) -> Vec<u8> needs { crypto.Crypto } fails { oath.StepError } {
+    let prk = hkdf_extract(salt, ikm)?
+    defer std.mem.volatile_zero(mut prk)
+    hkdf_expand(prk, info, length)?
+}
+
+/// A 32-byte subkey for `purpose`, derived from a root `Key` through HKDF-SHA-256.
+priv fn purpose_key(key: Key, purpose: str) -> [u8; 32] needs { crypto.Crypto } fails { oath.StepError } {
+    let root = key_bytes(key)
+    defer std.mem.volatile_zero(mut root)
+    let salt = std.bytes.of_str(KDF_SALT)
+    let prk = hkdf_extract(salt.view_of(), root)?
+    defer std.mem.volatile_zero(mut prk)
+    let info = std.bytes.of_str(purpose)
+    let body = hkdf_expand(prk, info.view_of(), 32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = body[i] }
+    std.crypto.Wipe.wipe_in_place(mut body)
+    out
+}

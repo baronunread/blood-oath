@@ -130,6 +130,28 @@ test "hash_hex is SHA-256 of the code and user id" {
     assert other != hashed
 }
 
+test "keyed_hash is a versioned HMAC under a purpose subkey" {
+    provide { crypto.Unaudited } {
+        let good: str = "ABCD2345EFGH6789"
+        let k1 = test_key("k1", 1)
+        let hashed = keyed_hash(k1, good, "user-1")?
+        assert hashed == "hmac1:k1:7eb09bfa51ba7d46de200fae2ba69cacc7fe5ad8922fe81ddd265cc490ec19c9"
+        assert hashed.starts_with("hmac1:k1:")
+        let body = hashed["hmac1:k1:".len()..]
+        assert body.len() == 64u64
+        assert std.enc.is_lower_hex(body)
+        assert keyed_hash(k1, normalize("abcd 2345 efgh 6789") ?? "", "user-1")? == hashed
+        assert hashed != hash_hex(good, "user-1")
+
+        // Another user, another code, another key id or another key secret gives another hash.
+        assert keyed_hash(k1, good, "user-2")? != hashed
+        assert keyed_hash(k1, "ABCD2345EFGH678X", "user-1")? != hashed
+        assert keyed_hash(test_key("k2", 1), good, "user-1")? != hashed
+        assert keyed_hash(test_key("k2", 1), good, "user-1")?.starts_with("hmac1:k2:")
+        assert keyed_hash(test_key("k1", 2), good, "user-1")? != hashed
+    }
+}
+
 test "ten thousand codes contain no duplicates" {
     provide { std.sys.Random.Live } {
         let seen: std.Map<str, bool> = std.Map.with_capacity<str, bool>(10_000u64)

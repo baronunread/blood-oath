@@ -1,0 +1,149 @@
+/// The sealed-value envelope for Oath's two-factor rows.
+///
+/// Prefix discipline:
+/// - Writers always emit the newest format, `gcm2:`. It uses AES-256-GCM under a purpose-derived
+///   subkey and AAD that binds the purpose and the user id.
+/// - Readers dispatch on the prefix. `gcm2:` derives the purpose key; `gcm1:` and unmarked rows are
+///   old formats that used the raw root key bytes directly (AES-256-GCM and ChaCha20-Poly1305).
+/// - The row's `key_id` chooses the current or an old root key, so rotation never needs a schema
+///   change or a bulk rewrite: using a row re-seals it under the current key's `gcm2:` format.
+/// - A future format adds a new prefix and an open branch; old rows keep opening as before.
+///
+/// Better Auth's sealed rows stay in `oath.better_auth/sealed.blood`: they are Better Auth's own
+/// XChaCha20-Poly1305 formats and secret versions (`$ba$` prefixes, hex), not Oath envelope rows,
+/// and must not share these keys or prefixes.
+namespace oath.twofactor
+
+priv const NONCE_BYTES: u64 = 12
+/// Newest sealed format: purpose-derived AES-256-GCM key. The row keeps `key_id` in its column.
+priv const ENVELOPE_PREFIX: str = "gcm2:"
+/// 0.3 AES-256-GCM rows sealed directly under the raw root key.
+priv const LEGACY_GCM_PREFIX: str = "gcm1:"
+
+/// AAD for a `gcm2:` value: the purpose label and user id on separate lines.
+priv fn envelope_aad(purpose: str, user_id: str) -> str { "$purpose\n$user_id" }
+
+/// AAD used by 0.3 `gcm1:` rows and legacy ChaCha20-Poly1305 rows: the old binding, byte for byte.
+/// It does not name the new purpose label, so old rows keep opening.
+priv fn legacy_secret_aad(user_id: str) -> str { "oath.twofactor secret\n$user_id" }
+
+priv fn key_bytes(key: Key) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..KEY_BYTES { out[i] = key.secret.expose().byte(i) }
+    out
+}
+
+priv fn nonce_bytes(from: [u8]) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..NONCE_BYTES { out[i] = from[i] }
+    out
+}
+
+priv fn decode_nonce(text: str) -> Vec<u8> fails { oath.StepError } {
+    let nonce = try { std.enc.base64_decode_vec(text, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
+    if nonce.len() != NONCE_BYTES { fail oath.StepError.Failed }
+    nonce
+}
+
+priv fn decode_sealed(text: str) -> Vec<u8> fails { oath.StepError } {
+    let sealed = try { std.enc.base64_decode_vec(text, std.enc.Base64.StandardNoPad)? } catch { _ => fail oath.StepError.Failed }
+    if sealed.len() < 16u64 { fail oath.StepError.Failed }
+    sealed
+}
+
+/// Seals `plain` for `purpose` under today's format: `gcm2:` with a purpose-derived AES-256-GCM
+/// key and a fresh nonce. The returned `Sealed.key_id` still names the root key that was used.
+priv fn seal_envelope(settings: Settings, purpose: str, user_id: str, plain: [u8]) -> Sealed
+    needs { std.sys.Random, crypto.Crypto } fails { oath.StepError }
+{
+    let random = try { std.sys.Random.bytes(NONCE_BYTES)? } catch { _ => fail oath.StepError.Failed }
+    let key = purpose_key(settings.key, purpose)?
+    defer std.mem.volatile_zero(mut key)
+    let aad = std.bytes.of_str(envelope_aad(purpose, user_id))
+    let out: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_seal_into(key, nonce_bytes(random.view_of()), aad.view_of(), plain, mut out) {
+        .Ok(()) => (),
+        .Err(_) => {
+            std.crypto.Wipe.wipe_in_place(mut out)
+            fail oath.StepError.Failed
+        },
+    }
+    let sealed = Sealed {
+        key_id: settings.key.id.clone()
+        nonce: std.enc.base64_str(random.view_of(), std.enc.Base64.StandardNoPad)
+        sealed: "$ENVELOPE_PREFIX${std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)}"
+    }
+    sealed
+}
+
+priv fn open_gcm2(key: Key, purpose: str, user_id: str, what: Sealed) -> Vec<u8>
+    needs { crypto.Crypto } fails { oath.StepError }
+{
+    let nonce = decode_nonce(what.nonce)?
+    let sealed = decode_sealed(what.sealed[ENVELOPE_PREFIX.len()..])?
+    let derived = purpose_key(key, purpose)?
+    defer std.mem.volatile_zero(mut derived)
+    let aad = std.bytes.of_str(envelope_aad(purpose, user_id))
+    let plain: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_open_into(derived, nonce_bytes(nonce.view_of()), aad.view_of(), sealed.view_of(), mut plain) {
+        .Ok(()) => (),
+        .Err(_) => {
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            fail oath.StepError.Failed
+        },
+    }
+    plain
+}
+
+/// Old `gcm1:` rows: AES-256-GCM directly under the raw root key, same AAD as before.
+priv fn open_gcm1_raw(key: Key, user_id: str, what: Sealed) -> Vec<u8>
+    needs { crypto.Crypto } fails { oath.StepError }
+{
+    let nonce = decode_nonce(what.nonce)?
+    let sealed = decode_sealed(what.sealed[LEGACY_GCM_PREFIX.len()..])?
+    let raw = key_bytes(key)
+    defer std.mem.volatile_zero(mut raw)
+    let aad = std.bytes.of_str(legacy_secret_aad(user_id))
+    let plain: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_open_into(raw, nonce_bytes(nonce.view_of()), aad.view_of(), sealed.view_of(), mut plain) {
+        .Ok(()) => (),
+        .Err(_) => {
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            fail oath.StepError.Failed
+        },
+    }
+    plain
+}
+
+/// Rows written before 0.3.0-rc.2: bare ChaCha20-Poly1305 base64 under the raw root key and old AAD.
+priv fn open_chacha_raw(key: Key, user_id: str, what: Sealed) -> Vec<u8>
+    needs { crypto.Crypto } fails { oath.StepError }
+{
+    let nonce = decode_nonce(what.nonce)?
+    let sealed = decode_sealed(what.sealed)?
+    let raw = key_bytes(key)
+    defer std.mem.volatile_zero(mut raw)
+    let plain = std.bytes.Bytes.new()
+    try {
+        std.crypto.chacha20_poly1305_open(raw, nonce_bytes(nonce.view_of()), legacy_secret_aad(user_id), sealed.view_of(), mut plain)?
+    } catch { _ => fail oath.StepError.Failed }
+    let out: Vec<u8> = []
+    for i in 0..plain.view_of().len() { out.push(plain.view_of()[i]) }
+    plain.truncate_zeroize(0)
+    out
+}
+
+/// Opens one sealed row with `key`, following the prefix policy. Formats older than `gcm2:` existed
+/// only for the secret purpose, so another purpose rejects them instead of trying raw-key opens.
+priv fn open_envelope_with(key: Key, purpose: str, user_id: str, what: Sealed) -> Vec<u8>
+    needs { crypto.Crypto } fails { oath.StepError }
+{
+    if what.sealed.starts_with(ENVELOPE_PREFIX) {
+        return open_gcm2(key, purpose, user_id, what)?
+    }
+    if purpose != PURPOSE_SECRET { fail oath.StepError.Failed }
+    if what.sealed.starts_with(LEGACY_GCM_PREFIX) {
+        return open_gcm1_raw(key, user_id, what)?
+    }
+    open_chacha_raw(key, user_id, what)?
+}

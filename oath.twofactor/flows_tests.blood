@@ -71,7 +71,11 @@ fn flows() -> ()
     assert !row.sealed.contains(secret_text) && row.key_id == "k1"
     let stored = sql"SELECT hash FROM oath_twofactor_codes WHERE user_id = ${ada.id}".query_as<HashRow>()?
     for found in stored {
-        for code in codes { assert found.hash != code && found.hash != (normalize(code) ?? "") }
+        assert found.hash.starts_with("hmac1:k1:")
+        for code in codes {
+            assert found.hash != code && found.hash != (normalize(code) ?? "")
+            assert found.hash != hash_hex(normalize(code) ?? "", ada.id)
+        }
     }
     assert oath.SecondStep.kinds(ada.id)? == [.Code, .Recovery]
 

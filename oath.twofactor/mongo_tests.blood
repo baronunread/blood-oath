@@ -204,7 +204,11 @@ fn mongo_flow() -> ()
     let row = m_kept(ada.id)?
     assert !row.sealed.contains(secret_text) && row.key_id == "k1"
     for found in m_hashes(ada.id)? {
-        for code in codes { assert found != code && found != (normalize(code) ?? "") }
+        assert found.starts_with("hmac1:k1:")
+        for code in codes {
+            assert found != code && found != (normalize(code) ?? "")
+            assert found != hash_hex(normalize(code) ?? "", ada.id)
+        }
     }
     assert (try { oath.SecondStep.kinds(ada.id)? } catch { _ => fail .Internal }) == [.Code, .Recovery]
 
@@ -998,7 +1002,7 @@ fn m_find_saved(list: Vec<MSaved>, email: str) -> MSaved {
 }
 
 fn m_keys_under_first() -> Vec<MSaved>
-    needs { oath.Auth, TwoFactor, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, std.test.Asserts }
+    needs { oath.Auth, TwoFactor, checks.Outbox, oath.Store, oath.mongo.TxContext, std.sys.Clock, crypto.Crypto, std.test.Asserts }
     fails { oath.StoreError }
 {
     let out: Vec<MSaved> = []
@@ -1010,6 +1014,14 @@ fn m_keys_under_first() -> Vec<MSaved>
         if email != "dan@example.com" {
             let turned = try { shown(TwoFactor.turn_on(who.token.clone(), code_in(bytes_of(secret.clone()), 0))?) } catch { _ => fail .Internal }
             code = turned[0].clone()
+            // Cat's code stays a legacy bare SHA-256 row, as if made before 0.4: it must still work
+            // after k1 is gone.
+            if email == "cat@example.com" {
+                let plain_code = normalize(code.clone()) ?? ""
+                let old_hash = try { keyed_hash(plain().key, plain_code.clone(), who.id.clone())? } catch { _ => fail oath.StoreError.Internal }
+                let legacy = hash_hex(plain_code, who.id.clone())
+                m_update("oath_twofactor_codes", bson.doc().with("user_id", who.id.clone()).with("hash", old_hash), bson.doc().with(r"$set", bson.doc().with("hash", legacy)))?
+            }
         }
         out.push(MSaved { email: email.clone(), user_id: who.id.clone(), token: who.token.clone(), secret: secret, code: code })
         assert m_kept(who.id)?.key_id == "k1"

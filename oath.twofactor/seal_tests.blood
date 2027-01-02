@@ -1,4 +1,4 @@
-/// The two-factor secret format: new AES-256-GCM rows and old ChaCha20-Poly1305 rows.
+/// The sealed formats: new purpose-keyed gcm2 rows, old gcm1 rows and legacy ChaCha rows.
 namespace oath.twofactor
 
 fn flip_first(text: str) -> str {
@@ -6,31 +6,173 @@ fn flip_first(text: str) -> str {
     "$first${text[1..]}"
 }
 
-test "new seals use AES-256-GCM and old ChaCha rows still open" {
+fn decode64(text: str) -> Vec<u8> {
+    match (try std.enc.base64_decode_vec(text, std.enc.Base64.StandardNoPad)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+fn can_gcm_open(key: [u8], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> bool needs { crypto.Crypto } {
+    let plain: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_open_into(key, nonce, aad, sealed, mut plain) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+fn secret_bytes() -> Vec<u8> {
+    let secret: Vec<u8> = []
+    for _ in 0..20 { secret.push(7u8) }
+    secret
+}
+
+/// A 0.3 `gcm1:` row: AES-256-GCM under the raw root key, bound to the secret purpose and user.
+fn raw_gcm1(settings: Settings, user_id: str, secret: [u8], nonce: [u8; 12]) -> Sealed needs { crypto.Crypto } fails { oath.StepError } {
+    let key = key_bytes(settings.key)
+    defer std.mem.volatile_zero(mut key)
+    // Literal old binding, independent of the production helper, so the compatibility test can fail.
+    let aad = std.bytes.of_str("oath.twofactor secret\n$user_id")
+    let out: Vec<u8> = []
+    match try crypto.Crypto.aes_gcm_seal_into(key, nonce, aad.view_of(), secret, mut out) {
+        .Ok(()) => (),
+        .Err(_) => fail oath.StepError.Failed,
+    }
+    Sealed {
+        key_id: settings.key.id.clone()
+        nonce: std.enc.base64_str(nonce, std.enc.Base64.StandardNoPad)
+        sealed: "gcm1:${std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)}"
+    }
+}
+
+/// A row written before 0.3.0-rc.2: bare ChaCha20-Poly1305 under the raw root key.
+fn raw_chacha(settings: Settings, user_id: str, secret: [u8], nonce: [u8; 12]) -> Sealed fails { oath.StepError } {
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_seal(key_bytes(settings.key), nonce, "oath.twofactor secret\n$user_id", secret, mut out)? } catch { _ => fail oath.StepError.Failed }
+    Sealed {
+        key_id: settings.key.id.clone()
+        nonce: std.enc.base64_str(nonce, std.enc.Base64.StandardNoPad)
+        sealed: std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)
+    }
+}
+
+test "new seals use the gcm2 envelope and old gcm1 and ChaCha rows still open" {
     provide { std.sys.Random.Live, crypto.Unaudited } {
         let settings = plain()
         let user_id = "u-seal"
-        let secret: Vec<u8> = []
-        for _ in 0..20 { secret.push(7u8) }
+        let secret = secret_bytes()
 
         let made = seal(settings, user_id, secret.view_of())?
-        assert made.sealed.starts_with("gcm1:")
+        assert made.sealed.starts_with("gcm2:")
+        assert made.key_id == "k1"
         assert open(settings, user_id, made.clone())? == secret
 
         // A changed tag or ciphertext does not open.
         let bad = Sealed { key_id: made.key_id.clone(), nonce: made.nonce.clone(), sealed: flip_first(made.sealed.clone()) }
         assert (try open(settings, user_id, bad)) is .Err(.Failed)
 
+        // A 0.3 gcm1 row still opens.
+        let gcm1 = raw_gcm1(settings, user_id, secret.view_of(), [8u8; 12])?
+        assert gcm1.sealed.starts_with("gcm1:")
+        assert open(settings, user_id, gcm1)? == secret
+
         // Rows written before 0.3.0-rc.2 are bare ChaCha20-Poly1305 base64 without the marker.
-        let nonce: [u8; 12] = [9u8; 12]
-        let out = std.bytes.Bytes.new()
-        try { std.crypto.chacha20_poly1305_seal(key_bytes(settings.key), nonce, bound_to(user_id), secret.view_of(), mut out)? } catch { _ => fail oath.StepError.Failed }
-        let legacy = Sealed {
-            key_id: settings.key.id.clone()
-            nonce: std.enc.base64_str(nonce, std.enc.Base64.StandardNoPad)
-            sealed: std.enc.base64_str(out.view_of(), std.enc.Base64.StandardNoPad)
-        }
+        let legacy = raw_chacha(settings, user_id, secret.view_of(), [9u8; 12])?
         assert !legacy.sealed.starts_with("gcm1:")
+        assert !legacy.sealed.starts_with("gcm2:")
         assert open(settings, user_id, legacy)? == secret
+    }
+}
+
+test "gcm2 uses the purpose-derived key and not the raw root key" {
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let settings = plain()
+        let user_id = "u-gcm2"
+        let secret = secret_bytes()
+        let made = seal(settings, user_id, secret.view_of())?
+
+        let nonce_bytes = decode64(made.nonce)
+        let sealed = decode64(made.sealed[ENVELOPE_PREFIX.len()..])
+        let aad = std.bytes.of_str(envelope_aad(PURPOSE_SECRET, user_id))
+        let nonce: [u8; 12] = [0u8; 12]
+        for i in 0..12u64 { nonce[i] = nonce_bytes[i] }
+
+        let derived = purpose_key(settings.key, PURPOSE_SECRET)?
+        defer std.mem.volatile_zero(mut derived)
+        let recovery = purpose_key(settings.key, PURPOSE_RECOVERY)?
+        defer std.mem.volatile_zero(mut recovery)
+        let raw = key_bytes(settings.key)
+        defer std.mem.volatile_zero(mut raw)
+
+        assert std.enc.hex_32(derived) != std.enc.hex_32(raw)
+        assert std.enc.hex_32(recovery) != std.enc.hex_32(derived)
+        assert std.enc.hex_32(recovery) != std.enc.hex_32(raw)
+
+        assert !can_gcm_open(raw, nonce, aad.view_of(), sealed.view_of())
+        assert can_gcm_open(derived, nonce, aad.view_of(), sealed.view_of())
+        assert !can_gcm_open(recovery, nonce, aad.view_of(), sealed.view_of())
+    }
+}
+
+test "rotation opens gcm2, gcm1 and ChaCha under old keys and re-seals under the current one" {
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let first = plain()
+        let user_id = "u-rotate"
+        let secret = secret_bytes()
+        let g2 = seal(first, user_id, secret.view_of())?
+        let g1 = raw_gcm1(first, user_id, secret.view_of(), [4u8; 12])?
+        let old = raw_chacha(first, user_id, secret.view_of(), [9u8; 12])?
+        assert open(first, user_id, g2.clone())? == secret
+
+        let now = rotated()
+        assert open(now, user_id, g2.clone())? == secret
+        assert open(now, user_id, g1.clone())? == secret
+        assert open(now, user_id, old.clone())? == secret
+
+        // Using a row under another root key re-seals it in the newest format under the current key.
+        let kept = under_current_key(now, user_id, g1.clone(), secret.view_of())?
+        assert kept.key_id == "k2" && kept.sealed.starts_with("gcm2:")
+        assert open(now, user_id, kept.clone())? == secret
+        let fresh = seal(now, user_id, secret.view_of())?
+        assert fresh.key_id == "k2" && fresh.sealed.starts_with("gcm2:")
+
+        // With only the new key, new rows open and rows tied to the old key fail closed.
+        let only_new = Settings { issuer: "Notes", key: test_key("k2", 2) }
+        assert open(only_new, user_id, kept)? == secret
+        assert open(only_new, user_id, fresh)? == secret
+        assert (try open(only_new, user_id, g2)) is .Err(.Failed)
+        assert (try open(only_new, user_id, g1)) is .Err(.Failed)
+        assert (try open(only_new, user_id, old)) is .Err(.Failed)
+
+        // The same key id with different bytes also fails closed for every format.
+        let wrong = Settings { issuer: "Notes", key: test_key("k1", 9) }
+        assert (try open(wrong, user_id, seal(first, user_id, secret.view_of())?)) is .Err(.Failed)
+        assert (try open(wrong, user_id, raw_gcm1(first, user_id, secret.view_of(), [5u8; 12])?)) is .Err(.Failed)
+        assert (try open(wrong, user_id, raw_chacha(first, user_id, secret.view_of(), [6u8; 12])?)) is .Err(.Failed)
+    }
+}
+
+test "AAD binds sealed values to the user and to the purpose" {
+    provide { std.sys.Random.Live, crypto.Unaudited } {
+        let settings = plain()
+        let alice = "u-alice"
+        let bob = "u-bob"
+        let secret = secret_bytes()
+        let g2 = seal(settings, alice, secret.view_of())?
+        let g1 = raw_gcm1(settings, alice, secret.view_of(), [3u8; 12])?
+        let old = raw_chacha(settings, alice, secret.view_of(), [2u8; 12])?
+        assert (try open(settings, bob, g2)) is .Err(.Failed)
+        assert (try open(settings, bob, g1.clone())) is .Err(.Failed)
+        assert (try open(settings, bob, old.clone())) is .Err(.Failed)
+
+        // A value sealed for another purpose, even with the same root key and user, does not open as
+        // a two-factor secret.
+        let recovery = seal_envelope(settings, PURPOSE_RECOVERY, alice, secret.view_of())?
+        assert recovery.sealed.starts_with("gcm2:")
+        assert open_envelope_with(settings.key, PURPOSE_RECOVERY, alice, recovery.clone())? == secret
+        assert (try open(settings, alice, recovery)) is .Err(.Failed)
+        // Old raw-key formats belonged only to the secret purpose.
+        assert (try open_envelope_with(settings.key, PURPOSE_RECOVERY, alice, g1)) is .Err(.Failed)
+        assert (try open_envelope_with(settings.key, PURPOSE_RECOVERY, alice, old)) is .Err(.Failed)
     }
 }
