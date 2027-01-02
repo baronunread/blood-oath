@@ -124,6 +124,11 @@ test "rotation opens gcm2, gcm1 and ChaCha under old keys and re-seals under the
         let old = raw_chacha(first, user_id, secret.view_of(), [9u8; 12])?
         assert open(first, user_id, g2.clone())? == secret
 
+        // An old envelope under the current key also re-seals in the newest format when used.
+        let same = under_current_key(first, user_id, g1.clone(), secret.view_of())?
+        assert same.key_id == "k1" && same.sealed.starts_with("gcm2:")
+        assert open(first, user_id, same)? == secret
+
         let now = rotated()
         assert open(now, user_id, g2.clone())? == secret
         assert open(now, user_id, g1.clone())? == secret
