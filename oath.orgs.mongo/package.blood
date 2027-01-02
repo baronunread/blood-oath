@@ -1,12 +1,12 @@
 /// MongoDB provider for the organization rules, over `oath.mongo`.
 Package {
     name: "oath.orgs.mongo"
-    version: "0.3.1"
+    version: "0.4.0-rc.2"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
         Dep { name: "oath.orgs", caps: [.Clock, .Random] }
         Dep { name: "oath.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
     ]
 }

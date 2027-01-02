@@ -2,7 +2,9 @@
 
 A whole small app with everything turned on: passwords, GitHub, two-factor, passkeys, organizations, API keys and device login.
 
-You need Blood 0.0.28 and [Bun](https://bun.sh). From the top folder of the repository:
+You need Blood 0.0.28 or newer (tested on Blood 0.0.28 and 0.0.30) and [Bun](https://bun.sh). From the top folder of the repository:
+
+On Blood 0.0.30, run `blood pkg update` first. The shipped `package.lock` pins Blood's own packages to 0.0.28; do not commit the updated lock.
 
 ```sh
 (cd client && bun install && bun run build)

@@ -2,12 +2,12 @@
 
 MongoDB driver for [Blood](https://blood-lang.org/). A single `mongo.Client` shares a connection pool across tasks. Each query can return a [BSON document](https://github.com/infinitytmbots/bson.blood) or decode directly into a Blood struct.
 
-[Documentation](https://mongo.bloodpkgs.org/) · [API reference](docs/reference/index.md) · [Integration tests](#testing) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md)
+[Documentation](https://mongo.bloodpkgs.org/) · [Skill for agents](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/skills/mongo-blood/SKILL.md) · [API reference](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/docs/reference/index.md) · [Integration tests](#testing) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md)
 
 > [!WARNING]
-> **Not for production yet.** The driver relies on the unaudited TLS and cryptography in Blood 0.0.26 for encryption and authentication.
+> **Not for production yet.** The driver relies on the unaudited TLS and cryptography in Blood 0.0.30 for encryption and authentication.
 
-Tested with MongoDB 7.0 on standalone servers and replica sets. Atlas, sharded deployments and other MongoDB versions remain unverified. [See the limits](#limits).
+Tested with MongoDB 7.0, 8.0, 8.3 and 9.0 on standalone servers and replica sets, including MongoDB's [shared driver tests](#testing). Atlas and sharded deployments remain unverified. [See the limits](#limits).
 
 ## Get started
 
@@ -24,15 +24,15 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.2.3" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["mongo", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["mongo", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
@@ -44,7 +44,7 @@ Save this as `main.blood`. Each run inserts a document into `app.people` and loo
 namespace app
 
 pub fn main() fails { std.sys.IoError, mongo.Error, bson.Error } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let client = mongo.Client.connect("mongodb://localhost:27017")?
         defer client.close()
         let people = client.collection("app", "people")
@@ -54,6 +54,8 @@ pub fn main() fails { std.sys.IoError, mongo.Error, bson.Error } {
     }
 }
 ```
+
+`main` picks the TLS layer. These examples use `tls.Unaudited`, Blood's own TLS. `tls.Disabled` refuses TLS, for plaintext servers and tests. Blood also has `tls.awslc`, an early layer over AWS-LC. It is native code, so its `Dep` needs `allow_ffi: true`. Provide `tls.awslc.Sys` and `tls.awslc.Live`. The driver's TLS test passes with it, but CI doesn't run that.
 
 Run `blood run`. On an empty database it prints `Ada was born in 1815`. Keep `defer client.close()` in the function that owns the client. Blood also requires you to close cursors, sessions and change streams.
 
@@ -151,18 +153,21 @@ The driver checks servers during operations. After a failover, the first query m
 
 ## Testing
 
-Run `blood pkg lock` once, then `blood check`, `blood lint *.blood internal/*.blood` and `blood test`. Set `MONGODB_SPECS` to a [specifications checkout](https://github.com/mongodb/specifications/tree/49d9ac24315a5d4b3d0ab367bdc42b4374dd5e6d) for the supported fixtures. `MONGO_TEST_DNS=1` enables public DNS lookups.
+These testing commands need an upstream `mongo.blood` v0.3.1 checkout; this vendored folder has only the driver source, not its tests, scripts, specifications or benchmarks. In an upstream checkout, run `python3 .github/scripts/sync_specs.py --ensure` once to fetch MongoDB's [specifications](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/specs/README.md) at the pinned revision, then `blood pkg lock`, `blood check`, `blood lint *.blood internal/*.blood` and `blood test`. Without that checkout the tests that read fixtures do nothing. `MONGO_TEST_DNS=1` enables public DNS lookups.
 
-[Linux CI](.github/workflows/ci.yml) starts disposable MongoDB 7 servers with [this script](.github/scripts/integration.sh). Run it from the repository root with Docker and OpenSSL.
+[Linux CI](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/.github/workflows/ci.yml) starts disposable MongoDB 7.0, 8.0, 8.3 and 9.0 servers with [this script](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/.github/scripts/integration.sh). Run it from the repository root with Docker and OpenSSL. Set `MONGO_VERSION` to choose a version. The default is 9.0.
 
 | Command | What it exercises | Loopback ports |
 |---|---|---|
 | `bash .github/scripts/integration.sh replica` | Replica set operations, injected failures, zstd, snappy and zlib | 37198 |
+| `bash .github/scripts/integration.sh shared` | MongoDB's [shared driver tests](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/unified_tests.blood) for CRUD, retries, sessions, transactions and change streams. Needs the specs checkout | 37198 |
 | `bash .github/scripts/integration.sh failover` | Secondary reads and a primary election | 37211–37213 |
 | `bash .github/scripts/integration.sh tls` | SCRAM login and certificate checks | 37201 |
+| `bash .github/scripts/integration.sh app` | The [skill](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/skills/mongo-blood/SKILL.md)'s program and tests in a new project | 37202 |
+| `bash .github/scripts/integration.sh specs` | Every specification suite, then prints the [compatibility table](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/specs/README.md) | 37198 |
 
 > [!CAUTION]
-> Set `MONGO_TEST_URL` manually only for a **disposable deployment**. The [live tests](live_tests.blood) write and drop databases named `blood_mongo_*`, configure failpoints and can force a primary stepdown on replica sets with at least three members.
+> Set `MONGO_TEST_URL` manually only for a **disposable deployment**. The [live tests](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/live_tests.blood) write and drop databases named `blood_mongo_*`, configure failpoints and can force a primary stepdown on replica sets with at least three members.
 
 [Issues](https://github.com/infinitytmbots/mongo.blood/issues) · [MIT license](LICENSE) · Independent of MongoDB and the Blood team.
 

@@ -2,7 +2,7 @@
 /// approves it in their browser. Rules and storage contract only.
 Package {
     name: "oath.device"
-    version: "0.3.1"
+    version: "0.4.0-rc.2"
     caps: [.Clock, .Random]
     /// For the tests: the three databases, the Mongo driver and twelve threads.
     test_caps: [.Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
@@ -18,7 +18,7 @@ Package {
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep { name: "mongo", caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "crypto", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

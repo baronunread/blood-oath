@@ -25,7 +25,7 @@ priv fn key_doc(key: oath.keys.KeyRow) -> bson.Document {
         .with("window_count", 0i64)
 }
 
-priv fn key_of_doc(d: bson.Document) -> oath.keys.KeyRow {
+priv fn key_of_doc(d: bson.Document) -> oath.keys.KeyRow fails { oath.StoreError } {
     oath.keys.KeyRow {
         id: oath.mongo.doc_str(d, "_id")
         owner_kind: oath.mongo.doc_str(d, "owner_kind")
@@ -37,7 +37,7 @@ priv fn key_of_doc(d: bson.Document) -> oath.keys.KeyRow {
         data: oath.mongo.doc_opt_str(d, "data")
         limit_requests: oath.mongo.doc_i64(d, "limit_requests")
         limit_window_ms: oath.mongo.doc_i64(d, "limit_window_ms")
-        ends_at: oath.mongo.doc_opt_i64(d, "ends_at")
+        ends_at: oath.mongo.required_opt_i64(d, "ends_at")?
         created_by: oath.mongo.doc_str(d, "created_by")
         created_at: oath.mongo.doc_i64(d, "created_at")
         updated_at: oath.mongo.doc_i64(d, "updated_at")
@@ -88,7 +88,7 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
         let filter = bson.doc().with("_id", id).with("owner_kind", owner.kind).with("owner_id", owner.id)
         let found = oath.mongo.find_doc_unbound("oath_keys", filter)?
         match found {
-            .Some(d) => .Some(key_of_doc(d)),
+            .Some(d) => .Some(key_of_doc(d)?),
             .None => .None,
         }
     }
@@ -103,7 +103,7 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
                 if oath.mongo.required_i64(u, "blocked_until")? > now { return .None }
             }
         }
-        .Some(key_of_doc(key))
+        .Some(key_of_doc(key)?)
     }
 
     fn list_keys(owner: oath.keys.Owner) -> Vec<oath.keys.KeyRow> fails { oath.StoreError } {
@@ -111,7 +111,7 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
         let sort = bson.doc().with("created_at", -1i32).with("_id", -1i32)
         let docs = oath.mongo.find_docs_unbound("oath_keys", filter, sort, 0, 0)?
         let out: Vec<oath.keys.KeyRow> = []
-        for d in docs { out.push(key_of_doc(d)) }
+        for d in docs { out.push(key_of_doc(d)?) }
         out
     }
 
@@ -124,7 +124,7 @@ pub layer KeysMongo: oath.keys.Store needs { oath.Store, oath.mongo.TxContext } 
             sort: bson.Document.new()
         }
         match (try oath.mongo.TxContext.run(tx, "oath_keys", action)) {
-            .Ok(.One(.Some(d))) => .Some(oath.keys.HeldKey { ends_at: oath.mongo.doc_opt_i64(d, "ends_at") }),
+            .Ok(.One(.Some(d))) => .Some(oath.keys.HeldKey { ends_at: oath.mongo.required_opt_i64(d, "ends_at")? }),
             .Ok(.One(.None)) => .None,
             .Ok(_) => fail oath.StoreError.Internal,
             .Err(e) => fail e,

@@ -118,6 +118,90 @@ test "PostgreSQL: a failed commit does not leak transactions" {
     }
 }
 
+/// Wraps a database whose commit succeeds on the server and then reports Timeout, as when a
+/// PostgreSQL commit reply is lost on the network.
+layer CommitTimeout: sql.Db needs { sql.Db } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+        fail sql.Error.Timeout
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+}
+
+priv fn insert_outcome_marker(tx: oath.Tx) -> () needs { sql.Db } fails { oath.StoreError } {
+    provide { sql.InTx(oath.Tx.handle(tx)) } {
+        match (try sql"INSERT INTO outcome_marker(id, v) VALUES (1, 1)".exec()) {
+            .Ok(_) => (),
+            .Err(e) => fail oath.sql.store_error(e),
+        }
+    }
+}
+
+/// A commit timeout may arrive after the server committed. Retrying would run the body twice and
+/// insert twice, so the outcome must stay unknown.
+test "SQLite: a commit timeout is unknown outcome and is not retried" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-sql-commit-timeout")?
+        defer { dir.close() ?? () }
+        let path = "${dir.path()}/app.db"
+        let attempts = std.sync.Shared.new_mutex<u64>(0u64)
+        defer attempts.release_mutex()
+        let outcome = try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), CommitTimeout, oath.sql.Sql } {
+                let _ = sql"CREATE TABLE outcome_marker (id int primary key, v int not null)".exec()?
+                let _ = oath.with_write<(), oath.StoreError>(|mut tx: oath.Tx| -> Result<(), oath.StoreError> {
+                    std.sync.Shared.with_mutex(attempts, { mut n => n += 1 })
+                    (try insert_outcome_marker(tx))?
+                    Result.Ok(())
+                })?;
+                "ok"
+            }
+        } catch {
+            oath.StoreError.UnknownOutcome => "StoreError.UnknownOutcome",
+            _ => ?,
+        }
+        let runs = std.sync.Shared.with_mutex(attempts, { n => n })
+        let rows: i64 = provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+            sql"SELECT count(*) FROM outcome_marker".scalar<i64>()?
+        }
+        assert outcome == "StoreError.UnknownOutcome" && runs == 1 && rows == 1
+    }
+}
+
+/// The migration's own commit uses the same rule: a timeout after the commit must not report a
+/// retry that would run the migration again.
+test "SQLite: a migration commit timeout is unknown outcome" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("oath-sql-schema-timeout")?
+        defer { dir.close() ?? () }
+        let path = "${dir.path()}/app.db"
+        let outcome = try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), CommitTimeout, oath.sql.Sql } {
+                let _ = oath.migrate()?;
+                "ok"
+            }
+        } catch {
+            oath.StoreError.UnknownOutcome => "StoreError.UnknownOutcome",
+            _ => ?,
+        }
+        let tables: i64 = provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+            sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'oath_users'".scalar<i64>()?
+        }
+        assert outcome == "StoreError.UnknownOutcome" && tables == 1
+    }
+}
+
 /// SQLite runs in WAL mode, where readers don't block commit. Another connection holds the write
 /// lock, so `BEGIN IMMEDIATE` in `with_write` hits SQLITE_BUSY. `with_write` must retry the begin
 /// with its backoff until the lock is released.

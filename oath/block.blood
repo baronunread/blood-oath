@@ -4,9 +4,18 @@
 /// what else has to stop, or a note of who did it, goes in the same one:
 ///
 /// ```
-/// oath.with_write(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
-///     result = oath.block_user(mut tx, user_id, .Some("spam"))?
-///     Result.Ok(result)
+/// oath.with_write<bool, oath.Error>(|mut tx: oath.Tx| -> Result<bool, oath.StoreError> {
+///     let blocked = try {
+///         oath.block_user(mut tx, user_id, .Some("spam"))?
+///     } catch {
+///         oath.StoreError.Unavailable => return Result.Err(oath.StoreError.Unavailable),
+///         oath.StoreError.Conflict => return Result.Err(oath.StoreError.Conflict),
+///         oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
+///         oath.StoreError.UnknownOutcome => return Result.Err(oath.StoreError.UnknownOutcome),
+///         oath.StoreError.Internal => return Result.Err(oath.StoreError.Internal),
+///         _ => ?,
+///     }
+///     Result.Ok(blocked)
 /// })?
 /// ```
 namespace oath

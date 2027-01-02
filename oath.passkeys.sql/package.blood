@@ -1,7 +1,7 @@
 /// SQLite and PostgreSQL provider for the passkey rules.
 Package {
     name: "oath.passkeys.sql"
-    version: "0.3.1"
+    version: "0.4.0-rc.2"
     caps: [.Clock, .Fs, .Random]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }

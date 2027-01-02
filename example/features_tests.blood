@@ -225,3 +225,19 @@ test "features: the two-factor key is made once and kept" {
         assert try { let _ = two_factor_settings(.Some("not hex at all"), "unused.key")?; false } catch { _ => true }
     }
 }
+
+test "features: AWS-LC HMAC path matches the pure-Blood two-factor vectors" {
+    provide { std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let root: Vec<u8> = []
+        for _ in 0..32 { root.push(1u8) }
+        let key = oath.twofactor.Key { id: "k1", secret: std.Redacted.new(root) }
+        assert oath.twofactor.keyed_hash(key, "ABCD2345EFGH6789", "user-1")? == "hmac1:k1:7eb09bfa51ba7d46de200fae2ba69cacc7fe5ad8922fe81ddd265cc490ec19c9"
+
+        let root_again: Vec<u8> = []
+        for _ in 0..32 { root_again.push(1u8) }
+        let settings = oath.twofactor.Settings { issuer: "Notes", key: oath.twofactor.Key { id: "k1", secret: std.Redacted.new(root_again) } }
+        let secret = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8]
+        let moved = oath.twofactor.seal_moved(settings, "user-1", secret)?
+        assert moved.key_id == "k1" && moved.sealed.starts_with("gcm2:")
+    }
+}

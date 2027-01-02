@@ -180,7 +180,12 @@ priv fn turn_on_now(mut tx: oath.Tx, settings: Settings, who: oath.Current, code
     // turns on the secret its code was checked against.
     let turned = Store.turn_on_secret(tx, user, now, step, kept.key_id, kept.nonce, kept.sealed, was.sealed)?
     if !turned { return .Err(.Ours(Error.AlreadyOn)) }
-    keep_codes(mut tx, user, codes)?
+    try {
+        keep_codes(mut tx, settings, user, codes)?
+    } catch {
+        oath.StepError.Failed => fail oath.Error.Internal,
+        _ => ?,
+    }
     step_changed(mut tx, who.user, .AuthenticatorAdded)?
     .Ok(())
 }
@@ -296,7 +301,16 @@ pub layer TwoFactor.With(settings: Settings): TwoFactor
                 .Ok(_) => (),
                 .Err(no) => return Result.Ok(.Err(no)),
             }
-            let _ = (try keep_codes(mut tx, me.user.id, codes.clone()))?
+            let _ = try {
+                keep_codes(mut tx, rules, me.user.id, codes.clone())?
+            } catch {
+                oath.StoreError.Unavailable => return Result.Err(oath.StoreError.Unavailable),
+                oath.StoreError.Conflict => return Result.Err(oath.StoreError.Conflict),
+                oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
+                oath.StoreError.UnknownOutcome => return Result.Err(oath.StoreError.UnknownOutcome),
+                oath.StoreError.Internal => return Result.Err(oath.StoreError.Internal),
+                oath.StepError.Failed => fail oath.Error.Internal,
+            }
             let _ = try {
                 step_changed(mut tx, me.user, .RecoveryCodesReplaced)?
             } catch {

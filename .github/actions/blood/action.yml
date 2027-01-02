@@ -9,6 +9,10 @@ inputs:
     description: SHA-256 of the linux-x86_64 release archive.
     required: false
     default: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  refresh:
+    description: Refresh package.lock for this compiler with blood pkg update before fetching.
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
@@ -36,6 +40,11 @@ runs:
     - name: Add Blood to PATH
       shell: bash
       run: echo "${RUNNER_TEMP}/blood" >> "${GITHUB_PATH}"
+    # A newer compiler needs its own ref pins in the runner checkout; the change is never committed.
+    - name: Refresh packages for this Blood version
+      if: inputs.refresh == 'true'
+      shell: bash
+      run: blood pkg update
     # Exact key on the workspace lock files and the Blood version, with no fallback key:
     # a stale package store can never hide a lockfile or fetch problem. On a miss the next
     # step fetches, and the cache saves the store at the end of a successful job.

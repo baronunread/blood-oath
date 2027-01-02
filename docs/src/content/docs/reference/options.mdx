@@ -17,12 +17,20 @@ Goes into `oath.Auth.With(config)`. Only `origin` is required.
 | `error_path` | `/` | Gets `?error=...` when GitHub sign-in fails |
 | `second_step_path` | `/second-step` | Your page where somebody back from GitHub gives their [second step](#oathsecondstep) |
 | `hash` | 19 MiB, 2 rounds | How hard a password is to guess from a stolen database (Argon2id). After you raise it, each password is hashed again when its owner signs in |
-| `hashes_at_once` | 2 | Each takes the memory in `hash` |
+| `hashes_at_once` | 2 | Password hashes computed at the same time. Each takes the memory in `hash`; extra sign-ins wait up to 2 seconds, then fail with `RateLimited` |
 | `shortest_password` | 8 | The fewest characters of a new password, from 8 to 128. Older, shorter ones still sign in |
 | `session_ms` | 30 days | The most a session lasts, however much it is used. From 5 minutes to 400 days. Open sessions keep the end they were made with |
 | `idle_ms` | 7 days | A session that isn't used for this long ends. From 5 minutes to 400 days. Only `oath.http.session`, `oath.Auth.current` and the client asking who is signed in count as use. Open sessions keep the end they have until then. To end them now, call `oath.sign_out_user` |
 | `recent_ms` | 15 minutes | How long a sign-in or a second step counts as recent, for calls that ask for one. From 1 minute to 1 day. A stolen cookie is that powerful for as long |
 | `link_ms` | 30 minutes | How long a link in a letter works. From 5 minutes to 1 day |
+
+### Password hashing
+
+Password hashing goes only through Blood's `crypto.Crypto` service. `oath.Config` does not offer custom hash or verify callbacks.
+
+- Tune Argon2id with `hash` and bound concurrency with `hashes_at_once`. Existing hashes keep their stored parameters; after you raise `hash`, a password is rehashed when its owner next signs in.
+- Choose the provider once at the root: `provide { crypto.awslc.Sys, crypto.awslc.Live }` for the production AWS-LC backend, `provide { crypto.Unaudited }` in tests, or a custom layer implementing `crypto.Crypto` (for example to wrap or select another backend). The layering rules are the same as for any provider in [Upgrading](/guides/upgrading/).
+- There is no callback API because verification, rehashing on sign-in, parameter and password-length checks, moved Better Auth scrypt hashes, failure and timeout behavior, and the `hashes_at_once` wait are one contract enforced by `oath.Auth`. Custom hash/verify callbacks would have to reproduce all of it and could bypass the concurrency limit, so a `crypto.Crypto` layer is the extension point instead.
 
 ## `oath.Hooks`
 

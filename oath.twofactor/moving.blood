@@ -66,7 +66,8 @@ priv fn moved_plain(text: str) -> Option<str> {
     .Some(out)
 }
 
-/// Never the hash of a code of ours, which has no space in it.
+/// Never the hash of a code of ours, which has no space in it. Moved codes keep the legacy bare
+/// SHA-256 format so they verify without the new key until the person replaces them.
 priv fn moved_hash(plain: str, user_id: str) -> str { hash_hex("moved $plain", user_id) }
 
 /// The stored hash of a moved recovery code, or nothing when it is not one we take.

@@ -53,12 +53,47 @@ pub struct AggregateOptions {
     pub more: bson.Document = bson.Document.new(),
 }
 
+/// Options for [[Collection.count_documents]].
+pub struct CountOptions {
+    pub skip: u64 = 0,
+    /// Stop counting here. 0 counts all.
+    pub limit: u64 = 0,
+    /// Additional options: `collation`, `hint` and `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
+/// Options for [[Collection.estimated_document_count]].
+pub struct EstimatedCountOptions {
+    /// Additional options: `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
+/// Options for [[Collection.distinct]].
+pub struct DistinctOptions {
+    /// Additional options: `collation`, `comment` and, from MongoDB 7.1, `hint`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
+/// Options for [[Collection.insert_one]] and [[Collection.insert_many]].
+pub struct InsertOptions {
+    /// Stop at the first document that fails. `false` tries all of them, in any order.
+    pub ordered: bool = true,
+    /// Additional options: `comment` and `bypassDocumentValidation`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
 pub struct UpdateOptions {
     /// Insert a document if none matches.
     pub upsert: bool = false,
     /// Conditions for the `$$[name]` placeholders of the update.
     pub array_filters: Vec<bson.Document> = [],
-    /// Additional options for `update`, such as `hint` or `collation`.
+    /// Additional options for `update`, such as `hint`, `collation` or `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
+/// Options for [[Collection.delete_one]] and [[Collection.delete_many]].
+pub struct DeleteOptions {
+    /// Additional options: `collation`, `hint`, `comment` and `let`.
     pub more: bson.Document = bson.Document.new(),
 }
 
@@ -97,19 +132,30 @@ pub struct IndexOptions {
 }
 
 /// One write of a [[Collection.bulk_write]].
+///
+/// An update has either `update`, with operators such as `$$set`, or the stages of a `pipeline`.
+/// `more` takes `collation` and `hint`, and `sort` where only one document changes.
 pub enum Write {
     Insert(bson.Document),
-    UpdateOne { filter: bson.Document, update: bson.Document, upsert: bool },
-    UpdateMany { filter: bson.Document, update: bson.Document, upsert: bool },
-    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool },
-    DeleteOne { filter: bson.Document },
-    DeleteMany { filter: bson.Document },
+    UpdateOne {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    UpdateMany {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool = false, more: bson.Document = bson.Document.new() },
+    DeleteOne { filter: bson.Document, more: bson.Document = bson.Document.new() },
+    DeleteMany { filter: bson.Document, more: bson.Document = bson.Document.new() },
 }
 
-@derive(Copy)
 pub struct BulkOptions {
     /// Stop at the first error. `false` tries every write, in any order.
     pub ordered: bool = true,
+    /// Additional options for all writes: `comment`, `let` and `bypassDocumentValidation`. Each
+    /// reaches the kinds of writes that it can apply to.
+    pub more: bson.Document = bson.Document.new(),
 }
 
 // Reading
@@ -119,7 +165,7 @@ priv fn set(mut body: bson.Document, key: str, value: bson.Document) { if !value
 /// Only command-specific options may come from a caller's extra document. The command,
 /// session, filter, write cardinality and retry decision must always agree.
 @derive(Copy)
-priv enum ExtraFor { Find, Aggregate, Update, Modify, Index, Create, Watch }
+priv enum ExtraFor { Find, Aggregate, Count, EstimatedCount, Insert, Update, UpdateStatement, Delete, DeleteStatement, Bulk, Modify, Index, Create, Watch }
 
 priv fn add_more(mut body: bson.Document, more: bson.Document, target: ExtraFor) fails { Error } {
     for e in more.entries() {
@@ -128,7 +174,15 @@ priv fn add_more(mut body: bson.Document, more: bson.Document, target: ExtraFor)
             .Find => key == "collation" || key == "hint" || key == "comment" || key == "let" || key == "min" || key == "max"
                 || key == "allowDiskUse" || key == "returnKey" || key == "showRecordId" || key == "noCursorTimeout" || key == "allowPartialResults",
             .Aggregate => key == "collation" || key == "hint" || key == "comment" || key == "let" || key == "allowDiskUse" || key == "bypassDocumentValidation",
-            .Update => key == "collation" || key == "hint" || key == "sort",
+            // `distinct` takes the same.
+            .Count => key == "collation" || key == "hint" || key == "comment",
+            .EstimatedCount => key == "comment",
+            .Insert => key == "comment" || key == "bypassDocumentValidation",
+            .Update => key == "collation" || key == "hint" || key == "sort" || key == "comment" || key == "let" || key == "bypassDocumentValidation",
+            .UpdateStatement => key == "collation" || key == "hint" || key == "sort",
+            .Delete => key == "collation" || key == "hint" || key == "comment" || key == "let",
+            .DeleteStatement => key == "collation" || key == "hint",
+            .Bulk => key == "comment" || key == "let" || key == "bypassDocumentValidation",
             .Modify => key == "collation" || key == "hint" || key == "comment" || key == "let" || key == "arrayFilters" || key == "bypassDocumentValidation",
             .Index => key == "collation" || key == "weights" || key == "sparse" || key == "hidden" || key == "wildcardProjection"
                 || key == "default_language" || key == "language_override" || key == "textIndexVersion" || key == "2dsphereIndexVersion"
@@ -137,11 +191,34 @@ priv fn add_more(mut body: bson.Document, more: bson.Document, target: ExtraFor)
                 || key == "validationAction" || key == "collation" || key == "timeseries" || key == "expireAfterSeconds"
                 || key == "clusteredIndex" || key == "changeStreamPreAndPostImages" || key == "indexOptionDefaults"
                 || key == "storageEngine" || key == "viewOn" || key == "pipeline" || key == "comment",
-            .Watch => key == "startAfter" || key == "startAtOperationTime" || key == "fullDocumentBeforeChange" || key == "showExpandedEvents" || key == "fullDocument",
+            .Watch => key == "startAfter" || key == "startAtOperationTime" || key == "fullDocumentBeforeChange" || key == "showExpandedEvents" || key == "fullDocument"
+                || key == "comment" || key == "collation",
         }
         if !allowed || body.contains(key) { fail .Argument("unsupported or duplicate extra option for this operation") }
         body.push_value(key, e.value.clone())
     }
+}
+
+/// Options that a write command has once for all of its statements, if it is of this kind. The
+/// server refuses a command with an option that it doesn't know.
+priv fn is_shared(key: str, kind: WriteKind) -> bool {
+    match key {
+        "comment" => true,
+        "let" => kind != .Insert,
+        "bypassDocumentValidation" => kind != .Delete,
+        _ => false,
+    }
+}
+
+/// Checks the options of a single update or delete, and separates those of its statement from
+/// those of the command.
+priv fn split_more(more: bson.Document, kind: WriteKind) -> (bson.Document, bson.Document) from {} fails { Error } {
+    let (checked, statement, shared) = (bson.doc(), bson.doc(), bson.doc())
+    add_more(mut checked, more, if kind == .Update { .Update } else { .Delete })?
+    for e in checked.entries() {
+        if is_shared(e.key, kind) { shared.push_value(e.key, e.value.clone()) } else { statement.push_value(e.key, e.value.clone()) }
+    }
+    (statement, shared)
 }
 
 /// A call that reads, with the collection's read preference and read concern.
@@ -164,7 +241,11 @@ priv fn find_cursor(c: Collection, filter: bson.Document, options: FindOptions, 
     set(mut body, "projection", options.projection)
     if options.skip > 0 { body.insert("skip", options.skip) }
     if single { body.insert("limit", 1i32) } else if options.limit > 0 { body.insert("limit", options.limit) }
-    if !single && options.batch_size > 0 { body.insert("batchSize", options.batch_size) }
+    if !single && options.batch_size > 0 {
+        // The CRUD specification requires limit + 1 if both are equal.
+        let batch = options.batch_size.to_u64()
+        body.insert("batchSize", if batch == options.limit { batch + 1 } else { batch })
+    }
     add_more(mut body, options.more, .Find)?
     if single { body.insert("singleBatch", true) }
     query(c.client, c.session, move read_call(c, move body)?, c.name, c.timeout_ms(), options.batch_size)?
@@ -178,24 +259,29 @@ pub fn Collection.find_one<T: bson.Decode>(c: Collection, filter: bson.Document,
 }
 
 /// Counts the documents that match, by looking at each of them.
-pub fn Collection.count_documents(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error } {
-    let stages: Vec<bson.Document> = [
-        bson.doc().with(r"$match", filter),
-        bson.doc().with(r"$group", bson.doc().with("_id", 1i32).with("n", bson.doc().with(r"$sum", 1i32))),
-    ]
-    let rows = c.aggregate(stages)?.all<bson.Document>()?
+pub fn Collection.count_documents(c: Collection, filter: bson.Document, options: CountOptions = CountOptions {}) -> u64 needs { Io } fails { Error } {
+    let more = bson.doc()
+    add_more(mut more, options.more, .Count)?
+    let stages: Vec<bson.Document> = [bson.doc().with(r"$match", filter)]
+    if options.skip > 0 { stages.push(bson.doc().with(r"$skip", options.skip)) }
+    if options.limit > 0 { stages.push(bson.doc().with(r"$limit", options.limit)) }
+    stages.push(bson.doc().with(r"$group", bson.doc().with("_id", 1i32).with("n", bson.doc().with(r"$sum", 1i32))))
+    let rows = c.aggregate(stages, AggregateOptions { more })?.all<bson.Document>()?
     if rows.is_empty() { 0 } else { decode<u64>(rows[0], "n")? }
 }
 
 /// The number of documents according to the collection's metadata. Fast, but it can be off after
 /// a crash or on a sharded cluster.
-pub fn Collection.estimated_document_count(c: Collection) -> u64 needs { Io } fails { Error } {
-    decode<u64>(run_once(c.client, c.session, read_call(c, bson.doc().with("count", c.name))?)?, "n")?
+pub fn Collection.estimated_document_count(c: Collection, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64 needs { Io } fails { Error } {
+    let body = bson.doc().with("count", c.name)
+    add_more(mut body, options.more, .EstimatedCount)?
+    decode<u64>(run_once(c.client, c.session, read_call(c, move body)?)?, "n")?
 }
 
 /// The different values of `field` in the documents that match.
-pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bson.Document) -> Vec<T> from {} needs { Io } fails { Error } {
+pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bson.Document, options: DistinctOptions = DistinctOptions {}) -> Vec<T> from {} needs { Io } fails { Error } {
     let body = bson.doc().with("distinct", c.name).with("key", field).with("query", filter)
+    add_more(mut body, options.more, .Count)?
     let reply = run_once(c.client, c.session, read_call(c, move body)?)?
     try { reply.get<Vec<T>>("values")? } catch { e => fail .Bson(e) }
 }
@@ -259,20 +345,21 @@ priv fn check_size(size: u64, kind: WriteKind, limits: Limits) fails { Error } {
     if size > limit { fail .Bson(.TooLarge { size, limit }) }
 }
 
-priv fn Collection.write_single(c: Collection, kind: WriteKind, move s: Statement, deadline: u64) -> BulkResult from {} needs { Io } fails { Error } {
-    check_size(s.size, kind, server_limits(c.client))?
+/// `shared` holds the options of the command.
+priv fn Collection.write_single(c: Collection, kind: WriteKind, move s: Statement, shared: bson.Document, deadline: u64) -> BulkResult from {} needs { Io } fails { Error } {
+    check_size(s.size, kind, server_limits(c.client, shared)?)?
     let out = internal.command.Outcome.new()
-    c.send_batch(kind, [s.bytes], [s.position], !s.many, true, deadline, mut out)?
+    c.send_batch(kind, [s.bytes], [s.position], !s.many, BulkOptions { more: shared.clone() }, deadline, mut out)?
     out.finish()?
 }
 
 /// `reload` encodes a statement again whose bytes weren't kept. When something other than a failed
 /// statement ends the write, what earlier batches did is reported along with it.
 priv fn Collection.write_batches(
-    c: Collection, kind: WriteKind, move statements: Vec<Statement>, ordered: bool, deadline: u64, mut out: internal.command.Outcome,
+    c: Collection, kind: WriteKind, move statements: Vec<Statement>, options: BulkOptions, deadline: u64, mut out: internal.command.Outcome,
     reload: |u64| -> Result<Statement, Error> from { reload },
 ) needs { Io } fails { Error } {
-    let ended: Result<(), Error> = try { .Ok(c.send_all(kind, move statements, ordered, deadline, mut out, reload)?) } catch { e => .Err(e) }
+    let ended: Result<(), Error> = try { .Ok(c.send_all(kind, move statements, options, deadline, mut out, reload)?) } catch { e => .Err(e) }
     // Inside a transaction nothing has happened yet, and the error decides if it can start over.
     if move ended is .Err(e) {
         if in_transaction(c.session) { fail e }
@@ -281,13 +368,13 @@ priv fn Collection.write_batches(
 }
 
 priv fn Collection.send_all(
-    c: Collection, kind: WriteKind, move statements: Vec<Statement>, ordered: bool, deadline: u64, mut out: internal.command.Outcome,
+    c: Collection, kind: WriteKind, move statements: Vec<Statement>, options: BulkOptions, deadline: u64, mut out: internal.command.Outcome,
     reload: |u64| -> Result<Statement, Error> from { reload },
 ) needs { Io } fails { Error } {
-    let limits = server_limits(c.client)
+    let limits = server_limits(c.client, options.more)?
     let sizes = [s.size for s in statements]
     let from: u64 = 0
-    while from < statements.len() && !(ordered && out.has_errors()) {
+    while from < statements.len() && !(options.ordered && out.has_errors()) {
         let _ = time_left(deadline, "preparing a batch")?
         let end = internal.command.batch_end(sizes, from, limits.batch, limits.message - STATEMENT_ROOM)
         let docs: Vec<Vec<u8>> = Vec.with_capacity(end - from)
@@ -304,21 +391,23 @@ priv fn Collection.send_all(
         }
         let positions = [statements[i].position for i in from..end]
         let retry = for i in from..end { if statements[i].many { break false } } else { true }
-        c.send_batch(kind, move docs, positions, retry, ordered, deadline, mut out)?
+        c.send_batch(kind, move docs, positions, retry, options, deadline, mut out)?
         from = end
     }
 }
 
 priv fn Collection.send_batch(
     c: Collection, kind: WriteKind, move docs: Vec<Vec<u8>>, positions: Vec<u64>, retry: bool,
-    ordered: bool, deadline: u64, mut out: internal.command.Outcome,
+    options: BulkOptions, deadline: u64, mut out: internal.command.Outcome,
 ) needs { Io } fails { Error } {
     let (name, field) = match kind {
         .Insert => ("insert", "documents"),
         .Update => ("update", "updates"),
         .Delete => ("delete", "deletes"),
     }
-    let reply = c.write(bson.doc().with(name, c.name).with("ordered", ordered), .Some(internal.wire.Sequence { name: field, docs }), retry, deadline)?
+    let body = bson.doc().with(name, c.name).with("ordered", options.ordered)
+    for e in options.more.entries() { if is_shared(e.key, kind) { body.push_value(e.key, e.value.clone()) } }
+    let reply = c.write(move body, .Some(internal.wire.Sequence { name: field, docs }), retry, deadline)?
     if c.quiet() {
         out.unanswered = true
         return
@@ -349,9 +438,11 @@ priv const STATEMENT_ROOM: u64 = 16_384
 @derive(Copy)
 priv struct Limits { priv document: u64, priv message: u64, priv batch: u64 }
 
-/// The smallest limits of the servers that can take writes.
-priv fn server_limits(c: Client) -> Limits {
-    std.sync.Shared.with_mutex(c.state) { mut s =>
+/// The smallest limits of the servers that can take writes. The options in `shared` take their
+/// space in each message.
+priv fn server_limits(c: Client, shared: bson.Document) -> Limits fails { Error } {
+    let taken = if shared.is_empty() { 0 } else { try { shared.to_bytes()?.len() } catch { e => fail .Bson(e) } }
+    let l = std.sync.Shared.with_mutex(c.state) { mut s =>
         let l = Limits { document: 16_777_216, message: internal.wire.MAX_MESSAGE_LEN, batch: 100_000 }
         for server in s.topology.servers() {
             if server.has_data() {
@@ -362,6 +453,10 @@ priv fn server_limits(c: Client) -> Limits {
         }
         l
     }
+    let limit = l.message - 2 * STATEMENT_ROOM
+    if taken > limit { fail .Bson(.TooLarge { size: taken, limit }) }
+    l.message -= taken
+    l
 }
 
 priv fn statement(d: bson.Document, position: u64, many: bool) -> Statement from {} fails { Error } {
@@ -389,21 +484,25 @@ priv fn prepend_id(move d: bson.Document, id: bson.Value) -> bson.Document from 
 priv fn as_document<T: bson.Encode>(x: T) -> bson.Document from {} fails { Error } { try { bson.to_document(x)? } catch { e => fail .Bson(e) } }
 
 /// Inserts one document and returns its `_id`, which is added if the document has none.
-pub fn Collection.insert_one<T: bson.Encode>(c: Collection, document: T) -> bson.Value from {} needs { Io } fails { Error } {
+pub fn Collection.insert_one<T: bson.Encode>(c: Collection, document: T, options: InsertOptions = InsertOptions {}) -> bson.Value from {} needs { Io } fails { Error } {
     internal.command.check_names(c.database, c.name)?
+    let shared = bson.doc()
+    add_more(mut shared, options.more, .Insert)?
     let deadline = c.write_deadline()
     let (d, id) = with_id(c.client, as_document(document)?)
-    let _ = c.write_single(.Insert, statement(d, 0, false)?, deadline)?
+    let _ = c.write_single(.Insert, statement(d, 0, false)?, shared, deadline)?
     id
 }
 
 /// Inserts documents in order and returns their `_id`s. Stops at the first that fails, with
-/// [[Error.Write]]. To try all of them, use [[Collection.bulk_write]].
-pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T]) -> Vec<bson.Value> from {} needs { Io } fails { Error } {
+/// [[Error.Write]]. To try all of them, turn [[InsertOptions.ordered]] off.
+pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T], options: InsertOptions = InsertOptions {}) -> Vec<bson.Value> from {} needs { Io } fails { Error } {
     internal.command.check_names(c.database, c.name)?
     if documents.is_empty() { fail .Argument("there is nothing to insert") }
+    let shared = bson.doc()
+    add_more(mut shared, options.more, .Insert)?
     let deadline = c.write_deadline()
-    let limits = server_limits(c.client)
+    let limits = server_limits(c.client, shared)?
     let room = limits.message - STATEMENT_ROOM
     let ids: Vec<bson.Value> = []
     let statements: Vec<Statement> = []
@@ -416,7 +515,7 @@ pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T]) -> 
         ids.push(id)
     }
     let out = internal.command.Outcome.new()
-    c.write_batches(.Insert, move statements, true, deadline, mut out) { i =>
+    c.write_batches(.Insert, move statements, BulkOptions { ordered: options.ordered, more: shared }, deadline, mut out) { i =>
         try {
             let d = as_document(documents[i])?
             if !d.contains("_id") { d = prepend_id(move d, ids[i]) }
@@ -431,7 +530,7 @@ priv fn update_statement(filter: bson.Document, update: bson.Value, many: bool, 
     let d = bson.doc().with("q", filter).with("u", update).with("multi", many)
     if options.upsert { d.insert("upsert", true) }
     if !options.array_filters.is_empty() { d.insert("arrayFilters", options.array_filters) }
-    add_more(mut d, options.more, .Update)?
+    add_more(mut d, options.more, .UpdateStatement)?
     statement(d, position, many)?
 }
 
@@ -439,7 +538,9 @@ priv fn Collection.update(c: Collection, filter: bson.Document, update: bson.Val
     internal.command.check_names(c.database, c.name)?
     c.require_reply()?
     let deadline = c.write_deadline()
-    let r = c.write_single(.Update, update_statement(filter, update, many, options, 0)?, deadline)?
+    let (own, shared) = split_more(options.more, .Update)?
+    let s = update_statement(filter, update, many, UpdateOptions { upsert: options.upsert, array_filters: options.array_filters.clone(), more: own }, 0)?
+    let r = c.write_single(.Update, move s, shared, deadline)?
     UpdateResult { matched: r.matched, modified: r.modified, upserted_id: if r.upserted.is_empty() { .None } else { .Some(r.upserted[0].id.clone()) } }
 }
 
@@ -465,22 +566,29 @@ pub fn Collection.replace_one<T: bson.Encode>(c: Collection, filter: bson.Docume
     c.update(filter, .Document(d), false, options)?
 }
 
-priv fn delete_statement(filter: bson.Document, many: bool, position: u64) -> Statement from {} fails { Error } {
-    statement(bson.doc().with("q", filter).with("limit", if many { 0i32 } else { 1i32 }), position, many)?
+priv fn delete_statement(filter: bson.Document, many: bool, more: bson.Document, position: u64) -> Statement from {} fails { Error } {
+    let d = bson.doc().with("q", filter).with("limit", if many { 0i32 } else { 1i32 })
+    add_more(mut d, more, .DeleteStatement)?
+    statement(d, position, many)?
 }
 
-priv fn Collection.delete(c: Collection, filter: bson.Document, many: bool) -> u64 needs { Io } fails { Error } {
+priv fn Collection.delete(c: Collection, filter: bson.Document, many: bool, options: DeleteOptions) -> u64 needs { Io } fails { Error } {
     internal.command.check_names(c.database, c.name)?
     c.require_reply()?
     let deadline = c.write_deadline()
-    c.write_single(.Delete, delete_statement(filter, many, 0)?, deadline)?.deleted
+    let (own, shared) = split_more(options.more, .Delete)?
+    c.write_single(.Delete, delete_statement(filter, many, own, 0)?, shared, deadline)?.deleted
 }
 
 /// Deletes the first document that matches, and returns how many were deleted.
-pub fn Collection.delete_one(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error } { c.delete(filter, false)? }
+pub fn Collection.delete_one(c: Collection, filter: bson.Document, options: DeleteOptions = DeleteOptions {}) -> u64 needs { Io } fails { Error } {
+    c.delete(filter, false, options)?
+}
 
 /// Deletes every document that matches, and returns how many. An empty filter matches all of them.
-pub fn Collection.delete_many(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error } { c.delete(filter, true)? }
+pub fn Collection.delete_many(c: Collection, filter: bson.Document, options: DeleteOptions = DeleteOptions {}) -> u64 needs { Io } fails { Error } {
+    c.delete(filter, true, options)?
+}
 
 /// Runs many writes in as few round trips as possible.
 ///
@@ -500,7 +608,9 @@ priv fn Collection.bulk(c: Collection, writes: Vec<Write>, options: BulkOptions)
     internal.command.check_names(c.database, c.name)?
     let deadline = c.write_deadline()
     if writes.is_empty() { fail .Argument("there is nothing to write") }
-    let limits = server_limits(c.client)
+    let shared = bson.doc()
+    add_more(mut shared, options.more, .Bulk)?
+    let limits = server_limits(c.client, shared)?
     let room = limits.message - STATEMENT_ROOM
     let groups: Vec<(WriteKind, Vec<Statement>)> = []
     for i in 0..writes.len() {
@@ -519,7 +629,7 @@ priv fn Collection.bulk(c: Collection, writes: Vec<Write>, options: BulkOptions)
     let out = internal.command.Outcome.new()
     for (kind, statements) in move groups {
         if options.ordered && out.has_errors() { break }
-        c.write_batches(kind, move statements, options.ordered, deadline, mut out) { i => try { .Ok(bulk_statement(c, writes[i], i)?.1) } catch { e => .Err(e) } }?
+        c.write_batches(kind, move statements, options, deadline, mut out) { i => try { .Ok(bulk_statement(c, writes[i], i)?.1) } catch { e => .Err(e) } }?
     }
     out.finish()?
 }
@@ -527,21 +637,27 @@ priv fn Collection.bulk(c: Collection, writes: Vec<Write>, options: BulkOptions)
 priv fn bulk_statement(c: Collection, w: Write, i: u64) -> (WriteKind, Statement) from {} needs { std.sys.Clock } fails { Error } {
     match w {
         .Insert(d) => (.Insert, statement(with_id(c.client, d.clone()).0, i, false)?),
-        .UpdateOne { filter, update, upsert } => {
-            internal.command.check_update(bson.value(update))?
-            (.Update, update_statement(filter, bson.value(update), false, UpdateOptions { upsert }, i)?)
+        .UpdateOne { filter, update, upsert, pipeline, array_filters, more } => {
+            (.Update, update_statement(filter, bulk_change(update, pipeline)?, false, UpdateOptions { upsert, array_filters: array_filters.clone(), more: more.clone() }, i)?)
         },
-        .UpdateMany { filter, update, upsert } => {
-            internal.command.check_update(bson.value(update))?
-            (.Update, update_statement(filter, bson.value(update), true, UpdateOptions { upsert }, i)?)
+        .UpdateMany { filter, update, upsert, pipeline, array_filters, more } => {
+            (.Update, update_statement(filter, bulk_change(update, pipeline)?, true, UpdateOptions { upsert, array_filters: array_filters.clone(), more: more.clone() }, i)?)
         },
-        .ReplaceOne { filter, replacement, upsert } => {
+        .ReplaceOne { filter, replacement, upsert, more } => {
             internal.command.check_replacement(replacement)?
-            (.Update, update_statement(filter, bson.value(replacement), false, UpdateOptions { upsert }, i)?)
+            (.Update, update_statement(filter, bson.value(replacement), false, UpdateOptions { upsert, more: more.clone() }, i)?)
         },
-        .DeleteOne { filter } => (.Delete, delete_statement(filter, false, i)?),
-        .DeleteMany { filter } => (.Delete, delete_statement(filter, true, i)?),
+        .DeleteOne { filter, more } => (.Delete, delete_statement(filter, false, more, i)?),
+        .DeleteMany { filter, more } => (.Delete, delete_statement(filter, true, more, i)?),
     }
+}
+
+/// What an update of a bulk write changes.
+priv fn bulk_change(update: bson.Document, pipeline: Vec<bson.Document>) -> bson.Value from {} fails { Error } {
+    if !update.is_empty() && !pipeline.is_empty() { fail .Argument("an update has either operators or a pipeline, not both") }
+    let change = if pipeline.is_empty() { bson.value(update) } else { bson.value(pipeline) }
+    internal.command.check_update(change)?
+    change
 }
 
 // Finding and changing in one step
@@ -589,7 +705,7 @@ priv fn manage(client: Client, session: Option<view Session>, database: str, con
     needs { Io } fails { Error } {
     if !in_transaction(session) && concern.w == .Some(.Nodes(0)) { fail .Argument("database and collection changes require acknowledged writes") }
     set(mut body, "writeConcern", internal.command.write_concern(concern))
-    let reply = run_once(client, session, Call { database: database.clone(), body, kind: .Other, need: .Write, deadline: call_deadline(timeout_ms) })?
+    let reply = run_once(client, session, Call { database: database.clone(), body, kind: .Other, need: .Write, follows: true, deadline: call_deadline(timeout_ms) })?
     internal.command.check_concern(reply)?
 }
 

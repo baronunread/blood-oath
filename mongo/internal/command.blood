@@ -8,9 +8,15 @@ priv fn server_error(d: bson.Document) -> mongo.ServerError from {} {
         code: d.get<i32>("code") ?? 0,
         name: d.get<str>("codeName") ?? "",
         message: if message.is_empty() { "the reply has no reason" } else { message },
-        details: d.get<bson.Document>("errInfo") ?? bson.doc(),
+        details: d.get<bson.Document>("errInfo") ?? duplicate_key(d),
         labels: d.get<Vec<str>>("errorLabels") ?? [],
     }
+}
+
+priv fn duplicate_key(d: bson.Document) -> bson.Document from {} {
+    let out = bson.doc()
+    for key in ["keyPattern", "keyValue"] { if d.get_view(key) is .Some(v) { out.push_value(key, v.to_owned()) } }
+    out
 }
 
 /// Fails with [[mongo.Error.Server]] unless the reply says `ok: 1`.

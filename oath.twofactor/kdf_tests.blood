@@ -1,0 +1,85 @@
+/// RFC 5869 HKDF-SHA-256 vectors and the purpose subkeys derived from a root key.
+namespace oath.twofactor
+
+fn unhex(text: str) -> Vec<u8> {
+    match (try std.enc.hex_decode_vec(text)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+fn hex_of(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push("0123456789abcdef"[hi..hi + 1u64])
+        out.push("0123456789abcdef"[lo..lo + 1u64])
+    }
+    out
+}
+
+test "HKDF-SHA-256 matches RFC 5869 test case 1" {
+    provide { crypto.Unaudited } {
+        let ikm = unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+        let salt = unhex("000102030405060708090a0b0c")
+        let info = unhex("f0f1f2f3f4f5f6f7f8f9")
+        let prk = hkdf_extract(salt.view_of(), ikm.view_of())?
+        assert std.enc.hex_32(prk) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        let okm = hkdf_expand(prk, info.view_of(), 42u64)?
+        assert hex_of(okm.view_of()) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        let whole = hkdf_sha256(salt.view_of(), ikm.view_of(), info.view_of(), 42u64)?
+        assert hex_of(whole.view_of()) == hex_of(okm.view_of())
+    }
+}
+
+test "HKDF-SHA-256 matches RFC 5869 test case 2 (long inputs)" {
+    provide { crypto.Unaudited } {
+        let ikm = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f")
+        let salt = unhex("606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf")
+        let info = unhex("b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+        let prk = hkdf_extract(salt.view_of(), ikm.view_of())?
+        assert std.enc.hex_32(prk) == "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
+        let okm = hkdf_expand(prk, info.view_of(), 82u64)?
+        assert hex_of(okm.view_of()) == "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+    }
+}
+
+test "HKDF-SHA-256 matches RFC 5869 test case 3 (empty salt and info)" {
+    provide { crypto.Unaudited } {
+        let ikm = unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+        let empty: Vec<u8> = []
+        let prk = hkdf_extract(empty.view_of(), ikm.view_of())?
+        assert std.enc.hex_32(prk) == "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
+        let okm = hkdf_expand(prk, empty.view_of(), 42u64)?
+        assert hex_of(okm.view_of()) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+    }
+}
+
+test "HKDF-SHA-256 refuses an invalid output length" {
+    provide { crypto.Unaudited } {
+        let empty: Vec<u8> = []
+        let prk = hkdf_extract(empty.view_of(), empty.view_of())?
+        assert (try hkdf_expand(prk, empty.view_of(), 0u64)) is .Err(.Failed)
+        assert (try hkdf_expand(prk, empty.view_of(), 255u64 * 32u64 + 1u64)) is .Err(.Failed)
+    }
+}
+
+test "purpose subkeys separate recovery codes and secret sealing" {
+    provide { crypto.Unaudited } {
+        let k1 = test_key("k1", 1)
+        let recovery = purpose_key(k1, PURPOSE_RECOVERY)?
+        let secret = purpose_key(k1, PURPOSE_SECRET)?
+        let raw = key_bytes(k1)
+        assert std.enc.hex_32(recovery) == "fa949f5ea3eb0fcfbf15f67265cdc6bf94dc4a34ced980ab9bde26632b8a725f"
+        assert std.enc.hex_32(secret) == "afb0da79a50372dc69e7be7e2506e9f38b6060e4849ebe57c70c34b42f6e0fb2"
+        assert std.enc.hex_32(recovery) != std.enc.hex_32(raw)
+        assert std.enc.hex_32(secret) != std.enc.hex_32(raw)
+        assert std.enc.hex_32(recovery) != std.enc.hex_32(secret)
+        let again = purpose_key(k1, PURPOSE_SECRET)?
+        assert std.enc.hex_32(again) == std.enc.hex_32(secret)
+        let other = purpose_key(test_key("k1", 2), PURPOSE_SECRET)?
+        assert std.enc.hex_32(other) != std.enc.hex_32(secret)
+    }
+}

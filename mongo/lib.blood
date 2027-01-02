@@ -1,4 +1,4 @@
-/// A MongoDB client.
+/// A MongoDB driver.
 ///
 /// Blood is pre-alpha, and its cryptography and TLS are unaudited, so this package isn't for
 /// production yet.
@@ -16,7 +16,7 @@ namespace mongo
 
 /// Everything a call to a server may use. Write `needs { mongo.Io }` on functions that make calls.
 ///
-/// `std.sys.Host` provides all of it.
+/// `std.sys.Host` provides all of it except `tls.Tls`. Add a layer such as `tls.Unaudited`.
 pub bundle Io = {
     std.sys.Net,
     std.sys.Dns,
@@ -24,9 +24,9 @@ pub bundle Io = {
     std.sys.Clock,
     std.sys.Random,
     std.sys.TlsRoots,
-    tls.Tls,
     std.sys.Fs,
+    tls.Tls,
 }
 
 /// This package's version, as servers see it in their logs.
-priv const VERSION: str = "0.2.3"
+priv const VERSION: str = "0.3.1"

@@ -58,12 +58,12 @@ priv fn on_row(user_id: str) -> Option<SecretStatus> needs { Store } fails { oat
     Store.secret_status(user_id)?
 }
 
-/// What the row should hold from now on: what it holds already, or the same secret under the current
-/// key when it was under an old one.
+/// What the row should hold from now on: what it holds already when it is already in the newest
+/// envelope under the current key, or the same secret re-sealed under the current key otherwise.
 priv fn under_current_key(settings: Settings, user_id: str, what: Sealed, secret: [u8]) -> Sealed
     needs { std.sys.Random, crypto.Crypto } fails { oath.StepError }
 {
-    if what.key_id == settings.key.id { return what.clone() }
+    if what.key_id == settings.key.id && what.sealed.starts_with(ENVELOPE_PREFIX) { return what.clone() }
     seal(settings, user_id, secret)?
 }
 
@@ -79,12 +79,23 @@ priv fn use_code(mut tx: oath.Tx, settings: Settings, user_id: str, row: SecretR
     Store.use_totp_step(tx, user_id, was.sealed, step, kept.key_id, kept.nonce, kept.sealed)?
 }
 
-/// A recovery code needs no key, so it still works when the app has lost one.
+/// A legacy (bare SHA-256) or moved recovery code needs no app key, so it still works when the app
+/// has lost one. New keyed codes try the current key and every old key until one matches, and fail
+/// closed when the key that made them is gone.
 priv fn use_recovery_code(mut tx: oath.Tx, settings: Settings, user_id: str, row: SecretRow, given: str) -> bool
     needs { Store, std.sys.Random, crypto.Crypto } fails { oath.StepError, oath.StoreError }
 {
     let hashes: Vec<str> = []
-    if normalize(given) is .Some(plain) { hashes.push(hash_hex(plain, user_id)) }
+    if normalize(given) is .Some(plain) {
+        // Old rows from before 0.4 stay bare SHA-256 and verify without a key.
+        hashes.push(hash_hex(plain, user_id))
+        // New rows carry their key id in the prefix; the current key and each old key produce one
+        // candidate, and only the stored one deletes a row.
+        hashes.push(keyed_hash(settings.key, plain, user_id)?)
+        for old in settings.old_keys {
+            hashes.push(keyed_hash(old, plain, user_id)?)
+        }
+    }
     // One that another system made can have the length of ours too.
     if moved_plain(given) is .Some(plain) { hashes.push(moved_hash(plain, user_id)) }
     let found = false
@@ -93,8 +104,9 @@ priv fn use_recovery_code(mut tx: oath.Tx, settings: Settings, user_id: str, row
         found = Store.delete_recovery_code(tx, user_id, hash)?
     }
     if !found { return false }
-    // The row is in use, so it moves to the current key if the old one is still here.
-    if row.key_id != settings.key.id {
+    // The row is in use, so it moves to the newest envelope under the current key if it was under an
+    // old key or an older envelope.
+    if row.key_id != settings.key.id || !row.sealed.starts_with(ENVELOPE_PREFIX) {
         let was = sealed_of(row.clone())
         match (try open(settings, user_id, was.clone())) {
             .Ok(secret) => {
@@ -119,12 +131,14 @@ priv fn use_answer(mut tx: oath.Tx, settings: Settings, user_id: str, row: Secre
     }
 }
 
-/// Replaces the user's recovery codes with these.
-priv fn keep_codes(mut tx: oath.Tx, user_id: str, codes: Vec<str>) -> () needs { Store } fails { oath.StoreError } {
+/// Replaces the user's recovery codes with these, hashed under the current root key (`hmac1:`).
+priv fn keep_codes(mut tx: oath.Tx, settings: Settings, user_id: str, codes: Vec<str>) -> ()
+    needs { Store, crypto.Crypto } fails { oath.StoreError, oath.StepError }
+{
     let hashes: Vec<str> = []
     for code in codes {
         let plain = normalize(code) ?? ""
-        hashes.push(hash_hex(plain, user_id))
+        hashes.push(keyed_hash(settings.key, plain, user_id)?)
     }
     Store.replace_recovery_codes(tx, user_id, hashes)?
 }

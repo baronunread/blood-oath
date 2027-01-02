@@ -3,7 +3,7 @@ title: Before you rely on it
 description: The limits of Blood Oath and of Blood itself, and what you have to do about them.
 ---
 
-**Don't use it for real users yet.** Blood is early pre-alpha, and this library is unaudited. 0.3 can hash passwords through Blood's AWS-LC provider (`crypto.awslc`) and use `tls.awslc` for TLS, but those Blood bindings, the primitives Oath still calls directly (SHA-256, HMAC-SHA-1, legacy ChaCha20-Poly1305 rows, scrypt, SipKey), and Blood Oath itself have had no audit. [The list of what stops production use](https://github.com/baronunread/blood-oath/issues/15).
+**Don't use it for real users yet.** Blood is early pre-alpha, and this library is unaudited. Passwords, two-factor secret envelopes and keyed recovery-code hashes go through Blood's `crypto.Crypto` interface, which can use the AWS-LC provider (`crypto.awslc`); TLS can use `tls.awslc`. Those Blood bindings, the primitives Oath still calls directly (SHA-256 and legacy bare recovery-code hashes, HMAC-SHA-1, legacy ChaCha20-Poly1305 rows, scrypt, SipKey), and Blood Oath itself have had no audit. [The list of what stops production use](https://github.com/baronunread/blood-oath/issues/15).
 
 ## What you have to do
 

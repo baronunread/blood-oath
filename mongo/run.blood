@@ -18,6 +18,8 @@ priv struct Call {
     priv need: internal.topology.Need,
     /// May run twice if the first try fails in a way that makes a second one safe.
     priv retry: bool = false,
+    /// Causally follows the session's last operation. Implied for reads and writes.
+    priv follows: bool = false,
     /// The one server that can do it, for cursors.
     priv to: Option<Address> = .None,
     priv deadline: u64,
@@ -216,8 +218,14 @@ priv fn dress(
     if time_left(deadline, "preparing a command")? is .Some(left) && !in_transaction(session) && !(call.kind is .Other) && !batches {
         body.insert("maxTimeMS", (left / MS + 1).to_i64())
     }
+    leave_out_unknown(mut body, about.max_wire)
     body
 }
+
+/// MongoDB 4.2 refuses a `getMore` with the comment of its query, which newer servers expect.
+priv fn leave_out_unknown(mut body: bson.Document, max_wire: i32) { if max_wire < WIRE_4_4 && body.contains("getMore") { let _ = body.remove("comment") } }
+
+priv const WIRE_4_4: i32 = 9
 
 /// Remembers the newest cluster time and, for a session, the newest operation time.
 priv fn note_times(c: Client, session: Option<view Session>, reply: bson.Document) {

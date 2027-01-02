@@ -28,6 +28,8 @@ export type Recipe = {
   rewriteHooks?: boolean
   /** 0.3: add the matching oath*.sql provider deps to package.blood, if a clear shape is present. */
   addSqlProviders?: boolean
+  /** 0.4: required tag for a direct bson dependency, when one is present. */
+  bsonTag?: string
 }
 
 const HOOK_SQL_SNIPPET: Snippet = {
@@ -76,8 +78,9 @@ const BLOOD_028_SNIPPET: Snippet = {
 
 // Recipes are data per release line. The recipe is selected by the target version: by default the
 // version of this CLI package (so `bunx blood-oath@0.3.0 upgrade` always matches the tag being
-// installed), or `--to VERSION`. A pre-release or patch like 0.3.0-rc.1 or 0.3.1 uses the 0.3.0
-// recipe while the default git tag stays v<target>.
+// installed), or `--to VERSION`. A pre-release or patch uses the recipe for its release line, or
+// the newest earlier recipe in the same major when the line has no recipe of its own yet, while the
+// default git tag stays v<target>. 0.4 has its own recipe built on the 0.3 one.
 export const RECIPES: Record<string, Recipe> = {
   "0.2.0": {
     hooks: [
@@ -153,14 +156,28 @@ export const RECIPES: Record<string, Recipe> = {
       "Replace sql.Error with oath.StoreError in your own signatures and exhaustive matches (Unavailable, Conflict, Retry, UnknownOutcome, Internal). Do not retry UnknownOutcome silently, and keep refusals that people can cause again and again returning values rather than rolling back.",
       "Hooks: transactional methods take mut tx: oath.Tx and fail oath.StoreError. A hook body that writes its own rows with sql must wrap that SQL in provide { sql.InTx(oath.sql.in_tx(tx)) } { ... } and map sql.Error with oath.sql.store_error(e). oath.sql.in_tx(tx) is oath.Tx.handle(tx). Read and write through tx only, keep external side effects out of hooks, and make each hook idempotent: a retried transaction can run it more than once.",
       "oath.sign_in_as no longer takes a raw sql.Query: pass a closure |mut tx: oath.Tx| -> oath.UseUp returning Changed, Unchanged, Retry or Failed. Custom oath.SecondStep layers take oath.Tx and fail oath.StoreError.",
-      "oath.migrate_package and the add_moved* helpers moved to the SQL provider packages (oath.sql, oath.orgs.sql, oath.keys.sql, oath.twofactor.sql, oath.passkeys.sql). oath.better_auth stays SQLite/PostgreSQL only in 0.3.0 and needs SQL providers.",
+      "oath.migrate_package and the add_moved* helpers moved to the SQL provider packages (oath.sql, oath.orgs.sql, oath.keys.sql, oath.twofactor.sql, oath.passkeys.sql). oath.better_auth stays SQLite/PostgreSQL only and needs SQL providers.",
       "MongoDB only: one-node replica set is the minimum and standalone MongoDB is refused. Add oath.mongo and the matching oath.<feature>.mongo packages, construct with oath.mongo.with_client and provide { oath.mongo.Mongo(jobs) } plus feature .mongo layers and the driver grants. Call migrate() before serving; expiry is checked in code and TTL indexes are only cleanup.",
       "Call migrate() of every package you use before serving. On MongoDB it creates collections and indexes; never change the schema or indexes by hand.",
       "Deploy every server on the new version before relying on the new guarantees: 0.2 servers do not understand the new hook and error contract. A rollback leaves new schema and indexes in place.",
       "Run blood pkg lock and blood check, and fix every diagnostic yourself. This command never rewrites hook bodies, chooses match arms, touches a database, or changes secrets.",
-      "Browser client: after its version bump, install it in the page folder (for example bun install, or bun add blood-oath@0.3.0).",
+      "Browser client: after its version bump, install it in the page folder (for example bun install, or bun add blood-oath@{{version}}).",
     ],
   },
+}
+
+const cutover040 = "Two-factor cutover: stop all 0.3 servers before any 0.4 server handles authentication. 0.4 writes gcm2: two-factor secrets when a code is used or rotated and hmac1: recovery codes when they are turned on or replaced; 0.3 cannot read either format, so a rolling deploy or rollback can reject authenticator and recovery codes. Back up first, and do not roll back to 0.3 after 0.4 has handled authentication unless you restore the backup. If you need rolling deploys, first ship a release whose readers understand gcm2: and hmac1: without enabling the new writes."
+RECIPES["0.4.0"] = {
+  ...RECIPES["0.3.0"]!,
+  bsonTag: "v0.1.6",
+  manual: [
+    "Back up your database (SQLite file, PostgreSQL dump, or MongoDB backup) first, and check that you can restore it.",
+    cutover040,
+    "MongoDB: the vendored driver is v0.3.1 and requires bson v0.1.6. If package.blood lists bson directly, this command bumps its tag to v0.1.6; keep it at v0.1.6 before blood pkg lock.",
+    ...RECIPES["0.3.0"]!.manual.slice(1, 9),
+    "Run blood pkg lock and blood check, and fix every diagnostic yourself. This command never rewrites hook bodies, chooses match arms, touches a database, or changes secrets.",
+    "Browser client: after its version bump, install it in the page folder (for example bun install, or bun add blood-oath@{{version}}).",
+  ],
 }
 
 const SERVICE_NAMES: ServiceName[] = ["oath.Hooks", "oath.orgs.Hooks"]
@@ -255,18 +272,29 @@ Exit codes: 0 clean dry run or clean write; 1 write done but lock/check still re
 
 const normalizeVersion = (value: string): string => (value.startsWith("v") ? value.slice(1) : value)
 
+/** Manual steps with the target version filled in, so 0.4 upgrades do not say 0.3.0. */
+export const manualSteps = (recipe: Recipe, version: string): string[] =>
+  recipe.manual.map((line) => line.replaceAll("{{version}}", normalizeVersion(version)))
+
 export const recipeFor = (version: string): Recipe | undefined => {
   const exact = normalizeVersion(version)
   const direct = RECIPES[exact]
   if (direct) return direct
   const stable = exact.split("-")[0] ?? exact
-  const prerelease = RECIPES[stable]
-  if (prerelease) return prerelease
-  const match = /^(\d+)\.(\d+)\.\d+$/.exec(stable)
+  const directStable = RECIPES[stable]
+  if (directStable) return directStable
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(stable)
   if (!match) return undefined
-  const line = `${match[1]}.${match[2]}.`
-  const keys = Object.keys(RECIPES).filter((key) => key.startsWith(line)).sort()
-  return keys.length > 0 ? RECIPES[keys[keys.length - 1]!] : undefined
+  const parts = (value: string) => value.split(".").map((part) => Number(part)) as [number, number, number]
+  const target = parts(stable)
+  const earlier = Object.keys(RECIPES)
+    .map((key) => [key, parts(key)] as const)
+    .filter(([, version]) =>
+      version[0] === target[0] &&
+      (version[1] < target[1] || (version[1] === target[1] && version[2] <= target[2]))
+    )
+    .sort((a, b) => a[1][1] - b[1][1] || a[1][2] - b[1][2])
+  return earlier.length > 0 ? RECIPES[earlier[earlier.length - 1]![0]] : undefined
 }
 
 const cliDir = dirname(fileURLToPath(import.meta.url))
@@ -463,7 +491,7 @@ const depBlocks = (lines: string[]): DepBlock[] => {
 
 export type BloodBump = { after: string; notes: string[]; added: string[] }
 
-export const bumpPackageBlood = (path: string, target: string, tag: string, addSqlProviders: boolean): BloodBump => {
+export const bumpPackageBlood = (path: string, target: string, tag: string, addSqlProviders: boolean, bsonTag = ""): BloodBump => {
   const before = readFileSync(path, "utf8")
   const lines = before.split("\n")
   const blocks = depBlocks(lines)
@@ -476,6 +504,17 @@ export const bumpPackageBlood = (path: string, target: string, tag: string, addS
     const text = lines.slice(block.start, block.end + 1).join("\n")
     const name = /\bname\s*:\s*"([^"]+)"/.exec(text)?.[1]
     if (name) depNames.add(name)
+    if (name === "bson" && bsonTag !== "") {
+      let replaced = false
+      for (let l = block.start; l <= block.end; l++) {
+        const row = next[l]!
+        if (!replaced && /\btag\s*:\s*"[^"]*"/.test(row)) {
+          next[l] = row.replace(/\btag\s*:\s*"[^"]*"/, `tag: "${bsonTag}"`)
+          replaced = true
+        }
+      }
+      if (!replaced) notes.push(`${path}: a direct bson dependency has no tag; set it to ${bsonTag} before blood pkg lock`)
+    }
     if (!text.includes(REPO)) continue
     repoBlocks.push(block)
     if (!/\btag\s*:\s*"[^"]*"/.test(text)) {
@@ -804,7 +843,7 @@ const runUpgrade = (argv: string[]): number => {
   const notes: string[] = []
   for (const path of manifests) {
     const before = readFileSync(path, "utf8")
-    const result = bumpPackageBlood(path, target, tag, recipe.addSqlProviders === true)
+    const result = bumpPackageBlood(path, target, tag, recipe.addSqlProviders === true, recipe.bsonTag ?? "")
     notes.push(...result.notes)
     if (result.after !== before) edits.push({ path, kind: "package.blood", before, after: result.after, added: result.added })
   }
@@ -876,7 +915,7 @@ const runUpgrade = (argv: string[]): number => {
   const breaking = [...recipe.newErrors, ...recipe.newConfigErrors]
   console.log(`\nBreaking errors to handle yourself: ${breaking.join("; ") || "none listed"}`)
   console.log("\nManual steps:")
-  for (const line of recipe.manual) console.log(`- ${line}`)
+  for (const line of manualSteps(recipe, target)) console.log(`- ${line}`)
   if (recipe.snippets && recipe.snippets.length > 0) {
     for (const snippet of recipe.snippets) {
       console.log(`\n${snippet.title}:`)

@@ -2,7 +2,7 @@
 /// reach only the clock and random numbers.
 Package {
     name: "oath.twofactor"
-    version: "0.3.1"
+    version: "0.4.0-rc.2"
     caps: [.Clock, .Random]
     /// For the databases in the tests.
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -20,7 +20,7 @@ Package {
         Dep { name: "oath.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "oath.twofactor.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "mongo", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

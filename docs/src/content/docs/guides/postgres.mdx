@@ -28,10 +28,12 @@ Then open a pool in `main`. This one has GitHub and a proxy too:
 
 MongoDB needs a **replica set**, because Blood Oath uses transactions for atomic changes. A one-node replica set (`--replSet rs0` and one `rs.initiate()`) is enough. Standalone MongoDB is refused.
 
-Add `oath.mongo` and the `.mongo` provider of each feature you use (`oath.orgs.mongo`, `oath.keys.mongo`, `oath.twofactor.mongo`, `oath.passkeys.mongo`, `oath.device.mongo`) to `deps`, plus the driver packages from `package.lock` (`bson` and `mongo`). Your workspace `grants` need the driver's TLS edges:
+Add `oath.mongo` and the `.mongo` provider of each feature you use (`oath.orgs.mongo`, `oath.keys.mongo`, `oath.twofactor.mongo`, `oath.passkeys.mongo`, `oath.device.mongo`) to `deps`, from the same Blood Oath tag as the rest of your app. Also add the vendored MongoDB driver (`mongo` from the same repository's `mongo/` folder) and its `bson` v0.1.6 dependency. The driver depends on `tls` directly, so your workspace `grants` only need its `tls.io` edge:
 
 ```blood
-Grant { via: ["mongo", "tls"], source: .Blood, caps: [.Fs] }
+Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
+Dep { name: "mongo", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "mongo" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "tls", source: .Blood, caps: [.Fs] }
 Grant { via: ["mongo", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ```
 
@@ -56,11 +58,13 @@ let out = oath.mongo.with_client<(), oath.StoreError>(client, "app", { jobs =>
 ```
 
 - `oath.mongo.Mongo(jobs)` provides `oath.Store` and the document helpers; feature `.mongo` layers implement the same feature stores as the SQL layers, over the same `oath.Tx`.
+- The store asks to read from the primary, even if the connection string asks for another read preference, so sign-out, blocking and credential changes apply at once on a connection that discovers the primary. Do not point `directConnection=true` at a secondary, and do not pair majority `readConcernLevel` with `w=1` writes: a lagging secondary or an earlier snapshot can still return a revoked session.
+- `mongo.Client.connect` pings the server and `oath.migrate()` must succeed before the app serves, so retry startup or let a supervisor restart the process. Once the app is serving inside `with_client`, a MongoDB outage answers `StoreError.Unavailable` and later requests check the topology again, recovering when MongoDB returns. Standalone servers and sharded clusters stay refused with `StoreError.Internal`.
 - Index creation is idempotent in each provider's `migrate()`, which answers how many indexes were newly created: a repeat call returns 0, like a repeat SQL migration. There is no schema-version table on MongoDB.
 - Expiry is always checked in code. TTL indexes are cleanup only.
 - App hooks receive `oath.Tx` on every database. On MongoDB an app writes its own collections with the `oath.mongo` document helpers inside the same transaction; on SQL it uses `provide { sql.InTx(oath.sql.in_tx(tx)) }`.
-- `oath.better_auth` is SQLite and PostgreSQL only in 0.3. It cannot move an app into a MongoDB database.
-- The client is vendored in the Blood Oath repository and patched for Blood 0.0.28's TLS provider. Provide `crypto.awslc` and `tls.awslc` at the root as in the SQL example; tests can use `tls.Disabled` and `crypto.Unaudited`.
+- `oath.better_auth` is SQLite and PostgreSQL only. It cannot move an app into a MongoDB database.
+- The `mongo/` folder is a copy of `mongo.blood` v0.3.1 with only its `toolchain` line removed so Blood 0.0.28 accepts it; upstream v0.3.1 already includes the `tls.Tls` provider changes and the Blood 0.0.30 fix. Take `mongo` from the same Blood Oath tag as `oath.mongo`. Provide `crypto.awslc` and `tls.awslc` at the root as in the SQL example; tests can use `tls.Disabled` and `crypto.Unaudited`.
 
 ## The whole package file
 

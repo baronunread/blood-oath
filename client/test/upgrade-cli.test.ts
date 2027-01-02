@@ -11,6 +11,7 @@ import {
   bumpPackageJson,
   parseFlags,
   readCliVersion,
+  manualSteps,
   recipeFor,
   RECIPES,
   TX_HOOK_METHODS,
@@ -36,7 +37,7 @@ const cliRun = (args: string[], cwd?: string, env?: NodeJS.ProcessEnv) => {
 }
 
 test("recipes cover the release line and use the settled 0.3 API", () => {
-  expect(Object.keys(RECIPES)).toEqual(["0.2.0", "0.3.0"])
+  expect(Object.keys(RECIPES)).toEqual(["0.2.0", "0.3.0", "0.4.0"])
   expect(recipeFor("0.2.0")).toBeDefined()
   expect(recipeFor("0.3.0")).toBeDefined()
   expect(recipeFor("v0.3.0")).toBe(recipeFor("0.3.0"))
@@ -44,6 +45,12 @@ test("recipes cover the release line and use the settled 0.3 API", () => {
   expect(recipeFor("0.3.1")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("v0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.4.0")).toBe(RECIPES["0.4.0"])
+  expect(recipeFor("0.4.0")).not.toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.4.0-rc.1")).toBe(recipeFor("0.4.0"))
+  expect(recipeFor("v0.4.0-rc.1")).toBe(recipeFor("0.4.0"))
+  expect(recipeFor("0.4.1")).toBe(recipeFor("0.4.0"))
+  expect(recipeFor("0.1.0")).toBeUndefined()
   expect(recipeFor("9.9.9")).toBeUndefined()
 
   const old = recipeFor("0.2.0")!
@@ -88,6 +95,25 @@ test("recipes cover the release line and use the settled 0.3 API", () => {
   expect(snippets).toContain("oath.mongo.with_client")
   expect(TX_HOOK_METHODS["oath.Hooks"]).toContain("user_created")
   expect(TX_HOOK_METHODS["oath.orgs.Hooks"]).toContain("deleted")
+
+  const next04 = recipeFor("0.4.0")!
+  expect(next04.bsonTag).toBe("v0.1.6")
+  expect(RECIPES["0.3.0"]!.bsonTag).toBeUndefined()
+  const manual04 = manualSteps(next04, "0.4.0-rc.1").join("\n")
+  for (const gate of [
+    "stop all 0.3 servers",
+    "gcm2:",
+    "hmac1:",
+    "rolling deploy",
+    "roll back to 0.3",
+    "backup",
+    "bson v0.1.6",
+    "bun add blood-oath@0.4.0-rc.1",
+  ]) {
+    expect(manual04.toLowerCase()).toContain(gate.toLowerCase())
+  }
+  expect(manual04).not.toContain("0.3.0")
+  expect(manualSteps(next, "0.3.1").join("\n")).toContain("bun add blood-oath@0.3.1")
 })
 
 test("flags parse, default to dry run, and reject bad arguments", () => {
@@ -454,6 +480,36 @@ exit 0
   const log2 = readFileSync(join(markers, "log2"), "utf8").trim().split("\n")
   expect(log2).toEqual(["pkg lock", "check --json"])
   expect(existsSync(join(markers, "log"))).toBe(true)
+})
+
+test("0.4 recipe bumps a direct bson pin and prints the target client version", () => {
+  const dir = mkdtempSync(join(tmpdir(), "oath-upgrade-040-"))
+  const path = join(dir, "package.blood")
+  const manifest = `Package {
+    name: "app"
+    deps: [
+        Dep { name: "oath", source: .Git { url: "${REPO}", tag: "v0.3.1", path: "oath" }, caps: [.Clock, .Random] }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+    ]
+}
+`
+  writeFileSync(path, manifest)
+
+  // 0.3 targets keep the old direct bson pin.
+  const old = bumpPackageBlood(path, "0.3.1", "v0.3.1", true)
+  expect(old.after).toContain('name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" }')
+
+  const next = bumpPackageBlood(path, "0.4.0-rc.1", "v0.4.0-rc.1", true, "v0.1.6")
+  expect(next.after).toContain('name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" }')
+  expect(next.after).toContain(`tag: "v0.4.0-rc.1", path: "oath"`)
+
+  const run = cliRun(["--to", "0.4.0-rc.1"], dir)
+  expect(run.code).toBe(0)
+  expect(run.stdout).toContain("Blood Oath upgrade to 0.4.0-rc.1 (dry run)")
+  expect(run.stdout).toContain("tag: \"v0.1.6\"")
+  expect(run.stdout).toContain("stop all 0.3 servers")
+  expect(run.stdout).toContain("bun add blood-oath@0.4.0-rc.1")
+  expect(run.stdout).not.toContain("bun add blood-oath@0.3.0")
 })
 
 test("provider deps follow the app shape, including better_auth, and passkeys get the Fs cap", () => {

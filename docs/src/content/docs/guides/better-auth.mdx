@@ -82,16 +82,16 @@ Two users whose addresses become one once written our way (capitals, for example
 1. Add these to `deps` in `package.blood`, also the ones you have no use for: the move is made of all of them.
 
    ```blood
-   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.orgs" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.keys" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
-   Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.sql" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.better_auth", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.better_auth" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.orgs", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.orgs" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.keys" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.passkeys" }, caps: [.Clock, .Fs, .Random] }
+   Dep { name: "oath.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.orgs.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.orgs.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.keys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.keys.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.passkeys.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.passkeys.sql" }, caps: [.Clock, .Fs, .Random] }
    ```
 
    The move writes through the SQL provider packages, so it needs the five `.sql` providers as well.
@@ -218,7 +218,7 @@ Better Auth encrypts the secret of an authenticator app with your app's own secr
 - **`two_factor_settings`** is what your new server gives `oath.twofactor.TwoFactor.With`. See [two-factor sign-in](/guides/two-factor/) for how to make the key.
 - Leave `two_factor` out if you changed `digits` or `period` in `totpOptions`. We take six digits and 30 seconds, so every code would be wrong.
 - Better Auth lets an app encrypt recovery codes with a function of its own. We can't open those, and people make new ones.
-- Moved recovery codes keep their capitals: `aB3dE-fG7hJ` is not `ab3de-fg7hj`. They are shorter than ours. New ones replace them all.
+- Moved recovery codes keep their capitals: `aB3dE-fG7hJ` is not `ab3de-fg7hj`. They are shorter than ours. New ones replace them all. Moved codes stay stored as legacy bare SHA-256 hashes and verify without the new key; replacing them moves the person to keyed HMAC-SHA-256 hashes under the current key.
 
 ## What people notice
 

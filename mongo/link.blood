@@ -54,6 +54,7 @@ priv fn tls_error(address: Address, e: tls.Error) -> Error {
         .Io { fault } => io_error(address, fault),
         .Truncated { .. } => network(address, "the server closed the connection"),
         .Cert { fault, .. } => .Tls { address: "$address", reason: certificate_fault(fault) },
+        .Disabled => .Tls { address: "$address", reason: "the app provides a TLS layer that refuses TLS, such as tls.Disabled" },
         other => .Tls { address: "$address", reason: std.text.show(other) },
     }
 }
@@ -70,7 +71,7 @@ priv fn certificate_fault(fault: tls.CertError) -> str {
 priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poll) ?? () }
 
 /// Connects to the first address of `a` that answers.
-priv fn dial(a: Address, deadline: u64) -> std.os.Fd needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+priv fn dial(a: Address, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
     let names: Vec<str> = if (try std.sys.IpAddr.parse(a.host)) is .Ok(_) { [a.host.clone()] } else {
         try { std.sys.Dns.resolve(a.host)? } catch { e => fail network(a, std.text.show(e)) }
     }
@@ -93,13 +94,13 @@ priv fn dial(a: Address, deadline: u64) -> std.os.Fd needs { tls.Tls, std.sys.Ne
 
 /// Opens a connection, with TLS if `roots` says which certificates to trust.
 priv fn open_link(a: Address, roots: Option<tls.TrustStore>, deadline: u64) -> Link
-    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     link_from_fd(a, move dial(a, deadline)?, roots, deadline)?
 }
 
 /// Takes over a connected socket. Closes it on failure.
 priv fn link_from_fd(a: Address, move fd: std.os.Fd, roots: Option<tls.TrustStore>, deadline: u64) -> Link
-    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let (ready, poll) = watch(a, move fd)?
     let .Some(trust) = roots else {
         return Link { channel: .Plain { fd: ready }, poll, events: [], address: a.clone() }
@@ -115,7 +116,7 @@ priv fn link_from_fd(a: Address, move fd: std.os.Fd, roots: Option<tls.TrustStor
 }
 
 /// Makes the socket non-blocking and opens a poller for it.
-priv fn watch(a: Address, move fd: std.os.Fd) -> (std.os.Fd, std.sys.Poller) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn watch(a: Address, move fd: std.os.Fd) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     errdefer std.sys.Net.close_quiet(move fd)
     try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail io_error(a, e) }
     let poll = try { std.sys.Poll.open()? } catch { e => fail io_error(a, e) }
@@ -146,7 +147,7 @@ priv fn handshake(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     deadline: u64,
-) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let seed: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut seed)
     let filled: Result<(), Error> = try { fill_random(mut seed)?; .Ok(()) } catch { e => .Err(e) }
@@ -155,11 +156,8 @@ priv fn handshake(
         fail e
     }
     let config = tls.ClientConfig { server_name: server_name(a), roots: roots.clone() }
-    let started = try tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
-    let first: tls.io.Handshake = match move started {
-        .Ok(hs) => hs,
-        .Err(e) => fail tls_error(a, e),
-    }
+    // Closes the socket itself when it fails.
+    let first = try { tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())? } catch { e => fail tls_error(a, e) }
     loop (hs: tls.io.Handshake = first) {
         // `advance` closes the socket itself when it fails.
         let step = try { hs.advance()? } catch { e => fail tls_error(a, e) }
@@ -221,7 +219,7 @@ priv fn would_block(e: std.sys.IoError) -> bool {
 priv const STALL_MS: u64 = 30_000
 
 /// Sends all of `data`.
-priv fn link_write(mut l: Link, data: [u8], deadline: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn link_write(mut l: Link, data: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let at: u64 = 0
     loop {
         let _ = time_left(deadline, "sending a command")?
@@ -243,7 +241,7 @@ priv fn link_write(mut l: Link, data: [u8], deadline: u64) needs { tls.Tls, std.
 }
 
 /// Sends what the socket takes right now.
-priv fn Link.push(mut l: Link, data: [u8]) -> Moved needs { tls.Tls, std.sys.Net } fails { Error } {
+priv fn Link.push(mut l: Link, data: [u8]) -> Moved needs { std.sys.Net, tls.Tls } fails { Error } {
     match move l.channel {
         .Fake { line } => {
             let heard = try fake_hear(mut line, data)
@@ -295,7 +293,7 @@ priv fn Link.push(mut l: Link, data: [u8]) -> Moved needs { tls.Tls, std.sys.Net
 priv fn Link.has_backlog(l: Link) -> bool { if l.channel is .Tls { stream } { stream.wants_write() } else { false } }
 
 /// Reads at least one byte onto the end of `out`. A TLS record may bring more than `most`.
-priv fn link_read(mut l: Link, mut out: std.bytes.Bytes, most: u64, deadline: u64) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn link_read(mut l: Link, mut out: std.bytes.Bytes, most: u64, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     loop {
         let _ = time_left(deadline, "reading a reply")?
         match l.pull(mut out, most)? {
@@ -307,7 +305,7 @@ priv fn link_read(mut l: Link, mut out: std.bytes.Bytes, most: u64, deadline: u6
 }
 
 /// Reads what has already arrived.
-priv fn Link.pull(mut l: Link, mut out: std.bytes.Bytes, most: u64) -> Moved needs { tls.Tls, std.sys.Net } fails { Error } {
+priv fn Link.pull(mut l: Link, mut out: std.bytes.Bytes, most: u64) -> Moved needs { std.sys.Net, tls.Tls } fails { Error } {
     match move l.channel {
         .Fake { line } => {
             let said = fake_say(mut line, mut out)
@@ -369,12 +367,12 @@ priv fn Link.fake_waited(mut l: Link) {
 }
 
 /// True if an idle connection still looks usable: open, with nothing waiting to be read.
-priv fn link_is_quiet(mut l: Link) -> bool needs { tls.Tls, std.sys.Net } {
+priv fn link_is_quiet(mut l: Link) -> bool needs { std.sys.Net, tls.Tls } {
     let scrap = std.bytes.Bytes.new()
     (try l.pull(mut scrap, 1)) is .Ok(.Blocked)
 }
 
-priv fn close_link(move l: Link) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Link { channel, poll, .. } = move l
     close_poll(mut poll)
     match move channel {

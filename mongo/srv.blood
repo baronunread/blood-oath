@@ -5,7 +5,7 @@ namespace mongo
 priv const DNS_WAIT_MS: u64 = 2_000
 
 /// Fills in `hosts`, and the options the name's TXT record may set, from DNS.
-priv fn resolve_srv(mut c: Config) needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+priv fn resolve_srv(mut c: Config) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls } fails { Error } {
     let servers = name_servers()?
     let .Srv(found) = lookup(servers, "_mongodb._tcp.${c.srv_name}", .Srv)? else { return }
     if found.is_empty() { fail .Config("DNS has no servers for this mongodb+srv:// name") }
@@ -53,7 +53,7 @@ priv fn name_servers() -> Vec<Address> needs { std.sys.Fs } fails { Error } {
 }
 
 /// Asks each name server in turn, twice, until one answers.
-priv fn lookup(servers: Vec<Address>, name: str, kind: internal.dns.RecordType) -> internal.dns.Answer from {} needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn lookup(servers: Vec<Address>, name: str, kind: internal.dns.RecordType) -> internal.dns.Answer from {} needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let last: Error = .Config("no name server answered")
     for _ in 0u64..2 {
         for server in servers {
@@ -72,7 +72,7 @@ priv fn lookup(servers: Vec<Address>, name: str, kind: internal.dns.RecordType) 
 }
 
 /// Sends the question over UDP, and again over TCP if the answer didn't fit.
-priv fn ask(server: Address, question: Vec<u8>) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn ask(server: Address, question: Vec<u8>) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let deadline = deadline_after(DNS_WAIT_MS)
     let ip = try { std.sys.IpAddr.parse(server.host)? } catch { std.Malformed { .. } => fail network(server, "bad address") }
     // The socket is connected, so the system drops answers from anyone else, and it picks a random
@@ -87,14 +87,14 @@ priv fn ask(server: Address, question: Vec<u8>) -> Vec<u8> needs { tls.Tls, std.
     }
 }
 
-priv fn ask_once(mut link: Link, question: Vec<u8>, deadline: u64) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn ask_once(mut link: Link, question: Vec<u8>, deadline: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     link_write(mut link, question, deadline)?
     let out = std.bytes.Bytes.new()
     link_read(mut link, mut out, internal.dns.MAX_UDP, deadline)?
     out.into_vec()
 }
 
-priv fn ask_tcp(server: Address, question: Vec<u8>) -> Vec<u8> needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn ask_tcp(server: Address, question: Vec<u8>) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let deadline = deadline_after(DNS_WAIT_MS)
     let link = open_link(server, .None, deadline)?
     let framed: Vec<u8> = []

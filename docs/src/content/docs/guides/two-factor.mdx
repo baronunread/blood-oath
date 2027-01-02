@@ -10,6 +10,10 @@ export const part = (name) =>
 
 `oath.twofactor` adds a [second step](/reference/options/#oathsecondstep): after the password or GitHub, a person who turned it on also gives the six digits of their authenticator app. If they lose the phone, a recovery code works instead. `oath.twofactor.http` adds the routes for turning it on and off.
 
+:::caution[Upgrading from 0.3]
+0.4 writes `gcm2:` secrets when a code is used or the key is rotated and writes new recovery codes as `hmac1:`. A 0.3 server cannot read either format, so a rolling deploy or rollback to 0.3 can reject authenticator codes and recovery codes. Back up first, stop all 0.3 servers before any 0.4 server handles authentication, and do not roll back to 0.3 after 0.4 has handled authentication unless you restore the backup. [Upgrade guide](/guides/upgrading/#upgrade-from-03-to-04).
+:::
+
 ## Add it to your app
 
 <Steps>
@@ -17,22 +21,22 @@ export const part = (name) =>
 1. Add the two packages to `deps` in `package.blood`, then run `blood pkg lock`.
 
    ```blood
-   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.twofactor" }, caps: [.Clock, .Random] }
-   Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.3.1", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.twofactor" }, caps: [.Clock, .Random] }
+   Dep { name: "oath.twofactor.http", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.twofactor.http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+   Dep { name: "oath.twofactor.sql", source: .Git { url: "https://github.com/baronunread/blood-oath.git", tag: "v0.4.0-rc.2", path: "oath.twofactor.sql" }, caps: [.Clock, .Random] }
    ```
 
    For MongoDB, use `oath.twofactor.mongo` (with `oath.mongo`) instead of `oath.twofactor.sql`.
 
-2. Make a key. It encrypts each person's secret in your database.
+2. Make a key. It encrypts each person's secret and keys their recovery codes in your database. Subkeys for each purpose are derived from it with HKDF-SHA-256, so a secret envelope (`gcm2:`) and a recovery-code hash (`hmac1:<key id>:<hex>`) never share raw key bytes.
 
    ```sh
    openssl rand -hex 32
    ```
 
-   Put it in the environment of the server, as `TWO_FACTOR_KEY`. **Keep it out of the database and out of your repository**: someone with a copy of the database and the key can make anybody's codes. Keep a copy somewhere safe too. Without the key no code from an authenticator app works.
+   Put it in the environment of the server, as `TWO_FACTOR_KEY`. **Keep it out of the database and out of your repository**: someone with a copy of the database and the key can make anybody's codes. Keep a copy somewhere safe too. Without the key no code from an authenticator app works, and new keyed recovery codes do not verify.
 
-3. Read it. `issuer` is the name the authenticator app shows. The first argument, `2026-12`, names this key, so that you can change it later.
+3. Read it. `issuer` is the name the authenticator app shows. The first argument, `2026-12`, names this key, so that you can change it later. The id is stored beside each sealed secret and inside each new recovery-code hash.
 
    <Code code={part("key")} lang="blood" />
 
@@ -121,7 +125,7 @@ Give the new key a new name, and keep the old one in `old_keys`:
 
 <Code code={part("rotate")} lang="blood" />
 
-A person's secret moves to the new key the next time they use a code or a recovery code. Keep the old key until none is left:
+A person's secret moves to the new key the next time they use a code or a recovery code. Recovery codes made under an old key stay keyed to that old key until the person replaces them; `new_recovery_codes` always hashes codes under the current key. Keep the old key until none is left:
 
 <Code code={part("left")} lang="blood" />
 
@@ -135,4 +139,5 @@ Somebody who never signs in again stays on the old key.
 - The owner gets a letter when two-factor is turned on or off, when the recovery codes are replaced and when one of them is used.
 - Your app hears of it too, to keep a record or send an alert: `second_step_changed` of your [`oath.Hooks`](/reference/options/#oathhooks), with `AuthenticatorAdded`, `AuthenticatorRemoved` or `RecoveryCodesReplaced`. It runs inside the change and can refuse it. Deleting the account and statements of your own, as above, don't call it.
 - **Somebody who signs in only with GitHub has no password to ask for.** A thief with their session cookie, less than 15 minutes old, can turn two-factor on with an app of their own and lock them out. The owner gets a letter. A password reset doesn't undo it, your support does, as above.
-- If the key is lost, recovery codes still work. With one, a person can turn two-factor off with another and set it up again.
+- **Recovery-code hashes are versioned.** New codes are stored as `hmac1:<key id>:<64 hex>`, an HMAC-SHA-256 under a purpose subkey derived from your key. Bare SHA-256 hashes made before 0.4, and codes moved from Better Auth, still verify and are deleted on use; they stay legacy until used or replaced. Replacing codes moves the person to the current key and the keyed format.
+- **If the key is lost**, secrets and new keyed recovery codes do not open. Only legacy bare SHA-256 recovery codes made before 0.4 still work without a key; with one of those a person can turn two-factor off and set it up again. Regenerating codes moves the account to keyed hashes under the current key.

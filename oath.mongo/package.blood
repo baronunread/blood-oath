@@ -1,11 +1,11 @@
 /// MongoDB provider for the core `oath` rules. Requires a replica set (transactions).
 Package {
     name: "oath.mongo"
-    version: "0.3.1"
+    version: "0.4.0-rc.2"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep { name: "mongo", caps: [.Clock, .Fs, .Net, .Random] }
     ]
     test_deps: [
