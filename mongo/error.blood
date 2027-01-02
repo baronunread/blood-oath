@@ -45,7 +45,7 @@ pub struct ServerError {
     /// The code's name, such as `Unauthorized`. Empty if the server didn't send it.
     pub name: str,
     pub message: str,
-    /// Structured errInfo, when supplied by the server.
+    /// The server's `errInfo`, or `keyPattern` and `keyValue` for a duplicate key.
     pub details: bson.Document = bson.Document.new(),
     /// Labels such as `TransientTransactionError`.
     pub labels: Vec<str> = [],

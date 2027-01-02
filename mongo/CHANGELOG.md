@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.3.1
+
+For Blood 0.0.30, which refuses the code of 0.3.0. Calls written for 0.3.0 still compile. Two rare things don't: implicit copies of a `BulkOptions`, and patterns that name all fields of a `Write` without `..`.
+
+Every operation on documents now takes [the server's options](docs/read-and-write.md#options-without-a-field):
+
+- `count_documents`, `estimated_document_count`, `distinct`, `insert_one`, `insert_many`, `delete_one` and `delete_many` have an options argument, with keys such as `hint`, `collation`, `comment` and `let` in `more`.
+- `count_documents` has `skip` and `limit`.
+- `insert_many` tries every document with `InsertOptions { ordered: false }`.
+- Updates and replacements also take `comment`, `let` and `bypassDocumentValidation`.
+- In `bulk_write`, each write takes `collation`, `hint` and `sort`, and updates take `array_filters` or a `pipeline`. `BulkOptions` takes `comment`, `let` and `bypassDocumentValidation`. `upsert` is `false` if left out.
+- `WatchOptions` has `batch_size`, and takes `comment` and `collation`.
+- The `comment` of a query also goes with its requests for more results.
+
+Also:
+
+- Updated `bson` to `v0.1.6`, which is for Blood 0.0.30 and reads a `Double` from 2^63 up to 2^64 as a `u64`. If your `package.blood` lists `bson` directly, use the same tag.
+
+Testing and documentation:
+
+- The [MongoDB specifications](specs/README.md) that the tests use are pinned in `specs/config.json`, and `integration.sh specs` prints how much of each one the driver covers. With the new options it passes 70.8% of these tests on MongoDB 8.0, up from 66.6%. Thanks to [@alexbevi](https://github.com/alexbevi).
+
+## 0.3.0
+
+For Blood 0.0.28. **Breaking:** `mongo.Io` includes `tls.Tls`, which `std.sys.Host` doesn't provide. Every app has to choose a TLS layer in `main` and in its tests.
+
+Before:
+
+```rust
+provide { std.sys.Host } {
+```
+
+After:
+
+```rust
+provide { std.sys.Host, tls.Unaudited } {
+```
+
+- Use `tls.Disabled` instead where nothing uses TLS, such as tests with `mongo.Fake`.
+- In `package.blood`, add `Dep { name: "tls", source: .Blood, caps: [.Fs] }`. Remove the grant for `["mongo", "tls"]`, and add `source: .Blood` to the one for `["mongo", "tls.io"]`.
+- Connecting with TLS while the app provides `tls.Disabled` fails with an error that says so.
+
+## 0.2.4
+
+For Blood 0.0.26. Fixes found with MongoDB's shared driver tests. The public API is unchanged.
+
+- `Client.database_names` and `Session.abort` retry once after a connection failure. Before, a lost abort could leave a transaction's locks in place until the server timed it out.
+- The client's read concern now applies to transactions that begin with a write.
+- Writes in a session are causally consistent with its earlier operations, as reads already were.
+- `find` sends a `batchSize` of `limit + 1` when `batch_size` equals `limit`, as the CRUD specification requires.
+- `ServerError.details` has `keyPattern` and `keyValue` for duplicate keys in `find_one_and_update` and `find_one_and_replace`.
+- An empty `authSource=` is an error. Before, it was ignored with a warning.
+- `Session.begin` and `Session.commit` use the error messages of the transactions specification, such as `transaction already in progress`.
+
+Testing and documentation:
+
+- CI runs on MongoDB 7.0, 8.0, 8.3 and 9.0, including the shared driver tests.
+- Added a [skill for coding agents](skills/mongo-blood/SKILL.md).
+
 ## 0.2.3
 
 For Blood 0.0.26 and its connection pool, Snappy and TLS packages. The public API is unchanged.

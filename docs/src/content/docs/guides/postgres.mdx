@@ -28,10 +28,12 @@ Then open a pool in `main`. This one has GitHub and a proxy too:
 
 MongoDB needs a **replica set**, because Blood Oath uses transactions for atomic changes. A one-node replica set (`--replSet rs0` and one `rs.initiate()`) is enough. Standalone MongoDB is refused.
 
-Add `oath.mongo` and the `.mongo` provider of each feature you use (`oath.orgs.mongo`, `oath.keys.mongo`, `oath.twofactor.mongo`, `oath.passkeys.mongo`, `oath.device.mongo`) to `deps`, plus the driver packages from `package.lock` (`bson` and `mongo`). Your workspace `grants` need the driver's TLS edges:
+Add `oath.mongo` and the `.mongo` provider of each feature you use (`oath.orgs.mongo`, `oath.keys.mongo`, `oath.twofactor.mongo`, `oath.passkeys.mongo`, `oath.device.mongo`) to `deps`, plus the MongoDB driver (`mongo` v0.3.1) and its `bson` v0.1.6 dependency. The driver depends on `tls` directly, so your workspace `grants` only need its `tls.io` edge:
 
 ```blood
-Grant { via: ["mongo", "tls"], source: .Blood, caps: [.Fs] }
+Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
+Dep { name: "mongo", source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }, caps: [.Clock, .Fs, .Net, .Random] }
+Dep { name: "tls", source: .Blood, caps: [.Fs] }
 Grant { via: ["mongo", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
 ```
 
@@ -60,7 +62,7 @@ let out = oath.mongo.with_client<(), oath.StoreError>(client, "app", { jobs =>
 - Expiry is always checked in code. TTL indexes are cleanup only.
 - App hooks receive `oath.Tx` on every database. On MongoDB an app writes its own collections with the `oath.mongo` document helpers inside the same transaction; on SQL it uses `provide { sql.InTx(oath.sql.in_tx(tx)) }`.
 - `oath.better_auth` is SQLite and PostgreSQL only in 0.3. It cannot move an app into a MongoDB database.
-- The client is vendored in the Blood Oath repository and patched for Blood 0.0.28's TLS provider. Provide `crypto.awslc` and `tls.awslc` at the root as in the SQL example; tests can use `tls.Disabled` and `crypto.Unaudited`.
+- The client is vendored in the Blood Oath repository from `mongo.blood` v0.3.1, with only its `toolchain` line removed so Blood 0.0.28 accepts it. Upstream v0.3.1 already includes the `tls.Tls` provider changes and the Blood 0.0.30 fix. Provide `crypto.awslc` and `tls.awslc` at the root as in the SQL example; tests can use `tls.Disabled` and `crypto.Unaudited`.
 
 ## The whole package file
 

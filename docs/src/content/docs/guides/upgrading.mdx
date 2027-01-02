@@ -11,9 +11,9 @@ Blood is early pre-alpha, and this library is unaudited. 0.3 can hash passwords 
 
 ## Upgrade from 0.2 to 0.3
 
-0.3 needs **Blood 0.0.28**. It separates the rules from the database, adds MongoDB and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. SQLite and PostgreSQL behaviour is unchanged. MongoDB is new, and requires a replica set.
+0.3 needs **Blood 0.0.28** or newer; it is tested on Blood 0.0.28 and 0.0.30. It separates the rules from the database, adds MongoDB and moves password hashing and TLS to Blood's `crypto.Crypto` and `tls.Tls` providers. SQLite and PostgreSQL behaviour is unchanged. MongoDB is new, and requires a replica set.
 
-### 1. Move to Blood 0.0.28
+### 1. Move to Blood 0.0.28 or newer
 
 Update Blood itself first. Add the crypto and TLS interfaces plus the AWS-LC providers to `deps`, and give every explicit `Package.caps` `.Fs` and `.Random` (plus `.Net` if you use HTTP or PostgreSQL). The AWS-LC packages need `allow_ffi: true`, and `crypto.awslc` lists `caps: [.Random]` (accepted on Blood 0.0.28 and required from 0.0.30):
 

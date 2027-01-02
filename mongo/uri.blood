@@ -122,7 +122,7 @@ priv fn read_options(mut c: Config, mut options: Options, query: str) fails { Er
         if seen.contains(name) && name != "readPreferenceTags" { c.warnings.push("option '${name}' is set more than once") }
         seen.push(name.clone())
         if value.is_empty() && name != "readPreferenceTags" {
-            if turns_on_tls(name) || name == "authMechanism" { fail .Config("option '${name}' has no value") }
+            if turns_on_tls(name) || name == "authMechanism" || name == "authSource" { fail .Config("option '${name}' has no value") }
             c.warnings.push("option '${name}' has no value")
             continue
         }

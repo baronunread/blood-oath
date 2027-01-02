@@ -7,6 +7,6 @@ Package {
         Dep { name: "oath", caps: [.Clock, .Random] }
         Dep { name: "oath.device", caps: [.Clock, .Random] }
         Dep { name: "oath.mongo", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
     ]
 }
