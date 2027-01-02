@@ -3,7 +3,9 @@ namespace oath.twofactor
 
 priv const KEY_BYTES: u64 = 32
 
-/// One of the app's keys. The id is kept beside what was encrypted, so the key can be changed later.
+/// One of the app's keys. The id is kept beside each sealed secret and inside each new recovery-code
+/// hash, so the key can be changed later. Purpose subkeys are derived from the 32 secret bytes with
+/// HKDF-SHA-256; the raw bytes are never used directly for a purpose.
 /// Make the 32 bytes with a random generator, keep them out of the database and the repository.
 pub struct Key {
     /// 1 to 32 of `a` to `z`, `0` to `9`, `-` and `_`. Never give two keys the same one.

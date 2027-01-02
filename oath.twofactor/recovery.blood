@@ -73,8 +73,27 @@ pub fn normalize(text: str) -> Option<str> {
     .Some(out)
 }
 
-/// SHA-256 of `code` and the user's id joined as `code:user_id`, in lowercase hex. The id makes
-/// two users with the same recovery code store different hashes.
+/// Legacy recovery-code hash: SHA-256 of `code` and the user's id joined as `code:user_id`, in
+/// lowercase hex. Rows made before 0.4 and Better Auth moved codes still verify with it, so do not
+/// change it. New codes use [[keyed_hash]] instead.
 pub fn hash_hex(code: str, user_id: str) -> str {
     std.enc.hex_32(std.crypto.sha256("${code}:${user_id}"))
+}
+
+/// Prefix of the stored hash of a recovery code made from 0.4 on: `hmac1:<key_id>:<64 hex>`.
+priv const KEYED_PREFIX: str = "hmac1:"
+
+/// The keyed hash of a new recovery code: `hmac1:<key.id>:<64 lowercase hex>`.
+///
+/// The MAC key is the recovery-code subkey derived from `key.secret` through HKDF-SHA-256 (purpose
+/// separation), not the root key bytes. The message binds the format version, `key.id`, the user's
+/// id and the normalized code, so two users or two keys never share a hash and verification can
+/// pick the current or an old key from the stored prefix. The code's own alphabet and length still
+/// come from [[new_codes]] and [[normalize]].
+pub fn keyed_hash(key: Key, code: str, user_id: str) -> str needs { crypto.Crypto } fails { oath.StepError } {
+    let secret = purpose_key(key, PURPOSE_RECOVERY)?
+    defer std.mem.volatile_zero(mut secret)
+    let message = std.bytes.of_str("oath.twofactor recovery code hmac1\n${key.id}\n${user_id}\n${code}")
+    let tag = hmac_tag(secret, message.view_of())?
+    "${KEYED_PREFIX}${key.id}:${std.enc.hex_32(tag)}"
 }

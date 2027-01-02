@@ -3,6 +3,9 @@
 /// Blood is pre-alpha and its cryptography is unaudited. Not for real users.
 namespace oath
 
+/// Password hashing goes only through `crypto.Crypto`; there is no custom hash or verify callback
+/// on `Config`. Provide `crypto.awslc.Sys, crypto.awslc.Live` in production, `crypto.Unaudited` in
+/// tests, or a custom `crypto.Crypto` layer, and tune Argon2id with `hash` and `hashes_at_once`.
 pub struct Config {
     /// Where people reach the app, such as `https://app.example.com`. Never taken from a request.
     pub origin: str
@@ -23,10 +26,12 @@ pub struct Config {
     /// The page where somebody back from GitHub gives their second step. After a password the page
     /// that signed in asks for it itself. Unused with `oath.SecondStep.None`.
     pub second_step_path: str = "/second-step"
-    /// After raising this, each password is hashed again when its owner signs in. Until then a wrong
-    /// password for that address is refused faster than for an unknown one.
+    /// Argon2id cost for new passwords. After raising this, each password is hashed again when its
+    /// owner signs in. Until then a wrong password for that address is refused faster than for an
+    /// unknown one. Hashing itself is provided by `crypto.Crypto`, not by callbacks.
     pub hash: oath.phc.Params = oath.phc.Params { memory_kib: 19_456, iterations: 2, parallelism: 1 }
-    /// Password hashes computed at the same time. Each takes `hash.memory_kib` of memory.
+    /// Password hashes computed at the same time, each taking `hash.memory_kib` of memory. Extra
+    /// sign-ins wait up to 2 seconds, then fail with `RateLimited`.
     pub hashes_at_once: u64 = 2
     /// The fewest characters of a new password, from 8 to 128. Older, shorter ones still sign in.
     pub shortest_password: u64 = oath.phc.MIN_PASSWORD_CHARS

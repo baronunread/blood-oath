@@ -1,0 +1,156 @@
+/// Keyed recovery codes across SQLite: new format, mixed legacy/moved rows, and rotation.
+namespace oath.twofactor
+
+@derive(sql.Row)
+priv struct KeyedCodeRow { hash: str }
+
+priv fn stored_hashes(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for row in sql"SELECT hash FROM oath_twofactor_codes WHERE user_id = $user_id ORDER BY hash".query_as<KeyedCodeRow>()? {
+        out.push(row.hash.clone())
+    }
+    out
+}
+
+priv fn keyed_table() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS check_keyed; CREATE TABLE check_keyed(email TEXT PRIMARY KEY, user_id TEXT NOT NULL, token TEXT NOT NULL, secret TEXT NOT NULL)")?
+}
+
+@derive(sql.Row)
+priv struct KeyedSaved { user_id: str, token: str, secret: str }
+
+priv fn keyed_saved(email: str) -> KeyedSaved needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT user_id, token, secret FROM check_keyed WHERE email = $email".query_opt<KeyedSaved>()?
+    found ?? KeyedSaved { user_id: "", token: "", secret: "" }
+}
+
+/// Enrols `email` under `key` and replaces its recovery-code rows with keyed hashes of `codes`.
+priv fn with_codes(email: str, codes: Vec<str>, key: Key) -> ()
+    needs { oath.Auth, TwoFactor, checks.Outbox, sql.Db, std.sys.Clock, crypto.Crypto }
+    fails { oath.Error, Error, sql.Error, oath.StoreError, oath.StepError }
+{
+    let who = person(email)?
+    let started = TwoFactor.start(who.token, .Some(checks.PASSWORD))?
+    let secret = started.secret.expose().to_owned()
+    let _ = TwoFactor.turn_on(who.token, code_in(bytes_of(secret.clone()), 0))?
+    let _ = sql"INSERT INTO check_keyed(email, user_id, token, secret) VALUES($email, ${who.id}, ${who.token}, $secret)".exec()?
+    let _ = sql"DELETE FROM oath_twofactor_codes WHERE user_id = ${who.id}".exec()?
+    for code in codes {
+        let hash = keyed_hash(key, normalize(code) ?? "", who.id)?
+        let _ = sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES(${who.id}, $hash)".exec()?
+    }
+}
+
+test "SQLite: new recovery codes are keyed and legacy and moved rows still verify once" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
+        fresh()?
+        checks.forward(1_000)
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            let ada = person("ada@example.com")?
+            let started = TwoFactor.start(ada.token, .Some(checks.PASSWORD))?
+            let secret = bytes_of(started.secret.expose())
+            let codes = shown(TwoFactor.turn_on(ada.token, code_in(secret, 0))?)
+            let hashes = stored_hashes(ada.id)?
+            assert hashes.len() == 10
+            for hash in hashes {
+                assert hash.starts_with("hmac1:k1:")
+                for code in codes {
+                    assert hash != hash_hex(normalize(code) ?? "", ada.id)
+                }
+            }
+
+            // Replace the ten rows with one keyed, one legacy bare hash and one moved Better Auth code.
+            let _ = sql"DELETE FROM oath_twofactor_codes WHERE user_id = ${ada.id}".exec()?
+            let keyed = keyed_hash(plain().key, normalize(codes[0]) ?? "", ada.id)?
+            let legacy = hash_hex(normalize(codes[1]) ?? "", ada.id)
+            let moved = oath.twofactor.moved_code_hash("aB3dE-fG7hJ", ada.id) ?? ""
+            assert moved != legacy && keyed != legacy && keyed != moved
+            let _ = sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES(${ada.id}, $keyed)".exec()?
+            let _ = sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES(${ada.id}, $legacy)".exec()?
+            let _ = sql"INSERT INTO oath_twofactor_codes(user_id, hash) VALUES(${ada.id}, $moved)".exec()?
+            assert codes_left(ada.id)? == 3
+
+            // Each format signs in once and removes exactly one row.
+            let handle = left_open(ada.email)?
+            checks.no_limits()?
+            assert said(.Finish { handle, answer: spare(codes[0]) }) == "ok"
+            assert codes_left(ada.id)? == 2
+            let handle = left_open(ada.email)?
+            checks.no_limits()?
+            assert said(.Finish { handle, answer: spare(codes[1]) }) == "ok"
+            assert codes_left(ada.id)? == 1
+            let handle = left_open(ada.email)?
+            checks.no_limits()?
+            assert said(.Finish { handle, answer: spare("aB3dE-fG7hJ") }) == "ok"
+            assert codes_left(ada.id)? == 0
+            checks.no_limits()?
+            assert said(.Finish { handle: left_open(ada.email)?, answer: spare(codes[0]) }) == "InvalidAnswer"
+            assert said(.Finish { handle: left_open(ada.email)?, answer: spare(codes[1]) }) == "InvalidAnswer"
+            assert said(.Finish { handle: left_open(ada.email)?, answer: spare("aB3dE-fG7hJ") }) == "InvalidAnswer"
+        }
+    }
+}
+
+test "SQLite: keyed recovery codes verify under rotated keys and replace under the current key" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, oath.sql.Sql, oath.twofactor.sql.Sql } {
+        fresh()?
+        keyed_table()?
+        checks.forward(1_000)
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(plain()), oath.Auth.With(checks.config()), TwoFactor.With(plain()) } {
+            with_codes("ada@example.com", ["ABCD2345EFGH6789", "23456789ABCDEFGH"], plain().key)?
+            with_codes("bob@example.com", ["3456789ABCDEFGHJ"], plain().key)?
+        }
+        let ada = keyed_saved("ada@example.com")?
+        let bob = keyed_saved("bob@example.com")?
+        assert ada.user_id != "" && bob.user_id != ""
+        let before = stored_hashes(ada.user_id)?
+        assert before.len() == 2
+        for hash in before { assert hash.starts_with("hmac1:k1:") }
+
+        // k2 is current and k1 stays in old_keys.
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(rotated()), oath.Auth.With(checks.config()), TwoFactor.With(rotated()) } {
+            // A k1-keyed code verifies while k1 is an old key, and the secret re-seals under k2 gcm2.
+            let handle = left_open("ada@example.com")?
+            checks.no_limits()?
+            assert said(.Finish { handle, answer: spare("ABCD2345EFGH6789") }) == "ok"
+            assert codes_left(ada.user_id)? == 1
+            let row = kept(ada.user_id)?
+            assert row.key_id == "k2" && row.sealed.starts_with("gcm2:")
+
+            // Replacing codes uses the current key, so every new row carries k2's id.
+            checks.no_limits()?
+            let fresh_codes = shown(TwoFactor.new_recovery_codes(ada.token, spare("23456789ABCDEFGH"))?)
+            assert fresh_codes.len() == 10 && codes_left(ada.user_id)? == 10
+            let after = stored_hashes(ada.user_id)?
+            assert after.len() == 10
+            for hash in after { assert hash.starts_with("hmac1:k2:") }
+
+            // The replaced k1-keyed codes no longer match; a k2-keyed one does.
+            checks.no_limits()?
+            assert said(.Finish { handle: left_open("ada@example.com")?, answer: spare("ABCD2345EFGH6789") }) == "InvalidAnswer"
+            assert said(.Finish { handle: left_open("ada@example.com")?, answer: spare("23456789ABCDEFGH") }) == "InvalidAnswer"
+            checks.no_limits()?
+            assert said(.Finish { handle: left_open("ada@example.com")?, answer: spare(fresh_codes[0]) }) == "ok"
+            assert codes_left(ada.user_id)? == 9
+        }
+
+        // With only k2, a k1-keyed code fails closed. The same code as a legacy bare hash still works
+        // without any key, since old rows were never keyed.
+        let only_k2 = Settings { issuer: "Notes", key: test_key("k2", 2) }
+        provide { crypto.Unaudited, checks.Memory, checks.FakeGithub, oath.Hooks.None, oath.SecondStep.None, Step(only_k2.clone()), oath.Auth.With(checks.config()), TwoFactor.With(only_k2) } {
+            let bob_code = "3456789ABCDEFGHJ"
+            let bob_plain = normalize(bob_code) ?? ""
+            let old_hash = keyed_hash(plain().key, bob_plain.clone(), bob.user_id)?
+            assert stored_hashes(bob.user_id)?[0] == old_hash
+            checks.no_limits()?
+            assert said(.Finish { handle: left_open("bob@example.com")?, answer: spare(bob_code) }) == "InvalidAnswer"
+            assert codes_left(bob.user_id)? == 1
+
+            let legacy = hash_hex(bob_plain, bob.user_id)
+            let _ = sql"UPDATE oath_twofactor_codes SET hash = $legacy WHERE user_id = ${bob.user_id} AND hash = $old_hash".exec()?
+            checks.no_limits()?
+            assert said(.Finish { handle: left_open("bob@example.com")?, answer: spare(bob_code) }) == "ok"
+            assert codes_left(bob.user_id)? == 0
+        }
+    }
+}

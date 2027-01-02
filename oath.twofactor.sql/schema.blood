@@ -8,7 +8,8 @@ priv fn apply_tables() -> u64 needs { sql.Db } fails { oath.StoreError } {
 /// Step 1. Never change a step that is on `main`: add another one.
 ///
 /// One row for each user. Without `turned_on_at` it is only started: it counts for nothing and stops
-/// at `expires_at`. The secret is encrypted, and recovery codes are kept as hashes.
+/// at `expires_at`. The secret is sealed (new rows `gcm2:`) and recovery codes are kept as keyed
+/// hashes (`hmac1:<key id>:<hex>`), with legacy bare SHA-256 rows still accepted.
 priv const TABLES: str = r#"
 CREATE TABLE oath_twofactor_secrets(
     user_id TEXT PRIMARY KEY REFERENCES oath_users(id) ON DELETE CASCADE,

@@ -218,7 +218,7 @@ Better Auth encrypts the secret of an authenticator app with your app's own secr
 - **`two_factor_settings`** is what your new server gives `oath.twofactor.TwoFactor.With`. See [two-factor sign-in](/guides/two-factor/) for how to make the key.
 - Leave `two_factor` out if you changed `digits` or `period` in `totpOptions`. We take six digits and 30 seconds, so every code would be wrong.
 - Better Auth lets an app encrypt recovery codes with a function of its own. We can't open those, and people make new ones.
-- Moved recovery codes keep their capitals: `aB3dE-fG7hJ` is not `ab3de-fg7hj`. They are shorter than ours. New ones replace them all.
+- Moved recovery codes keep their capitals: `aB3dE-fG7hJ` is not `ab3de-fg7hj`. They are shorter than ours. New ones replace them all. Moved codes stay stored as legacy bare SHA-256 hashes and verify without the new key; replacing them moves the person to keyed HMAC-SHA-256 hashes under the current key.
 
 ## What people notice
 
