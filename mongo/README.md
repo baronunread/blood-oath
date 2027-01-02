@@ -2,7 +2,7 @@
 
 MongoDB driver for [Blood](https://blood-lang.org/). A single `mongo.Client` shares a connection pool across tasks. Each query can return a [BSON document](https://github.com/infinitytmbots/bson.blood) or decode directly into a Blood struct.
 
-[Documentation](https://mongo.bloodpkgs.org/) · [Skill for agents](skills/mongo-blood/SKILL.md) · [API reference](docs/reference/index.md) · [Integration tests](#testing) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md)
+[Documentation](https://mongo.bloodpkgs.org/) · [Skill for agents](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/skills/mongo-blood/SKILL.md) · [API reference](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/docs/reference/index.md) · [Integration tests](#testing) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md)
 
 > [!WARNING]
 > **Not for production yet.** The driver relies on the unaudited TLS and cryptography in Blood 0.0.30 for encryption and authentication.
@@ -153,21 +153,21 @@ The driver checks servers during operations. After a failover, the first query m
 
 ## Testing
 
-Run `python3 .github/scripts/sync_specs.py --ensure` once to fetch MongoDB's [specifications](specs/README.md) at the pinned revision, then `blood pkg lock`, `blood check`, `blood lint *.blood internal/*.blood` and `blood test`. Without that checkout the tests that read fixtures do nothing. `MONGO_TEST_DNS=1` enables public DNS lookups.
+These testing commands need an upstream `mongo.blood` v0.3.1 checkout; this vendored folder has only the driver source, not its tests, scripts, specifications or benchmarks. In an upstream checkout, run `python3 .github/scripts/sync_specs.py --ensure` once to fetch MongoDB's [specifications](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/specs/README.md) at the pinned revision, then `blood pkg lock`, `blood check`, `blood lint *.blood internal/*.blood` and `blood test`. Without that checkout the tests that read fixtures do nothing. `MONGO_TEST_DNS=1` enables public DNS lookups.
 
-[Linux CI](.github/workflows/ci.yml) starts disposable MongoDB 7.0, 8.0, 8.3 and 9.0 servers with [this script](.github/scripts/integration.sh). Run it from the repository root with Docker and OpenSSL. Set `MONGO_VERSION` to choose a version. The default is 9.0.
+[Linux CI](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/.github/workflows/ci.yml) starts disposable MongoDB 7.0, 8.0, 8.3 and 9.0 servers with [this script](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/.github/scripts/integration.sh). Run it from the repository root with Docker and OpenSSL. Set `MONGO_VERSION` to choose a version. The default is 9.0.
 
 | Command | What it exercises | Loopback ports |
 |---|---|---|
 | `bash .github/scripts/integration.sh replica` | Replica set operations, injected failures, zstd, snappy and zlib | 37198 |
-| `bash .github/scripts/integration.sh shared` | MongoDB's [shared driver tests](unified_tests.blood) for CRUD, retries, sessions, transactions and change streams. Needs the specs checkout | 37198 |
+| `bash .github/scripts/integration.sh shared` | MongoDB's [shared driver tests](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/unified_tests.blood) for CRUD, retries, sessions, transactions and change streams. Needs the specs checkout | 37198 |
 | `bash .github/scripts/integration.sh failover` | Secondary reads and a primary election | 37211–37213 |
 | `bash .github/scripts/integration.sh tls` | SCRAM login and certificate checks | 37201 |
-| `bash .github/scripts/integration.sh app` | The [skill](skills/mongo-blood/SKILL.md)'s program and tests in a new project | 37202 |
-| `bash .github/scripts/integration.sh specs` | Every specification suite, then prints the [compatibility table](specs/README.md) | 37198 |
+| `bash .github/scripts/integration.sh app` | The [skill](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/skills/mongo-blood/SKILL.md)'s program and tests in a new project | 37202 |
+| `bash .github/scripts/integration.sh specs` | Every specification suite, then prints the [compatibility table](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/specs/README.md) | 37198 |
 
 > [!CAUTION]
-> Set `MONGO_TEST_URL` manually only for a **disposable deployment**. The [live tests](live_tests.blood) write and drop databases named `blood_mongo_*`, configure failpoints and can force a primary stepdown on replica sets with at least three members.
+> Set `MONGO_TEST_URL` manually only for a **disposable deployment**. The [live tests](https://github.com/infinitytmbots/mongo.blood/blob/v0.3.1/live_tests.blood) write and drop databases named `blood_mongo_*`, configure failpoints and can force a primary stepdown on replica sets with at least three members.
 
 [Issues](https://github.com/infinitytmbots/mongo.blood/issues) · [MIT license](LICENSE) · Independent of MongoDB and the Blood team.
 

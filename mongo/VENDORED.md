@@ -7,6 +7,7 @@ It is vendored so Blood Oath 0.3 ships one driver source across its Blood suppor
 Changes from upstream v0.3.1:
 
 - `package.blood`: `toolchain: "0.0.30"` removed, so Blood 0.0.28 workspaces can use the vendored package.
+- `README.md`: links to files not vendored point to upstream v0.3.1, and the testing section says its commands need an upstream checkout.
 
 `bson` v0.1.6 is required by `mongo` v0.3.1, so every workspace package that lists `bson` directly pins `v0.1.6` too.
 

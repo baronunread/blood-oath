@@ -309,7 +309,7 @@ pub layer TwoFactor.With(settings: Settings): TwoFactor
                 oath.StoreError.Retry => return Result.Err(oath.StoreError.Retry),
                 oath.StoreError.UnknownOutcome => return Result.Err(oath.StoreError.UnknownOutcome),
                 oath.StoreError.Internal => return Result.Err(oath.StoreError.Internal),
-                _ => return Result.Ok(.Err(.Core(oath.Error.Internal))),
+                oath.StepError.Failed => fail oath.Error.Internal,
             }
             let _ = try {
                 step_changed(mut tx, me.user, .RecoveryCodesReplaced)?
