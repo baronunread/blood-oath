@@ -58,6 +58,8 @@ let out = oath.mongo.with_client<(), oath.StoreError>(client, "app", { jobs =>
 ```
 
 - `oath.mongo.Mongo(jobs)` provides `oath.Store` and the document helpers; feature `.mongo` layers implement the same feature stores as the SQL layers, over the same `oath.Tx`.
+- The store always reads from the primary, even if the connection string asks for another read preference, so sign-out, blocking and credential changes apply at once.
+- If MongoDB is down when the app starts, requests answer `StoreError.Unavailable` until it comes back. Standalone servers and sharded clusters stay refused with `StoreError.Internal`.
 - Index creation is idempotent in each provider's `migrate()`, which answers how many indexes were newly created: a repeat call returns 0, like a repeat SQL migration. There is no schema-version table on MongoDB.
 - Expiry is always checked in code. TTL indexes are cleanup only.
 - App hooks receive `oath.Tx` on every database. On MongoDB an app writes its own collections with the `oath.mongo` document helpers inside the same transaction; on SQL it uses `provide { sql.InTx(oath.sql.in_tx(tx)) }`.

@@ -165,9 +165,11 @@ pub layer Sql: oath.Store needs { sql.Db } {
             .Ok(_) => (),
             .Err(e) => match e {
                 .UniqueViolation | .ForeignKeyViolation | .Constraint => fail oath.StoreError.Conflict,
-                // The commit did not happen: busy (serialization failure or deadlock at commit, or
-                // SQLite lock contention) and timeout (a cancelled COMMIT) are safe to retry.
-                .Busy | .Timeout | .Transaction => fail oath.StoreError.Retry,
+                // Busy (serialization failure or deadlock at commit, or SQLite lock contention) and
+                // Transaction (the commit aborted an already failed transaction) did not commit,
+                // so they are safe to retry. A timeout can be a lost reply after the server
+                // committed, so the outcome is unknown and the body must not run again.
+                .Busy | .Transaction => fail oath.StoreError.Retry,
                 _ => fail oath.StoreError.UnknownOutcome,
             },
         }

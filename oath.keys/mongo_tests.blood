@@ -294,6 +294,96 @@ fn mongo_damaged_key_owner_flow() -> () needs { oath.Store, Store, oath.mongo.Tx
     assert damaged_key_refused("tok-hash-damaged", now)
 }
 
+/// Only a missing field, null or a BSON integer may be `ends_at`. Another type must not decode as
+/// no end and leave the key alive for ever.
+fn mongo_damaged_key_ends_at_flow() -> () needs { oath.Store, Store, oath.mongo.TxContext } fails { oath.StoreError } {
+    let _ = oath.migrate()?
+    let _ = migrate()?
+    let now = 1_700_000_000_000i64
+    let tx = oath.Store.begin_write()?
+    let doc = bson.doc()
+        .with("_id", "k-ends")
+        .with("owner_kind", "org")
+        .with("owner_id", "o-ends")
+        .with("name", "key")
+        .with("token_hash", "tok-hash-ends")
+        .with("start", "my_app_xxxx")
+        .with("permissions", "")
+        .with("data", Option<str>.None)
+        .with("limit_requests", 10i64)
+        .with("limit_window_ms", 60_000i64)
+        .with("ends_at", "1970-01-01T00:00:01Z")
+        .with("created_by", "ada")
+        .with("created_at", now)
+        .with("updated_at", now)
+        .with("last_used_at", Option<i64>.None)
+        .with("window_started", 0i64)
+        .with("window_count", 0i64)
+    let _ = oath.mongo.insert_doc(tx, "oath_keys", doc)?
+    oath.Store.commit(tx)?
+
+    // A string end refuses both reading the key and holding its row.
+    assert damaged_key_refused("tok-hash-ends", now)
+    let t = oath.Store.begin_write()?
+    let locked = try {
+        let _ = Store.lock_key_ends_at(t, "k-ends")?;
+        "ok"
+    } catch {
+        oath.StoreError.Internal => "Internal",
+        _ => "other",
+    }
+    oath.Store.rollback(t)?
+    assert locked == "Internal"
+
+    // A double and a BSON date are not integers either.
+    for value in [bson.Value.Double(1000.0), bson.Value.DateTime(bson.DateTime.from_millis(1000i64))] {
+        let ta = oath.Store.begin_write()?
+        let _ = oath.mongo.update_doc(ta, "oath_keys", bson.doc().with("_id", "k-ends"), bson.doc().with(r"$set", bson.doc().with("ends_at", value)), false)?
+        oath.Store.commit(ta)?
+        assert damaged_key_refused("tok-hash-ends", now)
+    }
+
+    // Null and a missing field both mean no end.
+    let tn = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(tn, "oath_keys", bson.doc().with("_id", "k-ends"), bson.doc().with(r"$set", bson.doc().with("ends_at", bson.Value.Null)), false)?
+    oath.Store.commit(tn)?
+    let open = Store.key_by_token_with_owner_block("tok-hash-ends", now)?
+    assert open is .Some(_)
+    let tm = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(tm, "oath_keys", bson.doc().with("_id", "k-ends"), bson.doc().with(r"$unset", bson.doc().with("ends_at", "")), false)?
+    oath.Store.commit(tm)?
+    assert (Store.key_by_token_with_owner_block("tok-hash-ends", now)?) is .Some(_)
+
+    // An integer end is read as the time it is.
+    let ti = oath.Store.begin_write()?
+    let _ = oath.mongo.update_doc(ti, "oath_keys", bson.doc().with("_id", "k-ends"), bson.doc().with(r"$set", bson.doc().with("ends_at", 1000i64)), false)?
+    oath.Store.commit(ti)?
+    let ended = Store.key_by_token_with_owner_block("tok-hash-ends", now)?
+    let .Some(row) = ended else { fail .Internal }
+    assert row.ends_at == .Some(1000i64)
+}
+
+@tag("mongo")
+test "MongoDB: damaged ends_at fails closed for keys" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let addr = std.sys.Env.var("MONGO_URL") ?? ""
+        if addr == "" { return }
+        let client = mongo.Client.connect(addr)?
+        defer client.close()
+        let db = "oath_keys_mongo_damaged_ends"
+        client.database(db).drop()?
+        let out = oath.mongo.with_client<(), oath.StoreError>(client, db, { jobs =>
+            provide { std.sys.Clock.Test, std.sys.Random.Live } {
+                provide { oath.mongo.Mongo(jobs), oath.keys.mongo.KeysMongo } {
+                    try mongo_damaged_key_ends_at_flow()
+                }
+            }
+        })
+        let _ = out?
+        client.database(db).drop()?
+    }
+}
+
 @tag("mongo")
 test "MongoDB: damaged blocked_until fails closed for keys" {
     provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {

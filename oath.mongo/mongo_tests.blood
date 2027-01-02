@@ -1214,6 +1214,22 @@ test "MongoDB: migrate reports newly created indexes" {
 }
 
 @tag("mongo")
+test "MongoDB: unknown topology is checked again and the store reads from the primary" {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let client = fake.client()
+        // A store that started while MongoDB was down checks again on its next request.
+        assert refreshed_topology(.Unknown, client) is .ReplicaSet
+        // Standalone and sharded stay permanently refused.
+        assert refreshed_topology(.Standalone, client) is .Standalone
+        assert refreshed_topology(.Sharded, client) is .Sharded
+        let pref = primary_preference()
+        assert pref.mode is .Primary && pref.tag_sets.is_empty()
+    }
+}
+
+@tag("mongo")
 test "MongoDB: transaction error mapping is context aware" {
     assert map_tx_err(mongo.Error.Network { address: "127.0.0.1:27017", reason: "dropped", sent: true }, false) is .Retry
     assert map_tx_err(mongo.Error.Network { address: "127.0.0.1:27017", reason: "dropped", sent: true }, true) is .UnknownOutcome

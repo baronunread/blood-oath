@@ -438,6 +438,21 @@ pub fn doc_i64(d: bson.Document, key: str) -> i64 { d.get<i64>(key) ?? 0i64 }
 pub fn doc_opt_str(d: bson.Document, key: str) -> Option<str> { d.get<Option<str>>(key) ?? .None }
 /// Reads an optional integer field, answering `None` when it is missing or has another type.
 pub fn doc_opt_i64(d: bson.Document, key: str) -> Option<i64> { d.get<Option<i64>>(key) ?? .None }
+/// Reads an optional integer field that must be a BSON integer when present. A missing field or
+/// null answers `None`; any other type fails `Internal`. Callers use it for security-sensitive
+/// values such as `ends_at`, so a document written by another tool can't keep a key alive by
+/// changing its type.
+pub fn required_opt_i64(d: bson.Document, key: str) -> Option<i64> fails { oath.StoreError } {
+    match d.get_view(key) {
+        .None => .None,
+        .Some(value) => match value {
+            .Null => .None,
+            .Int32(n) => .Some(n.to_i64()),
+            .Int64(n) => .Some(n),
+            _ => fail .Internal,
+        },
+    }
+}
 
 priv fn user_row_of(d: bson.Document, password_hash: Option<str>) -> oath.UserRow fails { oath.StoreError } {
     oath.UserRow {
@@ -469,8 +484,16 @@ priv fn session_of(d: bson.Document) -> oath.Session {
 
 // Actor task: owns the client view and all open mongo.Session values.
 
-priv fn topology_ok(client: view mongo.Client) -> bool needs { mongo.Io } {
-    topology(client) is .ReplicaSet
+/// The store always reads from the primary so sign-out, blocking and credential changes apply at
+/// once, even if the connection string asks for another read preference.
+priv fn primary_preference() -> mongo.ReadPreference {
+    mongo.ReadPreference { mode: .Primary, tag_sets: [] }
+}
+
+/// Checks the server again only while the topology is unknown, so a store that started during an
+/// outage recovers when MongoDB comes back. Standalone and sharded stay permanently refused.
+priv fn refreshed_topology(state: Topology, client: view mongo.Client) -> Topology needs { mongo.Io } {
+    if state is .Unknown { topology(client) } else { state }
 }
 
 priv fn commit_with_retry(s: mongo.Session) -> Result<(), mongo.Error> needs { mongo.Io } {
@@ -595,14 +618,13 @@ priv fn run_action(c: mongo.Collection, move action: DocAction) -> Result<DocRep
 }
 
 priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Channel<Envelope>) needs { mongo.Io } {
-    let usable = topology_ok(client)
+    let state = topology(client)
     let slots = Vec.new_linear<Slot>()
     loop {
         let request = try { inbox.recv()? } catch { _ => break }
         let Envelope { kind, reply } = request
-        if !usable {
-            answer(move reply, .Failed(.Internal))
-        } else {
+        state = refreshed_topology(state, client)
+        if state is .ReplicaSet {
             match move kind {
                 .Begin => {
                     match (try client.start_session()) {
@@ -643,6 +665,7 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                             while i < n && slots[i].id != id { i += 1 }
                             if i < n {
                                 let c = slots[i].session.collection(database, coll)
+                                c.options.read_preference = .Some(primary_preference())
                                 match (run_action(c, move action)) {
                                     .Ok(d) => answer(move reply, .Doc(d)),
                                     .Err(e) => answer(move reply, .Failed(map_tx_err(e, false))),
@@ -653,6 +676,7 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                         },
                         .None => {
                             let c = client.collection(database, coll)
+                            c.options.read_preference = .Some(primary_preference())
                             match (run_action(c, move action)) {
                                 .Ok(d) => answer(move reply, .Doc(d)),
                                 .Err(e) => answer(move reply, .Failed(map_tx_err(e, true))),
@@ -661,6 +685,10 @@ priv fn actor(client: view mongo.Client, database: str, inbox: view std.sync.Cha
                     }
                 },
             }
+        } else if state is .Unknown {
+            answer(move reply, .Failed(.Unavailable))
+        } else {
+            answer(move reply, .Failed(.Internal))
         }
     }
     std.Vec.drain_with(move slots, { move s => s.session.close() })
