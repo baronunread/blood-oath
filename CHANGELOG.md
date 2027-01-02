@@ -2,7 +2,7 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
-## 0.4.0-rc.1 (2027-01-02)
+## 0.4.0-rc.2 (2027-01-02)
 
 Needs **Blood 0.0.28** or newer; tested on Blood 0.0.28 and Blood 0.0.30.
 
