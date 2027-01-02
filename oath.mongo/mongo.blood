@@ -484,8 +484,10 @@ priv fn session_of(d: bson.Document) -> oath.Session {
 
 // Actor task: owns the client view and all open mongo.Session values.
 
-/// The store always reads from the primary so sign-out, blocking and credential changes apply at
-/// once, even if the connection string asks for another read preference.
+/// The store asks for primary reads on a connection that discovers the primary, even if the
+/// connection string asks for another read preference, so sign-out, blocking and credential changes
+/// apply at once. A direct connection to a secondary still reads that server, and majority reads
+/// paired with w=1 writes can see older data; the guide states those limits.
 priv fn primary_preference() -> mongo.ReadPreference {
     mongo.ReadPreference { mode: .Primary, tag_sets: [] }
 }

@@ -10,6 +10,10 @@ export const part = (name) =>
 
 `oath.twofactor` adds a [second step](/reference/options/#oathsecondstep): after the password or GitHub, a person who turned it on also gives the six digits of their authenticator app. If they lose the phone, a recovery code works instead. `oath.twofactor.http` adds the routes for turning it on and off.
 
+:::caution[Upgrading from 0.3]
+0.4 writes `gcm2:` secrets when a code is used or the key is rotated and writes new recovery codes as `hmac1:`. A 0.3 server cannot read either format, so a rolling deploy or rollback to 0.3 can reject authenticator codes and recovery codes. Back up first, stop all 0.3 servers before any 0.4 server handles authentication, and do not roll back to 0.3 after 0.4 has handled authentication unless you restore the backup. [Upgrade guide](/guides/upgrading/#upgrade-from-03-to-04).
+:::
+
 ## Add it to your app
 
 <Steps>

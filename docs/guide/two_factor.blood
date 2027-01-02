@@ -31,7 +31,7 @@ fn rotated_two_factor() -> oath.twofactor.Settings needs { std.sys.Env } fails {
 /// SHA-256 code hashes need no key and are not counted.
 fn not_yet_under(id: str) -> i64 needs { sql.Db } fails { sql.Error } {
     let secrets = sql"SELECT count(*) FROM oath_twofactor_secrets WHERE turned_on_at IS NOT NULL AND key_id <> $id".scalar<i64>()?
-    let codes = sql"SELECT count(*) FROM oath_twofactor_codes WHERE hash LIKE 'hmac1:%' AND substr(hash, 7, length($id)) <> $id".scalar<i64>()?
+    let codes = sql"SELECT count(*) FROM oath_twofactor_codes WHERE hash LIKE 'hmac1:%' AND substr(hash, 7, length($id) + 1) <> ($id || ':')".scalar<i64>()?
     secrets + codes
 }
 // #endregion

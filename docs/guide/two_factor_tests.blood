@@ -50,6 +50,9 @@ test "two-factor: on, a sign-in with a code, and off by support" {
                         assert done.status == 200
 
                         assert not_yet_under("2026-12")? == 0
+                        // Prefix-sharing key ids do not match: the delimiter is part of the id.
+                        assert not_yet_under("2026")? == 11
+                        assert not_yet_under("2026-1")? == 11
                         assert not_yet_under("2027-06")? == 11
                         turn_off_two_factor_for(" Ada@Example.com ")?
                         assert sql"SELECT count(*) FROM oath_twofactor_secrets".scalar<i64>()? == 0

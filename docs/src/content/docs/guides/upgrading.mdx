@@ -1,13 +1,30 @@
 ---
-title: Upgrade from 0.1 or 0.2
-description: Move an app from Blood Oath 0.1 or 0.2 to the current release, add the storage provider layers, and update hooks and error types.
+title: Upgrade from 0.1, 0.2 or 0.3
+description: Move an app from Blood Oath 0.1, 0.2 or 0.3 to the current release, plan the two-factor cutover, add the storage provider layers, and update hooks and error types.
 ---
 
-This page covers **0.2 to 0.3** first, then **0.1 to 0.2**. Existing sessions, links in letters, second steps, API keys, organizations and invitations carry over on all three databases. Your code needs small changes.
+This page covers **0.3 to 0.4** first, then **0.2 to 0.3** and **0.1 to 0.2**. Existing sessions, links in letters, second steps, API keys, organizations and invitations carry over on all three databases. Your code needs small changes.
 
 :::caution[Not for real users]
-Blood is early pre-alpha, and this library is unaudited. 0.3 can hash passwords through Blood's AWS-LC provider (`crypto.awslc`) and use `tls.awslc` for TLS, but those Blood bindings, the primitives Oath still calls directly, and Blood Oath itself have had no audit. [What has to change first](/before/).
+Blood is early pre-alpha, and this library is unaudited. 0.4 can hash passwords through Blood's AWS-LC provider (`crypto.awslc`) and use `tls.awslc` for TLS, but those Blood bindings, the primitives Oath still calls directly, and Blood Oath itself have had no audit. [What has to change first](/before/).
 :::
+
+## Upgrade from 0.3 to 0.4
+
+0.4 needs Blood 0.0.28 or newer, the same as 0.3. It changes how two-factor data is stored, so the cutover from 0.3 needs a stop, not a rolling deploy. Back up the database first and check that you can restore it.
+
+:::caution[0.3 servers cannot read what 0.4 writes]
+0.4 writes two-factor secrets as `gcm2:` when a person uses an authenticator code or when the key is rotated, even when the key id is unchanged. It writes new or replaced recovery codes as `hmac1:<key id>:<hex>`. A 0.3 server reads only `gcm1:` and legacy ChaCha20-Poly1305 secrets and bare SHA-256 recovery-code hashes, so while a 0.3 server is serving, or after a rollback to 0.3, those people see their authenticator and recovery codes rejected. Reverting the app does not restore the old rows.
+
+- Stop every 0.3 server before any 0.4 server handles authentication. Replace them all with 0.4 before you serve again.
+- Do not roll back to 0.3 after 0.4 has handled authentication unless you restore your backup.
+- If you need rolling deploys, first ship a release whose readers understand `gcm2:` and `hmac1:` without enabling the new writes; 0.4 enables the new writes.
+:::
+
+Change every `oath` package tag to the 0.4 release tag and run `blood pkg lock`; update the browser client to the same version. `bunx blood-oath@0.4.0-rc.2 upgrade` bumps the tags, direct `bson` pins (to v0.1.6), and browser client versions for you, and prints the cutover steps.
+
+- **MongoDB.** Use the vendored `mongo` package from the same Blood Oath tag (`path: "mongo"`) and pin `bson` to v0.1.6 when `package.blood` lists it directly. The 0.4 vendored driver is `mongo.blood` v0.3.1.
+- **No schema migration.** Existing rows stay as they are; old two-factor secrets and recovery codes still work on 0.4 and move to the new formats when used or replaced.
 
 ## Upgrade from 0.2 to 0.3
 
