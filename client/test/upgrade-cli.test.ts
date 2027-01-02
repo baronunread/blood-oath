@@ -44,6 +44,10 @@ test("recipes cover the release line and use the settled 0.3 API", () => {
   expect(recipeFor("0.3.1")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
   expect(recipeFor("v0.3.1-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.4.0")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.4.0-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("v0.4.0-rc.1")).toBe(recipeFor("0.3.0"))
+  expect(recipeFor("0.1.0")).toBeUndefined()
   expect(recipeFor("9.9.9")).toBeUndefined()
 
   const old = recipeFor("0.2.0")!

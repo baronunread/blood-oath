@@ -2,6 +2,17 @@
 
 The server packages and the browser client carry the same version. Use the same one on both sides.
 
+## 0.4.0-rc.1 (2027-01-02)
+
+Needs **Blood 0.0.28** or newer; tested on Blood 0.0.28 and Blood 0.0.30.
+
+- **Blood compiler support window.** Oath now builds and passes on Blood 0.0.28 and 0.0.30, with a minimum of 0.0.28. CI runs `blood`, `mongo`, `proofs`, `example`, `demo` and `install` on both compilers. The 0.0.28 cell uses the shipped `package.lock`; the 0.0.30 cell runs `blood pkg update` in the runner checkout. The README app and guide are built as outside consumer apps on both versions, catching manifest mistakes such as a missing `crypto.awslc` cap.
+- **MongoDB client v0.3.1.** The vendored `mongo.blood` is now upstream v0.3.1, which includes the `tls.Tls` provider changes and the Blood 0.0.30 fix. Only upstream's `toolchain` line is removed. Workspace packages pin `bson` v0.1.6 and `package.lock` is updated to match. The MongoDB guide shows the direct `tls` dependency and only the `mongo -> tls.io` grant.
+- **Keyed recovery codes.** New two-factor recovery codes are stored as `hmac1:<key_id>:<64 hex>`, a keyed HMAC-SHA-256 under a purpose-derived HKDF-SHA-256 subkey of the two-factor key. Legacy bare SHA-256 rows and codes moved from Better Auth still verify and delete one row. Replacing codes moves the person to the current key and the keyed format. New keyed codes fail closed when their key is missing; legacy rows still work without a key.
+- **Sealed envelope v2.** New two-factor secrets use the `gcm2:` envelope: AES-256-GCM under a purpose-derived key from HKDF-SHA-256 over `crypto.Crypto`, with purpose and user bound in the AAD. Existing `gcm1:` and legacy ChaCha20-Poly1305 rows still open under the current or an old key, and key rotation re-seals rows in `gcm2:` under the current key. No schema columns changed.
+- **Password hashing decision.** Password hashing stays behind `crypto.Crypto`; there are no custom hash or verify callbacks. Tune Argon2id through `oath.Config.hash` and `hashes_at_once`, and choose the provider at the root (`crypto.awslc`, `crypto.Unaudited` or a custom `crypto.Crypto` layer).
+- **Tests.** The suite is now 397 tests, adding RFC 5869 HKDF vectors, keyed recovery-code and rotation tests, legacy format and envelope rotation tests, and an AWS-LC parity test. The full suite passes on Blood 0.0.28 and Blood 0.0.30 across SQLite, PostgreSQL and MongoDB.
+
 ## 0.3.1 (2027-01-02)
 
 Needs **Blood 0.0.28**.

@@ -76,8 +76,9 @@ const BLOOD_028_SNIPPET: Snippet = {
 
 // Recipes are data per release line. The recipe is selected by the target version: by default the
 // version of this CLI package (so `bunx blood-oath@0.3.0 upgrade` always matches the tag being
-// installed), or `--to VERSION`. A pre-release or patch like 0.3.0-rc.1 or 0.3.1 uses the 0.3.0
-// recipe while the default git tag stays v<target>.
+// installed), or `--to VERSION`. A pre-release or patch uses the recipe for its release line, or
+// the newest earlier recipe in the same major when the line has no recipe of its own yet (0.4 uses
+// the 0.3 recipe), while the default git tag stays v<target>.
 export const RECIPES: Record<string, Recipe> = {
   "0.2.0": {
     hooks: [
@@ -260,13 +261,20 @@ export const recipeFor = (version: string): Recipe | undefined => {
   const direct = RECIPES[exact]
   if (direct) return direct
   const stable = exact.split("-")[0] ?? exact
-  const prerelease = RECIPES[stable]
-  if (prerelease) return prerelease
-  const match = /^(\d+)\.(\d+)\.\d+$/.exec(stable)
+  const directStable = RECIPES[stable]
+  if (directStable) return directStable
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(stable)
   if (!match) return undefined
-  const line = `${match[1]}.${match[2]}.`
-  const keys = Object.keys(RECIPES).filter((key) => key.startsWith(line)).sort()
-  return keys.length > 0 ? RECIPES[keys[keys.length - 1]!] : undefined
+  const parts = (value: string) => value.split(".").map((part) => Number(part)) as [number, number, number]
+  const target = parts(stable)
+  const earlier = Object.keys(RECIPES)
+    .map((key) => [key, parts(key)] as const)
+    .filter(([, version]) =>
+      version[0] === target[0] &&
+      (version[1] < target[1] || (version[1] === target[1] && version[2] <= target[2]))
+    )
+    .sort((a, b) => a[1][1] - b[1][1] || a[1][2] - b[1][2])
+  return earlier.length > 0 ? RECIPES[earlier[earlier.length - 1]![0]] : undefined
 }
 
 const cliDir = dirname(fileURLToPath(import.meta.url))
