@@ -34,6 +34,8 @@ pub linear struct Cursor {
     /// Where the current document is, once [[Cursor.advance]] found one.
     priv here: Option<(u64, u64)>,
     priv batch_size: u32,
+    /// Goes along with each request for more.
+    priv comment: Option<bson.Value>,
     priv timeout_ms: u64,
     /// Where a change stream stands after the current batch.
     priv token: Option<bson.Document>,
@@ -68,6 +70,7 @@ priv fn open(c: Client, session: Option<view Session>, move call: Call) -> Opene
 /// Runs a call that answers with a cursor over `collection`.
 priv fn query(c: Client, session: Option<view Session>, move call: Call, collection: str, timeout_ms: u64, batch_size: u32) -> Cursor from { c, session } needs { Io } fails { Error } {
     let database = call.database.clone()
+    let comment: Option<bson.Value> = if call.body.get_view("comment") is .Some(text) { .Some(text.to_owned()) } else { .None }
     let Opened { own, from: server, first } = open(c, session, move call)?
     Cursor {
         client: c,
@@ -81,6 +84,7 @@ priv fn query(c: Client, session: Option<view Session>, move call: Call, collect
         at: BATCH_START,
         here: .None,
         batch_size,
+        comment,
         timeout_ms,
         token: first.token,
     }
@@ -161,6 +165,7 @@ priv fn fetch(mut c: Cursor, wait_ms: Option<u64>) needs { Io } fails { Error } 
     let body = bson.doc().with("getMore", id).with("collection", c.collection)
     if c.batch_size > 0 { body.insert("batchSize", c.batch_size) }
     if wait_ms is .Some(ms) { body.insert("maxTimeMS", ms) }
+    if c.comment is .Some(text) { body.push_value("comment", text.clone()) }
     let call = Call {
         database: c.database.clone(),
         body,

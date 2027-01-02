@@ -24,7 +24,7 @@ The accounts are in your own database: SQLite, [PostgreSQL](https://oath.bloodpk
 
 ## Install
 
-You need Blood 0.0.28. On Linux you also need Clang 16 or newer. These two files are a whole app, on release 0.3.1. `oath.sql.Sql` is the SQLite/PostgreSQL storage provider for the rules package `oath`; every feature package has its own SQL or MongoDB provider.
+You need Blood 0.0.28 or newer; the 0.3.1 release is tested on Blood 0.0.28 and 0.0.30. On Linux you also need Clang 16 or newer. These two files are a whole app, on release 0.3.1. `oath.sql.Sql` is the SQLite/PostgreSQL storage provider for the rules package `oath`; every feature package has its own SQL or MongoDB provider.
 
 `package.blood` says what the app uses and what each package may reach:
 

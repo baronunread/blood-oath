@@ -7,7 +7,9 @@ pub struct WatchOptions {
     pub resume_after: Option<bson.Document> = .None,
     /// Send the whole document with each update, as it is by then, and not just what changed.
     pub full_document: bool = false,
-    /// Additional change stream settings such as `startAtOperationTime`.
+    /// Events per round trip.
+    pub batch_size: u32 = 0,
+    /// Additional settings, such as `startAtOperationTime`, `comment` or `collation`.
     pub more: bson.Document = bson.Document.new(),
 }
 
@@ -39,6 +41,9 @@ priv struct WatchQuery {
     priv collection: Option<str>,
     priv settings: CollectionOptions,
     priv stage: bson.Document,
+    /// Options of the command around the pipeline.
+    priv more: bson.Document,
+    priv batch_size: u32,
     priv pipeline: Vec<bson.Document>,
 }
 
@@ -53,19 +58,20 @@ pub fn Collection.watch(c: Collection, pipeline: Vec<bson.Document>, options: Wa
         read_concern: c.options.read_concern.clone(),
         timeout_ms: c.options.timeout_ms,
     }
-    start_watch(c.client, c.session, WatchQuery { database: c.database.clone(), collection: .Some(c.name.clone()), settings, stage: first_stage(options)?, pipeline: pipeline.clone() }, options)?
+    start_watch(c.client, c.session, WatchQuery { database: c.database.clone(), collection: .Some(c.name.clone()), settings, stage: first_stage(options)?, more: around_stage(options), batch_size: options.batch_size, pipeline: pipeline.clone() }, options)?
 }
 
 /// Watches every collection of this database. See [[Collection.watch]].
 pub fn Database.watch(d: Database, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { d } needs { Io } fails { Error } {
     if in_transaction(d.session) { fail .Argument("a change stream can't be part of a transaction") }
-    start_watch(d.client, d.session, WatchQuery { database: d.name.clone(), collection: .None, settings: CollectionOptions {}, stage: first_stage(options)?, pipeline: pipeline.clone() }, options)?
+    start_watch(d.client, d.session, WatchQuery { database: d.name.clone(), collection: .None, settings: CollectionOptions {}, stage: first_stage(options)?, more: around_stage(options), batch_size: options.batch_size, pipeline: pipeline.clone() }, options)?
 }
 
 priv fn first_stage(options: WatchOptions) -> bson.Document from {} fails { Error } {
     let stage = bson.doc()
     if options.full_document { stage.insert("fullDocument", "updateLookup") }
     add_more(mut stage, options.more, .Watch)?
+    for key in AROUND_STAGE { let _ = stage.remove(key) }
     if (options.resume_after is .Some(_) && (stage.contains("startAfter") || stage.contains("startAtOperationTime")))
         || (stage.contains("startAfter") && stage.contains("startAtOperationTime")) {
         fail .Argument("a change stream can have only one starting position")
@@ -73,10 +79,19 @@ priv fn first_stage(options: WatchOptions) -> bson.Document from {} fails { Erro
     stage
 }
 
+/// Additional options that belong to the command and not to its first stage.
+priv const AROUND_STAGE: [str; 2] = ["comment", "collation"]
+
+priv fn around_stage(options: WatchOptions) -> bson.Document from {} {
+    let out = bson.doc()
+    for key in AROUND_STAGE { if options.more.get_view(key) is .Some(v) { out.push_value(key, v.to_owned()) } }
+    out
+}
+
 priv fn start_watch(c: Client, session: Option<view Session>, move watched: WatchQuery, options: WatchOptions) -> ChangeStream from { c, session } needs { Io } fails { Error } {
     let call = watch_call(c, session, watched, options.resume_after)?
     let name: str = if watched.collection is .Some(own) { own.clone() } else { r"$cmd.aggregate" }
-    let cursor = query(c, session, move call, name, watched.settings.timeout_ms ?? c.config.timeout_ms, 0)?
+    let cursor = query(c, session, move call, name, watched.settings.timeout_ms ?? c.config.timeout_ms, watched.batch_size)?
     let token = if is_drained(cursor) && cursor.token is .Some(_) { cursor.token.clone() } else { options.resume_after.clone() }
     ChangeStream { cursor, query: watched, token, broken: false }
 }
@@ -92,7 +107,10 @@ priv fn watch_call(c: Client, session: Option<view Session>, q: WatchQuery, afte
     let stages: Vec<bson.Document> = [bson.doc().with(r"$changeStream", stage)]
     for s in q.pipeline { stages.push(s.clone()) }
     let target: bson.Value = if q.collection is .Some(name) { .Str(name.clone()) } else { .Int32(1) }
-    let body = bson.doc().with_value("aggregate", move target).with("pipeline", stages).with("cursor", bson.doc())
+    let batch = bson.doc()
+    if q.batch_size > 0 { batch.insert("batchSize", q.batch_size) }
+    let body = bson.doc().with_value("aggregate", move target).with("pipeline", stages).with("cursor", batch)
+    for e in q.more.entries() { body.push_value(e.key, e.value.clone()) }
     let source = Collection { client: c, session, database: q.database.clone(), name: "watch", options: q.settings.clone() }
     read_call(source, move body)?
 }

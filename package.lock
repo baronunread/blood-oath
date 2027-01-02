@@ -11,10 +11,10 @@ Lock {
     LockedDep {
       name: "bson"
       url: "https://github.com/infinitytmbots/bson.blood"
-      version: "0.1.4"
-      ref: "refs/tags/v0.1.4"
-      commit: "50af60159d60721acb91f50c827646e07168bcb4"
-      hash: "blake3:162016ad4d6a953b39c9bdda6d079a502fc905dbefbe8d9d94d8ba248aa76ec5"
+      version: "0.1.6"
+      ref: "refs/tags/v0.1.6"
+      commit: "f9582b5577c3b62c434e59a0a07b00a694cf7bb5"
+      hash: "blake3:2cc3979b4e6306599e6ac14262cfa4840d1425ef56359fc4329609efd893bfc6"
     }
     LockedDep {
       name: "bsqlite"

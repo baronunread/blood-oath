@@ -90,7 +90,7 @@ pub fn Session.collection(s: Session, database: view str, name: view str) -> Col
 
 /// Begins a transaction. It needs a replica set, and ends with [[Session.commit]] or [[Session.abort]].
 pub fn Session.begin(s: Session) fails { Error } {
-    if s.client.config.write_concern.w == .Some(.Nodes(0)) { fail .Argument("a transaction requires acknowledged writes") }
+    if s.client.config.write_concern.w == .Some(.Nodes(0)) { fail .Argument("transactions do not support unacknowledged write concern") }
     let sharded = std.sync.Shared.with_mutex(s.client.state) { mut state => state.topology.kind() is .Sharded }
     if sharded { fail .Unsupported("transactions on a sharded cluster") }
     let open = std.sync.Shared.with_mutex(s.state) { mut state =>
@@ -101,7 +101,7 @@ pub fn Session.begin(s: Session) fails { Error } {
         }
         was
     }
-    if open { fail .Closed("the session already has an open transaction") }
+    if open { fail .Closed("transaction already in progress") }
 }
 
 /// Makes everything in the transaction happen at once.
@@ -111,7 +111,7 @@ pub fn Session.begin(s: Session) fails { Error } {
 pub fn Session.commit(s: Session) needs { Io } fails { Error } {
     let stage = std.sync.Shared.with_mutex(s.state) { mut state => state.stage }
     match stage {
-        .Idle => fail .Closed("the session has no open transaction"),
+        .Idle => fail .Closed("no transaction started"),
         .Begun | .CommittedEmpty => set_stage(s, .CommittedEmpty),
         .Running | .Committed => {
             let deadline = operation_deadline(s, call_deadline(s.client.config.timeout_ms))
@@ -140,12 +140,18 @@ priv fn commit_error(move e: Error) -> Error {
     }
 }
 
+priv const ABORT_RETRY_MS: u64 = 2_000
+
 /// Undoes everything in the transaction. Errors don't matter: the server gives up on a
 /// transaction by itself when nothing more is heard of it.
 pub fn Session.abort(s: Session) needs { Io } {
     let stage = std.sync.Shared.with_mutex(s.state) { mut state => state.stage }
     if stage is .Running {
-        end_transaction(s, "abortTransaction", s.client.config.write_concern, call_deadline(s.client.config.timeout_ms)) ?? ()
+        let (concern, deadline) = (s.client.config.write_concern.clone(), call_deadline(s.client.config.timeout_ms))
+        if (try end_transaction(s, "abortTransaction", concern, deadline)) is .Err(e) && (e is .Network { .. } || e.has_label("RetryableWriteError")) {
+            // Until the server receives the abort, the transaction keeps its locks.
+            end_transaction(s, "abortTransaction", concern, std.num.min(deadline, deadline_after(ABORT_RETRY_MS))) ?? ()
+        }
     }
     if active(stage) { set_stage(s, .Idle) }
 }
@@ -298,16 +304,19 @@ priv fn dress_for_session(s: Session, call: Call, about: internal.topology.Serve
         let level = body.remove("readConcern")
         if state.stage == .Begun {
             body.insert("startTransaction", true)
+            // The first command carries the read concern of the whole transaction, also if it is a write.
+            let wanted = s.client.config.read_concern
+            if level is .None && !wanted.is_empty() { level = .Some(.Document(bson.doc().with("level", wanted))) }
             add_read_concern(mut body, level, state.operation_time)
         }
         return
     }
     if bump { number = .Some(state.server.number + 1) }
     if numbered { body.insert("txnNumber", number) }
-    if call.kind is .Read { add_read_concern(mut body, body.remove("readConcern"), state.operation_time) }
+    if call.kind is .Read | .Write || call.follows { add_read_concern(mut body, body.remove("readConcern"), state.operation_time) }
 }
 
-/// Asks for data at least as new as the session's last operation, so reads see earlier writes
+/// Asks for data at least as new as the session's last operation, so operations see earlier writes
 /// even on another server.
 priv fn add_read_concern(mut body: bson.Document, level: Option<bson.Value>, after: Option<bson.Timestamp>) {
     let concern = if level is .Some(.Document(d)) { d.clone() } else { bson.doc() }

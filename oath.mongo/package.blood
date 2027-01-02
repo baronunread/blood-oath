@@ -5,7 +5,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "oath", caps: [.Clock, .Random] }
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep { name: "mongo", caps: [.Clock, .Fs, .Net, .Random] }
     ]
     test_deps: [
